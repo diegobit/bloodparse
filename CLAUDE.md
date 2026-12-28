@@ -19,6 +19,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `scripts/compare_complexity.py` compares which pages need OCR and why (`is-complex` and `--complexity`)
 - `scripts/compare_ocr_merge.py -v` compares what merging made-up OCR results into pages gives
   (`bp dump FILE --ocr-merge`)
+- `scripts/compare_ocr.py` compares parses with OCR on, and what they send, against a stand-in for an OCR server
+  (`scripts/ocr_stand_in.py`); with `--with LITEPARSE PDF...` those of any PDF with a LiteParse build
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`
@@ -33,7 +35,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   after `FPDF_LoadMemDocument64`, so `parser.blood` holds them with `defer keep(data)`. Without it, pages came
   back empty or failed, once with exit code 0. Check the PDFium header for lifetime rules on every new call.
 - Pair every open with a `defer` close, in order: text page, page, document.
-- PDFium is not thread-safe. Keep calls on one thread.
+- PDFium is not thread-safe. Keep calls on one thread. While OCR requests run in tasks, only the task that parses
+  renders pages.
 - Keep PDFium types out of the layout code, so a pure-Blood reader could replace PDFium later.
 
 ## Porting
@@ -56,6 +59,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   OCR (saved with `scripts/compare_complexity.py --save`).
   `fixtures/ocr_merge` is made-up pages and OCR results with what LiteParse makes of them (from
   `scripts/dump_ocr_merge.rs`), and an invoice from its tests.
+  `fixtures/ocr` is what LiteParse sends to the stand-in OCR server and what it makes of the answers (saved with
+  `scripts/compare_ocr.py --save`).
   Never edit any of them to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.

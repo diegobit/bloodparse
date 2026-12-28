@@ -1,0 +1,196 @@
+/// Ported from the tests of requests and retries in LiteParse crates/liteparse/src/ocr/http_simple.rs, with some for
+/// what `reqwest` does there, checked by running LiteParse against servers that answer like this.
+namespace bloodparse;
+
+/// For parses that send no request. Any would fail.
+priv fn no_server() -> http.ClientStubConfig { http.ClientStubConfig.empty() }
+
+const SERVER_URL: str = "http://ocr.test/ocr"
+const NO_RESULTS: str = r#"{"results":[]}"#
+
+priv fn dot() -> OcrPixels { OcrPixels { data: [255, 255, 255], width: 1, height: 1, grayscale: false, dpi: 150.0 } }
+
+priv fn in_english(move fields: Map<str, str>) -> OcrOptions { OcrOptions { language: "en", dpi: 150.0, request_fields: fields } }
+
+priv fn server_at(url: str) -> OcrServer { OcrServer { url: url.clone() } }
+
+priv fn body_of(r: http.ClientRequest) -> str {
+    match r.body {
+        .Bytes { data } => std.sys.decode_utf8_lossy(data)
+        _ => ""
+    }
+}
+
+/// What the engine says of one page: the number of results, or the message of its failure.
+priv fn asked(server: OcrServer) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    match (try ask_server(server, dot(), in_english(Map.new()))) {
+        .Ok(r) => "${r.len()} results"
+        .Err(e) => e.message
+    }
+}
+
+test "the form has the picture, the language and exactly the caller's fields" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_post("/ocr", 200, NO_RESULTS)
+        let own: Map<str, str> = Map.new()
+        own.insert("return_word_boxes", "true")
+        own.insert("correct_rotation", "false")
+        own.insert("language", "fr")
+        let _ = ask_server(server_at(SERVER_URL), dot(), in_english(move own))?
+        let _ = ask_server(server_at(SERVER_URL), dot(), in_english(Map.new()))?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let form = body_of(sent[0])
+        assert form.contains("Content-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n")
+        // in the order of their names
+        assert form.contains("name=\"correct_rotation\"\r\n\r\nfalse\r\n")
+        let rest = form.splitn("name=\"correct_rotation\"", 2)[1]
+        assert rest.contains("name=\"language\"\r\n\r\nfr\r\n")
+        assert rest.splitn("name=\"language\"", 2)[1].contains("name=\"return_word_boxes\"\r\n\r\ntrue\r\n")
+        assert form.split("name=\"language\"").len() == 2
+        let bare = body_of(sent[1])
+        assert bare.contains("name=\"language\"\r\n\r\nen\r\n")
+        assert bare.split("Content-Disposition: form-data").len() == 3
+        let kind = sent[1].headers.get("content-type") ?? ""
+        assert kind.starts_with("multipart/form-data; boundary=")
+        assert bare.ends_with("\r\n--${kind.splitn("boundary=", 2)[1]}--\r\n")
+    }
+}
+
+test "names of fields are encoded as reqwest does" {
+    assert name_parameter("return_word_boxes") == "name=\"return_word_boxes\""
+    assert name_parameter("a b/é%") == "name*=utf-8''a%20b%2F%C3%A9%25"
+}
+
+test "headers and a login in the address go with the request, and the login isn't shown" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_post("/ocr", 404, "")
+        let s = OcrServer { url: "http://me:p%40ss@ocr.test/ocr?v=1#part", headers: [HttpHeader { name: "X-Key", value: "k 1" }] }
+        assert asked(s) == "HTTP status client error (404 Not Found) for url (http://ocr.test/ocr?v=1)"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "http://ocr.test/ocr?v=1"
+        assert sent[0].headers.get("x-key") == .Some("k 1")
+        assert sent[0].headers.get("authorization") == .Some("Basic bWU6cEBzcw==")
+    }
+}
+
+test "a request that can't be made isn't tried" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        assert asked(server_at("nonsense")) == "builder error"
+        assert asked(server_at("ftp://ocr.test/")) == "builder error for url (ftp://ocr.test/)"
+        assert asked(OcrServer { url: SERVER_URL.clone(), headers: [HttpHeader { name: "a b", value: "c" }] }) == "builder error"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "the usual retries" {
+    let c = OcrRetryConfig {}
+    assert c.max_attempts == 10 && c.base_backoff_ms == 1000 && c.max_backoff_ms == 10000 && c.hedge_delays_ms.is_empty()
+    assert retry_wait(c, .Backoff, 1) == 1000 && retry_wait(c, .Backoff, 2) == 2000 && retry_wait(c, .Backoff, 4) == 8000
+    assert retry_wait(c, .Backoff, 5) == 10000 && retry_wait(c, .Backoff, 200) == 10000
+    assert retry_wait(c, .Short, 7) == 500
+}
+
+test "the random part of a wait has its limit" {
+    provide { std.sys.Clock.Live } {
+        for _ in 0..1000u64 { assert jitter(500) <= 500 }
+        assert jitter(0) == 0
+    }
+}
+
+test "only failures that may pass are tried again" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        for status in [408u16, 425, 429, 500, 502, 503, 504] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_post("/ocr", status, "")
+            assert asked(server_at(SERVER_URL)).starts_with("HTTP status ")
+            assert http.ClientStubCtrl.request_count() == 10
+        }
+        for status in [400u16, 401, 404, 413, 501, 505] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_post("/ocr", status, "")
+            assert asked(server_at(SERVER_URL)).starts_with("HTTP status ")
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "Connection refused" })
+        assert asked(server_at(SERVER_URL)) == "error sending request for url ($SERVER_URL)"
+        assert http.ClientStubCtrl.request_count() == 10
+    }
+}
+
+priv fn as_error(kind: http.RequestError) -> http.ClientError { .Request { method: .Post, url: SERVER_URL.clone(), kind: kind.clone() } }
+
+test "how soon a failure is tried again" {
+    assert open_failure(SERVER_URL, as_error(.Transport { detail: "Connection reset by peer" })).wait == .Short
+    assert open_failure(SERVER_URL, as_error(.BodyRead { detail: "connection ended before reply completed" })).wait == .Short
+    assert open_failure(SERVER_URL, as_error(.Connect { detail: "Connection refused" })).wait == .Backoff
+    assert open_failure(SERVER_URL, as_error(.Timeout { phase: .Total })).wait == .Backoff
+    // an answer that broke off isn't asked for again, unless the time ran out
+    assert body_failure(SERVER_URL, as_error(.Transport { detail: "Connection reset by peer" })).wait == .Never
+    assert body_failure(SERVER_URL, as_error(.Timeout { phase: .Total })).wait == .Backoff
+}
+
+test "a status has the name that reqwest gives it" {
+    assert status_failure("u", 418).message == "HTTP status client error (418 I'm a teapot) for url (u)"
+    assert status_failure("u", 503).message == "HTTP status server error (503 Service Unavailable) for url (u)"
+    assert status_failure("u", 499).message == "HTTP status client error (499 <unknown status code>) for url (u)"
+}
+
+test "duplicate requests that all fail are a failure" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "Connection refused" })
+        let s = OcrServer { url: SERVER_URL.clone(), retry: OcrRetryConfig { max_attempts: 1, hedge_delays_ms: [0, 10] } }
+        assert asked(s) == "error sending request for url ($SERVER_URL)"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "the first good answer to duplicate requests counts" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_post("/ocr", 200, NO_RESULTS)
+        let s = OcrServer { url: SERVER_URL.clone(), retry: OcrRetryConfig { hedge_delays_ms: [0, 5000, 10000] } }
+        assert asked(s) == "0 results"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a redirect is followed with a GET, and another host doesn't see the login" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        let headers = http.ClientHeaders.new()
+        headers.append("Location", "https://other.test/read")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 302, headers, []))
+        http.ClientStubCtrl.on_get("/read", 200, NO_RESULTS)
+        let s = OcrServer { url: SERVER_URL.clone(), headers: [HttpHeader { name: "Authorization", value: "secret" }, HttpHeader { name: "X-Key", value: "k" }] }
+        assert asked(s) == "0 results"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].url == "https://other.test/read" && sent[1].method == .Get
+        assert sent[1].headers.get("authorization").is_none() && sent[1].headers.get("content-type").is_none()
+        assert sent[1].headers.get("x-key") == .Some("k") && sent[1].body.is_empty()
+    }
+}
+
+test "an answer that can't be read is shown in part" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_post("/ocr", 200, "é${std.text.repeat("x", 300)}")
+        assert asked(server_at(SERVER_URL)) == "OCR server returned unparseable response: expected value at line 1 column 1; body starts: é${std.text.repeat("x", 199)}"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "TLS is noticed however the address is written" {
+    for url in ["https://ocr.test/o", " https://ocr.test/o", "\t\n HTTPS://ocr.test/o", "ht\ntps://ocr.test/o"] { assert uses_tls(url) }
+    for url in ["http://ocr.test/https:", "localhost:8080/ocr", "https", ""] { assert !uses_tls(url) }
+}
+
+test "an address without http is named in full, but for the login" {
+    for (url, shown) in [("localhost:8080/ocr", "localhost:8080/ocr"), ("ftp://me:secret@h/x#f", "ftp://h/x#f"), ("ftp://me@h/x", "ftp://h/x")] {
+        match (try ocr_request(OcrServer { url: url.clone() }, [1u8], OcrOptions { language: "eng", dpi: 72.0 })) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "builder error for url ($shown)"
+        }
+    }
+}

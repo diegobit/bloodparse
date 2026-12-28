@@ -27,17 +27,17 @@ struct ParseCommand {
     @cli.Command(short: "o") output: Option<str>
     /// Output format: json, text, or markdown
     @cli.Command(default: "text") format: str = "text"
-    /// Disable OCR; needed for now, as OCR is not ported yet
+    /// Disable OCR: read only the text in the PDF
     no_ocr: bool
     /// OCR language (Tesseract format, e.g. "eng", "fra", "deu")
     @cli.Command(default: "eng") ocr_language: str = "eng"
-    /// HTTP OCR server URL (instead of the built-in --ocr-backend)
+    /// URL of the OCR server, which reads pages without usable text; needed unless --no-ocr is given
     ocr_server_url: Option<str>
     /// Extra header for OCR server requests, "Name: Value" (repeatable)
     ocr_server_header: Vec<str>
     /// Path to tessdata directory (overrides TESSDATA_PREFIX env var)
     tessdata_path: Option<str>
-    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano
+    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano (neither is ported)
     ocr_backend: Option<str>
     /// Max pages to parse
     @cli.Command(default: "1000") max_pages: u64 = 1000
@@ -99,17 +99,17 @@ struct BatchParseCommand {
     @cli.Command(positional: true) output_dir: str
     /// Output format: json, text, or markdown
     @cli.Command(default: "text") format: str = "text"
-    /// Disable OCR; needed for now, as OCR is not ported yet
+    /// Disable OCR: read only the text in the PDF
     no_ocr: bool
     /// OCR language (Tesseract format, e.g. "eng", "fra", "deu")
     @cli.Command(default: "eng") ocr_language: str = "eng"
-    /// HTTP OCR server URL (instead of the built-in --ocr-backend)
+    /// URL of the OCR server, which reads pages without usable text; needed unless --no-ocr is given
     ocr_server_url: Option<str>
     /// Extra header for OCR server requests, "Name: Value" (repeatable)
     ocr_server_header: Vec<str>
     /// Path to tessdata directory (overrides TESSDATA_PREFIX env var)
     tessdata_path: Option<str>
-    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano
+    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano (neither is ported)
     ocr_backend: Option<str>
     /// Max pages to parse per file
     @cli.Command(default: "1000") max_pages: u64 = 1000
@@ -262,7 +262,7 @@ priv fn backend(name: Option<str>) -> Option<OcrBackend> fails { CommandError } 
     }
 }
 
-fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError } {
+fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails { CommandError } {
     // usage errors come first, as LiteParse finds them while reading the arguments
     let ocr_server_headers = headers(c.ocr_server_header)?
     let ocr_backend = backend(c.ocr_backend)?
@@ -283,7 +283,7 @@ fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError 
         preserve_very_small_text: c.preserve_small_text
         password: c.password.clone()
         quiet: c.quiet
-        num_workers: c.num_workers ?? 1
+        num_workers: c.num_workers ?? workers
         extract_images: c.extract_images
         image_output_dir: c.image_output_dir.clone()
         extract_links: !c.no_links
@@ -302,7 +302,7 @@ fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError 
     }
 }
 
-fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { CommandError } {
+fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConfig fails { CommandError } {
     let ocr_server_headers = headers(c.ocr_server_header)?
     let ocr_backend = backend(c.ocr_backend)?
     LiteParseConfig {
@@ -319,7 +319,7 @@ fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { Com
         dpi: c.dpi
         password: c.password.clone()
         quiet: c.quiet
-        num_workers: c.num_workers ?? 1
+        num_workers: c.num_workers ?? workers
         extract_images: c.extract_images
         table_model: c.table_model.clone()
         extract_annotations: c.extract_annotations
@@ -335,7 +335,7 @@ fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { Com
 }
 
 /// Runs the command in `args` and answers the exit code.
-pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { Pdfium, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let command = try { cli.parse_versioned<Command>(NAME, VERSION, args)? } catch { u => { return cli.report(move u) } }
     try {
         provide { GlyphShapes.Folder(font_db_dir()) } {
@@ -359,8 +359,8 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sy
     }
 }
 
-fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
-    let config = c.config()?
+fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     let result = if c.file == "-" {
         let data = read_stdin()?
         try { parse_bytes(data, config)? } catch { e => fail failed(e) }
@@ -418,10 +418,13 @@ priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CommandE
     } catch { e => fail io_failed(e) }
 }
 
-fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
-    let config = c.config()?
+fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     // these would fail for every file in the same way
-    try { check_ported(config)? } catch { e => fail failed(e) }
+    try {
+        check_ported(config)?
+        let _ = ocr_server(config)?
+    } catch { e => fail failed(e) }
     let extension = match config.output_format {
         .Json => "json"
         .Text => "txt"
@@ -490,7 +493,7 @@ fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sy
 /// The resolution at which `dump --screenshots` reads pages for OCR: one that specks need.
 priv const DUMP_OCR_DPI: f32 = 300.0
 
-priv fn dump_screenshots(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+priv fn dump_screenshots(path: str) needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { quiet: true, extract_form_fields: true, extract_screenshots: true, detect_screenshot_rects: true, render_form_fields: true }
     let result = try { parse_file(path, config)? } catch { e => fail failed(e) }
     for s in result.screenshots {
@@ -548,7 +551,7 @@ fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sy
 }
 
 /// What most of the `scripts/compare_*.py` read.
-fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     if c.metadata {
         let config = LiteParseConfig { quiet: true, extract_document_metadata: true, extract_form_fields: true }
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }

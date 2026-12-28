@@ -1,0 +1,171 @@
+/// Ported from the tests of the OCR task pool and of masking in LiteParse crates/liteparse/src/ocr_merge.rs, with some
+/// for whole parses.
+namespace bloodparse;
+
+layer OcrEngine.Failing: OcrEngine {
+    fn recognize(_image: OcrPixels, _options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
+        fail OcrFailure { message: "Tesseract init failed: eng.traineddata not found" }
+    }
+}
+
+/// Takes longer for lower resolutions, then fails with a message that names the resolution.
+layer OcrEngine.ReverseLatency: OcrEngine needs { std.tasks.Tasks } {
+    fn recognize(_image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
+        let ms = ((100.0 - options.dpi).max(0.0) * 5.0).to_i64()
+        try { std.tasks.sleep(std.time.millis(ms))? } catch { _ => fail OcrFailure { message: "cancelled" } }
+        fail OcrFailure { message: "dpi ${options.dpi}" }
+    }
+}
+
+/// Reads one word on every page: the language and the size of the picture.
+layer OcrEngine.OneWord: OcrEngine {
+    fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
+        [OcrResult { text: "${options.language}${image.width}x${image.height}", bbox: [100.0, 100.0, 300.0, 130.0], confidence: 0.9 }]
+    }
+}
+
+/// A picture of page `i`, counted from 0.
+priv fn picture(i: u64, dpi: f32) -> OcrPage {
+    OcrPage {
+        outcome: PageOcrOutcome { page_number: i + 1, dpi }
+        image: OcrPixels { data: [255, 255, 255], width: 1, height: 1, grayscale: false, dpi }
+        options: OcrOptions { language: "eng", dpi }
+    }
+}
+
+/// Reads `count` pictures, two at a time, and merges the outcomes into `pages`.
+priv fn read_and_merge(mut pages: Vec<Page>, count: u64, fail_fatal: bool) needs { OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+    let sent: u64 = 0
+    let outcomes = run_ocr(2, || {
+        sent += 1
+        if sent > count { .Ok(.None) } else { .Ok(.Some(picture(sent - 1, 72.0))) }
+    })?
+    merge_ocr_results(mut pages, outcomes, fail_fatal, false)?
+}
+
+priv fn failure_of(move pages: Vec<Page>, count: u64, fail_fatal: bool) -> str needs { OcrEngine, std.tasks.Tasks, std.sys.Stdio } {
+    match (try read_and_merge(mut pages, count, fail_fatal)) {
+        .Ok(_) => "none"
+        .Err(e) => e.message()
+    }
+}
+
+test "when OCR fails for every page, so does the parse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OcrEngine.Failing } {
+        let message = failure_of([empty_page(1), empty_page(2)], 2, true)
+        assert message.contains("OCR failed for all 2 page(s)") && message.contains("traineddata")
+        // one page with text of its own doesn't save it
+        assert failure_of([full_page(1), empty_page(2)], 2, true).contains("OCR failed for all 2 page(s)")
+        assert failure_of([header_page(1)], 1, true).contains("OCR failed for all 1 page(s)")
+    }
+}
+
+test "a failure of OCR leaves the text of the pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OcrEngine.Failing } {
+        // there was nothing to read
+        assert failure_of([empty_page(1)], 0, true) == "none"
+        let pages: Vec<Page> = [full_page(1), full_page(2)]
+        read_and_merge(mut pages, 2, true)?
+        assert pages[0].text_items.len() == 1 && pages[1].text_items.len() == 1
+        let kept: Vec<Page> = [full_page(1), empty_page(2)]
+        read_and_merge(mut kept, 2, false)?
+        assert kept[0].text_items.len() == 1
+    }
+}
+
+test "outcomes come in the order that pages were sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OcrEngine.ReverseLatency } {
+        let sent: u64 = 0
+        let outcomes = run_ocr(2, || {
+            sent += 1
+            if sent > 5 { .Ok(.None) } else { .Ok(.Some(picture(sent - 1, 72.0 + (sent - 1).to_f32() * 4.0))) }
+        })?
+        assert outcomes.len() == 5
+        for i in 0..5u64 {
+            assert outcomes[i].page_number == i + 1
+            assert outcomes[i].error == .Some("dpi ${72 + i * 4}.0")
+        }
+    }
+}
+
+test "a page that can't be rendered stops the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OcrEngine.ReverseLatency } {
+        let sent: u64 = 0
+        let start = std.sys.Clock.now()
+        let result = try run_ocr(4, || {
+            sent += 1
+            // the first page would take over 8 minutes
+            if sent > 1 { .Err(ParseError.Pdf(.PageNotFound)) } else { .Ok(.Some(picture(0, -100000.0))) }
+        })
+        assert result.is_err() && std.sys.Clock.now() - start < 60000000000
+    }
+}
+
+priv fn turned_text(text: str, width: f32, height: f32, rotation: f32) -> TextItem { TextItem { text: text.clone(), x: 0.0, y: 0.0, width, height, rotation } }
+
+test "the picture keeps what is under slanted text" {
+    let page = Page { page_number: 1, page_width: 10.0, page_height: 10.0, text_items: [turned_text("WATERMARK", 10.0, 10.0, 45.0), turned_text("level", 2.0, 2.0, 0.0)] }
+    let image = OcrPixels { data: Vec.filled(100, 0u8), width: 10, height: 10, grayscale: true, dpi: 72.0 }
+    mask_native_text(mut image, page)
+    assert image.data[0] == 255 && image.data[2 * 10 + 2] == 255
+    // the text ends at 2, and is painted over up to 3
+    assert image.data[3] == 0 && image.data[30] == 0 && image.data[99] == 0
+}
+
+test "a mask stays on the page and covers all channels" {
+    let page = Page { page_number: 1, page_width: 4.0, page_height: 4.0, text_items: [
+        TextItem { text: "edge", x: 3.0, y: -5.0, width: 50.0, height: 6.0 }
+        TextItem { text: "outside", x: 40.0, y: 40.0, width: 5.0, height: 5.0 }
+        TextItem { text: "  ", x: 0.0, y: 0.0, width: 4.0, height: 4.0 }
+    ] }
+    let image = OcrPixels { data: Vec.filled(4 * 4 * 3, 0u8), width: 4, height: 4, grayscale: false, dpi: 72.0 }
+    mask_native_text(mut image, page)
+    for i in 0..48u64 {
+        let (x, y) = (i / 3 % 4, i / 12)
+        assert image.data[i] == (if x >= 2 && y < 2 { 255 } else { 0 })
+    }
+}
+
+test "a scan is read, and a page with text isn't sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OcrEngine.OneWord } {
+        let config = LiteParseConfig { ocr_enabled: true, ocr_language: "deu", dpi: .Some(72.0) }
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>"
+            stream_of("q 600 0 0 800 0 0 cm /Im1 Do Q")
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\n00FFFF00>\nendstream"
+        ])
+        Pdfium.init()
+        let pages = [Page { page_number: 1, page_width: 600.0, page_height: 800.0, text_items: [] }]
+        let outcomes = ocr_document(data, pages, Set.new(), config)?
+        assert outcomes.len() == 1
+        assert !outcomes[0].has_native_text && outcomes[0].dpi == 72.0
+        assert outcomes[0].results[0].text == "deu600x800"
+        let sample = std.sys.Fs.read("fixtures/pdf/sample.pdf")?
+        let read = extracted_pages(sample)?
+        assert ocr_document(sample, read, Set.new(), config)?.is_empty()
+    }
+}
+
+/// The pages of a PDF as they were extracted.
+priv fn extracted_pages(data: [u8]) -> Vec<Page> needs { Pdfium } fails { ParseError } {
+    defer keep(data)
+    let doc = open_document(data, LiteParseConfig {})?
+    defer Pdfium.close(doc)
+    let out: Vec<Page> = []
+    provide { GlyphShapes.Unknown } {
+        for i in 0..Pdfium.page_count(doc) { out.push(extract_page(doc, i, PageOptions.from_config(LiteParseConfig {}))?.page.clone()) }
+    }
+    out
+}
+
+priv fn why_no_server(c: LiteParseConfig) -> str { if (try ocr_server(c)) is .Err(e) { e.message() } else { "" } }
+
+test "OCR without a server is refused, and says what to do" {
+    let c = LiteParseConfig { ocr_enabled: true }
+    assert why_no_server(c).contains("--ocr-server-url") && why_no_server(c).contains("--no-ocr")
+    c.ocr_server_url = .Some("http://ocr.test")
+    assert why_no_server(c).is_empty()
+    assert ocr_server(LiteParseConfig {})?.is_none()
+}

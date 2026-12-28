@@ -4,7 +4,7 @@ A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's loca
 to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
 
 **Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text,
-JSON or Markdown. No OCR yet, so a scan comes out empty; `is-complex` says which pages need it.
+JSON or Markdown. Scans and other pages without usable text can be read by an OCR server of yours.
 See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
 Blood is pre-alpha, so don't use this in production.
 
@@ -19,11 +19,31 @@ export LD_LIBRARY_PATH=vendor/lib
 ./bp batch-parse fixtures/pdf out --no-ocr                   # every PDF in a directory
 ./bp screenshot fixtures/pdf/sample.pdf -o screenshots       # each page as a PNG file
 ./bp is-complex fixtures/pdf/receipt_scan.pdf                # which pages need OCR, and why
+./bp parse fixtures/pdf/receipt_scan.pdf --ocr-server-url http://localhost:8080/ocr  # with OCR
 ```
 
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
-`-o FILE` and more (`./bp parse --help`). LiteParse runs OCR unless told not to; as that isn't ported,
-`--no-ocr` is needed for now. An option that needs a part not ported yet stops with a message.
+`-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
+
+## OCR
+OCR is on unless `--no-ocr` is given, as in LiteParse. LiteParse has an OCR engine built in; this has none, so a parse
+needs `--no-ocr` or `--ocr-server-url URL`, and stops with an error without either. The server is one that works with
+LiteParse: it gets a POST with a form that has the page's picture (`file`, a PNG) and `language`, and answers with JSON.
+Only the pages that need OCR are sent. `--ocr-server-header "Name: Value"`, `--ocr-language`, `--num-workers` and
+`--dpi` work as in LiteParse. A request that fails is sent up to 10 times, which can take over a minute.
+
+**Don't use an `https` server for documents that matter.** Such requests go through the TLS package that comes with
+Blood, whose authors call it unaudited and tell people not to use it in production. A flaw in it could let someone on
+the network read the pages, or answer in the server's place. It also needs a server with TLS 1.3 and a certificate from
+the system's own list (`SSL_CERT_FILE` is ignored), and doesn't check whether a certificate was revoked. The program
+prints a warning, but not when an `http` server redirects to an `https` one: no page goes there then, but the answer
+comes from there. Plain `http` isn't encrypted at all, so keep it to a server on the same machine or a network you
+trust. For a server elsewhere, use a tunnel, such as `ssh -L`, and the tunnel's local address.
+
+Unlike in LiteParse, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, and the headers `Host`, `Content-Length` and
+`Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL.
+
+## More options
 
 Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,
 `--extract-vector-graphics`, `--extract-xfa-packets` and `--extract-images --image-output-dir DIR`.

@@ -1,0 +1,230 @@
+/// OCR of the pages that need it: which ones, their pictures, and several requests at once. Ported from
+/// `render_pages_for_ocr`, `mask_native_text` and `OcrTaskPool` in LiteParse crates/liteparse/src/ocr_merge.rs, the
+/// OCR loop in src/parser.rs, and `OcrEngine` in src/ocr/mod.rs.
+namespace bloodparse;
+
+/// What an engine may need to know of a page besides its picture.
+pub struct OcrOptions {
+    language: str
+    /// The resolution of the picture.
+    dpi: f32
+    /// Extra fields for the request to an OCR server.
+    request_fields: Map<str, str> = []
+}
+
+/// Why an engine could not read a page.
+@derive(Show)
+pub struct OcrFailure { message: str }
+
+/// Reads the text in pictures of pages. Several pages may be read at once.
+pub shareable service OcrEngine {
+    fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure };
+}
+
+/// How far the boxes of the page's own text are widened before they are painted over, in points.
+priv const MASK_MARGIN: f32 = 1.0
+
+pub struct OcrRunOptions {
+    dpi: f32
+    language: str
+    /// The most pages read at once.
+    workers: u64
+    /// Draw form fields as filled in, which runs the document's actions.
+    render_form_fields: bool
+    /// Go on without OCR for a page that can't be rendered, instead of stopping.
+    continue_on_page_error: bool
+    clean_scans: bool
+    request_fields: Map<str, str>
+    /// Page number to fields that go over `request_fields`.
+    page_request_fields: Map<str, Map<str, str>>
+}
+
+pub fn OcrRunOptions.from_config(c: LiteParseConfig) -> OcrRunOptions {
+    OcrRunOptions {
+        dpi: c.effective_dpi()
+        language: c.ocr_language.clone()
+        workers: std.num.max(c.num_workers, 1u64)
+        render_form_fields: c.render_form_fields
+        continue_on_page_error: c.continue_on_page_error
+        clean_scans: c.ocr_despeckle_scans
+        request_fields: c.ocr_request_fields.clone()
+        page_request_fields: c.ocr_page_request_fields.clone()
+    }
+}
+
+/// A page's picture on its way to the engine. `order` counts the pages sent, from 0.
+struct OcrJob { order: u64, image: OcrPixels, options: OcrOptions }
+
+priv struct OcrAnswer { order: u64, read: Result<Vec<OcrResult>, OcrFailure> }
+
+/// A page to read, with what the merge has to know of it.
+priv struct OcrPage { outcome: PageOcrOutcome, image: OcrPixels, options: OcrOptions }
+
+/// Has the engine read the pages that `next` gives, at most `workers` at once. `next` answers `.None` after the last
+/// one. A page is only rendered when it can be sent right away, always by the calling thread, as PDFium allows no
+/// other. The outcomes are in the order the pages were sent, whichever was read first. A page the engine fails on
+/// doesn't stop the others.
+/// Inlined, as Blood otherwise refuses a `next` that uses PDFium: it can't tell that no task runs it.
+@inline
+fn run_ocr(workers: u64, next: || -> Result<Option<OcrPage>, ParseError>) -> Vec<PageOcrOutcome> needs { OcrEngine, std.tasks.Tasks } fails { ParseError } {
+    let jobs: std.sync.Channel<OcrJob> = std.sync.Channel.unbounded<OcrJob>()
+    defer { jobs.release() }
+    let finished: std.sync.Channel<OcrAnswer> = std.sync.Channel.unbounded<OcrAnswer>()
+    defer { finished.release() }
+    let outcomes: Vec<PageOcrOutcome> = []
+    let failure: Option<ParseError> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let running: u64 = 0
+        let more = true
+        while true {
+            while finished.try_recv() is .Ok(a) {
+                record_answer(mut outcomes, move a)
+                running -= 1
+            }
+            if !more || running >= workers {
+                if running == 0 { break }
+                let answer: Option<OcrAnswer> = try finished.recv()
+                if answer is .Some(a) { record_answer(mut outcomes, move a) }
+                running -= 1
+                continue
+            }
+            let found = match move next() {
+                .Ok(p) => p
+                .Err(e) => {
+                    failure = .Some(e)
+                    break
+                }
+            }
+            let .Some(page) = found else {
+                more = false
+                continue
+            }
+            let _ = jobs.send(OcrJob { order: outcomes.len(), image: page.image, options: page.options })
+            outcomes.push(page.outcome)
+            running += 1
+            if tasks.len_linear() < running {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { read_jobs(jobs, finished) }
+                tasks.push_linear(move t)
+            }
+        }
+        jobs.close()
+        // without a result there is no use in waiting for the requests
+        for t in move tasks { if failure.is_some() { std.tasks.Task.cancel(move t) } else { std.tasks.Task.join_ok<()>(move t) } }
+    }
+    if failure is .Some(e) { fail e }
+    outcomes
+}
+
+priv fn record_answer(mut outcomes: Vec<PageOcrOutcome>, move a: OcrAnswer) {
+    match move a.read {
+        .Ok(results) => outcomes[a.order].results = results
+        .Err(e) => outcomes[a.order].error = .Some(e.message)
+    }
+}
+
+priv fn read_jobs(jobs: std.sync.Channel<OcrJob>, finished: std.sync.Channel<OcrAnswer>) needs { OcrEngine } {
+    while true {
+        let job: Option<OcrJob> = try jobs.recv()
+        let .Some(j) = job else { return }
+        let _ = finished.send(OcrAnswer { order: j.order, read: try OcrEngine.recognize(j.image, j.options) })
+    }
+}
+
+/// Reads the pages of the PDF in `data` that need OCR. `pages` are the same pages as they were extracted, and
+/// `flattened` the numbers of those whose form fields that made part of them.
+pub fn ocr_document(data: [u8], pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+    let options = OcrRunOptions.from_config(config)
+    // every request and its duplicates hold a thread while they wait
+    let most = std.tasks.Tasks.carrier_limit() / (2 + config.ocr_hedge_delays_ms.len())
+    let workers = std.num.max(std.num.min(options.workers, most), 1u64)
+    let at: u64 = 0
+    run_ocr(workers, || try next_ocr_page(data, pages, mut at, flattened, config, options))?
+}
+
+/// The next page from `pages[at]` on that needs OCR. Opens the document anew each time, so that no page's streams
+/// stay in memory while the engine works.
+priv fn next_ocr_page(data: [u8], pages: [Page], mut at: u64, flattened: Set<u32>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+    if at >= pages.len() { return .None }
+    // PDFium keeps pointing at the bytes until the document is closed
+    defer keep(data)
+    let doc = open_document(data, config)?
+    defer Pdfium.close(doc)
+    let form: Option<FormEnvironment> = .None
+    if options.render_form_fields { form = FormEnvironment.open(doc) }
+    // closed before the document
+    defer { if form is .Some(f) { f.close() } }
+    if form is .Some(f) { f.run_document_actions() }
+    while at < pages.len() {
+        let page = pages[at]
+        at += 1
+        let flatten = !options.render_form_fields && flattened.contains(page.page_number.to_u32())
+        match move (try page_for_ocr(doc, page, flatten, form, options)) {
+            .Ok(p) => if p.is_some() { return p }
+            .Err(e) => {
+                if !options.continue_on_page_error { fail e }
+                std.sys.Stdio.eprintln("[ocr] render failed for page ${page.page_number}: ${e.message()} — keeping native text without OCR (continue_on_page_error)")
+            }
+        }
+    }
+    .None
+}
+
+/// The page's picture, or `.None` if the page doesn't need OCR.
+priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
+    let index = (page.page_number - 1).to_i32()
+    // what extraction did to the page is lost since the document was opened again
+    if page.auto_upright_turns != 0 {
+        let .Some(p) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
+        Pdfium.set_rotation(p, (Pdfium.rotation(p) + page.auto_upright_turns.to_i32()) % 4)
+        Pdfium.close_page(p)
+    }
+    // only on those pages, as it hides stamps and other annotations
+    if flatten {
+        let .Some(p) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
+        let _ = flatten_widgets(p)
+        Pdfium.close_page(p)
+    }
+    let .Some(handle) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(handle)
+    let stats = complexity_of(handle, page)
+    if !stats.needs_ocr { return .None }
+    let replace_native = stats.reasons.contains(.InvisibleTextLayer)
+    let has_native_text = !(stats.reasons.any { r => r == .Scanned || r == .NoText || r == .Garbled || r == .AnnotationText || r == .InvisibleTextLayer })
+    let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: false, clean_scans: options.clean_scans })?
+    // The merge drops what the engine reads where it keeps the page's own text, so the engine needn't see that text.
+    if has_native_text && !replace_native && garbled_scope(page) is .None { mask_native_text(mut image, page) }
+    let request_fields = options.request_fields.clone()
+    if options.page_request_fields.get_view("${page.page_number}") is .Some(own) {
+        for name in own.keys() { request_fields.insert(name.clone(), own.lookup(name) ?? "") }
+    }
+    .Some(OcrPage {
+        options: OcrOptions { language: options.language.clone(), dpi: image.dpi, request_fields }
+        // nothing uses `image_rects` here
+        outcome: PageOcrOutcome { page_number: page.page_number, dpi: image.dpi, has_native_text, replace_native }
+        image
+    })
+}
+
+/// Paints the page's own text white, but for text the merge doesn't trust. Slanted text stays, as its box covers far
+/// more than the text.
+priv fn mask_native_text(mut image: OcrPixels, page: Page) {
+    if page.page_width <= 0.0 || page.page_height <= 0.0 { return }
+    let (w, h) = (image.width.to_u64(), image.height.to_u64())
+    let channels: u64 = if image.grayscale { 1 } else { 3 }
+    let (sx, sy) = (w.to_f32() / page.page_width, h.to_f32() / page.page_height)
+    for it in page.text_items {
+        if is_unusable_native(it) || is_oblique(it) || is_blank(it.text) { continue }
+        let x0 = pixel(((it.x - MASK_MARGIN) * sx).floor())
+        let y0 = pixel(((it.y - MASK_MARGIN) * sy).floor())
+        let x1 = std.num.min(pixel(((it.x + it.width + MASK_MARGIN) * sx).ceil()), w)
+        let y1 = std.num.min(pixel(((it.y + it.height + MASK_MARGIN) * sy).ceil()), h)
+        if x0 >= x1 { continue }
+        for y in y0..std.num.max(y0, y1) {
+            for i in (y * w + x0) * channels..(y * w + x1) * channels { image.data[i] = 255 }
+        }
+    }
+}
+
+/// As Rust's `as usize`: 0 for what is negative or no number, and the largest for what is too large.
+priv fn pixel(v: f32) -> u64 { if !(v > 0.0) { 0 } else if v >= 4000000000.0 { 4000000000 } else { v.to_u64() } }

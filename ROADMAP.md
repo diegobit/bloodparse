@@ -33,7 +33,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       (`scripts/compare_layout.py`). The signals for the table models are left out, like the models
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
-      Left out until their parts are ported, and refused with a message: OCR (so `--no-ocr` is needed),
+      Left out until their parts are ported, and refused with a message:
       files other than PDF, and layout blocks. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 
@@ -70,9 +70,18 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Merging what OCR read into the text of the page, setting slanted scans straight and turning sideways ones, with
       the two tests with skewed OCR words that layout and Markdown left out. The pages after merging and after layout,
       and the Markdown, equal LiteParse's on made-up cases (`scripts/compare_ocr_merge.py`), and did on 12,500 more.
-      Nothing calls it in a parse until OCR is on. Left out: debug output, and turning layout blocks back (`stages.rs`)
-- [ ] Turning OCR on: the client for an OCR server, and which pages it reads. Needs the three above. LiteParse's
-      built-in Tesseract is left out, so without `--no-ocr` or `--ocr-server-url` there is an error
+      Left out: debug output, and turning layout blocks back (`stages.rs`)
+- [x] Turning OCR on: the client for an OCR server with retries and duplicate requests, painting over the page's own
+      text, and several requests at once (`ocr/http_simple.rs`, `render_pages_for_ocr`, `parser.rs`). The requests, with
+      the picture in each, the output, the messages and the exit code equal LiteParse's on every fixture with a page for
+      OCR (`scripts/compare_ocr.py`, against a stand-in server), and did on about 220 generated PDFs. No real OCR
+      server was tried. LiteParse's built-in engines are left out, so without `--no-ocr` or `--ocr-server-url` there is
+      an error. Also left out: OCR of page pictures that a library caller brings (refused with a message), proxies, debug
+      output, and `image_rects` for library callers. `https` relies on Blood's TLS package, which is unaudited and speaks
+      only TLS 1.3. Some error messages differ: a status is named by its usual name, not the server's own, and broken
+      JSON is described in other words, or accepted where the broken part isn't used. The headers `Host`,
+      `Content-Length` and `Transfer-Encoding` can't be set, an address with characters such as `|` or `[` in its path is
+      refused, and a redirect is followed without a `Referer`
 
 ## Later
 - [ ] Table models, Office files, Node and Python packages, WebAssembly

@@ -1,4 +1,4 @@
-/// Writes PNG files byte for byte as LiteParse does. Ported from `encode_png` in LiteParse
+/// Writes PNG files byte for byte as LiteParse does. Ported from `encode_png` and `encode_pixels_png` in LiteParse
 /// crates/liteparse/src/extract.rs and what it calls in the `png` 0.18.1 (src/encoder.rs,
 /// src/filter) and `fdeflate` 0.3.7 (src/compress.rs, src/lib.rs, src/tables.rs) crates.
 namespace bloodparse;
@@ -43,16 +43,28 @@ priv struct ZeroRunDeflate {
 }
 
 /// The PNG file for `width` x `height` pixels of 4 bytes: red, green, blue, alpha.
-pub fn encode_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+pub fn encode_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> { write_png(rgba, width, height, 4) }
+
+/// The PNG file for pixels of 1 byte of grey, 3 bytes of red, green and blue, or 4 with alpha, whichever fits.
+pub fn encode_pixels_png(pixels: [u8], width: u32, height: u32) -> Vec<u8> fails { ParseError } {
+    let count = width.to_u64() * height.to_u64()
+    for channels in [1u64, 3, 4] {
+        if count > 0 && pixels.len() == count * channels { return write_png(pixels, width, height, channels) }
+    }
+    fail .Other("pixel buffer length ${pixels.len()} does not match ${width}x$height at 1/3/4 bytes per pixel")
+}
+
+priv fn write_png(pixels: [u8], width: u32, height: u32, channels: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(PNG_SIGNATURE)
     let header: Vec<u8> = []
     push_be(mut header, width)
     push_be(mut header, height)
-    // 8 bits each, red green blue alpha, and the only compression and filter there are, not interlaced
-    for b in [8u8, 6, 0, 0, 0] { header.push(b) }
+    let color = if channels == 1 { 0u8 } else if channels == 3 { 2 } else { 6 }
+    // 8 bits each, and the only compression and filter there are, not interlaced
+    for b in [8u8, color, 0, 0, 0] { header.push(b) }
     push_chunk(mut out, "IHDR", header)
-    push_chunk(mut out, "IDAT", compress_rows(rgba, width.to_u64() * 4))
+    push_chunk(mut out, "IDAT", compress_rows(pixels, width.to_u64() * channels, channels))
     push_chunk(mut out, "IEND", [])
     out
 }
@@ -70,7 +82,7 @@ priv fn push_chunk(mut out: Vec<u8>, name: str, data: [u8]) {
 }
 
 /// The rows, each filtered and with the filter's number before it, as a zlib stream.
-priv fn compress_rows(data: [u8], row_len: u64) -> Vec<u8> {
+priv fn compress_rows(data: [u8], row_len: u64, channels: u64) -> Vec<u8> {
     let z = ZeroRunDeflate { codes: symbol_codes(), out: [], pending: 0, count: 0, adler: 1 }
     z.out.push_bytes(STREAM_START[0..53])
     put_bits(mut z, STREAM_START[53].to_u64(), 5)
@@ -80,7 +92,7 @@ priv fn compress_rows(data: [u8], row_len: u64) -> Vec<u8> {
     let tried = Vec.filled(row_len + 1, 0u8)
     for r in 0..rows {
         let row = data[r * row_len..(r + 1) * row_len]
-        filter_row(row, if r == 0 { above[0..] } else { data[(r - 1) * row_len..r * row_len] }, mut best, mut tried)
+        filter_row(row, if r == 0 { above[0..] } else { data[(r - 1) * row_len..r * row_len] }, channels, mut best, mut tried)
         put_data(mut z, best)
     }
     put_symbol(mut z, END_OF_BLOCK)
@@ -128,16 +140,16 @@ priv fn store_rows(data: [u8], row_len: u64) -> Vec<u8> {
 /// Writes to `best` the filter's number and the row it leaves, for the filter that leaves the
 /// smallest numbers. Of two as good the later wins, in the order up, left, average, Paeth.
 /// `tried` is for scratch.
-priv fn filter_row(row: [u8], above: [u8], mut best: Vec<u8>, mut tried: Vec<u8>) {
+priv fn filter_row(row: [u8], above: [u8], channels: u64, mut best: Vec<u8>, mut tried: Vec<u8>) {
     let least = std.u64.MAX
     for kind in [2u8, 1, 3, 4] {
         tried[0] = kind
         let cost: u64 = 0
         for i in 0..row.len() {
-            let left = if i >= 4 { row[i - 4].to_i32() } else { 0 }
+            let left = if i >= channels { row[i - channels].to_i32() } else { 0 }
             let up = above[i].to_i32()
             let guess = if kind == 2 { up } else if kind == 1 { left } else if kind == 3 { (left + up) / 2 } else {
-                paeth(left, up, if i >= 4 { above[i - 4].to_i32() } else { 0 })
+                paeth(left, up, if i >= channels { above[i - channels].to_i32() } else { 0 })
             }
             let d = (row[i].to_i32() - guess) & 0xFF
             tried[i + 1] = d.to_u8()

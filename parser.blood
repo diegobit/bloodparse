@@ -2,7 +2,7 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// OCR, other file types, table models and layout blocks are not ported yet;
+/// Other file types, table models and layout blocks are not ported yet, nor an OCR engine of its own;
 /// `check_ported` refuses a configuration that asks for them.
 namespace bloodparse;
 
@@ -42,15 +42,24 @@ pub fn check_output_config(c: LiteParseConfig) fails { ParseError } {
 
 /// Refuses what LiteParse can do and this port can't yet, so that nothing is left out unsaid.
 pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
-    if c.ocr_enabled { fail .Other("OCR is not ported yet; pass --no-ocr to read only the text in the PDF") }
     let missing: Vec<str> = []
+    if c.ocr_enabled && !c.ocr_page_images.is_empty() { missing.push("OCR of the caller's own page images") }
     if c.effective_table_model().is_some() { missing.push("table models") }
     if c.extract_blocks { missing.push("extracting layout blocks") }
     if !missing.is_empty() { fail .Other("not ported yet: ${std.text.join(missing, ", ")}") }
 }
 
+/// The server that reads the pages which need it, or `.None` when OCR is off. There is no engine without a server.
+pub fn ocr_server(c: LiteParseConfig) -> Option<OcrServer> fails { ParseError } {
+    if !c.ocr_enabled { return .None }
+    let .Some(url) = c.ocr_server_url else {
+        fail .Other("OCR needs a server, as bloodparse has no OCR engine of its own: name one with --ocr-server-url, or pass --no-ocr to read only the text in the PDF")
+    }
+    .Some(OcrServer { url: url.clone(), headers: c.ocr_server_headers.clone(), retry: OcrRetryConfig { hedge_delays_ms: c.ocr_hedge_delays_ms.clone() } })
+}
+
 /// Parses the PDF at `path`, and writes its images if the configuration names a directory.
-pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
     parse_bytes(read_document(path)?, config)?
 }
@@ -63,7 +72,7 @@ pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ParseErr
 }
 
 /// Parses a PDF held in memory.
-pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
@@ -79,10 +88,11 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
 }
 
 /// Parses `data`. `original` is the file as it came, where `data` is a repaired one.
-priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig, start: u64) -> ParseResult needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig, start: u64) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at `data` until the document is closed
     defer keep(data)
     let targets = target_pages(config)?
+    let server = ocr_server(config)?
     let doc = open_document(data, config)?
     let form_type: Option<i32> = if config.extract_form_fields { .Some(Pdfium.form_type(doc)) } else { .None }
     let creator = info_text(doc, c"Creator")
@@ -95,10 +105,24 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
     let read = read_page_groups(doc, data, page_groups(data.len(), total_pages, targets, config.max_pages), config)?
     log_time(config, "extract", read.extract_time, " (${read.pages.len()} pages)")
 
+    let pages = read.pages
+    if server is .Some(s) {
+        let start_ocr = std.sys.Clock.now()
+        if !config.quiet && uses_tls(s.url) {
+            std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
+        }
+        let outcomes = provide { OcrEngine.Server(s.clone()) } {
+            ocr_document(data, pages, read.flattened, config)?
+        }
+        merge_ocr_results(mut pages, outcomes, config.ocr_failure_fatal, config.effective_emit_word_boxes())?
+        log_time(config, "ocr", std.sys.Clock.now() - start_ocr, "")
+    }
+    filter_content(mut pages, config)
+
     let start_layout = std.sys.Clock.now()
     let wants_markdown = config.output_format == .Markdown
     let parsed: Vec<ParsedPage> = []
-    for p in move read.pages { parsed.push(project_page(move p, wants_markdown)) }
+    for p in move pages { parsed.push(project_page(move p, wants_markdown)) }
     add_complexity(mut parsed, move read.complexity)
     let projected = std.sys.Clock.now()
     log_time(config, "project", projected - start_layout, "")
@@ -157,8 +181,10 @@ pub fn document_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageCompl
     log_time(c, "extract", read.extract_time, " (${read.pages.len()} pages)")
     log_time(c, "complexity", read.complexity_time, "")
     let start = std.sys.Clock.now()
+    let pages = read.pages
+    filter_content(mut pages, c)
     let parsed: Vec<ParsedPage> = []
-    for p in move read.pages { parsed.push(project_page(move p, false)) }
+    for p in move pages { parsed.push(project_page(move p, false)) }
     add_complexity(mut parsed, move read.complexity)
     let out: Vec<PageComplexity> = []
     for p in parsed {
@@ -166,6 +192,11 @@ pub fn document_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageCompl
     }
     log_time(c, "layout", std.sys.Clock.now() - start, "")
     out
+}
+
+/// Takes away what the configuration leaves out. Text from OCR counts too, so this comes after it.
+priv fn filter_content(mut pages: Vec<Page>, c: LiteParseConfig) {
+    for page in mut pages { apply_content_filters(mut page, c.crop_box, c.skip_diagonal_text) }
 }
 
 /// Gives each page its signals, with those of its layout. A page whose signals failed has none.
@@ -190,8 +221,9 @@ priv fn target_pages(c: LiteParseConfig) -> Option<Set<u32>> fails { ParseError 
 
 /// What `read_page_groups` gives.
 priv struct ReadPages {
-    /// Without what the configuration filters out.
     pages: Vec<Page> = []
+    /// The numbers of the pages whose form fields were made part of them.
+    flattened: Set<u32> = Set.new()
     /// In the order of `pages`, when the configuration asks for it.
     complexity: Vec<PageComplexity> = []
     page_errors: Vec<PageError> = []
@@ -213,14 +245,13 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
     let out = ReadPages {}
     let cache = ImageCache {}
     let shot_options = ScreenshotOptions.from_config(config)
-    let flattened = false
     let turned = false
     let first = true
     for group in groups {
         let start = std.sys.Clock.now()
         // Making a form field part of its page takes the form away from the pages after it, so
         // from then on the document is kept.
-        if !first && !flattened {
+        if !first && out.flattened.is_empty() {
             Pdfium.close(doc)
             open = false
             doc = open_document(data, config)?
@@ -238,7 +269,7 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
             for number in group {
                 let read = try extract_page_with(doc, (number - 1).to_i32(), options, form, mut cache)
                 if page_or_error(number, move read, config.continue_on_page_error, mut out.page_errors)? is .Some(p) {
-                    if p.flattened { flattened = true }
+                    if p.flattened { let _ = out.flattened.insert(number) }
                     if p.page.auto_upright_turns != 0 { turned = true }
                     out.image_error_count += p.image_errors
                     out.images.append_move(move p.images)
@@ -259,14 +290,13 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
                     }
                 }
             }
-            apply_content_filters(mut page, options.crop_box, options.skip_diagonal)
             out.pages.push(move page)
         }
         out.complexity_time += std.sys.Clock.now() - extracted
         if config.extract_screenshots {
             // A page turned upright is shown as it was, and a form would draw fields over those
             // that are part of their page by now.
-            if turned || (flattened && config.render_form_fields) {
+            if turned || (!out.flattened.is_empty() && config.render_form_fields) {
                 let fresh = open_document(data, config)?
                 defer Pdfium.close(fresh)
                 out.screenshots.append_move(take_screenshots(fresh, .Some(read_numbers), shot_options)?)

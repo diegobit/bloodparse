@@ -1,0 +1,109 @@
+/// Ported from the tests of response parsing in LiteParse crates/liteparse/src/ocr/http_simple.rs, with some for what
+/// `serde_json` does with odd answers.
+namespace bloodparse;
+
+priv fn message_for(raw: str) -> str {
+    match (try read_ocr_answer(raw)) {
+        .Ok(r) => "${r.len()} results"
+        .Err(e) => e.message
+    }
+}
+
+test "an answer in LiteParse's form is read" {
+    let r = read_ocr_answer(r#"{"results":[{"text":"hi","bbox":[1.0,2.0,3.0,4.0],"confidence":0.85}]}"#)?
+    assert r.len() == 1 && r[0].text == "hi" && r[0].bbox == [1.0, 2.0, 3.0, 4.0]
+    assert (r[0].confidence - 0.85).abs() < 0.000001
+    assert read_ocr_answer(r#"{"results":[]}"#)?.is_empty()
+}
+
+test "a worker's answer is read" {
+    let r = read_ocr_answer(r#"{"document_angle":-90,"result":[[[[10.0,20.0],[60.0,20.0],[60.0,40.0],[10.0,40.0]],"hi",0.85]]}"#)?
+    assert r.len() == 1 && r[0].text == "hi"
+    // the box is around the corners
+    assert r[0].bbox == [10.0, 20.0, 60.0, 40.0]
+    assert (r[0].confidence - 0.85).abs() < 0.000001
+    let .Some(p) = r[0].polygon else { assert false; return }
+    assert p[0] == [10.0, 20.0] && p[1] == [60.0, 20.0] && p[2] == [60.0, 40.0] && p[3] == [10.0, 40.0]
+    assert read_ocr_answer(r#"{"document_angle":null,"result":[]}"#)?.is_empty()
+}
+
+test "a worker's words go with their lines" {
+    let r = read_ocr_answer(r#"{"document_angle":0,"result":[
+        [[[10,20],[200,20],[200,40],[10,40]],"Invoice total",0.9],
+        [[[10,50],[60,50],[60,70],[10,70]],"42.50",0.8]],
+      "words":[
+        [{"bbox":[[10,20],[90,21],[90,40],[10,39]],"text":"Invoice","confidence":0.9},
+         {"bbox":[[100,20],[200,20],[200,40],[100,40]],"text":"total","confidence":0.9}],
+        [{"bbox":[[12,50],[58,50],[58,70],[12,70]],"text":"42.50","confidence":0.8}]]}"#)?
+    assert r.len() == 2 && r[0].words.len() == 2 && r[1].words.len() == 1
+    assert r[0].words[0].text == "Invoice" && r[0].words[0].bbox == [10.0, 20.0, 90.0, 40.0]
+    assert r[0].words[1].text == "total" && r[0].words[1].bbox == [100.0, 20.0, 200.0, 40.0]
+    assert r[1].words[0].text == "42.50" && r[1].words[0].bbox == [12.0, 50.0, 58.0, 70.0]
+}
+
+test "words that aren't one list for each line are dropped" {
+    let r = read_ocr_answer(r#"{"result":[
+        [[[0,0],[10,0],[10,10],[0,10]],"a",0.9],
+        [[[0,20],[10,20],[10,30],[0,30]],"b",0.9]],
+      "words":[[{"bbox":[[0,20],[10,20],[10,30],[0,30]],"text":"b","confidence":0.9}]]}"#)?
+    assert r.len() == 2 && r[0].words.is_empty() && r[1].words.is_empty()
+}
+
+/// The angle of each of three lines when the answer goes on with `more`; -1 for none.
+priv fn angles_with(more: str) -> Vec<f32> fails { UnreadableAnswer } {
+    let raw = r#"{"result":[
+        [[[0,0],[90,0],[90,10],[0,10]],"a",0.9],
+        [[[0,20],[90,20],[90,30],[0,30]],"b",0.9],
+        [[[0,40],[90,40],[90,50],[0,50]],"c",0.9]]"#
+    raw.push(more)
+    raw.push("}")
+    read_ocr_answer(raw)?.map { r => r.rotation ?? -1.0 }
+}
+
+test "a worker's angles turn the lines the other way" {
+    assert angles_with(r#","result_meta":[{"r":180},{"r":90},{"r":-90}]"#)? == [180.0, 270.0, 90.0]
+    assert angles_with(r#","result_meta":[{},{"r":180},{}]"#)? == [0.0, 180.0, 0.0]
+    // these aren't one for each line
+    assert angles_with(r#","result_meta":[{"r":180}]"#)? == [-1.0, -1.0, -1.0]
+    assert angles_with("")? == [-1.0, -1.0, -1.0]
+}
+
+test "odd answers are read or refused as serde does" {
+    // fields may come as an array, in their order, and only the last ones may be missing
+    assert message_for(r#"{"results":[["hi",[1,2,3,4],0.5]]}"#) == "1 results"
+    assert message_for(r#"{"results":[["hi",[1,2,3,4],0.5,null,[["hi",[1,2,3,4]]]]]}"#) == "1 results"
+    let mismatch = "data did not match any variant of untagged enum HttpOcrResponse"
+    for raw in [
+        r#"{"results":[["hi",[1,2,3,4],0.5,null,[],1]]}"#
+        r#"{"results":[["hi",[1,2,3,4]]]}"#
+        r#"{"results":[{"text":"hi","bbox":[1,2,3],"confidence":1}]}"#
+        r#"{"results":[{"text":"hi","bbox":[1,2,3,4],"confidence":"1"}]}"#
+        r#"{"results":[{"text":"hi","text":"ho","bbox":[1,2,3,4],"confidence":1}]}"#
+        r#"{"results":[{"text":"hi","bbox":[1,2,3,4],"confidence":1,"words":null}]}"#
+        r#"{"results":[{"text":"hi","bbox":[1,2,3,4],"confidence":1,"polygon":[[1,2],[3,4],[5,6]]}]}"#
+        r#"{"results":null}"#
+        r#"[[]]"#
+        r#"{"result":[[[[1,2]],"hi",0.5,1]]}"#
+        r#"{"result":[],"words":null}"#
+        r#"{}"#
+    ] { assert message_for(raw) == mismatch }
+    // the first form wins, and unknown fields don't matter
+    assert message_for(r#"{"results":[],"result":[[[[1,2]],"hi",0.5]],"x":{"y":[null]}}"#) == "0 results"
+    assert message_for(r#"{"results":null,"result":[[[[1,2]],"hi",0.5]]}"#) == "1 results"
+}
+
+test "numbers are read as f32" {
+    let r = read_ocr_answer(r#"{"results":[{"text":"","bbox":[1e39,-1e39,-0,16777217],"confidence":1}]}"#)?
+    assert r[0].bbox[0] == std.f32.INFINITY && r[0].bbox[1] == -std.f32.INFINITY
+    assert 1.0 / r[0].bbox[2] == -std.f32.INFINITY && r[0].bbox[3] == 16777216.0
+    // no corners at all
+    let none = read_ocr_answer(r#"{"result":[[[],"hi",1]]}"#)?
+    assert none[0].polygon.is_none() && none[0].bbox[0] == std.f32.INFINITY && none[0].bbox[2] == -std.f32.INFINITY
+}
+
+test "an answer that isn't JSON says where" {
+    assert message_for("<html>") == "expected value at line 1 column 1"
+    assert message_for("\n  Bad Gateway") == "expected value at line 2 column 3"
+    assert message_for("") == "EOF while parsing a value at line 1 column 0"
+    assert message_for("{\"results\":").starts_with("invalid JSON at line 1 column ")
+}

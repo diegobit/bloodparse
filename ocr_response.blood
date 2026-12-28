@@ -1,0 +1,203 @@
+/// Reads what an OCR server answers: LiteParse's own form, or the tuples of an EasyOCR or PaddleOCR worker. Ported
+/// from the response types in LiteParse crates/liteparse/src/ocr/http_simple.rs, with what `serde_json` accepts for
+/// them.
+namespace bloodparse;
+
+/// Why an answer can't be read, in `serde_json`'s words where it says as much.
+@derive(Show)
+pub struct UnreadableAnswer { message: str }
+
+/// The fields of a JSON object that count, in the order of the Rust struct. The first `required` of them must be
+/// there. As with `serde`, an array stands for an object too, with its fields in this order.
+priv struct FieldNames { names: Vec<str>, required: u64 }
+
+/// The results in the body of a server's answer.
+pub fn read_ocr_answer(raw: str) -> Vec<OcrResult> fails { UnreadableAnswer } {
+    let value = match (try std.json.Value.parse(raw)) {
+        .Ok(v) => v
+        .Err(e) => fail UnreadableAnswer { message: syntax_message(raw, e) }
+    }
+    if standard_results(value) is .Some(r) { return r }
+    if worker_results(value) is .Some(r) { return r }
+    fail UnreadableAnswer { message: "data did not match any variant of untagged enum HttpOcrResponse" }
+}
+
+/// `serde_json`'s message when there is no JSON at all, as from a proxy's error page. Its messages for JSON that
+/// breaks off later aren't ported.
+priv fn syntax_message(raw: str, e: std.json.Bad) -> str {
+    let (line, column) = (1u64, 0u64)
+    for b in std.bytes.of_str(raw) {
+        if b == '\n' {
+            line += 1
+            column = 0
+            continue
+        }
+        column += 1
+        if b == ' ' || b == '\t' || b == '\r' { continue }
+        if (b >= '0' && b <= '9') || b == '{' || b == '[' || b == '"' || b == '-' || b == 't' || b == 'f' || b == 'n' {
+            let place = e.location(std.bytes.of_str(raw))
+            return "invalid JSON at line ${place.line} column ${place.column}"
+        }
+        return "expected value at line $line column $column"
+    }
+    "EOF while parsing a value at line $line column $column"
+}
+
+/// `{"results": [{"text", "bbox", "confidence", "polygon", "words"}]}`
+priv fn standard_results(v: std.json.Value) -> Option<Vec<OcrResult>> {
+    if !v.is_object() || !names_fit(v, FieldNames { names: ["results"], required: 1 }) { return .None }
+    let list = v.get_first_view("results")?
+    let f = FieldNames { names: ["text", "bbox", "confidence", "polygon", "words"], required: 3 }
+    let out: Vec<OcrResult> = []
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let it = list.at_view(i)?
+        if !names_fit(it, f) { return .None }
+        let text = field(it, f, 0)?.as_str()?
+        let bbox = four_numbers(field(it, f, 1)?)?
+        let confidence = number(field(it, f, 2)?)?
+        let polygon: Option<[[f32; 2]; 4]> = .None
+        if field(it, f, 3) is .Some(p) && !p.is_null() { polygon = .Some(four_corners(points(p)?)?) }
+        let words: Vec<OcrWord> = []
+        if field(it, f, 4) is .Some(all) {
+            if !all.is_array() { return .None }
+            let wf = FieldNames { names: ["text", "bbox"], required: 2 }
+            for k in 0..all.len() {
+                let w = all.at_view(k)?
+                if !names_fit(w, wf) { return .None }
+                words.push(OcrWord { text: field(w, wf, 0)?.as_str()?, bbox: four_numbers(field(w, wf, 1)?)? })
+            }
+        }
+        out.push(OcrResult { text, bbox, confidence, polygon, words })
+    }
+    .Some(out)
+}
+
+/// `{"result": [[polygon, text, confidence]], "words": [[{"bbox", "text"}]], "result_meta": [{"r"}]}`. Words and
+/// angles count only when there is one entry for each line. An angle is clockwise, and left out when it is small.
+priv fn worker_results(v: std.json.Value) -> Option<Vec<OcrResult>> {
+    if !v.is_object() || !names_fit(v, FieldNames { names: ["result", "words", "result_meta"], required: 1 }) { return .None }
+    let words: Vec<Vec<OcrWord>> = []
+    if v.get_first_view("words") is .Some(lines) {
+        if !lines.is_array() { return .None }
+        let f = FieldNames { names: ["bbox", "text"], required: 2 }
+        for i in 0..lines.len() {
+            let line = lines.at_view(i)?
+            if !line.is_array() { return .None }
+            let of_line: Vec<OcrWord> = []
+            for k in 0..line.len() {
+                let w = line.at_view(k)?
+                if !names_fit(w, f) { return .None }
+                of_line.push(OcrWord { bbox: bounds_of_points(points(field(w, f, 0)?)?), text: field(w, f, 1)?.as_str()? })
+            }
+            words.push(of_line)
+        }
+    }
+    let rotations: Vec<f32> = []
+    if v.get_first_view("result_meta") is .Some(all) {
+        if !all.is_array() { return .None }
+        let f = FieldNames { names: ["r"], required: 0 }
+        for i in 0..all.len() {
+            let meta = all.at_view(i)?
+            if !names_fit(meta, f) { return .None }
+            let r: f32 = 0.0
+            if field(meta, f, 0) is .Some(n) && !n.is_null() { r = number(n)? }
+            rotations.push((-r).rem_euclid(360.0))
+        }
+    }
+    let list = v.get_first_view("result")?
+    if !list.is_array() { return .None }
+    let n = list.len()
+    let out: Vec<OcrResult> = []
+    for i in 0..n {
+        let it = list.at_view(i)?
+        if !it.is_array() || it.len() != 3 { return .None }
+        let corners = points(it.at_view(0)?)?
+        out.push(OcrResult {
+            text: it.at_view(1)?.as_str()?
+            bbox: bounds_of_points(corners)
+            confidence: number(it.at_view(2)?)?
+            polygon: four_corners(corners)
+            words: if words.len() == n { words[i].clone() } else { [] }
+            rotation: if rotations.len() == n { .Some(rotations[i]) } else { .None }
+        })
+    }
+    .Some(out)
+}
+
+/// Whether `v` has the required fields, and none of the named ones twice.
+priv fn names_fit(v: std.json.Value, f: FieldNames) -> bool {
+    match v {
+        .Object { keys, values: _ } => {
+            for i in 0..f.names.len() {
+                let count: u64 = 0
+                for k in 0..keys.len() { if keys[k] == f.names[i] { count += 1 } }
+                if count > 1 || (count == 0 && i < f.required) { return false }
+            }
+            true
+        }
+        .List { items } => items.len() >= f.required && items.len() <= f.names.len()
+        _ => false
+    }
+}
+
+priv fn field(v: std.json.Value, f: FieldNames, i: u64) -> Option<view std.json.Value> {
+    if v.is_array() { v.at_view(i) } else { v.get_first_view(f.names[i]) }
+}
+
+/// A number as `f32`, infinite where it is too large for that. `.None` for one too large for `f64`.
+priv fn number(v: std.json.Value) -> Option<f32> {
+    let .Number { value } = v else { return .None }
+    let text = value.text
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") && text != "-0" {
+        if text.starts_with("-") {
+            let whole: Option<i64> = try std.num.parse_i64(text)
+            if whole is .Some(n) { return .Some(n.to_f32()) }
+        } else {
+            let whole: Option<u64> = try std.num.parse_u64(text)
+            if whole is .Some(n) { return .Some(n.to_f32()) }
+        }
+    }
+    let .Ok(n) = (try std.num.parse_f64(text)) else { return .None }
+    if n.is_finite() { .Some(n.to_f32()) } else { .None }
+}
+
+/// The numbers of an array that must have `n`.
+priv fn numbers(v: std.json.Value, n: u64) -> Option<Vec<f32>> {
+    if !v.is_array() || v.len() != n { return .None }
+    let out: Vec<f32> = []
+    for i in 0..n { out.push(number(v.at_view(i)?)?) }
+    .Some(out)
+}
+
+priv fn four_numbers(v: std.json.Value) -> Option<[f32; 4]> {
+    let n = numbers(v, 4)?
+    .Some([n[0], n[1], n[2], n[3]])
+}
+
+priv fn points(v: std.json.Value) -> Option<Vec<[f32; 2]>> {
+    if !v.is_array() { return .None }
+    let out: Vec<[f32; 2]> = []
+    for i in 0..v.len() {
+        let n = numbers(v.at_view(i)?, 2)?
+        out.push([n[0], n[1]])
+    }
+    .Some(out)
+}
+
+/// The points as corners, if there are four.
+priv fn four_corners(p: Vec<[f32; 2]>) -> Option<[[f32; 2]; 4]> {
+    if p.len() == 4 { .Some([p[0], p[1], p[2], p[3]]) } else { .None }
+}
+
+/// Left, top, right and bottom of the points; infinite and inside out for none.
+priv fn bounds_of_points(p: Vec<[f32; 2]>) -> [f32; 4] {
+    let (x1, y1, x2, y2) = (std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for q in p {
+        x1 = x1.min(q[0])
+        y1 = y1.min(q[1])
+        x2 = x2.max(q[0])
+        y2 = y2.max(q[1])
+    }
+    [x1, y1, x2, y2]
+}

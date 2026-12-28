@@ -17,7 +17,7 @@ priv fn every_extra() -> LiteParseConfig {
 }
 
 test "extras are left out unless asked for" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let r = parse_bytes(form_pdf(true), plain())?
         let p = r.pages[0]
         assert p.annotations.is_none() && p.form_fields.is_none() && p.structure_tree.is_none() && p.vector_graphics.is_none()
@@ -31,7 +31,7 @@ test "extras are left out unless asked for" {
 }
 
 test "annotations have their text, dates, boxes and links" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -62,7 +62,7 @@ priv fn form_pdf(with_acroform: bool) -> Vec<u8> {
 }
 
 test "form fields are read, also from a file that lost its form" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         Pdfium.init()
         for with_acroform in [true, false] {
             let data = form_pdf(with_acroform)
@@ -76,7 +76,7 @@ test "form fields are read, also from a file that lost its form" {
 }
 
 test "repairing a form keeps every object of a file that states too few" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -96,7 +96,7 @@ test "repairing a form keeps every object of a file that states too few" {
 }
 
 test "facts about a repaired file are those of the file as it came" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let c = every_extra()
         c.extract_document_metadata = true
         let data = form_pdf(false)
@@ -106,7 +106,7 @@ test "facts about a repaired file are those of the file as it came" {
 }
 
 test "a structure tree on a page of its own keeps plain numbers" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -124,7 +124,7 @@ test "a structure tree on a page of its own keeps plain numbers" {
 }
 
 test "a structure tree has only the numbers of its own page" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R /MarkInfo << /Marked true >> >>"
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"
@@ -170,12 +170,12 @@ priv fn picture_pdf(content: str) -> Vec<u8> {
 
 const CAPTION: str = "\nBT /F1 11 Tf 72 60 Td (A caption at the foot of the page.) Tj ET"
 
-priv fn image_boxes(content: str) -> Vec<Rect> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn image_boxes(content: str) -> Vec<Rect> needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     parse_bytes(picture_pdf(content), every_extra())?.images.map { i => i.bbox }
 }
 
 test "an image is reported by the part that its clip leaves" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         assert image_boxes("q 300 0 0 300 100 400 cm /Jpeg Do Q$CAPTION")? == [Rect { x: 100.0, y: 142.0, width: 300.0, height: 300.0 }]
         assert image_boxes("q 200 500 100 100 re W n 300 0 0 300 100 400 cm /Jpeg Do Q$CAPTION")? == [Rect { x: 200.0, y: 242.0, width: 100.0, height: 100.0 }]
         // as large as the page, but only a corner shows
@@ -185,14 +185,14 @@ test "an image is reported by the part that its clip leaves" {
 }
 
 test "a page that is one image returns it, and a background behind text is left out" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         assert image_boxes("q 595 0 0 842 0 0 cm /Jpeg Do Q")?.len() == 1
         assert image_boxes("q 595 0 0 842 0 0 cm /Jpeg Do Q$CAPTION")?.is_empty()
     }
 }
 
 test "a JPEG stays as it is, other images become PNG, and one shown twice is noted" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let r = parse_bytes(picture_pdf("q 90 0 0 90 0 0 cm /Jpeg Do Q q 0 90 -90 0 300 200 cm /Pixel Do Q q 90 0 0 90 300 300 cm /Jpeg Do Q"), every_extra())?
         assert r.images.len() == 3 && r.image_error_count == 0
         let gray: Vec<u8> = []
@@ -304,7 +304,7 @@ priv fn add_box(mut out: Vec<str>, name: str, r: Option<Rect>) {
 }
 
 test "a page that was turned upright keeps its boxes where they are shown" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         for rotate in [90i32, 180, 270] {
             let turned = parse_bytes(turned_pdf(rotate, "(First line of the text) Tj T* (Second line) Tj"), every_extra())?
             // too few characters to tell that the page reads sideways, so it is not turned
@@ -332,7 +332,7 @@ priv fn drawing_pdf(drawing: str) -> Vec<u8> {
 }
 
 test "a drawn diagram is one figure, a table of lines is none" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let found = parse_bytes(drawing_pdf(flow_chart()), every_extra())?.pages[0].vector_graphics.clone().get()?
         assert found.figures.len() == 1 && found.shapes.len() == 8
         let f = found.figures[0]

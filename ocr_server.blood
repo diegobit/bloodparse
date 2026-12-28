@@ -1,0 +1,310 @@
+/// Sends pages to an OCR server and reads what it answers, with retries and duplicate requests. Ported from LiteParse
+/// crates/liteparse/src/ocr/http_simple.rs, with what its `reqwest` client does with addresses, redirects and
+/// multipart bodies.
+namespace bloodparse;
+
+/// When and how often a failed request is sent again.
+pub struct OcrRetryConfig {
+    /// How often a request is sent in all.
+    max_attempts: u64 = 10
+    /// The wait before the second attempt; it doubles with each one after that.
+    base_backoff_ms: u64 = 1000
+    max_backoff_ms: u64 = 10000
+    /// The most that is added at random to each wait, so that pages waiting for the same server don't all come back
+    /// at once.
+    jitter_ms: u64 = 500
+    /// The wait after a connection that was dropped.
+    fast_retry_ms: u64 = 500
+    request_timeout_ms: u64 = 60000
+    /// With two or more, each attempt sends the request once after each of these delays, takes the first good
+    /// answer, and gives up the others.
+    hedge_delays_ms: Vec<u64> = []
+}
+
+pub struct OcrServer {
+    url: str
+    headers: Vec<HttpHeader> = []
+    retry: OcrRetryConfig = OcrRetryConfig {}
+}
+
+/// How soon a request that failed is worth another try.
+@derive(Copy, Eq, Show)
+priv enum RetryWait {
+    Never
+    /// After the short wait for dropped connections.
+    Short
+    Backoff
+}
+
+@derive(Show)
+priv struct RequestFailure { message: str, wait: RetryWait }
+
+/// How many redirects are followed, as `reqwest` does by default.
+priv const MAX_REDIRECTS: u64 = 10
+
+/// Has the server at `server.url` read the pages.
+pub layer OcrEngine.Server(move server: OcrServer): OcrEngine needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } { ask_server(server, image, options)? }
+}
+
+priv fn ask_server(server: OcrServer, image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { OcrFailure } {
+    let png = try { encode_pixels_png(image.data, image.width, image.height)? } catch { e => fail OcrFailure { message: e.message() } }
+    let request = try { ocr_request(server, png, options)? } catch { e => fail OcrFailure { message: e.message.clone() } }
+    let raw = send_with_retries(server.retry, request)?
+    try { read_ocr_answer(raw)? } catch {
+        e => fail OcrFailure { message: "OCR server returned unparseable response: ${e.message}; body starts: ${first_chars(raw, 200)}" }
+    }
+}
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let cs = to_chars(s)
+    from_chars(cs[0..std.num.min(n, cs.len())])
+}
+
+/// Sends the request until there is an answer, or a failure that another try wouldn't change.
+priv fn send_with_retries(retry: OcrRetryConfig, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { OcrFailure } {
+    let attempts = std.num.max(retry.max_attempts, 1u64)
+    let attempt: u64 = 1
+    while true {
+        let failure = match (try send_hedged(retry.hedge_delays_ms, request)) {
+            .Ok(body) => { return body }
+            .Err(e) => e
+        }
+        if attempt >= attempts || failure.wait == .Never { fail OcrFailure { message: failure.message.clone() } }
+        let pause = retry_wait(retry, failure.wait, attempt) + jitter(retry.jitter_ms)
+        try { std.tasks.sleep(std.time.millis(pause.to_i64()))? } catch { _ => fail OcrFailure { message: failure.message.clone() } }
+        attempt += 1
+    }
+    fail OcrFailure { message: "no attempt was made" }
+}
+
+/// The milliseconds to wait after `attempt`, counted from 1, without the random part.
+priv fn retry_wait(retry: OcrRetryConfig, wait: RetryWait, attempt: u64) -> u64 {
+    if wait == .Short { return retry.fast_retry_ms }
+    let ms = retry.base_backoff_ms
+    for _ in 1..attempt {
+        if ms >= retry.max_backoff_ms { break }
+        ms *= 2
+    }
+    std.num.min(ms, retry.max_backoff_ms)
+}
+
+/// 0 to `most`, from the nanoseconds of the clock.
+priv fn jitter(most: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() % 1000000000 % (most + 1) }
+
+/// One attempt. If all of several requests fail, the last failure to arrive counts.
+priv fn send_hedged(delays: Vec<u64>, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks } fails { RequestFailure } {
+    if delays.len() <= 1 { return send_after(if delays.is_empty() { 0 } else { delays[0] }, request)? }
+    let failures: std.sync.Channel<RequestFailure> = std.sync.Channel.unbounded<RequestFailure>()
+    defer { failures.release() }
+    let first = std.tasks.race_n_ok<str, RequestFailure>(delays.len(), delays.len(), |i: u64| -> Result<str, RequestFailure> {
+        let sent = try send_after(delays[i], request)
+        if sent is .Err(e) { let _ = failures.send(e.clone()) }
+        sent
+    })
+    let last = match move first {
+        .Ok(body) => { return body }
+        .Err(e) => e
+    }
+    while failures.try_recv() is .Ok(e) { last = e }
+    fail last
+}
+
+priv fn send_after(delay_ms: u64, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks } fails { RequestFailure } {
+    if delay_ms > 0 {
+        try { std.tasks.sleep(std.time.millis(delay_ms.to_i64()))? } catch { _ => fail RequestFailure { message: "cancelled", wait: .Never } }
+    }
+    send_one(request)?
+}
+
+/// Sends the request and follows redirects. One that answers a POST with 307 or 308 isn't followed, as `reqwest`
+/// can't send a multipart body twice; its own body is the answer then.
+priv fn send_one(first: http.ClientRequest) -> str needs { http.Client } fails { RequestFailure } {
+    let request = first.clone()
+    let last = ""
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let url = request.url.clone()
+        last = url.clone()
+        let opened = try { http.Client.open(request)? } catch { e => fail open_failure(url, e) }
+        let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+        defer http.Client.close_body_quiet(move handle)
+        if status >= 400 { fail status_failure(url, status) }
+        if (status == 301 || status == 302 || status == 303) && headers.get("location") is .Some(to) {
+            let next: Option<std.url.Url> = try std.url.resolve(url, to)
+            if next is .Some(u) {
+                request = redirected(request, u)
+                continue
+            }
+        }
+        let body: Vec<u8> = []
+        while true {
+            let chunk = try { http.Client.read_body(mut handle, 65536)? } catch { e => fail body_failure(url, e) }
+            body.push_bytes(chunk.data)
+            if chunk.done { break }
+        }
+        return std.sys.decode_utf8_lossy(body)
+    }
+    fail RequestFailure { message: "error following redirect for url ($last)", wait: .Never }
+}
+
+/// The GET that a redirect asks for. Another host doesn't get to see who is asking.
+priv fn redirected(from: http.ClientRequest, to: std.url.Url) -> http.ClientRequest {
+    let headers = from.headers.clone()
+    for name in ["content-type", "content-length", "content-encoding", "transfer-encoding"] { headers.remove(name) }
+    let before: Option<std.url.Url> = try std.url.parse(from.url)
+    if before is .Some(b) && b.origin() != to.origin() {
+        for name in ["authorization", "cookie", "cookie2", "proxy-authorization", "www-authenticate"] { headers.remove(name) }
+    }
+    let r = http.ClientRequest.get(request_url(to))
+    r.headers = headers
+    r.timeout = from.timeout
+    r.max_response_bytes = from.max_response_bytes
+    r
+}
+
+/// The names of the errors that `reqwest` knows. It shows the name the server gives instead, where that differs;
+/// Blood's client doesn't tell it.
+priv const STATUS_REASONS: [(u16, str); 40] = [
+    (400, "Bad Request"), (401, "Unauthorized"), (402, "Payment Required"), (403, "Forbidden"), (404, "Not Found")
+    (405, "Method Not Allowed"), (406, "Not Acceptable"), (407, "Proxy Authentication Required")
+    (408, "Request Timeout"), (409, "Conflict"), (410, "Gone"), (411, "Length Required")
+    (412, "Precondition Failed"), (413, "Payload Too Large"), (414, "URI Too Long")
+    (415, "Unsupported Media Type"), (416, "Range Not Satisfiable"), (417, "Expectation Failed")
+    (418, "I'm a teapot"), (421, "Misdirected Request"), (422, "Unprocessable Entity"), (423, "Locked")
+    (424, "Failed Dependency"), (425, "Too Early"), (426, "Upgrade Required"), (428, "Precondition Required")
+    (429, "Too Many Requests"), (431, "Request Header Fields Too Large"), (451, "Unavailable For Legal Reasons")
+    (500, "Internal Server Error"), (501, "Not Implemented"), (502, "Bad Gateway"), (503, "Service Unavailable")
+    (504, "Gateway Timeout"), (505, "HTTP Version Not Supported"), (506, "Variant Also Negotiates")
+    (507, "Insufficient Storage"), (508, "Loop Detected"), (510, "Not Extended")
+    (511, "Network Authentication Required")
+]
+
+/// `reqwest`'s message for an answer that is an error, and whether the server may do better later.
+priv fn status_failure(url: str, status: u16) -> RequestFailure {
+    let kind = if status < 500 { "client" } else { "server" }
+    let reason = "<unknown status code>"
+    for r in STATUS_REASONS { if r.0 == status { reason = r.1.clone() } }
+    let again = status == 408 || status == 425 || status == 429 || status == 500 || (status >= 502 && status <= 504)
+    RequestFailure { message: "HTTP status $kind error ($status $reason) for url ($url)", wait: if again { .Backoff } else { .Never } }
+}
+
+/// Why there was no answer. A dropped connection is often a single accident; one that can't be made is not.
+priv fn open_failure(url: str, e: http.ClientError) -> RequestFailure {
+    let wait: RetryWait = .Backoff
+    if e is .Request { method: _, url: _, kind } {
+        match kind {
+            .InvalidUrl { detail: _ } | .InvalidHeader { err: _ } | .Insecure => { return RequestFailure { message: "builder error for url ($url)", wait: .Never } }
+            .Cancelled => wait = .Never
+            .BodyRead { detail: _ } => wait = .Short
+            .Transport { detail } | .Connect { detail } => if is_dropped(detail) { wait = .Short }
+            _ => {}
+        }
+    }
+    RequestFailure { message: "error sending request for url ($url)", wait }
+}
+
+priv fn is_dropped(detail: str) -> bool {
+    let d = std.text.lower(detail)
+    d.contains("connection reset") || d.contains("broken pipe") || d.contains("hang up") || d.contains("connection closed")
+}
+
+/// Why the answer broke off. Only a timeout is tried again.
+priv fn body_failure(url: str, e: http.ClientError) -> RequestFailure {
+    let wait: RetryWait = .Never
+    if e is .Request { method: _, url: _, kind } && kind is .Timeout { phase: _ } { wait = .Backoff }
+    RequestFailure { message: "error decoding response body for url ($url)", wait }
+}
+
+/// The request for one page: a form with the picture, the language, and the caller's own fields.
+priv fn ocr_request(server: OcrServer, png: Vec<u8>, options: OcrOptions) -> http.ClientRequest fails { RequestFailure } {
+    let parsed: Option<std.url.Url> = try std.url.parse(server.url)
+    let .Some(address) = parsed else { fail RequestFailure { message: "builder error", wait: .Never } }
+    let user = "${address.username()}"
+    let password = "${address.password()}"
+    let url = request_url(address)
+    if address.scheme != "http" && address.scheme != "https" {
+        // the login stays out of messages
+        let login = if password.is_empty() { "$user@" } else { "$user:$password@" }
+        let shown = if user.is_empty() && password.is_empty() { address.href() } else { std.text.replace(address.href(), "//$login", "//") }
+        fail RequestFailure { message: "builder error for url ($shown)", wait: .Never }
+    }
+
+    let boundary = form_boundary(png)
+    let fields = options.request_fields.clone()
+    if !fields.contains("language") { fields.insert("language", options.language.clone()) }
+    let request = http.ClientRequest.post(url)
+    try {
+        if !user.is_empty() || !password.is_empty() {
+            let login = std.enc.base64_str(std.bytes.of_str("${percent_decoded(user)}:${percent_decoded(password)}"), .Standard)
+            request = request.with_added_header("Authorization", "Basic $login")?
+        }
+        request = request.with_added_header("Content-Type", "multipart/form-data; boundary=$boundary")?
+        for h in server.headers { request = request.with_added_header(h.name, h.value)? }
+    } catch { _ => fail RequestFailure { message: "builder error", wait: .Never } }
+    // only the time in all is limited
+    request.timeout = http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: server.retry.request_timeout_ms, idle_ms: 0 }
+    request.max_response_bytes = MAX_ANSWER_BYTES
+    request.with_bytes_body(form_body(png, fields, boundary))
+}
+
+/// Whether requests to this address go through TLS. Told from the parsed address, as spaces and tabs in front of it,
+/// and line breaks within, don't count.
+fn uses_tls(url: str) -> bool {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    if parsed is .Some(u) { u.scheme == "https" } else { false }
+}
+
+/// The address without a login and a fragment, which aren't for the request line, or for messages.
+priv fn request_url(u: std.url.Url) -> str {
+    let query = if u.query is .Some(q) { "?$q" } else { "" }
+    "${u.origin()}${u.path}$query"
+}
+
+/// The most of an answer that is read. LiteParse has no limit.
+priv const MAX_ANSWER_BYTES: u64 = 1024 * 1024 * 1024
+
+priv fn percent_decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// Marks where the parts of the form begin. It follows from the picture, so the same page is always the same request.
+priv fn form_boundary(png: Vec<u8>) -> str {
+    let out = ""
+    let digest = std.crypto.sha256(png)
+    for i in 0..digest.len() {
+        if i > 0 && i % 8 == 0 { out.push("-") }
+        out.push(std.text.fmt_hex_u64(digest[i].to_u64(), 2))
+    }
+    out
+}
+
+/// The form in the bytes that `reqwest` writes: the picture, then the fields by name.
+priv fn form_body(png: Vec<u8>, fields: Map<str, str>, boundary: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(png.len() + 1024)
+    out.push_bytes(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n"))
+    out.push_bytes(png)
+    let names = fields.keys()
+    names.sort()
+    for name in names {
+        out.push_bytes(std.bytes.of_str("\r\n--$boundary\r\nContent-Disposition: form-data; ${name_parameter(name)}\r\n\r\n"))
+        out.push_bytes(std.bytes.of_str(fields.lookup(name) ?? ""))
+    }
+    out.push_bytes(std.bytes.of_str("\r\n--$boundary--\r\n"))
+    out
+}
+
+/// A field's name as it stands in the form. One with characters that need it is percent-encoded.
+priv fn name_parameter(name: str) -> str {
+    let encoded = ""
+    let plain = true
+    for b in std.bytes.of_str(name) {
+        let special = b == '"' || b == '<' || b == '>' || b == '`' || b == '#' || b == '?' || b == '{' || b == '}' || b == '/' || b == '%'
+        if b <= ' ' || b >= 0x7F || special {
+            plain = false
+            encoded.push("%${std.text.upper(std.text.fmt_hex_u64(b.to_u64(), 2))}")
+        } else { encoded.push(from_chars([b.to_u32()])) }
+    }
+    if plain { "name=\"$name\"" } else { "name*=utf-8''$encoded" }
+}
