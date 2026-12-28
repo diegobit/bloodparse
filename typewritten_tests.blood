@@ -1,0 +1,93 @@
+/// Documents typed in a font with even widths. Not in LiteParse, see DIFFERENCES.md.
+namespace bloodparse;
+
+/// The Markdown of a page set in `font`, 12 points a line; an empty text leaves a line out.
+priv fn typed_markdown(font: str, lines: [str]) -> str {
+    let items: Vec<TextItem> = []
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        items.push(TextItem {
+            text: lines[i].clone(), x: 50.0, y: 50.0 + i.to_f32() * 12.0
+            width: lines[i].char_count().to_f32() * 6.0, height: 10.0
+            font_size: .Some(10.0), font_name: .Some(font.clone())
+        })
+    }
+    let pages = [project_page(page_with(items), true)].to_vec()
+    write_markdown(mut pages, [], LiteParseConfig {})
+}
+
+const CLAUSE: [str; 4] = [
+    "The term of this agreement starts on the date from which the company"
+    "delivers the last sample, and it runs for a period of ten years from"
+    "that date, unless a party ends it before then for one of the reasons"
+    "that are given in the section on termination."
+]
+
+test "a typed contract is text, not Python" {
+    let text = typed_markdown("Courier", CLAUSE)
+    assert !text.contains("```") && !text.contains("`")
+    assert text.contains("from which the company delivers the last sample")
+}
+
+test "a typed line that ends early on purpose is not joined to the next" {
+    let lines = CLAUSE.to_vec()
+    lines.append_move(move ["", "Acme Corporation", "Attention: The President of the Company", "12 Main Street"].to_vec())
+    let text = typed_markdown("Courier", lines)
+    assert text.contains("Acme Corporation\n\nAttention:") && !text.contains("```")
+}
+
+test "a grammar in a typed document stays code" {
+    let lines: Vec<str> = []
+    for _ in 0..8 { lines.append_move(move CLAUSE.to_vec()) }
+    lines.append_move(move ["", "name = first | last", "last = <any word> | name", ""].to_vec())
+    lines.append_move(move CLAUSE.to_vec())
+    let text = typed_markdown("Courier", lines)
+    assert text.contains("```\nname = first | last\nlast = <any word> | name\n```")
+    assert text.contains("from which the company delivers the last sample")
+}
+
+test "a listing stays code" {
+    let text = typed_markdown("Courier", ["total = 0", "while total < limit:", "    total = total + step", "print(total)"])
+    assert text.contains("```")
+}
+
+test "typed text in a document set in another font is not Python" {
+    assert CodeRun { lines: CLAUSE.to_vec() }.blocks().all { b => b.block is .Paragraph { .. } }
+}
+
+test "typed lists stay lists, also after a numbered line" {
+    let lines = CLAUSE.to_vec()
+    lines.append_move(move ["", "8. FEES", "8.1 Fee Structure", "8.2 Conversion", "8.3 Payment", "", "Name: Ann Smith", "Title: President", "Date: Dec 28, 1990"].to_vec())
+    let text = typed_markdown("Courier", lines)
+    assert !text.contains("FEES 8.1") && !text.contains("Structure 8.2") && !text.contains("Conversion 8.3")
+    assert !text.contains("Smith Title") && !text.contains("President Date")
+}
+
+priv fn is_listing(lines: [str]) -> bool {
+    CodeRun { lines: lines.to_vec() }.blocks().all { b => b.block is .CodeBlock { .. } }
+}
+
+test "code with comments that read as text stays code" {
+    assert is_listing([
+        "except RuntimeError as exc:", "    # Don't re-raise the passed in exception. (issue27122)", "    if exc is value:"
+        "        exc.__traceback__ = traceback", "        return False", "    # Avoid suppressing if a Stop(Async)Iteration exception"
+        "    # was passed to athrow() and later wrapped into a RuntimeError", "    # have this behavior). But do this only if the exception wrapped"
+    ])
+    assert is_listing(["class LifoQueue(Queue):", "    '''Variant of Queue that retrieves most recently added entries first.'''"])
+    assert is_listing(["import doctest    # check the examples that are in the text", "from heap import push    # put an item on the heap and keep it a heap"])
+    assert is_listing(["for name in names:", "    # greet each of the people who are on the list of names", "    greet(name)"])
+    assert is_listing(["class Stack:", "    # A stack that holds the items which were pushed last at its end", "    def push(self, item):", "        self.items.append(item)"])
+    assert is_listing(["import os", "from pathlib import Path", "", "for path in Path('.').iterdir():", "    os.remove(path)"])
+}
+
+test "declarations of C with comments stay code" {
+    assert is_listing([
+        "#define stdout stdout", "/* Remove the file with the given name from the disk. */", "extern int remove (const char *__filename) __THROW;"
+        "/* Rename the file from its old name to the new one. */", "extern int rename (const char *__old, const char *__new) __THROW;"
+    ])
+}
+
+test "words of contracts that are also in code don't make it code" {
+    assert !is_listing(["import duties and taxes on the goods that come from abroad are paid by", "class of shares: the buyer itself.  Signed on this __ day of May by ____Ann"])
+    assert !is_listing(["from the date of import the goods belong to the buyer of the shares of", "class A, and return shipments are paid by the seller, with respect to:"])
+}

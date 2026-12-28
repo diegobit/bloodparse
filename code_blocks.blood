@@ -9,8 +9,9 @@ pub struct CodeRun { lines: Vec<str> = [], bbox: Option<Rect> = .None, items: Ve
 /// The run as blocks: one of code, or paragraphs if it reads as text.
 pub fn CodeRun.blocks(move run: CodeRun) -> Vec<PositionedBlock> {
     if run.lines.is_empty() { return [] }
-    let lang = detect_code_language(run.lines)
-    if lang.is_none() && reads_as_prose(run.lines) {
+    let is_prose = reads_as_prose(run.lines)
+    let lang = detect_code_language(run.lines, is_prose)
+    if lang.is_none() && is_prose {
         // which lines a paragraph came from is not kept, so the items are not known
         let bbox = run.bbox
         return typed_paragraphs(run.lines).map { t =>
@@ -88,13 +89,14 @@ priv fn is_code_sign(c: u32) -> bool {
 }
 
 const CPP_SIGNS: [str; 7] = ["#include", "std::", "int main", "nullptr", "->", "::", "template<"]
-const PYTHON_SIGNS: [str; 15] = [
-    "self.", "import ", "from ", "def ", "class ", "print(", "lambda ", "elif ", "f'", "f\"", "__", " for ", "len(", "sorted(", "range("
-]
+const PYTHON_SIGNS: [str; 8] = ["def ", "print(", "lambda ", "elif ", "f'", "len(", "sorted(", "range("]
+/// These are also in English ("itself."), a closing quote, or a line to sign on.
+const PYTHON_WORDS: [str; 7] = ["self.", "import ", "from ", "class ", "f\"", "__", " for "]
 const PYTHON_BLOCKS: [str; 10] = ["if ", "for ", "while ", "def ", "class ", "elif ", "else", "try", "except", "with "]
 
-/// The language of code, where it clearly shows.
-priv fn detect_code_language(lines: Vec<str>) -> Option<str> {
+/// The language of code, where it clearly shows. In lines that read as text, words that are also
+/// English count only where they have the shape of code, unlike in LiteParse.
+priv fn detect_code_language(lines: Vec<str>, is_prose: bool) -> Option<str> {
     let body = std.text.join(lines, "\n")
     let first = first_char(trim_front(body))
     if (first == '{' || first == '[') && body.contains("\":") { return .Some("json") }
@@ -106,6 +108,14 @@ priv fn detect_code_language(lines: Vec<str>) -> Option<str> {
     let python: u64 = 0
     for s in PYTHON_SIGNS {
         if body.contains(s) { python += 1 }
+    }
+    if is_prose {
+        if has_c_shape(lines) { return .Some("cpp") }
+        python += count_python_shapes(lines)
+    } else {
+        for s in PYTHON_WORDS {
+            if body.contains(s) { python += 1 }
+        }
     }
     if python >= 2 || (python == 1 && (lines.any { l => opens_python_block(l) })) { return .Some("python") }
     .None

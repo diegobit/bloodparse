@@ -1,0 +1,113 @@
+/// Code among lines that read as text, such as a listing with long comments. Words like "from" and
+/// "import" say nothing there, so only what has the shape of code counts. Not in LiteParse, see
+/// DIFFERENCES.md.
+namespace bloodparse;
+
+const C_STARTS: [str; 9] = ["#define ", "#if", "#endif", "#undef ", "#include ", "#pragma ", "typedef ", "extern ", "/* "]
+
+/// How many different shapes of Python the lines have; two are enough to call it that.
+priv fn count_python_shapes(lines: Vec<str>) -> u64 {
+    let (imports, from_imports, classes, members) = (false, false, false, false)
+    let (calls, quotes, results) = (false, false, false)
+    let comments: u64 = 0
+    for line in lines {
+        let t = trim_both(line).to_owned()
+        if is_comment(t) { comments += 1; continue }
+        let words = words_of(t)
+        if words.is_empty() { continue }
+        if is_import(words) { imports = true }
+        if words.len() >= 4 && words[0] == "from" && words[2] == "import" { from_imports = true }
+        if is_class(words, t) { classes = true }
+        if (words.any { w => has_member(w) }) { members = true }
+        if (words.any { w => has_method_call(w) }) { calls = true }
+        if t.contains("\"\"\"") || t.contains("'''") { quotes = true }
+        if is_assignment(words) || (words.len() == 2 && words[0] == "return") { results = true }
+    }
+    let n: u64 = 0
+    for found in [imports, from_imports, classes, members, calls, quotes, results] {
+        if found { n += 1 }
+    }
+    n + std.num.min(comments, 2)
+}
+
+/// Whether the lines have a directive, a declaration or a comment of C.
+priv fn has_c_shape(lines: Vec<str>) -> bool {
+    let closes = lines.any { l => l.contains("*/") }
+    for line in lines {
+        let t = trim_both(line).to_owned()
+        for start in C_STARTS {
+            if !t.starts_with(start) { continue }
+            if start == "/* " && !closes { continue }
+            if (start == "typedef " || start == "extern ") && !t.contains("(") && !t.ends_with(";") && !t.ends_with("{") { continue }
+            return true
+        }
+    }
+    false
+}
+
+/// `# a comment`, though not "# 5".
+priv fn is_comment(t: str) -> bool {
+    let c = to_chars(t)
+    c.len() > 2 && c[0] == '#' && c[1] == ' ' && !is_ascii_digit(c[2])
+}
+
+/// `import a`, `import a as b` or `import a, b`, with or without a comment.
+priv fn is_import(words: Vec<str>) -> bool {
+    if words.len() < 2 || words[0] != "import" || !is_name(words[1], true) { return false }
+    words.len() == 2 || words[2] == "as" || words[2] == "#"
+}
+
+/// `class Name:` or `class name(...):`.
+priv fn is_class(words: Vec<str>, t: str) -> bool {
+    if words.len() < 2 || words[0] != "class" || !t.ends_with(":") { return false }
+    let c = to_chars(words[1])
+    let n: u64 = 0
+    while n < c.len() && is_name_char(c[n]) { n += 1 }
+    if n < 2 || n == c.len() { return false }
+    c[n] == '(' || (c[n] == ':' && is_uppercase(c[0]) && words.len() == 2)
+}
+
+/// `name = ...`
+priv fn is_assignment(words: Vec<str>) -> bool { words.len() >= 3 && words[1] == "=" && is_name(words[0], false) }
+
+/// Whether a word has `self.name` or `__name__` in it.
+priv fn has_member(word: str) -> bool {
+    let c = to_chars(word)
+    for i in 0..c.len() {
+        if i > 0 && is_name_char(c[i - 1]) { continue }
+        if i + 5 < c.len() && from_chars(c[i..i + 5].to_vec()) == "self." && is_name_char(c[i + 5]) { return true }
+        // two at each end, unlike in a line to sign on
+        let end = i
+        while end < c.len() && is_name_char(c[end]) { end += 1 }
+        if end >= i + 6 && c[i] == '_' && c[i + 1] == '_' && c[i + 2] != '_' && c[end - 1] == '_' && c[end - 2] == '_' && c[end - 3] != '_' { return true }
+    }
+    false
+}
+
+/// Whether a word has `a.name(` in it.
+priv fn has_method_call(word: str) -> bool {
+    let c = to_chars(word)
+    for i in 1..c.len() {
+        if c[i] != '.' || !(is_name_char(c[i - 1]) || c[i - 1] == ')') { continue }
+        let end = i + 1
+        while end < c.len() && is_name_char(c[end]) && !is_uppercase(c[end]) { end += 1 }
+        if end >= i + 4 && end < c.len() && c[end] == '(' && !is_ascii_digit(c[i + 1]) { return true }
+    }
+    false
+}
+
+/// A name in lowercase, with dots; `listed` allows a comma at its end.
+priv fn is_name(word: str, listed: bool) -> bool {
+    let c = to_chars(word)
+    if c.is_empty() || is_ascii_digit(c[0]) { return false }
+    for i in 0..c.len() {
+        if is_uppercase(c[i]) { return false }
+        if is_name_char(c[i]) || (c[i] == '.' && i + 1 < c.len()) || (listed && c[i] == ',' && i + 1 == c.len()) { continue }
+        return false
+    }
+    true
+}
+
+priv fn is_name_char(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_ascii_digit(c) || c == '_'
+}

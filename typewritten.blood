@@ -1,0 +1,130 @@
+/// Documents typed in a font with even widths, such as older contracts and filings. LiteParse takes
+/// every line in such a font for code; here a document that reads as text from start to end is
+/// treated as one in any other font. Not in LiteParse, see DIFFERENCES.md.
+namespace bloodparse;
+
+/// Fewer words a line, or a larger share of signs that only code is full of, and the document may
+/// be a listing. Typed contracts have 5 to 10 words and at most 0.4%.
+const MIN_TYPED_WORDS: f32 = 5.0
+const MAX_TYPED_SIGNS: f32 = 0.005
+/// The share of such signs that keeps lines within a typed document as code, such as a diagram.
+const MIN_CODE_SIGNS: f32 = 0.05
+/// How much of the way to the edge a short line may fill.
+const MAX_SHORT_LINE: f32 = 0.7
+/// How far apart, in letters, the ends of two lines wrapped at the same edge may be.
+const WRAP_LETTERS: f32 = 6.0
+
+/// What lines hold: how many have text, their words, their characters and the signs of code.
+@derive(Copy, Default)
+priv struct LineCounts { rows: u64 = 0, words: u64 = 0, visible: u64 = 0, signs: u64 = 0 }
+
+/// Unlike in `is_code_sign`, brackets, dollars and semicolons don't count: contracts are full of
+/// "[*]", prices and clauses.
+priv fn LineCounts.add(mut n: LineCounts, text: str) {
+    let words = words_of(text).len()
+    // a row of "=" is a line drawn under a title or a sum
+    if words == 0 || is_drawn_row(text) { return }
+    n.rows += 1
+    n.words += words
+    for c in to_chars(text) {
+        if is_whitespace(c) { continue }
+        n.visible += 1
+        match c {
+            '{' | '}' | '=' | '<' | '>' | '|' | '\\' | '^' | '~' | '`' => n.signs += 1
+            _ => {}
+        }
+    }
+}
+
+priv fn is_drawn_row(text: str) -> bool { to_chars(text).all { c => c == '=' || c == '-' || c == '_' || is_whitespace(c) } }
+
+/// Marks the text of a typed document, so that its font no longer makes it code.
+pub fn mark_typed_text(mut pages: Vec<ParsedPage>) {
+    if !is_typed_document(pages) { return }
+    for page in mut pages {
+        let at: u64 = 0
+        while at < page.projected_lines.len() {
+            let end = at
+            let counts = LineCounts {}
+            let lines: Vec<str> = []
+            while end < page.projected_lines.len() && page.projected_lines[end].all_mono {
+                // an empty line parts text from what it shows
+                if end > at && is_gap(page.projected_lines[end - 1], page.projected_lines[end]) { break }
+                counts.add(page.projected_lines[end].text)
+                lines.push(page.projected_lines[end].text.clone())
+                end += 1
+            }
+            if end == at { at += 1; continue }
+            let is_code = (counts.rows > 1 && counts.signs.to_f32() >= MIN_CODE_SIGNS * counts.visible.to_f32()) || detect_code_language(lines, true).is_some()
+            if !is_code {
+                for i in at..end { mark_line(mut page, i) }
+            }
+            at = end
+        }
+    }
+}
+
+priv fn is_gap(above: ProjectedLine, below: ProjectedLine) -> bool {
+    let gap = below.bbox.y - above.bbox.y - above.bbox.height
+    gap < 0.0 || gap > 0.6 * above.bbox.height.max(below.bbox.height)
+}
+
+priv fn mark_line(mut page: ParsedPage, i: u64) {
+    page.projected_lines[i].all_mono = false
+    for item in mut page.projected_lines[i].spans { mark_item(mut item) }
+    for k in page.projected_lines[i].span_item_indices.clone() {
+        if k < page.text_items.len() { mark_item(mut page.text_items[k]) }
+    }
+}
+
+priv fn mark_item(mut item: TextItem) {
+    item.typed = true
+    for piece in mut item.style_pieces { piece.typed = true }
+}
+
+/// Whether most of the document is in such a font, and that part reads as text.
+priv fn is_typed_document(pages: Vec<ParsedPage>) -> bool {
+    let typed = LineCounts {}
+    let other = LineCounts {}
+    for page in pages {
+        for line in page.projected_lines {
+            if line.all_mono { typed.add(line.text) } else { other.add(line.text) }
+        }
+    }
+    typed.rows > 0 && typed.visible > other.visible && typed.words.to_f32() >= MIN_TYPED_WORDS * typed.rows.to_f32()
+        && typed.signs.to_f32() <= MAX_TYPED_SIGNS * typed.visible.to_f32()
+}
+
+/// Whether typed line `at` ends far before the edge that others from the same column reach, though
+/// the first word of `next` would have fit: the break was meant, as in a table or a list of names.
+pub fn is_meant_break(lines: Vec<ProjectedLine>, at: u64, next: u64) -> bool {
+    let line: view ProjectedLine = lines[at]
+    if line.rtl || !is_typed_line(line) || !is_typed_line(lines[next]) { return false }
+    let letter = line.bbox.width / std.num.max(line.text.char_count(), 1).to_f32()
+    let first = words_of(lines[next].text)
+    if first.is_empty() || starts_lowercase(lines[next].text) { return false }
+    if is_list_group(lines, at) { return true }
+    let right = line.bbox.x + line.bbox.width
+    // wrapped in a narrower column, as the line above ends about there too
+    if at > 0 && is_typed_line(lines[at - 1]) && (lines[at - 1].bbox.x + lines[at - 1].bbox.width - right).abs() <= WRAP_LETTERS * letter { return false }
+    let edge = right
+    for l in lines {
+        if (l.bbox.x - line.bbox.x).abs() <= letter && is_typed_line(l) { edge = edge.max(l.bbox.x + l.bbox.width) }
+    }
+    let room = (first[0].char_count() + 1).to_f32() * letter
+    line.bbox.width < MAX_SHORT_LINE * (edge - line.bbox.x) && right + room < edge
+}
+
+priv fn is_typed_line(line: ProjectedLine) -> bool { line.spans.any { s => s.typed } }
+
+/// Whether the lines around `at`, without a gap, are all short and none goes on with a small letter.
+priv fn is_list_group(lines: Vec<ProjectedLine>, at: u64) -> bool {
+    let from = at
+    while from > 0 && is_typed_line(lines[from - 1]) && !is_gap(lines[from - 1], lines[from]) { from -= 1 }
+    let i = from
+    while i < lines.len() && is_typed_line(lines[i]) && (i == from || !is_gap(lines[i - 1], lines[i])) {
+        if starts_lowercase(lines[i].text) || lines[i].text.char_count() > 50 { return false }
+        i += 1
+    }
+    i - from >= 2
+}

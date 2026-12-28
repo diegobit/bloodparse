@@ -237,3 +237,22 @@ test "/ActualText in the order it is drawn reads in reading order" {
         assert texts_of(pages[0].text_items) == ["حوكمة", "حوكمة", "ديسمبر"]
     }
 }
+
+/// The text of a page on which `number`, and `text` a gap after its end, are drawn one by one.
+/// Helvetica's digits are 0.556 wide, dots 0.278 and brackets 0.333.
+priv fn read_clause(number: str, text: str, at: f32) -> str needs { Pdfium, GlyphShapes } fails { ParseError } {
+    let items = read_items_of("Helvetica", "BT /F1 10 Tf 1 0 0 1 50 700 Tm ($number) Tj ET\nBT /F1 10 Tf 1 0 0 1 $at 700 Tm ($text) Tj ET")?
+    std.text.join(items.map { it => it.text.clone() }, "/")
+}
+
+test "the number of a clause keeps apart from its title" {
+    provide { Pdfium, GlyphShapes.Unknown } {
+        // "2.1" is 13.9 points wide, "\\(a\\)" 12.2
+        assert read_clause("2.1", "Term", 64.9)? == "2.1 Term"
+        assert read_clause("\\(a\\)", "notify", 63.2)? == "(a) notify"
+        // no gap, a unit, and a word instead of a number
+        assert read_clause("2.1", "Term", 63.9)? == "2.1Term"
+        assert read_clause("2.1", "mm", 64.9)? == "2.1mm"
+        assert read_clause("Uni", "Term", 65.0)? == "UniTerm"
+    }
+}
