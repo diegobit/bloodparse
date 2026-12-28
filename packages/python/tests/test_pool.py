@@ -17,7 +17,7 @@ import pytest
 from bloodparse import LiteParse, ParseError, ParseTimeoutError
 from bloodparse._engine import Document
 from bloodparse._pool import WorkerPool
-from conftest import address
+from conftest import address, processes_of_mac
 
 CFG = dict(quiet=True, ocr_enabled=False, output_format="text")
 
@@ -142,7 +142,16 @@ def test_batches_stay_with_the_process_that_opened_them(pdfs):
     assert [batch.start_page for batch in batches] == [1, 2]
 
 
+def programs_of(caller):
+    if sys.platform == "darwin":
+        return [pid for pid, (parent, _, name) in processes_of_mac().items() if parent == str(caller) and name == "bloodparse"]
+    children = Path(f"/proc/{caller}/task/{caller}/children").read_text().split()
+    return [pid for pid in children if Path(f"/proc/{pid}/comm").read_text() == "bloodparse\n"]
+
+
 def runs(pid):
+    if sys.platform == "darwin":
+        return processes_of_mac().get(pid, ("", "Z", ""))[1] != "Z"
     try:
         return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
     except (FileNotFoundError, ProcessLookupError):  # the second when it goes while the file is read
@@ -170,8 +179,7 @@ def test_program_ends_when_its_caller_is_gone(pdfs, pool_size, how, number):
         caller = subprocess.Popen(command)
         connection, _ = server.accept()  # now the program waits for the text of a page
         with connection:
-            children = Path(f"/proc/{caller.pid}/task/{caller.pid}/children").read_text().split()
-            (program,) = [pid for pid in children if Path(f"/proc/{pid}/comm").read_text() == "bloodparse\n"]
+            (program,) = programs_of(caller.pid)
             assert runs(program)
             caller.send_signal(number)
             caller.wait(10)

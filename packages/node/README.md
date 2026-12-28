@@ -4,7 +4,7 @@ Reads text from PDF, Office and picture files, with its layout, tables and Markd
 [LiteParse](https://github.com/run-llama/liteparse) and has the interface of its Node package, so `bloodparse` can take the
 place of `@llamaindex/liteparse` in an import.
 
-It needs Linux on x86-64 with glibc, a processor with AVX2, and Node 18.14 or later. The program it runs comes with it.
+It needs Linux on x86-64 with glibc and a processor with AVX2, or macOS 15 on Apple Silicon, and Node 18.14 or later. The program it runs comes with it.
 Early software: don't use it in production.
 
 ```js

@@ -14,22 +14,26 @@ If LiteParse gives the same wrong result, please say so. It may be better report
 ## Good things to work on
 - A document that comes out differently than in LiteParse 2.26.0
 - What [ROADMAP.md](ROADMAP.md) lists as left out or different
-- Trying it on macOS on Apple Silicon, or on real scans and photos, and telling what happened
+- Trying it on real scans and photos, or on a Mac with another macOS than 27, and telling what happened
 
 For anything large, open an issue first, so that nobody works on it twice.
 
 ## Set up
-You need Linux on x86-64 with Git, Python 3, Clang 16 or later, CMake and [Rust](https://rustup.rs). On Ubuntu 24.04 that is
-`sudo apt-get install git python3 clang cmake curl g++`, and Rust.
+You need Linux on x86-64, or a Mac with Apple Silicon, with Git, Python 3, Clang 16 or later, CMake and
+[Rust](https://rustup.rs). On Ubuntu 24.04 that is `sudo apt-get install git python3 clang cmake curl g++`, and Rust. On a Mac
+it is Apple's command line tools, CMake and Rust; [docs/usage.md](docs/usage.md#on-a-mac) has what can go wrong.
 
 ```sh
 scripts/setup.sh                        # Blood, PDFium, Tesseract, resvg; a few minutes the first time
 export PATH="$HOME/.blood/bin:$PATH"
-sudo ldconfig "$PWD/vendor/lib"         # the tests load PDFium
+sudo ldconfig "$PWD/vendor/lib"         # the tests load PDFium; not on a Mac
 blood check && blood test
 blood build -o ./bp
 scripts/compare.py
 ```
+
+**On a Mac, put `scripts/without_mac_fonts.sh` in front of `blood test` and every check.** The saved results were made without
+its fonts, which change what PDFium measures, so most checks fail with them.
 
 Everything downloaded goes to `vendor`, which Git ignores, and `~/.blood`.
 

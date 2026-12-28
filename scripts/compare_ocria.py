@@ -14,7 +14,7 @@ import make_ocria_models, make_table_model
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIR = ROOT / "fixtures/ocria"
 lib = str(ROOT / "vendor/lib")
-RUNTIME = os.environ.get("ORT_DYLIB_PATH") or str(ROOT / "vendor/onnxruntime/libonnxruntime.so")
+RUNTIME = os.environ.get("ORT_DYLIB_PATH") or str(ROOT / "vendor/onnxruntime" / ("libonnxruntime.dylib" if sys.platform == "darwin" else "libonnxruntime.so"))
 # models, PDF and options of the parses that are saved
 PARSED = [
     ("latin", "pdf/receipt_scan.pdf", ()),

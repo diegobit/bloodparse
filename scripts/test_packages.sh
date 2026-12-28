@@ -8,7 +8,7 @@ tarball=$(echo packages/dist/*.tgz)
 [ -f "$wheel" ] && [ -f "$tarball" ] || { echo "run scripts/build_packages.sh first" >&2; exit 1; }
 new=$(mktemp -d)
 trap 'rm -rf "$new"' EXIT
-unset LD_LIBRARY_PATH # the program must find PDFium by itself
+unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH # the program must find PDFium by itself
 
 test_python() {
   python3 -m venv "$new/python"
@@ -36,7 +36,14 @@ test_node() {
 
 # whether the program in folder $1 loads the PDFium beside it
 own_library() {
-  [[ $(ldd "$1/bloodparse") == *"libpdfium.so => $1/libpdfium.so"* ]] || { echo "$1: loads another PDFium" >&2; return 1; }
+  local folder loaded
+  if [ "$(uname -s)" = Darwin ]; then
+    folder=$(cd "$1" && pwd -P)
+    loaded=$(DYLD_PRINT_LIBRARIES=1 "$1/bloodparse" --version 2>&1)
+    [[ $loaded == *"$folder/libpdfium.dylib"* ]]
+  else
+    [[ $(ldd "$1/bloodparse") == *"libpdfium.so => $1/libpdfium.so"* ]]
+  fi || { echo "$1: loads another PDFium" >&2; return 1; }
 }
 
 # whether the command $1 has the version in the name of the file $2

@@ -3,7 +3,8 @@
 The one for browsers is in [wasm](wasm/README.md), and [blood](blood/README.md) is about using the library in a Blood project.
 
 Both have the interface of LiteParse's own packages, and run the program `bloodparse`, which comes inside them, instead of
-Rust bindings. They are for Linux on x86-64 with glibc. Neither is published anywhere.
+Rust bindings. They are for Linux on x86-64 with glibc, or for macOS on Apple Silicon: each build is for
+the system it is made on. Neither is published anywhere.
 
 ```sh
 blood build -o ./bp
@@ -11,11 +12,15 @@ scripts/build_packages.sh    # a wheel and an npm tarball in packages/dist
 scripts/test_packages.sh     # installs both in new folders and runs their tests there
 ```
 
+On a Mac, put `scripts/without_mac_fonts.sh` in front of the tests, which expect the measures of a system without its fonts.
+The programs in the packages are signed there by nobody (ad hoc). Before anybody else gets them, they would need a
+signature of Apple's Developer ID.
+
 To test while you change them, run `scripts/build_packages.sh engine` once for each new `./bp`, then:
 
 ```sh
 (cd packages/python && PYTHONPATH=$PWD ../../vendor/.packaging/bin/pytest)
-(cd packages/node && npm ci && npm run build && npm test)
+(cd packages/node && npm ci && npm run build && npm test)    # on a Mac: npm ci --force
 ```
 
 ## How they work
@@ -57,6 +62,11 @@ cp target/release/lib_liteparse.so packages/python/liteparse/_liteparse.abi3.so
 cd packages/node && npm install && npm run build:ts
 rm -r node_modules/@llamaindex/liteparse-*    # an older release, which it would load instead
 ```
+
+On a Mac the libraries end in `.dylib`, and the first goes to `packages/node/liteparse.darwin-arm64.node`. The one for Python
+links with `cargo rustc --release -p liteparse-python --no-default-features --lib -- -C link-arg=-undefined -C
+link-arg=dynamic_lookup`. If Node can't load the other one ("mis-aligned LINKEDIT"), build it with `cargo rustc ... --lib --
+-C strip=none`.
 
 ## What differs from LiteParse's packages
 - `models`, which downloads LlamaIndex's models for the OCR engine `ocria-nano`, is left out. The engine is there, and used

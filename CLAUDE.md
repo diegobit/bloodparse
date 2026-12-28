@@ -49,7 +49,10 @@ the short version.
 - `scripts/readme_images.py` draws the README's pictures in `docs/images`. Run it after the table in `BENCHMARKS.md`
   changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf`. Don't edit the pictures by hand
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
-  "libpdfium.so" not found
+  "libpdfium.so" not found. A Mac doesn't need this
+- On a Mac, run `blood test` and the checks with `scripts/without_mac_fonts.sh` in front: `fixtures` holds output made
+  without its fonts. `scripts/compare.py --with LITEPARSE [PDF...]` compares with a LiteParse build instead, with them.
+  `blood test` leaves out one test there, as macOS allows no file names that aren't UTF-8
 - Finish: also `blood lint`
 
 ## Commits and pull requests

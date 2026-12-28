@@ -1,6 +1,8 @@
-"""Marks the wheel as one for Linux on x86-64, with the glibc that the program in it needs."""
+"""Marks the wheel as one for the system it is built on, with the glibc or the macOS that the program in it needs."""
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -9,11 +11,17 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 class CustomBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         engine = Path(self.root, "bloodparse", "engine")
-        glibc = 0
-        for name in ("bloodparse", "libpdfium.so"):
-            file = engine / name
+        mac = sys.platform == "darwin"
+        files = [engine / name for name in ("bloodparse", "libpdfium.dylib" if mac else "libpdfium.so")]
+        for file in files:
             if not file.exists():
                 raise FileNotFoundError(f"{file} is missing: run scripts/build_packages.sh")
-            glibc = max(glibc, *(int(minor) for minor in re.findall(rb"GLIBC_2\.(\d+)", file.read_bytes())))
+        if mac:
+            commands = "".join(subprocess.check_output(["otool", "-l", file], text=True) for file in files)
+            system = max(int(major) for major in re.findall(r"^ *minos (\d+)\.", commands, re.M))
+            platform = f"macosx_{system}_0_arm64"
+        else:
+            glibc = max(int(minor) for file in files for minor in re.findall(rb"GLIBC_2\.(\d+)", file.read_bytes()))
+            platform = f"manylinux_2_{glibc}_x86_64"
         build_data["pure_python"] = False
-        build_data["tag"] = f"py3-none-manylinux_2_{glibc}_x86_64"
+        build_data["tag"] = f"py3-none-{platform}"

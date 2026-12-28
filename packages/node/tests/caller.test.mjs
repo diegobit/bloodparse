@@ -3,9 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { pdf, readProcess } from "./support/shared.mjs";
+import { childrenOf, pdf, stat } from "./support/shared.mjs";
 
 /** Parses with an OCR server that never answers. Told so on stdin, it ends itself in the way that it was given. */
 const CALLER = `
@@ -20,17 +19,6 @@ const CALLER = `
     const options = { ocrServerUrl: url, quiet: true, ...(poolSize === "0" ? {} : { poolSize: Number(poolSize) }) };
     await new LiteParse(options).parse(scan);
   }`;
-
-function stat(pid) {
-  const text = readProcess(`/proc/${pid}/stat`);
-  if (text === undefined) return undefined;
-  return { name: /\((.*)\)/.exec(text)[1], state: text.slice(text.lastIndexOf(")") + 2)[0] };
-}
-
-/** Each thread has a list of the processes that it started. */
-const childrenOf = (pid) =>
-  readdirSync(`/proc/${pid}/task`).flatMap((thread) =>
-    readFileSync(`/proc/${pid}/task/${thread}/children`, "utf8").split(" ").filter(Boolean));
 
 const runs = (pid) => ![undefined, "Z"].includes(stat(pid)?.state);
 

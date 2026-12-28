@@ -34,7 +34,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
       The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
-- [ ] macOS on Apple Silicon
+- [x] macOS on Apple Silicon: the program, OCR with both engines, the table models and the Node and Python packages. With the
+      system's fonts hidden, as they change what PDFium measures (`scripts/without_mac_fonts.sh`), the checks give what is
+      saved from Linux. With them, output equals that of LiteParse built on the same Mac, but for the bugs fixed here. Tried
+      on one Mac, with macOS 27. Not tried there: a real LibreOffice, only its stand-in, and building the WebAssembly package
 
 ## 2. Markdown
 `markdown_layout/`, about 16,700 lines. Done: every `.md` matches `fixtures/expected`, byte for byte.
@@ -94,7 +97,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       `scripts/compare_ocria.py` finds the same results as LiteParse's in 112 readings of pictures and 9 parses, with a page that is read in tiles. With
       LlamaIndex's own they were the same on 165 pictures, among them made-up pages in 12 languages, and in the parses of
       14 PDFs. No photos or scans of real paper were tried. Left out: `lit models`, which downloads the models, `lit serve`,
-      which shares the engine over HTTP, and ONNX Runtime on macOS. Messages about missing models are in other words
+      which shares the engine over HTTP. Messages about missing models are in other words
 
 ## 4. Other files
 - [x] Office files: Word, Excel, PowerPoint, OpenDocument, RTF, CSV and more, which LibreOffice makes a PDF of first, as in
@@ -160,11 +163,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       (`scripts/compare_table_model.py`) and did in 155 runs on real documents; with LlamaIndex's weights the output
       was the same on 45 PDFs. Scores differ in their last digits, so a score right at a limit could go the
       other way. Left out: settings for experiments (environment variables), a model or page pictures that a library
-      caller brings, and ONNX Runtime on macOS. A model that can't be read is ignored in
+      caller brings. A model that can't be read is ignored in
       both, with a warning here, and so is one whose parts don't fit together, where LiteParse mostly crashes
-- [x] Node and Python packages for Linux on x86-64, with the interface of LiteParse's own (`packages/`). They run the program,
+- [x] Node and Python packages for Linux on x86-64 and macOS on Apple Silicon, with the interface of LiteParse's own (`packages/`). They run the program,
       through its hidden command `serve`. About 7,400 calls gave what LiteParse's packages give, field by field
-      (`scripts/compare_packages.py`), but for two made-up PDFs whose results differ on purpose. Left out: `models`;
+      (`scripts/compare_packages.py`), but for five made-up PDFs whose results differ on purpose. Left out: `models`;
       [packages/README.md](packages/README.md) has the smaller differences. Not published
 - [x] A test on real documents: the 510 contracts of CUAD (9,348 pages, almost all digital). Text, JSON, Markdown, with and
       without OCR, and the extras equalled LiteParse's on every one. Two faults that both had are fixed here since, see

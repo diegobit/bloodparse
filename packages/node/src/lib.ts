@@ -39,7 +39,8 @@ function defaultBackend(): "tesseract" | "ocria-nano" {
   if (folder === undefined) return "tesseract";
   // also false for a folder that this user may not look into
   const has = (file: string) => existsSync(join(folder, "ocria-nano", file));
-  const runs = has("det.onnx") && (ORT_DYLIB_PATH !== undefined || has("runtime/libonnxruntime.so"));
+  const library = process.platform === "darwin" ? "libonnxruntime.dylib" : "libonnxruntime.so";
+  const runs = has("det.onnx") && (ORT_DYLIB_PATH !== undefined || has(`runtime/${library}`));
   return runs ? "ocria-nano" : "tesseract";
 }
 

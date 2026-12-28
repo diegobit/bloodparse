@@ -15,7 +15,7 @@
   <a href="https://github.com/doug-andrade/bloodparse/actions/workflows/ci.yml"><img src="https://github.com/doug-andrade/bloodparse/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood_0.0.25-c8102e?labelColor=1b0f11" alt="Written in Blood 0.0.25"></a>
   <a href="ROADMAP.md"><img src="https://img.shields.io/badge/ports-LiteParse_2.26.0-c8102e?labelColor=1b0f11" alt="Ports LiteParse 2.26.0"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/runs_on-Linux_x86--64-8a0c1f?labelColor=1b0f11" alt="Runs on Linux x86-64"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/runs_on-Linux_x86--64_|_macOS_arm64-8a0c1f?labelColor=1b0f11" alt="Runs on Linux x86-64 and macOS arm64"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-8a0c1f?labelColor=1b0f11" alt="License: Apache-2.0"></a>
 </p>
 
@@ -37,13 +37,15 @@
 <p align="center"><sub>Real output, from <code>./bp parse docs/images/blood_count.pdf --no-ocr --format markdown</code></sub></p>
 
 > [!WARNING]
-> **Early work, on a pre-alpha language: don't use it in production.** It is tested on Linux x86-64 only. macOS on Apple
-> Silicon is untested, and so are real paper scans and photos, but for a few pages.
+> **Early work, on a pre-alpha language: don't use it in production.** It is tested on Linux x86-64, and on
+> one Mac with Apple Silicon ([what differs there](docs/usage.md#on-a-mac)). Real paper scans and photos are untested, but
+> for a few pages.
 
 ## Quick start
 
-You need Linux on x86-64 with Git, Python 3, Clang 16 or later, CMake and [Rust](https://rustup.rs). The setup script gets the
-rest: Blood, PDFium, Tesseract and resvg. It takes a few minutes the first time.
+You need Linux on x86-64, or a Mac with Apple Silicon, with Git, Python 3, Clang 16 or later, CMake and
+[Rust](https://rustup.rs). The setup script gets the rest: Blood, PDFium, Tesseract and resvg. It takes a few minutes the
+first time.
 
 ```sh
 git clone https://github.com/doug-andrade/bloodparse
@@ -51,7 +53,7 @@ cd bloodparse
 scripts/setup.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
-export LD_LIBRARY_PATH=vendor/lib
+export LD_LIBRARY_PATH=vendor/lib    # not needed on a Mac
 ```
 
 Then draw some:

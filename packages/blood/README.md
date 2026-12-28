@@ -7,8 +7,8 @@ those with access, with a commit in place of the tag. [sample](sample) is a whol
 ## What Blood doesn't do for you
 **It doesn't bring the native libraries.** bloodparse needs PDFium, Tesseract (with Leptonica) and resvg, all of them, also for
 documents that need no OCR. A Blood package can only name such libraries. It can't hold, download or build them. So get
-them once, from a checkout of the same version of this repository (Linux on x86-64; needs CMake, a C++ compiler and Rust, and
-takes a few minutes):
+them once, from a checkout of the same version of this repository (Linux on x86-64 or macOS on
+Apple Silicon; needs CMake, a C++ compiler and Rust, and takes a few minutes):
 
 ```sh
 scripts/setup.sh --libraries ~/bloodparse-libraries
@@ -21,7 +21,11 @@ export LIBRARY_PATH=~/bloodparse-libraries       # for blood build and blood tes
 export LD_LIBRARY_PATH=~/bloodparse-libraries    # for PDFium, which is loaded when the program starts
 ```
 
-`libpdfium.so` has to come with your program; the others are inside it, and so is bloodparse. If you give the program to
+On a Mac the second line isn't needed: a program finds `libpdfium.dylib` by the full path of that folder. Before you give it
+to others, change that path to one beside the program, with `install_name_tool -change` and then `codesign`, as
+`scripts/build_packages.sh` does.
+
+`libpdfium.so` (or `.dylib`) has to come with your program; the others are inside it, and so is bloodparse. If you give the program to
 others, the folder `licenses` there goes with it: it has the licenses of all of them, and bloodparse's own with its `NOTICE`.
 
 **ONNX Runtime doesn't work from a package.** Calling it needs `std.Unsafe`, which Blood gives to no package that is

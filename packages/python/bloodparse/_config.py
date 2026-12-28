@@ -4,6 +4,7 @@ crates/liteparse-python/src/lib.rs."""
 import math
 import operator
 import os
+import sys
 from typing import Any, Callable, Dict
 
 from ._f32 import f32
@@ -162,7 +163,9 @@ _CHECKS: Dict[str, Callable[[Any], Any]] = {
 
 
 def _default_num_workers() -> int:
-    return max(len(os.sched_getaffinity(0)) - 1, 1)
+    # macOS can't bind a process to some of the processors
+    count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return max(count - 1, 1)
 
 
 def resolve_config(options: Dict[str, Any]) -> Dict[str, Any]:
@@ -199,9 +202,10 @@ def _is_nano_installed() -> bool:
             return False
         folder = os.path.join(os.environ["HOME"], ".cache/liteparse/models")
     models = os.path.join(folder, "ocria-nano")
+    library = "libonnxruntime.dylib" if sys.platform == "darwin" else "libonnxruntime.so"
     return os.path.isfile(os.path.join(models, "det.onnx")) and (
         "ORT_DYLIB_PATH" in os.environ
-        or os.path.isfile(os.path.join(models, "runtime/libonnxruntime.so"))
+        or os.path.isfile(os.path.join(models, "runtime", library))
     )
 
 

@@ -37,10 +37,18 @@ if [ ! -f "vendor/lib/$lib" ]; then
   [ "${got%% *}" = "$sum" ] || { echo "PDFium checksum mismatch" >&2; exit 1; }
   tar -xzf vendor/pdfium.tgz -C vendor
 fi
+if [ "$(uname -s)" = Darwin ]; then
+  # Programs look for it where it says it is. As downloaded that is the folder they are started from, whoever's that is.
+  # The tests run in a folder of their own, without DYLD_LIBRARY_PATH.
+  [ "$(otool -D "vendor/lib/$lib" | tail -1)" = "$PWD/vendor/lib/$lib" ] || install_name_tool -id "$PWD/vendor/lib/$lib" "vendor/lib/$lib"
+  export MACOSX_DEPLOYMENT_TARGET=15.0 # what Blood builds for
+fi
 scripts/build_tesseract.sh # takes a few minutes the first time
 scripts/build_resvg.sh
 if [ -n "$libraries" ]; then
   cp "vendor/lib/$lib" vendor/tesseract/lib/libtesseract.a vendor/tesseract/lib/libleptonica.a vendor/resvg/lib/libresvg.a "$libraries"
+  # a program looks for it where it says it is, which must not be this checkout
+  if [ "$(uname -s)" = Darwin ]; then install_name_tool -id "$libraries/$lib" "$libraries/$lib"; fi
   mkdir -p "$libraries/licenses/pdfium"
   cp vendor/LICENSE vendor/licenses/* "$libraries/licenses/pdfium"
   cp packages/licenses/leptonica.txt "$libraries/licenses"
@@ -61,14 +69,19 @@ if [ ! -f "$eng" ]; then
   mv "$eng.part" "$eng"
 fi
 # For scripts/compare_ocria.py. bp uses the one that ORT_DYLIB_PATH names; see docs/usage.md.
-if [ "$(uname -sm)" = "Linux x86_64" ] && [ ! -f vendor/onnxruntime/libonnxruntime.so ]; then
-  ort=onnxruntime-linux-x64-1.31.1
+ort=1.31.1
+case "$(uname -sm)" in
+  "Linux x86_64") a=onnxruntime-linux-x64-$ort; sum=c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9; from=libonnxruntime.so.$ort; to=libonnxruntime.so ;;
+  "Darwin arm64") a=onnxruntime-osx-arm64-$ort; sum=2e1344a1926ee50eb25b38153cb6992c3567515aef0e677a1a520a1798896d6f; from=libonnxruntime.$ort.dylib; to=libonnxruntime.dylib ;;
+  *) a= ;;
+esac
+if [ -n "$a" ] && [ ! -f "vendor/onnxruntime/$to" ]; then
   mkdir -p vendor/onnxruntime
-  curl -fsSL --retry 5 "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/$ort.tgz" -o vendor/onnxruntime.tgz
-  got=$(sha256sum vendor/onnxruntime.tgz)
-  [ "${got%% *}" = c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9 ] || { echo "ONNX Runtime checksum mismatch" >&2; exit 1; }
-  tar -xzf vendor/onnxruntime.tgz -C vendor/onnxruntime --strip-components=1 "$ort/LICENSE" "$ort/lib/libonnxruntime.so.1.31.1"
-  mv vendor/onnxruntime/lib/libonnxruntime.so.1.31.1 vendor/onnxruntime/libonnxruntime.so
+  curl -fsSL --retry 5 "https://github.com/microsoft/onnxruntime/releases/download/v$ort/$a.tgz" -o vendor/onnxruntime.tgz
+  if command -v sha256sum >/dev/null; then got=$(sha256sum vendor/onnxruntime.tgz); else got=$(shasum -a 256 vendor/onnxruntime.tgz); fi
+  [ "${got%% *}" = "$sum" ] || { echo "ONNX Runtime checksum mismatch" >&2; exit 1; }
+  tar -xzf vendor/onnxruntime.tgz -C vendor/onnxruntime --strip-components=1 "$a/LICENSE" "$a/lib/$from"
+  mv "vendor/onnxruntime/lib/$from" "vendor/onnxruntime/$to"
   rmdir vendor/onnxruntime/lib
   rm vendor/onnxruntime.tgz
 fi

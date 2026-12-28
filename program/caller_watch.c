@@ -4,6 +4,29 @@
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <errno.h>
+#include <sys/event.h>
+
+/* On macOS poll tells nothing when no events are asked for, and with POLLIN it also gives a socket up whose reader only
+   won't write to it, as Node's never do. A kqueue tells those apart. */
+static void *watch(void *unused) {
+    (void)unused;
+    struct kevent out, news;
+    int queue = kqueue();
+    if (queue < 0) return NULL;
+    /* EV_CLEAR: told once whenever there is room again, and not all the time */
+    EV_SET(&out, STDOUT_FILENO, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    while (kevent(queue, &out, 1, NULL, 0, NULL) < 0) {
+        if (errno == EINTR) continue;
+        close(queue); /* nothing with a reader, such as /dev/null */
+        return NULL;
+    }
+    for (;;) {
+        if (kevent(queue, NULL, 0, &news, 1, NULL) == 1 && (news.flags & EV_EOF)) _exit(1);
+    }
+}
+#else
 
 static void *watch(void *unused) {
     (void)unused;
@@ -15,6 +38,7 @@ static void *watch(void *unused) {
         return NULL;
     }
 }
+#endif
 
 /* Answers 0, or what is wrong. */
 int bloodparse_watch_caller(void) {

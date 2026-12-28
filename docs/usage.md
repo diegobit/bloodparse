@@ -3,7 +3,7 @@
 What each kind of file needs, what can go wrong, and the options beyond the everyday ones. To build the program and run it
 for the first time, see the [README](../README.md#quick-start).
 
-[Office files](#office-files) · [Pictures](#pictures) · [OCR](#ocr) · [More options](#more-options)
+[Office files](#office-files) · [Pictures](#pictures) · [OCR](#ocr) · [More options](#more-options) · [On a Mac](#on-a-mac)
 
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
 `-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
@@ -83,9 +83,19 @@ Markdown has options of its own: `--image-mode off|placeholder|embed`, `--no-lin
 `--table-model FILE` has a neural network in LiteParse's format help to find tables and the parts of a page. No weights
 come with this. LlamaIndex publishes some for LiteParse, under a licence with limits on who may use them and for what,
 so read it first. A `.bin` file runs as it is. An `.onnx` file needs [ONNX Runtime](https://onnxruntime.ai): name its library in
-`ORT_DYLIB_PATH`, or put it at `runtime/libonnxruntime.so` beside the model. The program runs what is in that file, so only
-name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
+`ORT_DYLIB_PATH`, or put it at `runtime/libonnxruntime.so` (`runtime/libonnxruntime.dylib` on a Mac) beside the model. The
+program runs what is in that file, so only name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
 Without this option, the model of an installed ocria-nano is used.
 
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.
+
+## On a Mac
+`scripts/setup.sh` needs Apple's command line tools, CMake and Rust. If the libraries of Tesseract don't build because an
+older Xcode can't read the newer SDK of the command line tools, use those alone:
+`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`. What is built is for macOS 15 or later. `bp` finds PDFium by the
+full path of `vendor/lib`, so run `scripts/setup.sh` and `blood build -o ./bp` again after moving the folder.
+
+For text whose font isn't in the PDF, PDFium takes a font of the system, and a Mac has many. So sizes and positions of such
+text, and sometimes its spaces and line breaks, differ from those on a Linux computer without these fonts. LiteParse does
+the same.

@@ -17,6 +17,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - `--extract-blocks`: the headings, paragraphs, lists, tables and figures of each page, with their boxes
 - `--table-model`: tables found by a neural network in LiteParse's format. No weights come with it
 - Packages for Python, Node and the browser, to build yourself, and a library for other Blood projects
+- macOS on Apple Silicon, next to Linux on x86-64. Text whose font isn't in the PDF can come out a little differently there, as
+  in LiteParse
 
 ### Different from LiteParse
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each

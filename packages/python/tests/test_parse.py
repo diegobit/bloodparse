@@ -11,7 +11,7 @@ import pytest
 import bloodparse
 from bloodparse import AnnotationRect, LayoutBlock, LayoutCell, LiteParse, ParseError, ParseResult, TextItem
 from bloodparse._f32 import f32
-from conftest import FIXTURES
+from conftest import FIXTURES, processes_of_mac
 
 QUIET = dict(ocr_enabled=False, quiet=True)
 PDFS = sorted((FIXTURES / "pdf").glob("*.pdf"))
@@ -20,6 +20,9 @@ NAMES = [pdf.stem for pdf in PDFS]
 
 def children():
     """The programs that still run, or that nobody waited for."""
+    if sys.platform == "darwin":  # where one that has ended has no name
+        mine = [entry for entry in processes_of_mac().values() if entry[0] == str(os.getpid())]
+        return [name for _, state, name in mine if name == "bloodparse" or state == "Z"]
     lines = subprocess.run(["ps", "-o", "comm=", "--ppid", str(os.getpid())], capture_output=True, text=True).stdout
     return [line for line in lines.splitlines() if "bloodparse" in line]
 
