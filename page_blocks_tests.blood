@@ -1,0 +1,407 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/classify.rs, but for two
+/// of the learned models.
+namespace bloodparse;
+
+/// The blocks of a page, with the headings that its own sizes make.
+priv fn sized_blocks(page: ParsedPage) -> Vec<PositionedBlock> {
+    let body = compute_body_size([page.clone()])
+    classify_page(page, BlockOptions { sizes: build_heading_map([page.clone()], body) })
+}
+
+priv fn default_blocks(page: ParsedPage) -> Vec<PositionedBlock> { classify_page(page, BlockOptions {}) }
+
+priv fn page_with_rules(move lines: Vec<ProjectedLine>, move graphics: Vec<GraphicPrimitive>) -> ParsedPage {
+    let page = page_of(move lines)
+    page.graphics = graphics
+    page
+}
+
+priv fn table_blocks(blocks: Vec<PositionedBlock>) -> u64 { blocks.filter { b => b.block is .Table { .. } }.len() }
+
+/// How often `text` has `what`.
+priv fn times_in(text: str, what: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.split(what) { n += 1 }
+    n - 1
+}
+
+/// The cells of the first table, its header first.
+priv fn cells_of_table(blocks: Vec<PositionedBlock>) -> Vec<Vec<str>> {
+    for b in blocks {
+        let .Table { header, rows } = b.block else { continue }
+        let out: Vec<Vec<str>> = []
+        if header is .Some(h) { out.push(row_of_texts(h)) }
+        for r in rows { out.push(row_of_texts(r)) }
+        return out
+    }
+    []
+}
+
+/// A page 100 points high, so that the bands for running lines are its first and last 12, with
+/// lines 3 points high.
+priv fn banded_page(n: u64, lines: [(str, f32)]) -> ParsedPage {
+    let page = page_of(lines.to_vec().map { l => plain_line(l.0, 50.0, l.1, 3.0, 3.0) })
+    page.page_number = n
+    page.page_height = 100.0
+    page
+}
+
+/// The lines that page `n` loses as running ones.
+priv fn peeled(pages: Vec<ParsedPage>, n: u64) -> Vec<str> {
+    let dropped = running_lines_from_the_edges(pages[n], compute_header_footer_set(pages), Set.new())
+    let out: Vec<str> = []
+    for i in 0..pages[n].projected_lines.len() { if dropped.contains(i) { out.push(pages[n].projected_lines[i].text.clone()) } }
+    out
+}
+
+const DAYS: [str; 3] = ["Monday", "Tuesday", "Wednesday"]
+
+test "a line that repeats under a page's own heading stays" {
+    let pages: Vec<ParsedPage> = Vec.from_fn(3) { n => banded_page(n + 1, [
+        ("Spring Forum", 1.0), (DAYS[n].clone(), 5.0), ("Hall B, doors open at nine", 9.0), ("Talks, lunch and workshops.", 50.0)
+    ]) }
+    assert peeled(pages, 1) == ["Spring Forum"]
+}
+
+test "a running header of two lines goes whole" {
+    let pages: Vec<ParsedPage> = Vec.from_fn(3) { n => banded_page(n + 1, [("Spring Forum", 1.0), ("Programme", 5.0), ("Talks, lunch and workshops.", 50.0)]) }
+    assert peeled(pages, 2) == ["Spring Forum", "Programme"]
+}
+
+test "a line that repeats above a page's own last line stays" {
+    let pages: Vec<ParsedPage> = Vec.from_fn(3) { n => banded_page(n + 1, [
+        ("Talks, lunch and workshops.", 50.0), ("Contact the info desk", 89.0), ("Printed for ${DAYS[n]}", 93.0), ("Spring Forum handout", 97.0)
+    ]) }
+    assert peeled(pages, 0) == ["Spring Forum handout"]
+}
+
+priv fn figures_with_image(text: str, y: f32, bbox: Rect) -> u64 {
+    let page = page_of([plain_line(text, 72.0, y, 12.0, 11.0)])
+    page.image_refs = [ImageRef { id: "p1_1", bbox, obj_index: 0, format: "jpg", pixel_width: 1240, pixel_height: 1754, rotation: 0.0, bits_per_pixel: 24, colorspace: 0 }]
+    default_blocks(page).filter { b => b.block is .Figure { .. } }.len()
+}
+
+test "an image beside text is a figure, one as large as the page is not" {
+    assert figures_with_image("Scanned invoice 114, total 4 350 EUR.", 100.0, Rect { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }) == 0
+    assert figures_with_image("A caption under the picture.", 420.0, Rect { x: 72.0, y: 100.0, width: 300.0, height: 300.0 }) == 1
+}
+
+/// Two tables, each cut in two regions, whose regions begin with the same path.
+priv fn two_cut_tables(counts: [u64], binary: bool) {
+    let lines: Vec<ProjectedLine> = []
+    for t in 0..2 {
+        let top: f32 = if t == 0 { 100.0 } else { 400.0 }
+        for side in 0..2 {
+            for row in 0..counts[t] {
+                let y = top + row.to_f32() * 20.0
+                let line = if side == 0 { line_with_spans([("Item${t}row$row", 50.0)], y, 10.0) } else { line_with_spans([("${100 + t * 10 + row}", 250.0), ("42", 350.0)], y, 10.0) }
+                line.region_path = if !binary { [(t * 3 + side).to_u16(), 0] } else if t == 0 { [0, side.to_u16()] } else { [1, 1, side.to_u16()] }
+                lines.push(line)
+            }
+        }
+        if t == 0 { lines.push(in_region(plain_line("Separate section", 50.0, 320.0, 10.0, 10.0), if binary { [1u16, 0].to_vec() } else { [2u16].to_vec() })) }
+    }
+    let blocks = default_blocks(page_of(lines))
+    let text = render_blocks(blocks)
+    assert table_blocks(blocks) == 2
+    for t in 0..2 {
+        for row in 0..counts[t] {
+            assert times_in(text, "Item${t}row$row") == 1
+            assert times_in(text, "${100 + t * 10 + row}") == 1
+        }
+    }
+    assert text.contains("Separate section")
+}
+
+test "two cut tables with a line between them stay two" {
+    for binary in [false, true] {
+        two_cut_tables([8, 7], binary)
+        two_cut_tables([7, 8], binary)
+        two_cut_tables([8, 8], binary)
+    }
+}
+
+test "two cut tables of labels one after the other stay two" {
+    for binary in [false, true] {
+        let lines: Vec<ProjectedLine> = []
+        for t in 0..2 {
+            for side in 0..2 {
+                for row in 0..4 {
+                    let text = if row == 0 { if side == 0 { "Area" } else { "Competence" } } else if side == 0 { "$row. Sample label T$t" } else { "$row.1 Valuing sustainability $row.2 Supporting fairness" }
+                    let line = line_with_spans([(text.clone(), if side == 0 { 50.0 } else { 250.0 })], 100.0 + t.to_f32() * 300.0 + row.to_f32() * 50.0, 10.0)
+                    line.region_path = if binary { [t.to_u16(), side.to_u16()] } else { [(t * 2 + side).to_u16(), 0] }
+                    lines.push(line)
+                }
+            }
+        }
+        let blocks = default_blocks(page_of(lines))
+        let text = render_blocks(blocks)
+        assert table_blocks(blocks) == 2
+        for t in 0..2 { for row in 1..4 { assert times_in(text, "$row. Sample label T$t") == 1 } }
+    }
+}
+
+priv fn page_with_title() -> ParsedPage {
+    page_of([
+        line_of_item("Title of the document goes here", 50.0, 50.0, 18.0, 0)
+        line_of_item("First sentence of the para-", 50.0, 80.0, 10.0, 1)
+        line_of_item("graph continues here.", 50.0, 92.0, 10.0, 2)
+        line_of_item("Another paragraph.", 50.0, 130.0, 10.0, 3)
+    ])
+}
+
+test "headings and paragraphs, with their boxes and items" {
+    let blocks = sized_blocks(page_with_title())
+    assert blocks.len() == 3
+    assert blocks[0].block is .Heading { level, text } && level == 1 && text == "Title of the document goes here"
+    assert blocks[1].block is .Paragraph { text, .. } && text.contains("paragraph continues") && !text.contains("para-")
+    assert blocks[2].block is .Paragraph { text, .. } && text == "Another paragraph."
+    let bands = blocks.map { b => { let r = b.bbox.unwrap_or(Rect {}); (r.y, r.height) } }
+    assert bands == [(50.0, 18.0), (80.0, 22.0), (130.0, 10.0)]
+    assert blocks.map { b => b.text_item_indices.clone() } == [[0], [1, 2], [3]]
+}
+
+test "a rule stands between the lines around it, with its own box" {
+    let lines = [plain_line("before the rule", 50.0, 100.0, 10.0, 10.0), plain_line("after the rule", 50.0, 300.0, 10.0, 10.0)].to_vec()
+    let blocks = default_blocks(page_with_rules(lines, [rule(50.0, 200.0, 450.0, 200.0)]))
+    assert blocks.len() == 3 && blocks[1].block is .HorizontalRule
+    let box = blocks[1].bbox.get()?
+    assert (box.x, box.y, box.width) == (50.0, 200.0, 400.0)
+}
+
+test "a large gap ends a paragraph" {
+    assert sized_blocks(page_of([plain_line("Line A.", 50.0, 80.0, 10.0, 10.0), plain_line("Line B.", 50.0, 200.0, 10.0, 10.0)])).len() == 2
+}
+
+test "list items know their level and items" {
+    let blocks = sized_blocks(page_of([
+        plain_line("Intro line.", 50.0, 50.0, 10.0, 10.0)
+        plain_line("• first bullet", 60.0, 80.0, 10.0, 10.0)
+        plain_line("• second bullet", 60.0, 92.0, 10.0, 10.0)
+        plain_line("◦ nested item", 72.0, 104.0, 10.0, 10.0)
+        plain_line("• back to top", 60.0, 116.0, 10.0, 10.0)
+    ]))
+    let items: Vec<str> = []
+    for b in blocks { if b.block is .ListItem { level, text, .. } { items.push("$level $text") } }
+    assert items == ["0 first bullet", "0 second bullet", "1 nested item", "0 back to top"]
+    let wrapped = default_blocks(page_of([
+        line_of_item("Intro line.", 50.0, 50.0, 10.0, 0)
+        line_of_item("• bullet starts here and", 60.0, 80.0, 10.0, 1)
+        line_of_item("wraps onto a second line", 60.0, 92.0, 10.0, 2)
+    ]))
+    assert wrapped.len() == 2 && wrapped[1].block is .ListItem { .. } && wrapped[1].text_item_indices == [1, 2]
+}
+
+test "a list item in bold is marked without its bullet" {
+    let blocks = sized_blocks(page_of([styled_line([("•", 60.0, "Arial-Bold"), ("important item", 80.0, "Arial-Bold")], 50.0, 10.0)]))
+    assert blocks.len() == 1 && blocks[0].block is .ListItem { text, .. } && text == "**important item**"
+}
+
+test "lines in a font of equal widths are code" {
+    let blocks = sized_blocks(page_of([
+        plain_line("Intro line.", 50.0, 50.0, 10.0, 10.0)
+        mono_line("    let x = 1;", 80.0)
+        mono_line("    let y = x + 2;", 92.0)
+        plain_line("After the code.", 50.0, 120.0, 10.0, 10.0)
+    ]))
+    assert blocks.len() == 3
+    assert blocks[1].block is .CodeBlock { lines, .. } && lines.len() == 2 && lines[0].contains("let x = 1;") && lines[1].contains("let y = x + 2;")
+    let text = render_blocks(blocks)
+    assert text.contains("```\n    let x = 1;") && text.ends_with("After the code.")
+}
+
+test "the language of code is guessed from its look" {
+    assert detect_code_language(["self.mm_list = sorted([x for x in self.files_list])", "self.mm_total = len(self.mm_list)"]) == .Some("python")
+    assert detect_code_language(["if item.total > 0:", "    print('many')"]) == .Some("python")
+    assert detect_code_language(["{", "    \"formatVersion\": \"1.0\",", "}"]) == .Some("json")
+    assert detect_code_language(["#include <vector>", "std::vector<int> v;"]) == .Some("cpp")
+    assert detect_code_language(["let x = 1;", "let y = x + 2;"]).is_none()
+}
+
+test "a paragraph all in bold is bold, one with a bold word marks it" {
+    let bold = [plain_line("Bold line one.", 50.0, 50.0, 10.0, 10.0), plain_line("bold continuation.", 50.0, 62.0, 10.0, 10.0)].to_vec()
+    for l in mut bold {
+        l.spans = [TextItem { text: "x", font_name: .Some("Arial-Bold") }]
+        l.all_bold = true
+    }
+    let blocks = sized_blocks(page_of(bold))
+    assert blocks.len() == 1 && blocks[0].block is .Paragraph { bold: b, italic: i, .. } && b && !i
+    let text = render_blocks(blocks)
+    assert text.starts_with("**") && text.ends_with("**")
+    let mixed = sized_blocks(page_of([styled_line([("a sentence with a", 50.0, "Arial"), ("bold", 180.0, "Arial-Bold"), ("word in it.", 230.0, "Arial")], 50.0, 10.0)]))
+    assert mixed.len() == 1 && mixed[0].block is .Paragraph { text: t, bold: b, italic: i } && !b && !i && t.contains("**bold**")
+}
+
+test "a table without lines is found on the page" {
+    let blocks = sized_blocks(page_of([
+        line_with_spans([("Name", 50.0), ("Age", 150.0), ("City", 250.0)], 100.0, 10.0)
+        line_with_spans([("Alice", 50.0), ("30", 150.0), ("NYC", 250.0)], 115.0, 10.0)
+        line_with_spans([("Bob", 50.0), ("25", 150.0), ("LA", 250.0)], 130.0, 10.0)
+    ]))
+    // no header, as the first row is not bold
+    assert blocks.len() == 1 && blocks[0].block is .Table { header, .. } && header.is_none()
+    assert cells_of_table(blocks) == [["Name", "Age", "City"], ["Alice", "30", "NYC"], ["Bob", "25", "LA"]]
+}
+
+test "a drawn table over several regions wins over a column of its own" {
+    let labels: Vec<ProjectedLine> = []
+    let current: Vec<ProjectedLine> = []
+    let prior: Vec<ProjectedLine> = []
+    let rows = [("Account", "2024", "2023"), ("Cash", "$$1,000", "$$900"), ("Debt", "$$500", "$$600"), ("Equity", "$$500", "$$300")]
+    for i in 0..4 {
+        let y = 100.0 + i.to_f32() * 25.0
+        labels.push(in_region(line_with_spans([(rows[i].0.clone(), 100.0)], y, 10.0), [0]))
+        current.push(in_region(line_with_spans([(rows[i].1.clone(), 323.0)], y, 8.0), [1]))
+        prior.push(in_region(line_with_spans([(rows[i].2.clone(), 354.0)], y, 8.0), [2]))
+    }
+    let graphics: Vec<GraphicPrimitive> = []
+    for y in [90.0f32, 115.0, 140.0, 165.0, 190.0] { graphics.push(rule(80.0, y, 380.0, y)) }
+    for x in [80.0f32, 320.0, 350.0, 380.0] { graphics.push(rule(x, 90.0, x, 190.0)) }
+    assert ruled_runs(labels, graphics).any { run => table_column_count(run.block) == 1 }
+    assert detect_tables(labels).is_empty()
+    let lines = labels
+    lines.append_move(current)
+    lines.append_move(prior)
+    let cells = cells_of_table(default_blocks(page_with_rules(lines, graphics)))
+    assert cells[0].len() >= 2
+    for value in ["$$1,000", "$$900"] { assert cells.any { row => row.any { c => c == value } } }
+}
+
+priv fn one_row(cells: [str]) -> Block { .Table { header: .None, rows: [cells.to_vec().map { t => Cell.of(t) }] } }
+
+test "a table in a region counts as the whole by its cells, or by its numbers" {
+    let whole = one_row(["Label", "Current", "Prior"])
+    assert filled_and_numeric(whole).1 == 0
+    assert covers_whole_table(one_row(["Label", "Description"]), whole)
+    assert !covers_whole_table(one_row(["Label", ""]), whole)
+    let numbers = one_row(["Asset", "100", "200", "300", "400", "500"])
+    assert covers_whole_table(one_row(["100", "200", "300"]), numbers)
+    let text = one_row(["Narrative", "1", "Additional prose", "Footer"])
+    assert filled_and_numeric(text).0.to_f32() >= 0.6 * filled_and_numeric(numbers).0.to_f32()
+    assert !covers_whole_table(text, numbers)
+}
+
+test "a drawn table over several regions wins over two columns of labels" {
+    let labels: Vec<ProjectedLine> = []
+    let rest: Vec<ProjectedLine> = []
+    let left = [("Account", "Current Period"), ("Cash", "Cash Position"), ("Debt", "Long-Term Debt"), ("Equity", "1")]
+    for i in 0..4 { labels.push(in_region(line_with_spans([(left[i].0.clone(), 100.0), (left[i].1.clone(), 160.0)], 100.0 + i.to_f32() * 25.0, 10.0), [0])) }
+    rest.push(in_region(line_with_spans([("$$900", 230.0)], 100.0, 8.0), [1]))
+    rest.push(in_region(line_with_spans([("$$1,000", 230.0)], 125.0, 8.0), [1]))
+    rest.push(in_region(line_with_spans([("$$600", 370.0)], 150.0, 8.0), [2]))
+    rest.push(in_region(line_with_spans([("$$100", 370.0)], 175.0, 8.0), [2]))
+    let graphics: Vec<GraphicPrimitive> = []
+    for y in [90.0f32, 115.0, 140.0, 165.0, 190.0] { graphics.push(rule(80.0, y, 430.0, y)) }
+    for x in [80.0f32, 150.0, 220.0, 290.0, 360.0, 430.0] { graphics.push(rule(x, 90.0, x, 190.0)) }
+    let local: Option<Block> = .None
+    for run in detect_tables(labels) { if table_column_count(run.block) == 2 { local = .Some(run.block.clone()) } }
+    assert filled_and_numeric(local.clone().get()?) == (8, 1)
+    let page = page_with_rules(labels, graphics)
+    page.projected_lines.append_move(rest)
+    let whole: Option<Block> = .None
+    for t in detect_ruled_tables_global(page.projected_lines, extract_rule_segments(page.graphics), 612.0, 792.0) {
+        if table_column_count(t.run.block) == 5 { whole = .Some(t.run.block.clone()) }
+    }
+    let (filled, numeric) = filled_and_numeric(whole.get()?)
+    assert 8.0 >= 0.6 * filled.to_f32() && 1.0 < 0.6 * numeric.to_f32()
+    let cells = cells_of_table(default_blocks(page))
+    assert cells[0].len() == 5
+    for value in ["$$900", "$$1,000", "$$600", "$$100"] { assert cells.any { row => row.any { c => c.contains(value) } } }
+}
+
+test "a stray sideways letter leaves its line with its item" {
+    let line = line_with_spans([("L", 50.0), ("Current", 80.0), ("A-001", 150.0), ("Smith", 230.0)], 155.0, 10.0)
+    line.spans[0].rotation = 90.0
+    line.span_item_indices = [4, 5, 6, 7]
+    let upright = without_stray_sideways(line).get()?
+    assert upright.text == "Current A-001 Smith"
+    assert upright.span_item_indices == [5, 6, 7]
+}
+
+test "a page number apart from the body is a paragraph with its item" {
+    let footer = plain_line("12", 300.0, 760.0, 10.0, 10.0)
+    footer.region_path = [FOOTER_PATH]
+    footer.span_item_indices = [1]
+    let blocks = default_blocks(page_of([plain_line("Body text of the page.", 50.0, 100.0, 10.0, 10.0), footer]))
+    let last: view PositionedBlock = blocks[blocks.len() - 1]
+    assert last.block is .Paragraph { text, .. } && text == "12"
+    assert last.text_item_indices == [1]
+}
+
+test "running headers and footers are left out" {
+    let pages = [
+        header_footer_page(1, "Acme Confidential", "Page 1 of 2", "First page body.")
+        header_footer_page(2, "Acme Confidential", "Page 2 of 2", "Second page body.")
+    ].to_vec()
+    let sizes = build_heading_map(pages, compute_body_size(pages))
+    let text = render_blocks(classify_page(pages[0], BlockOptions { sizes, running: compute_header_footer_set(pages) }))
+    assert text.contains("First page body.") && !text.contains("Acme Confidential") && !text.contains("Page 1 of 2")
+}
+
+test "a heading that turns out too long keeps the paragraph below it" {
+    let heading = "Referral from the clinic with the history and a list of current medications for review"
+    let second = "Follow-up visit is requested within two weeks of the date"
+    let page = page_of([
+        plain_line(heading, 50.0, 100.0, 14.0, 14.0)
+        plain_line("Patient reports mild symptoms.", 50.0, 118.0, 10.0, 10.0)
+        plain_line(second, 50.0, 130.0, 14.0, 14.0)
+    ])
+    let text = render_blocks(classify_page(page, BlockOptions { sizes: [HeadingSize { size: 14.0, level: 2 }] }))
+    assert text.find("Patient reports mild symptoms.")? < text.find("Follow-up visit")?
+}
+
+test "a heading that turns out too long becomes a paragraph with all items" {
+    let first = "A rather long citation-style opening line that scores as a heading on its own because it stays just under the cap"
+    let lines = [line_of_item(first, 50.0, 50.0, 14.0, 0), line_of_item("But the continuation line pushes the combined run far over the limit", 50.0, 66.0, 14.0, 1)].to_vec()
+    for i in 0..10 { lines.push(line_of_item("plain body text keeps the size map honest and body-dominant here.", 50.0, 300.0 + i.to_f32() * 12.0, 10.0, 2 + i)) }
+    let sizes = build_heading_map([page_of(lines.clone())], 10.0)
+    let blocks = classify_page(page_of(lines.clone()), BlockOptions { sizes: sizes.clone() })
+    assert blocks[0].block is .Paragraph { .. } && blocks[0].text_item_indices == [0, 1]
+    lines.remove(1)?
+    assert classify_page(page_of(lines), BlockOptions { sizes })[0].block is .Heading { .. }
+}
+
+test "a line that no cell of a drawn table took keeps its item" {
+    let ys: [f32] = [100.0, 130.0, 160.0, 190.0, 220.0]
+    let rows = [["Part", "Qty", "Price"], ["Bolt", "2,000", "$$1.20"], ["Nut", "3,000", "$$0.80"], ["Washer", "1,500", "$$0.40"]]
+    let lines: Vec<ProjectedLine> = []
+    for r in 0..4 {
+        let line = line_with_spans([(rows[r][0].clone(), 60.0), (rows[r][1].clone(), 160.0), (rows[r][2].clone(), 260.0)], ys[r] + 10.0, 10.0)
+        line.span_item_indices = [3 * r, 3 * r + 1, 3 * r + 2]
+        lines.push(line)
+        if r == 1 {
+            // it hangs off the left edge of the grid
+            let note = line_with_spans([("Overhanging", 0.0)], ys[r] + 20.0, 10.0)
+            note.span_item_indices = [99]
+            lines.push(note)
+        }
+    }
+    let blocks = default_blocks(page_with_rules(lines, drawn_grid([50.0, 150.0, 250.0, 350.0], ys)))
+    assert table_blocks(blocks) == 1
+    assert blocks.any { b => b.block is .Paragraph { text, .. } && text == "Overhanging" && b.text_item_indices == [99] }
+}
+
+test "a paragraph goes on in the next column, with the items of both" {
+    let cut = [("treated with pyridine-3-", "carbonitrile in water.", "pyridine-3-carbonitrile"), ("The sentence continues without", "ending punctuation here.", "without ending")]
+    for c in cut {
+        let blocks = default_blocks(page_of([in_region(line_of_item(c.0, 50.0, 700.0, 10.0, 0), [0]), in_region(line_of_item(c.1, 320.0, 50.0, 10.0, 1), [1])]))
+        assert blocks.len() == 1 && blocks[0].block is .Paragraph { text, .. } && text.contains(c.2)
+        assert blocks[0].text_item_indices == [0, 1]
+    }
+}
+
+test "a line beside a table is written once, and escaped like a paragraph" {
+    let trimmed = page_of([
+        line_with_spans([("Medication description", 50.0), ("Route", 200.0), ("Dose", 350.0)], 100.0, 10.0)
+        line_with_spans([("Aspirin", 50.0), ("Oral", 200.0), ("81mg", 350.0)], 112.0, 10.0)
+        line_with_spans([("take", 50.0), ("daily", 120.0), ("oral", 200.0), ("Fax 555-0199", 450.0)], 124.0, 10.0)
+    ])
+    assert times_in(render_blocks(default_blocks(trimmed)), "Fax 555-0199") == 1
+    let noted = page_of([
+        line_with_spans([("Name", 50.0), ("Phone", 200.0), ("Notes", 350.0)], 100.0, 10.0)
+        line_with_spans([("Ann", 50.0), ("555-0100", 200.0), ("none", 350.0)], 112.0, 10.0)
+        line_with_spans([("Dose *as written*", 450.0)], 118.0, 10.0)
+        line_with_spans([("Bob", 50.0), ("555-0101", 200.0), ("none", 350.0)], 124.0, 10.0)
+    ])
+    assert render_blocks(default_blocks(noted)).contains("Dose \\*as written\\*")
+}

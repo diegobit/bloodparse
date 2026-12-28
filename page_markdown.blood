@@ -1,0 +1,125 @@
+/// A laid out document as Markdown: what its pages say together, the blocks of each page, and
+/// their text. Ported from LiteParse crates/liteparse/src/stages.rs, with `apply_layout` from
+/// parser.rs. The public list of layout blocks and what the learned models add are left out.
+namespace bloodparse;
+
+/// Between the pages of a document.
+const PAGE_BREAK: str = "\n\n-----\n\n"
+
+/// Writes each page's Markdown into it, and answers that of the document.
+pub fn write_markdown(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, config: LiteParseConfig) -> str {
+    let body = compute_body_size(pages)
+    let sizes = build_heading_map(pages, body)
+    let running: Set<str> = if config.keep_headers_footers { Set.new() } else { compute_header_footer_set(pages) }
+    let texts: Vec<str> = []
+    for page in mut pages {
+        let options = BlockOptions {
+            sizes: sizes.clone()
+            running: running.clone()
+            chrome: page_chrome(page, body, config.keep_headers_footers)
+            outline: outline.filter { o => o.page_index >= 0 && o.page_index.to_u64() + 1 == page.page_number }
+            image_mode: config.image_mode
+        }
+        let text = page_markdown(page, options)
+        texts.push(text.clone())
+        page.markdown = text
+    }
+    std.text.join(texts, PAGE_BREAK)
+}
+
+/// The lines that look like running headers and footers on the page alone, and the line numbers in
+/// its margin.
+priv fn page_chrome(page: ParsedPage, body: f32, keep_running: bool) -> Set<u64> {
+    let out = detect_margin_line_numbers(page, body)
+    if !keep_running {
+        for i in detect_single_page_chrome(page, body).items_view() { out.insert(i) }
+    }
+    out
+}
+
+priv fn page_markdown(page: ParsedPage, options: BlockOptions) -> str {
+    // a page may show only pictures
+    if page.projected_lines.is_empty() && (options.image_mode == .Off || placed_images(page).is_empty()) {
+        return render_plain_lines(page.text.lines())
+    }
+    resolve_soft_hyphens(render_blocks(page_blocks(page, options)))
+}
+
+/// The blocks of a page as they are written.
+pub fn page_blocks(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlock> {
+    let blocks = classify_page(page, options)
+    if (blocks.all { b => b.block is .HorizontalRule || b.block is .Figure { .. } }) {
+        // rules alone would stay when all text was running headers
+        blocks.retain { b => !(b.block is .HorizontalRule) }
+    }
+    let split = split_repeated_header_tables(dedupe_rules(blocks))
+    let merged = merge_spanned_tables(split, page.text_items)
+    splice_soft_hyphens(rejoin_paragraphs_around_figures(unwrap_numbered_list_tables(merged)))
+}
+
+/// Drops the rules at the top and foot of the page, and all but one of several in a row.
+priv fn dedupe_rules(move blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    let kept: u64 = 0
+    for pb in move blocks {
+        if !(pb.block is .HorizontalRule) {
+            out.push(pb)
+            kept = out.len()
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        if out[last].block is .HorizontalRule {
+            // the one that stays stands for all
+            out[last].text_item_indices.append_copy(pb.text_item_indices)
+            continue
+        }
+        out.push(pb)
+    }
+    out.truncate(kept)
+    out
+}
+
+/// Writes soft hyphens (U+00AD) as they show: one where a word was cut and joined again is gone,
+/// one before another space or line break is a hyphen, and one within a word doesn't show.
+priv fn resolve_soft_hyphens(text: str) -> str {
+    if !text.contains("\u{AD}") { return text.clone() }
+    let cs = to_chars(text)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        i += 1
+        if c != 0xAD {
+            out.push(c)
+            continue
+        }
+        let to = i
+        while to < cs.len() && (cs[to] == ' ' || cs[to] == '\t') { to += 1 }
+        if to > i && i >= 2 && is_alphabetic(cs[i - 2]) && to < cs.len() && is_lowercase(cs[to]) {
+            i = to
+        } else if to > i || (to < cs.len() && cs[to] == '\n') { out.push('-') }
+    }
+    from_chars(out)
+}
+
+/// Points figures of an image that the document has twice at the one that is written to a file, in
+/// each page and in the whole `text`.
+pub fn canonicalize_image_refs(mut pages: Vec<ParsedPage>, mut text: str, images: Vec<ExtractedImage>) {
+    let renames: Vec<(str, str)> = []
+    for image in images {
+        let .Some(id) = image.duplicate_of else { continue }
+        for first in images {
+            if first.id == id {
+                renames.push(("![](img_${image.id}.${image.format})", "![](${first.name})"))
+                break
+            }
+        }
+    }
+    for r in renames {
+        for page in mut pages {
+            if page.markdown.contains(r.0) { page.markdown = page.markdown.replace(r.0, r.1) }
+        }
+        if text.contains(r.0) { text = text.replace(r.0, r.1) }
+    }
+}

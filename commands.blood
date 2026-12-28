@@ -22,7 +22,7 @@ struct ParseCommand {
     @cli.Command(positional: true) file: str
     /// Output file path
     @cli.Command(short: "o") output: Option<str>
-    /// Output format: json or text (markdown is not ported yet)
+    /// Output format: json, text, or markdown
     @cli.Command(default: "text") format: str = "text"
     /// Disable OCR; needed for now, as OCR is not ported yet
     no_ocr: bool
@@ -94,7 +94,7 @@ struct BatchParseCommand {
     @cli.Command(positional: true) input_dir: str
     /// Output directory
     @cli.Command(positional: true) output_dir: str
-    /// Output format: json or text (markdown is not ported yet)
+    /// Output format: json, text, or markdown
     @cli.Command(default: "text") format: str = "text"
     /// Disable OCR; needed for now, as OCR is not ported yet
     no_ocr: bool
@@ -345,7 +345,11 @@ priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { CommandError } {
 }
 
 fn format_result(result: ParseResult, config: LiteParseConfig) -> str {
-    if config.output_format == .Json { format_json(result, config.extract_text_metadata) } else { format_text(result.pages) }
+    match config.output_format {
+        .Json => format_json(result, config.extract_text_metadata)
+        .Text => format_text(result.pages)
+        .Markdown => result.markdown.clone()
+    }
 }
 
 /// Says which pages were skipped, also with `--quiet`: text output doesn't show it.
@@ -369,7 +373,11 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs
     let config = c.config()?
     // these would fail for every file in the same way
     try { check_ported(config)? } catch { e => fail failed(e) }
-    let extension = if config.output_format == .Json { "json" } else { "txt" }
+    let extension = match config.output_format {
+        .Json => "json"
+        .Text => "txt"
+        .Markdown => "md"
+    }
     let found = try { collect_files(c.input_dir, c.recursive, c.extension)? } catch { e => fail io_failed(e) }
     let files = found.files
     let outputs = try { batch_output_paths(files, c.input_dir, c.output_dir, extension)? } catch { e => fail failed(e) }

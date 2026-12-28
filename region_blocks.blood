@@ -1,0 +1,425 @@
+/// Turns the lines of one region into blocks: tables, headings, lists, code and paragraphs, with
+/// the page's rules and figures between them. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/classify.rs. What it asks of the learned table and layout
+/// models is left out, as is its debug output.
+namespace bloodparse;
+
+/// A block that stands at a height on the page and breaks the text there: a rule, a figure, or a
+/// table (or its caption) whose rows came from several regions.
+pub struct Interruption { y: f32, is_table: bool, block: PositionedBlock }
+
+/// What a page's lines are read by.
+pub struct PageRules {
+    segs: RuleSegments
+    sizes: Vec<HeadingSize>
+    /// The bookmarks that point at the page.
+    outline: Vec<OutlineTarget>
+    /// The page is a table of contents, so its entries are no headings.
+    is_toc: bool
+    /// Text set sideways is what the page shows, and no stamp in the margin.
+    is_turned: bool
+}
+
+/// No rule or figure stands so many rows above a table or closer: its header may be there.
+const TABLE_HEADROOM_ROWS: f32 = 4.0
+
+/// The most lines that the title of one bookmark is looked for in.
+const MAX_OUTLINE_HEADING_LINES: u64 = 8
+
+/// The heading that the next line may go on with. `outline` is the bookmark it matched.
+@derive(Copy)
+priv struct HeadingRun { level: u8, last_line: u64, outline: Option<u64> }
+
+/// The lines of a bookmark's whole title.
+@derive(Copy)
+priv struct TitleLines { first: u64, last: u64, level: u8 }
+
+/// The blocks so far, and what is still open: a paragraph, a run of code or a list.
+priv struct Flow {
+    blocks: Vec<PositionedBlock> = []
+    paragraph: Option<ParaAccum> = .None
+    code: CodeRun = CodeRun {}
+    list_indent: Option<f32> = .None
+    /// The last item's place in `blocks`, and its last line.
+    list_item: Option<u64> = .None
+    list_line: Option<u64> = .None
+    interruptions: Vec<Interruption>
+    /// How many of them are done.
+    passed: u64 = 0
+}
+
+priv fn Flow.end_list(mut f: Flow) {
+    f.list_indent = .None
+    f.list_item = .None
+    f.list_line = .None
+}
+
+priv fn Flow.end_paragraph(mut f: Flow) {
+    if std.mem.take(mut f.paragraph) is .Some(p) && !is_blank(p.raw) {
+        f.blocks.push(PositionedBlock { block: paragraph_block(p), bbox: p.bbox, text_item_indices: p.item_indices.clone() })
+    }
+}
+
+priv fn Flow.end_code(mut f: Flow) {
+    if f.code.lines.is_empty() { return }
+    f.blocks.append_move(std.mem.take(mut f.code).blocks())
+}
+
+/// Places the interruptions down to `y`.
+priv fn Flow.interrupt_to(mut f: Flow, y: f32) {
+    while f.passed < f.interruptions.len() && !(f.interruptions[f.passed].y > y) {
+        f.end_paragraph()
+        f.end_code()
+        f.end_list()
+        f.blocks.push(f.interruptions[f.passed].block.clone())
+        f.passed += 1
+    }
+}
+
+/// The last line of the open paragraph, or else of the open list.
+priv fn Flow.line_above(f: Flow) -> Option<u64> { if f.paragraph is .Some(p) { .Some(p.last) } else { f.list_line } }
+
+/// Adds a heading of one line.
+priv fn Flow.push_heading(mut f: Flow, line: ProjectedLine, level: u8) {
+    f.end_paragraph()
+    f.end_list()
+    f.blocks.push(block_of_line(.Heading { level, text: collapse_whitespace(line.text) }, line))
+}
+
+/// Adds `line` to the last block, a heading, or answers false when that makes it too long.
+priv fn Flow.extend_heading(mut f: Flow, line: ProjectedLine) -> bool {
+    let last = f.blocks.len() - 1
+    let .Heading { level, text } = f.blocks[last].block else { return false }
+    let more = trim_both(line.text).to_owned()
+    if text.char_count() + 1 + more.char_count() > HEADING_MAX_TEXT_CHARS { return false }
+    let joined = text.clone()
+    append_inline_continuation(mut joined, more, collapse_whitespace(more))
+    f.blocks[last].block = .Heading { level, text: joined }
+    Rect.extend(mut f.blocks[last].bbox, line.bbox)
+    f.blocks[last].text_item_indices.append_copy(line.span_item_indices)
+    true
+}
+
+/// Whether the last block is a heading of `level`.
+priv fn Flow.ends_in_heading(f: Flow, level: u8) -> bool {
+    !f.blocks.is_empty() && f.blocks[f.blocks.len() - 1].block is .Heading { level: l, .. } && l == level
+}
+
+pub fn block_of_line(move block: Block, line: ProjectedLine) -> PositionedBlock {
+    PositionedBlock { block, bbox: .Some(line.bbox), text_item_indices: line.span_item_indices.clone() }
+}
+
+/// Text that a table goes past, as a paragraph. It is raw, like that of cells.
+pub fn note_block(note: Cell) -> PositionedBlock {
+    PositionedBlock {
+        block: .Paragraph { text: escape_inline(collapse_whitespace(note.text)), bold: false, italic: false }
+        bbox: note.bbox
+        text_item_indices: note.text_item_indices.clone()
+    }
+}
+
+/// The tables of a region. `known` are those found while its rows were joined, if they were.
+priv fn region_tables(lines: Vec<ProjectedLine>, page: ParsedPage, segs: RuleSegments, known: Option<Vec<TableRun>>) -> Vec<TableRun> {
+    let ruled = detect_ruled_tables(lines, segs, page.page_width, page.page_height)
+    let borderless: Vec<TableRun> = []
+    if known is .Some(runs) && (runs.all { r => r.start < r.end && r.end <= lines.len() }) {
+        borderless = runs.clone()
+    } else {
+        borderless = detect_tables_banded(lines, segs.hs, segs.raw_vs, page.page_height)
+    }
+    let out = merge_table_runs(ruled, borderless)
+    // a table that loses much of its text is better left as text
+    out.retain { r => r.start < r.end && r.end <= lines.len() && !((run_text_kept(r, lines) ?? 1.0) < TABLE_MIN_TEXT_KEPT) }
+    out
+}
+
+/// Where each table reaches, with room above for its header.
+priv fn table_bands(runs: Vec<TableRun>, lines: Vec<ProjectedLine>) -> Vec<(f32, f32)> {
+    runs.map { r =>
+        let top = lines[r.start].bbox
+        let last = lines[r.end - 1].bbox
+        (top.y - top.height.max(MIN_ROW_HEIGHT_PT) * TABLE_HEADROOM_ROWS - 2.0, last.y + last.height + 2.0)
+    }
+}
+
+/// `line` without its sideways pieces, when they have less than half of its text: a speck or a
+/// letter that OCR read so. `.None` when it has none, or is mostly sideways.
+priv fn without_stray_sideways(line: ProjectedLine) -> Option<ProjectedLine> {
+    let stray: u64 = 0
+    let upright: Vec<u64> = []
+    let kept: u64 = 0
+    for i in 0..line.spans.len() {
+        let n = ink_count(line.spans[i].text)
+        if is_sideways(line.spans[i].rotation) {
+            stray += n
+            continue
+        }
+        kept += n
+        upright.push(i)
+    }
+    if stray == 0 || stray >= kept { return .None }
+    let out = line.clone()
+    out.spans = upright.map { i => line.spans[i].clone() }
+    // places that don't fit the pieces are dropped rather than guessed
+    out.span_item_indices = if line.span_item_indices.len() == line.spans.len() { upright.map { i => line.span_item_indices[i] } } else { [] }
+    let box: Option<Rect> = .None
+    for it in out.spans { Rect.extend(mut box, Rect { x: it.x, y: it.y, width: it.width, height: it.height }) }
+    out.bbox = box?
+    out.indent_x = out.bbox.x
+    if line.rtl { upright.reverse() }
+    let text = ""
+    for i in upright {
+        if !text.is_empty() && !text.ends_with(" ") { text.push(" ") }
+        text.push(line.spans[i].text)
+    }
+    out.text = text
+    .Some(out)
+}
+
+/// The last line of a bookmark's title that starts in line `at` and is all there, one part to a
+/// line. Whether the lines then make one heading is up to the usual rules.
+priv fn end_of_outline_title(lines: Vec<ProjectedLine>, at: u64, entry: u64, page: ParsedPage, outline: Vec<OutlineTarget>, covered: Set<u64>, interruptions: Vec<Interruption>) -> Option<u64> {
+    let title = normalize_outline_text(outline[entry].title)
+    let found = normalize_outline_text(lines[at].text)
+    if found.is_empty() || found == title || !title.starts_with(found) || title.char_count() > HEADING_MAX_TEXT_CHARS { return .None }
+    for i in at + 1..std.num.min(lines.len(), at + MAX_OUTLINE_HEADING_LINES) {
+        let above = lines[i - 1].bbox.y
+        let line: view ProjectedLine = lines[i]
+        if is_blank(line.text) || covered.contains(i) || line.all_mono || line.in_figure || is_rotated_line(line)
+            || count_divider_signs(line.text) > 0 || parse_list_marker(line.text).is_some() || struct_heading_level(line, page.struct_nodes).is_some()
+            || outline_heading_match(line, page.page_height, outline, line.text, .Some(entry)).is_some()
+            || line.bbox.y <= above || (interruptions.any { b => b.y > above && b.y <= line.bbox.y }) || !continues_heading(lines[i - 1], line) {
+            return .None
+        }
+        found.push(" ")
+        found.push(normalize_outline_text(line.text))
+        if found == title { return .Some(i) }
+        if !title.starts_with(found) { return .None }
+    }
+    .None
+}
+
+/// The level that a line's size gives it. Sizes estimated from boxes vary, and notes may be set
+/// larger than the text, so whatever reads as text gets none. `above` is the line of the open
+/// paragraph or list before it.
+priv fn level_by_size(lines: Vec<ProjectedLine>, i: u64, above: Option<u64>, sizes: Vec<HeadingSize>) -> Option<u8> {
+    let line: view ProjectedLine = lines[i]
+    let text = trim_both(line.text).to_owned()
+    if is_caption_line(text) || is_rotated_line(line) || line.in_figure { return .None }
+    let level = heading_level_for(heading_size_of(line), sizes)?
+    if above is .Some(a) {
+        let prev: view ProjectedLine = lines[a]
+        let is_lower = starts_lowercase(text)
+        // the end of a sentence that the line above left open, even if it is centred
+        let ends_it = is_lower && ends_sentence_final(text) && !ends_sentence_final(prev.text)
+        if (is_lower || ends_hyphenated(prev.text)) && (continues_paragraph(prev, line) || ends_it) { return .None }
+    }
+    if text.char_count() > HEADING_MAX_TEXT_CHARS || is_attribution_line(text) { return .None }
+    // a paragraph that starts with a label: "Base model. Any n-layer transformer architec-"
+    if text.ends_with("-") && (text.contains(". ") || text.contains(": ")) { return .None }
+    // on a scan the rest of the word is in the text below
+    if line.font_size_is_estimated && ends_open_hyphen(text) { return .None }
+    .Some(level)
+}
+
+/// The blocks of the region with `lines`. `interruptions` are those beside them, from the top, and
+/// `known` its tables if they were found before.
+pub fn classify_region(own_lines: Vec<ProjectedLine>, move interruptions: Vec<Interruption>, page: ParsedPage, rules: PageRules, known: Option<Vec<TableRun>>) -> Vec<PositionedBlock> {
+    let runs = region_tables(own_lines, page, rules.segs, known)
+    let covered: Set<u64> = Set.new()
+    for r in runs {
+        for i in r.start..r.end { covered.insert(i) }
+    }
+    let listed = detect_ordered_list_lines(own_lines, covered)
+    // A rule or figure would split the table it is in. A table must stay, as its lines are
+    // nowhere else.
+    let bands = table_bands(runs, own_lines)
+    interruptions.retain { b => b.is_table || !(bands.any { t => b.y >= t.0 && b.y <= t.1 }) }
+
+    // the tables were found with the sideways pieces, and keep them
+    let lines = own_lines.clone()
+    if !rules.is_turned {
+        for i in 0..own_lines.len() {
+            if !covered.contains(i) && without_stray_sideways(own_lines[i]) is .Some(l) { lines[i] = l.clone() }
+        }
+    }
+
+    let flow = Flow { interruptions }
+    let heading: Option<HeadingRun> = .None
+    let title: Option<TitleLines> = .None
+    // only the first title of a table of contents is one; later ones are its entries
+    let has_toc_title = false
+    let next_run: u64 = 0
+    let next: u64 = 0
+    // one deeper than the smallest heading size
+    let bold_level = std.num.min(rules.sizes.len() + 1, MAX_HEADING_LEVELS).to_u8()
+    while next < lines.len() {
+        if next_run < runs.len() && runs[next_run].start == next {
+            push_table(mut flow, lines, runs[next_run])
+            next = runs[next_run].end
+            next_run += 1
+            continue
+        }
+        let i = next
+        next += 1
+        let line: view ProjectedLine = lines[i]
+        flow.interrupt_to(line.bbox.y)
+        let text = trim_both(line.text).to_owned()
+        // turned text in the margin is a stamp, unless it is what the page shows
+        if text.is_empty() || (is_rotated_line(line) && !rules.is_turned) { continue }
+        if line.all_mono {
+            flow.end_paragraph()
+            flow.end_list()
+            flow.code.lines.push(trim_back(line.text).to_owned())
+            Rect.extend(mut flow.code.bbox, line.bbox)
+            flow.code.items.append_copy(line.span_item_indices)
+            continue
+        }
+        flow.end_code()
+
+        let signs = count_divider_signs(text)
+        if signs > 0 {
+            flow.end_paragraph()
+            flow.end_list()
+            heading = .None
+            // fewer are left out
+            if signs >= 3 { flow.blocks.push(block_of_line(.HorizontalRule, line)) }
+            continue
+        }
+
+        // the PDF's own tags count first, then its bookmarks, then sizes
+        let level = struct_heading_level(line, page.struct_nodes)
+        let is_title = !has_toc_title && is_toc_title(text)
+        let is_entry = rules.is_toc && !is_title
+        let bookmark: Option<u64> = .None
+        if level.is_none() && !is_entry { bookmark = outline_heading_match(line, page.page_height, rules.outline, text, .None) }
+        if bookmark is .Some(b) {
+            if end_of_outline_title(lines, i, b, page, rules.outline, covered, flow.interruptions) is .Some(last) {
+                title = .Some(TitleLines { first: i, last, level: rules.outline[b].level })
+            }
+            level = .Some(rules.outline[b].level)
+        }
+        if level.is_none() && title is .Some(t) && i > t.first && i <= t.last { level = .Some(t.level) }
+        if level.is_none() && !is_entry { level = level_by_size(lines, i, flow.line_above(), rules.sizes) }
+        if is_title {
+            has_toc_title = true
+            if level.is_none() { level = .Some(1) }
+        }
+        level = level.map { move l => std.num.clamp(l, 1, MAX_HEADING_LEVELS.to_u8()) }
+
+        // The line may go on with the heading right above it. Without a level of its own it must
+        // not look like text.
+        let goes_on = false
+        if heading is .Some(h) {
+            goes_on = flow.paragraph.is_none() && flow.ends_in_heading(h.level) && continues_heading(lines[h.last_line], line)
+            if level is .Some(l) {
+                goes_on = goes_on && l == h.level && !starts_other_title(rules.outline, h.outline, bookmark, text)
+            } else {
+                goes_on = goes_on && parse_list_marker(text).is_none() && !text.contains(". ")
+            }
+            if goes_on && flow.extend_heading(line) {
+                heading = .Some(HeadingRun { level: h.level, last_line: i, outline: h.outline })
+                continue
+            }
+            if goes_on && level.is_none() {
+                // LiteParse grows the box before it looks at the length
+                let last = flow.blocks.len() - 1
+                Rect.extend(mut flow.blocks[last].bbox, line.bbox)
+            }
+            if goes_on && level.is_some() {
+                // So long a heading was a note in slightly larger type.
+                reopen_heading(mut flow, h.last_line, lines[h.last_line].bbox)
+                heading = .None
+            }
+        }
+        if level is .Some(l) && !goes_on {
+            flow.push_heading(line, l)
+            heading = .Some(HeadingRun { level: l, last_line: i, outline: bookmark })
+            continue
+        }
+
+        let marker = parse_list_marker(text)
+        if marker.is_none() && listed.contains(i) { marker = ordered_marker(text) }
+        if marker is .Some(m) {
+            if m.ordered && !is_entry && looks_like_numbered_bold_heading(lines, i, flow.line_above(), m.rest) {
+                flow.push_heading(line, bold_level)
+                continue
+            }
+            push_list_item(mut flow, line, i, m)
+            continue
+        }
+        if flow.list_line is .Some(prev) && continues_list_item(lines[prev], line) && extend_list_item(mut flow, line) {
+            flow.list_line = .Some(i)
+            continue
+        }
+        if !is_entry && looks_like_bold_heading(lines, i, flow.line_above()) {
+            flow.push_heading(line, bold_level)
+            heading = .Some(HeadingRun { level: bold_level, last_line: i, outline: .None })
+            continue
+        }
+        if !(flow.paragraph is .Some(p) && (continues_paragraph(lines[p.last], line) || continues_hyphen_wrap(lines[p.last], line))) {
+            flow.end_paragraph()
+            flow.end_list()
+            flow.paragraph = .Some(ParaAccum { last: i })
+        }
+        let p = std.mem.take(mut flow.paragraph).unwrap_or(ParaAccum { last: i })
+        append_to_paragraph(mut p, lines, i)
+        flow.paragraph = .Some(p)
+    }
+    flow.end_paragraph()
+    flow.end_code()
+    flow.interrupt_to(std.f32.INFINITY)
+    flow.blocks
+}
+
+/// Whether `text` is the whole title of another bookmark than the heading's.
+priv fn starts_other_title(outline: Vec<OutlineTarget>, heading: Option<u64>, line: Option<u64>, text: str) -> bool {
+    heading is .Some(a) && line is .Some(b) && a != b && normalize_outline_text(text) == normalize_outline_text(outline[b].title)
+}
+
+/// Turns the last block, a heading, into the open paragraph.
+priv fn reopen_heading(mut f: Flow, last_line: u64, bbox: Rect) {
+    let last = f.blocks.len() - 1
+    let .Heading { text, .. } = f.blocks[last].block else { return }
+    let p = ParaAccum { raw: text.clone(), inline: text.clone(), last: last_line, bbox: .Some(bbox), item_indices: f.blocks[last].text_item_indices.clone() }
+    f.blocks.truncate(last)
+    f.paragraph = .Some(p)
+}
+
+/// Adds a table, after the text it goes past and the lines that none of its cells took.
+priv fn push_table(mut f: Flow, lines: Vec<ProjectedLine>, run: TableRun) {
+    f.interrupt_to(lines[run.start].bbox.y)
+    f.end_paragraph()
+    f.end_code()
+    f.end_list()
+    for note in run.interstitials {
+        if !note.text.is_empty() { f.blocks.push(note_block(note)) }
+    }
+    for i in lines_left_out(run, lines) {
+        f.blocks.push(note_block(Cell.sourced(lines[i].text.clone(), lines[i].bbox, line_items_in_reading_order(lines[i]))))
+    }
+    f.blocks.push(PositionedBlock { block: run.block.clone(), bbox: run.bbox, text_item_indices: run.item_indices.clone() })
+}
+
+priv fn push_list_item(mut f: Flow, line: ProjectedLine, i: u64, m: ListMarker) {
+    f.end_paragraph()
+    let base = f.list_indent ?? line.indent_x
+    f.list_indent = .Some(base)
+    f.list_item = .Some(f.blocks.len())
+    f.list_line = .Some(i)
+    let level = ((line.indent_x - base) / LIST_INDENT_STEP_PT).round().max(0.0).to_u8()
+    let text = render_list_item_text(line, m.marker, m.rest)
+    f.blocks.push(block_of_line(.ListItem { ordered: m.ordered, marker: m.marker.clone(), level, text, bold: false, italic: false }, line))
+}
+
+/// Adds a line to the open list item, or answers false when there is none.
+priv fn extend_list_item(mut f: Flow, line: ProjectedLine) -> bool {
+    let .Some(at) = f.list_item else { return false }
+    let .ListItem { ordered, marker, level, text, bold, italic } = f.blocks[at].block else { return false }
+    let joined = text.clone()
+    append_inline_continuation(mut joined, trim_both(line.text).to_owned(), render_line_inline(line))
+    f.blocks[at].block = .ListItem { ordered, marker: marker.clone(), level, text: joined, bold, italic }
+    Rect.extend(mut f.blocks[at].bbox, line.bbox)
+    f.blocks[at].text_item_indices.append_copy(line.span_item_indices)
+    true
+}

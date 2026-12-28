@@ -9,6 +9,7 @@ Line counts are LiteParse's Rust without its unit tests.
 - [x] Extraction
 - [x] Layout
 - [x] Text and JSON output, and the command line
+- [x] Markdown, equal to LiteParse's on every fixture that has it saved
 
 ## 1. Text and layout
 Done when `.txt` and `.json` match `fixtures/expected`, or each difference is explained here.
@@ -32,14 +33,13 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       (`scripts/compare_layout.py`). The signals for the table models are left out, like the models
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
-      Left out until their parts are ported, and refused with a message: OCR (so `--no-ocr` is needed), Markdown,
+      Left out until their parts are ported, and refused with a message: OCR (so `--no-ocr` is needed),
       files other than PDF, layout blocks and complexity, and the commands `screenshot` and
       `is-complex`. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 
 ## 2. Markdown
-Refused with a message until all of its parts are in (`markdown_layout/`, about 16,700 lines). Done when `.md` matches
-`fixtures/expected`.
+`markdown_layout/`, about 16,700 lines. Done: every `.md` matches `fixtures/expected`, byte for byte.
 - [x] Text rules: emphasis and links, paragraphs, lists, headings, horizontal rules, running headers and footers, line
       numbers in the margin (`inline.rs`, `paragraphs.rs`, `lists.rs`, `headings.rs`, `hr.rs`, `repetition.rs`), with
       the types of blocks and the parts of `tables.rs` that every search for tables shares. What each rule says about
@@ -50,10 +50,14 @@ Refused with a message until all of its parts are in (`markdown_layout/`, about 
 - [x] Tables with drawn lines (the rest of `tables.rs`). The tables found equal LiteParse's on every fixture
       (`scripts/compare_ruled_tables.py`), and did on 16 papers from arXiv and thousands of generated pages. Left out:
       its test with OCR words, until OCR is in
-- [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Nothing calls it yet. Its output equalled
+- [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Its output equalled
       LiteParse's for the blocks LiteParse finds in the fixtures and 32 papers from arXiv, and for thousands of
       generated ones. Left out: joining the header above a table that the table model found (`absorb_header_band`)
-- [ ] Putting pages together, and turning Markdown on (`classify.rs`, `cross_region.rs`)
+- [x] Putting pages together, and turning Markdown on (`classify.rs`, `cross_region.rs`, the Markdown stages of
+      `stages.rs`). Checked by `scripts/compare.py`, also on generated PDFs (`fixtures/markdown`). The output equalled
+      LiteParse's on 36 papers from arXiv and about 4,700 generated PDFs, but for two on which LiteParse itself aborts, and
+      the blocks of each page, with their boxes and items, on 7,000 altered documents. Left out: what the learned
+      models find, the list of layout blocks (`extract_blocks`), and debug output
 
 ## 3. OCR
 - [ ] Page rendering and an external OCR server, then merging (`ocr_merge.rs`, about 3,300)

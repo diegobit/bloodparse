@@ -1,0 +1,109 @@
+/// Ported from the tests of the Markdown stages in LiteParse crates/liteparse/src/stages.rs and
+/// crates/liteparse/src/parser.rs, but for those of the list of layout blocks.
+namespace bloodparse;
+
+priv fn markdown_of(mut pages: Vec<ParsedPage>) -> str { write_markdown(mut pages, [], LiteParseConfig {}) }
+
+test "no pages give no text" {
+    let none: Vec<ParsedPage> = []
+    assert markdown_of(mut none) == ""
+}
+
+/// The Markdown of a scan: three lines of text, then `row`, each a text with its place and angle.
+/// The box of one that stands on its side is upright.
+priv fn scan_markdown(row: [(str, f32, f32, f32)]) -> str {
+    let first: [(str, f32, f32, f32)] = [
+        ("Register of changes for the period ending May", 50.0, 100.0, 0.0)
+        ("Prepared by the records office for its review", 50.0, 120.0, 0.0)
+        ("All amounts are in dollars before any tax is due", 50.0, 140.0, 0.0)
+    ]
+    let read = first.to_vec()
+    for r in row { read.push(r.clone()) }
+    let items = read.map { r =>
+        let length = r.0.char_count().to_f32() * 5.0
+        TextItem {
+            text: r.0.clone(), x: r.1, y: r.2, rotation: r.3
+            width: if r.3 == 0.0 { length } else { 10.0 }
+            height: if r.3 == 0.0 { 10.0 } else { length }
+            font_size: .Some(10.0), font_name: .Some("OCR"), confidence: .Some(0.9)
+        }
+    }
+    let pages = [project_page(page_with(items), true)].to_vec()
+    markdown_of(mut pages)
+}
+
+test "a row with one letter on its side stays, without the letter" {
+    let text = scan_markdown([("L", 50.0, 155.0, 90.0), ("Current", 80.0, 155.0, 0.0), ("A-001", 150.0, 155.0, 0.0), ("Smith", 230.0, 155.0, 0.0)])
+    assert text.contains("Current A-001 Smith") && !text.contains("L")
+}
+
+test "a line mostly on its side is left out" {
+    let text = scan_markdown([("arXiv:2401.00001v1", 50.0, 360.0, 90.0), ("Q7", 52.0, 400.0, 0.0)])
+    assert !text.contains("arXiv") && !text.contains("Q7")
+}
+
+test "rules at the edges go, and of several in a row one stays with all items" {
+    let line = PositionedBlock { block: .HorizontalRule }
+    let blocks = [
+        line.clone(), PositionedBlock { block: .Paragraph { text: "a", bold: false, italic: false } }, line.clone()
+        PositionedBlock { block: .HorizontalRule, text_item_indices: [4, 7] }
+        PositionedBlock { block: .Paragraph { text: "b", bold: false, italic: false } }, line.clone()
+    ].to_vec()
+    let kept = dedupe_rules(blocks)
+    assert kept.map { b => b.block is .HorizontalRule } == [false, true, false]
+    assert kept[1].text_item_indices == [4, 7]
+}
+
+test "blocks point at the page's items" {
+    let items: Vec<TextItem> = []
+    let texts: [(str, f32, f32)] = [("Heading For The Page", 50.0, 18.0), ("First line of body prose here.", 80.0, 10.0), ("second line of body prose here.", 92.0, 10.0), ("Third line of body prose here.", 104.0, 10.0)]
+    for t in texts {
+        items.push(TextItem { text: t.0.clone(), x: 50.0, y: t.1, width: 200.0, height: t.2, font_size: .Some(t.2), font_name: .Some("Arial") })
+    }
+    let page = project_page(page_with(items), false)
+    let blocks = page_blocks(page, BlockOptions { sizes: build_heading_map([page.clone()], compute_body_size([page.clone()])) })
+    assert blocks.len() == 2 && blocks[0].block is .Heading { .. } && blocks[1].block is .Paragraph { .. }
+    assert blocks.map { b => b.text_item_indices.clone() } == [[0], [1, 2, 3]]
+    assert page.text_items[0].text == "Heading For The Page"
+}
+
+test "a page without lines shows its plain text" {
+    let page = page_of([])
+    page.text = "    hello   world\n\n\n  a_b *c*\n"
+    assert page_markdown(page, BlockOptions {}) == "hello   world\n\na_b \\*c\\*"
+    page.text = " \n\n"
+    assert page_markdown(page, BlockOptions {}) == ""
+}
+
+test "a large first line is the title" {
+    let pages = [page_of([
+        plain_line("My Title For This Test Document", 50.0, 50.0, 18.0, 18.0)
+        plain_line("First sentence of body prose here.", 50.0, 80.0, 10.0, 10.0)
+        plain_line("Second sentence of body prose here.", 50.0, 92.0, 10.0, 10.0)
+        plain_line("Third sentence of body prose here.", 50.0, 104.0, 10.0, 10.0)
+    ])].to_vec()
+    let text = markdown_of(mut pages)
+    assert text.contains("# My Title For This Test Document") && text.contains("First sentence of body prose here.")
+}
+
+test "a rule stands between the pages, and on neither" {
+    let pages = [page_of([plain_line("A page.", 50.0, 80.0, 10.0, 10.0)]), page_of([plain_line("B page.", 50.0, 80.0, 10.0, 10.0)])].to_vec()
+    pages[1].page_number = 2
+    assert markdown_of(mut pages) == "A page.\n\n-----\n\nB page."
+    assert pages.map { p => p.markdown.clone() } == ["A page.", "B page."]
+}
+
+test "a figure of a duplicate image names the file of the first" {
+    let first = file_image("p1_1", .None)
+    let second = file_image("p2_1", .Some("p1_1"))
+    first.format = "jpg"
+    first.name = "img_p1_1.jpg"
+    second.format = "jpg"
+    second.name = "img_p2_1.jpg"
+    let pages = [page_of([])].to_vec()
+    pages[0].markdown = "intro\n\n![](img_p2_1.jpg)\n\noutro"
+    let text = pages[0].markdown.clone()
+    canonicalize_image_refs(mut pages, mut text, [first, second])
+    assert text == "intro\n\n![](img_p1_1.jpg)\n\noutro"
+    assert pages[0].markdown == text
+}

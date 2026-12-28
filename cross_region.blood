@@ -1,0 +1,541 @@
+/// Tables that a cut between columns went through. Layout took the gap between two columns of the
+/// table for one between columns of text, so its rows lie in pieces in two or more regions, and no
+/// search within a region sees them whole. Regions side by side whose lines stand at the same
+/// heights are joined again, but only when the rows then make a table: columns of text stay apart.
+/// Ported from LiteParse crates/liteparse/src/markdown_layout/cross_region.rs; its debug output is
+/// left out.
+namespace bloodparse;
+
+/// The two sides must share this much of the lower one's height.
+const CR_MIN_Y_OVERLAP: f32 = 0.5
+/// The gap between two sides that don't overlap is at least this wide.
+const CR_MIN_COL_GAP_PT: f32 = 8.0
+/// Lines whose middles differ by less than this much of the usual line height share a row.
+const CR_ROW_TOLERANCE: f32 = 0.6
+/// So many rows, and this share of the shorter side's lines, must have text on both sides.
+const CR_MIN_ALIGNED_ROWS: u64 = 3
+const CR_MIN_ALIGNED_SHARE: f32 = 0.4
+/// Running text has at least three lines, the usual one fills this much of the width, and
+/// together they fill this much of the height. Fewer than this share have gaps like cells.
+const CR_PROSE_MIN_LINES: u64 = 3
+const CR_PROSE_WIDTH: f32 = 0.7
+const CR_PROSE_HEIGHT: f32 = 0.55
+const CR_PROSE_MAX_SPLIT_LINES: f32 = 0.3
+/// The usual line of one region of running text has this many characters. Cells have fewer.
+const CR_PROSE_LEAF_MIN_CHARS: f32 = 16.0
+/// With digits on every line, and this share of digits among letters and digits, a region holds
+/// codes or values, however long.
+const CR_CODE_MIN_DIGITS: f32 = 0.3
+/// Long text beside this many columns of values, in the same rows, describes them.
+const CR_LABEL_MIN_VALUE_COLS: u64 = 2
+/// This share of the lines of such a column are values; the rest leaves room for its header.
+const CR_VALUE_COL_MIN_SHARE: f32 = 0.8
+/// The tables found must cover this share of the joined rows.
+const CR_MIN_COVERAGE: f32 = 0.6
+/// Columns of text join into neat grids too, but this share of their cells or more are parts of
+/// sentences, with so many words.
+const CR_MAX_LONG_CELLS: f32 = 0.3
+const CR_LONG_CELL_WORDS: u64 = 5
+/// For a table of a label and a description: the longest label, the fewest rows, and how close
+/// the second line of a label follows, in line heights.
+const CR_LABEL_MAX_CHARS: u64 = 60
+const CR_TWO_COL_MIN_ROWS: u64 = 3
+const CR_LABEL_WRAP_GAP: f32 = 1.5
+/// A line with this many words beside a table is a sentence.
+const CR_BAND_MAX_WORDS: u64 = 10
+/// Regions cut from the same one may overlap by less than this much of the narrower one, as rows
+/// that reach over the cut widen them.
+const CR_SIBLING_MAX_OVERLAP: f32 = 0.4
+
+/// A table put together again. `merged` takes the place of the page's lines from `start` to `end`,
+/// with `before` and `after` around it: the lines of the taller side above and below the table.
+/// `runs` are the tables in `merged`.
+pub struct CrossRegionMerge {
+    start: u64
+    end: u64
+    before: Vec<ProjectedLine>
+    merged: Vec<ProjectedLine>
+    after: Vec<ProjectedLine>
+    runs: Vec<TableRun>
+}
+
+/// Lines next to each other in one region, and the box around them.
+@derive(Copy)
+priv struct LineLeaf { start: u64, end: u64, x0: f32, x1: f32, y0: f32, y1: f32 }
+
+/// A line, by its place, and which side of the cut it is on.
+@derive(Copy)
+priv struct SideLine { line: u64, is_left: bool }
+
+/// The lines of one row, on each side of the cut.
+@derive(Default)
+priv struct RowCluster { left: Vec<u64> = [], right: Vec<u64> = [] }
+
+priv fn RowCluster.is_aligned(c: RowCluster) -> bool { !c.left.is_empty() && !c.right.is_empty() }
+
+priv fn leaf_of(lines: Vec<ProjectedLine>, idxs: Vec<u64>, start: u64, end: u64) -> LineLeaf {
+    let (inf, minus) = (std.f32.INFINITY, -std.f32.INFINITY)
+    let out = LineLeaf { start, end, x0: inf, x1: minus, y0: inf, y1: minus }
+    for i in idxs {
+        let b = lines[i].bbox
+        out.x0 = out.x0.min(b.x)
+        out.x1 = out.x1.max(b.x + b.width)
+        out.y0 = out.y0.min(b.y)
+        out.y1 = out.y1.max(b.y + b.height)
+    }
+    out
+}
+
+priv fn build_leaves(lines: Vec<ProjectedLine>) -> Vec<LineLeaf> {
+    let out: Vec<LineLeaf> = []
+    let from: u64 = 0
+    for i in 1..=lines.len() {
+        if i < lines.len() && lines[i].region_path == lines[from].region_path { continue }
+        out.push(leaf_of(lines, Vec.from_fn(i - from) { k => from + k }, from, i))
+        from = i
+    }
+    out
+}
+
+/// Whether both were cut from the same region, and overlap little enough in x that the cut must
+/// have been between them.
+priv fn are_sliced_siblings(a: LineLeaf, b: LineLeaf, lines: Vec<ProjectedLine>) -> bool {
+    let pa: view Vec<u16> = lines[a.start].region_path
+    let pb: view Vec<u16> = lines[b.start].region_path
+    if pa.len() != pb.len() || pa.is_empty() { return false }
+    for i in 0..pa.len() - 1 {
+        if pa[i] != pb[i] { return false }
+    }
+    let overlap = a.x1.min(b.x1) - a.x0.max(b.x0)
+    overlap < CR_SIBLING_MAX_OVERLAP * (a.x1 - a.x0).min(b.x1 - b.x0).max(1.0)
+}
+
+/// The start of the path that all the lines share.
+priv fn shared_path(lines: Vec<ProjectedLine>, set: Vec<SideLine>) -> Vec<u16> {
+    let out = lines[set[0].line].region_path.clone()
+    for s in set {
+        let path: view Vec<u16> = lines[s.line].region_path
+        let n: u64 = 0
+        while n < out.len() && n < path.len() && out[n] == path[n] { n += 1 }
+        out.truncate(n)
+    }
+    out
+}
+
+/// Whether the lines, whose box is `box`, read as a column of running text.
+priv fn looks_like_prose(lines: Vec<ProjectedLine>, idxs: Vec<u64>, box: LineLeaf) -> bool {
+    if idxs.len() < CR_PROSE_MIN_LINES { return false }
+    let width = upper_median(idxs.map { i => lines[i].bbox.width }) ?? 0.0
+    let heights: f32 = 0.0
+    for i in idxs { heights += lines[i].bbox.height }
+    if width / (box.x1 - box.x0).max(1.0) < CR_PROSE_WIDTH { return false }
+    if heights / (box.y1 - box.y0).max(1.0) < CR_PROSE_HEIGHT { return false }
+    // half of a wide table fills its side too, but has gaps between its cells
+    let split: u64 = 0
+    for i in idxs {
+        if split_cells(lines[i]).len() >= 2 { split += 1 }
+    }
+    split.to_f32() < CR_PROSE_MAX_SPLIT_LINES * idxs.len().to_f32()
+}
+
+/// The digits in `s`, and its letters and digits together.
+priv fn digit_share(s: str) -> (u64, u64) {
+    let digits: u64 = 0
+    let all: u64 = 0
+    for c in to_chars(s) {
+        if !is_alphanumeric(c) { continue }
+        all += 1
+        if is_ascii_digit(c) { digits += 1 }
+    }
+    (digits, all)
+}
+
+/// Whether a region holds codes or values: digits on every line, and many of them.
+priv fn is_code_leaf(lines: Vec<ProjectedLine>, leaf: LineLeaf) -> bool {
+    let digits: u64 = 0
+    let all: u64 = 0
+    for i in leaf.start..leaf.end {
+        let (d, n) = digit_share(lines[i].text)
+        if d == 0 { return false }
+        digits += d
+        all += n
+    }
+    digits.to_f32() >= CR_CODE_MIN_DIGITS * all.to_f32()
+}
+
+priv fn middle_y(line: ProjectedLine) -> f32 { line.bbox.y + line.bbox.height * 0.5 }
+
+/// Whether `values` is a column of short values ("88,74") in the same rows as the lines of `labels`.
+priv fn is_value_column_of(lines: Vec<ProjectedLine>, values: LineLeaf, labels: LineLeaf) -> bool {
+    let n = values.end - values.start
+    if n < CR_MIN_ALIGNED_ROWS { return false }
+    let hits: u64 = 0
+    for i in values.start..values.end {
+        let text = trim_both(lines[i].text)
+        let (digits, all) = digit_share(text)
+        if digits == 0 || digits * 2 < all || text.char_count().to_f32() >= CR_PROSE_LEAF_MIN_CHARS { continue }
+        let tolerance = CR_ROW_TOLERANCE * lines[i].bbox.height.max(1.0)
+        for k in labels.start..labels.end {
+            if (middle_y(lines[k]) - middle_y(lines[i])).abs() <= tolerance {
+                hits += 1
+                break
+            }
+        }
+    }
+    hits.to_f32() >= CR_VALUE_COL_MIN_SHARE * n.to_f32()
+}
+
+/// The usual number of characters of a region's lines.
+priv fn median_chars(lines: Vec<ProjectedLine>, leaf: LineLeaf) -> f32 {
+    upper_median(Vec.from_fn(leaf.end - leaf.start) { i => trim_both(lines[leaf.start + i].text).char_count().to_f32() }) ?? 0.0
+}
+
+priv fn middle_x(leaf: LineLeaf) -> f32 { (leaf.x0 + leaf.x1) * 0.5 }
+
+/// Whether `set[k]` describes the columns of values beside it. Values belong to the nearest long
+/// text: a table's own labels stand between its values and a column of text next to the table.
+priv fn describes_values(lines: Vec<ProjectedLine>, set: Vec<LineLeaf>, k: u64) -> bool {
+    let columns: u64 = 0
+    for o in 0..set.len() {
+        if o == k || !is_value_column_of(lines, set[o], set[k]) { continue }
+        let lo = middle_x(set[k]).min(middle_x(set[o]))
+        let hi = middle_x(set[k]).max(middle_x(set[o]))
+        let is_apart = false
+        for m in 0..set.len() {
+            if m == k || m == o { continue }
+            let between = middle_x(set[m]) > lo && middle_x(set[m]) < hi
+            if between && set[m].y0 < set[o].y1 && set[m].y1 > set[o].y0 && median_chars(lines, set[m]) >= CR_PROSE_LEAF_MIN_CHARS {
+                is_apart = true
+                break
+            }
+        }
+        if !is_apart { columns += 1 }
+    }
+    columns >= CR_LABEL_MIN_VALUE_COLS
+}
+
+/// Whether one of three regions or more is running text. Two columns of text on one side fill only
+/// part of its width, so they don't show when the side is taken as a whole.
+priv fn has_prose_leaf(lines: Vec<ProjectedLine>, set: Vec<LineLeaf>) -> bool {
+    if set.len() <= 2 { return false }
+    for k in 0..set.len() {
+        let leaf = set[k]
+        if median_chars(lines, leaf) < CR_PROSE_LEAF_MIN_CHARS || is_code_leaf(lines, leaf) { continue }
+        if looks_like_prose(lines, Vec.from_fn(leaf.end - leaf.start) { i => leaf.start + i }, leaf) && !describes_values(lines, set, k) {
+            return true
+        }
+    }
+    false
+}
+
+/// The lines as rows, from the top. A row takes the lines near its first one.
+priv fn cluster_rows(lines: Vec<ProjectedLine>, set: Vec<SideLine>, tolerance: f32) -> Vec<RowCluster> {
+    let sorted = set.clone()
+    sorted.sort_by { a, b => total_cmp(middle_y(lines[a.line]), middle_y(lines[b.line])) }
+    let out: Vec<RowCluster> = []
+    let seed: f32 = 0.0
+    for s in sorted {
+        let y = middle_y(lines[s.line])
+        if out.is_empty() || !((y - seed).abs() <= tolerance) {
+            out.push(RowCluster {})
+            seed = y
+        }
+        let last = out.len() - 1
+        if s.is_left { out[last].left.push(s.line) } else { out[last].right.push(s.line) }
+    }
+    out
+}
+
+/// The lines of a row as one line. The gaps between them become spaces, by their width.
+priv fn fuse_row(lines: Vec<ProjectedLine>, row: RowCluster, path: Vec<u16>) -> ProjectedLine {
+    let members = row.left.clone()
+    members.append_copy(row.right)
+    let rtl = is_rtl_pieces(members.map { i => Piece { text: lines[i].text.clone(), left: 0.0, right: 0.0, height: 0.0 } })
+    // in reading order, which starts at the right for right-to-left text
+    members.sort_by { a, b => if rtl { total_cmp(lines[b].bbox.x, lines[a].bbox.x) } else { total_cmp(lines[a].bbox.x, lines[b].bbox.x) } }
+    let out = lines[members[0]].clone()
+    out.rtl = rtl
+    out.region_path = path.clone()
+    let is_indexed = out.spans.len() == out.span_item_indices.len()
+    for k in 1..members.len() {
+        let m: view ProjectedLine = lines[members[k]]
+        let gap = if rtl { out.bbox.x - (m.bbox.x + m.bbox.width) } else { m.bbox.x - (out.bbox.x + out.bbox.width) }
+        let spaces = (gap.max(0.0) / (out.dominant_font_size * 0.5).max(2.0)).to_u64()
+        for _ in 0..std.num.clamp(spaces, 2, 24) { out.text.push(" ") }
+        out.text.push(m.text)
+        out.spans.append_cloned(m.spans)
+        out.span_item_indices.append_copy(m.span_item_indices)
+        if m.spans.len() != m.span_item_indices.len() { is_indexed = false }
+        out.bbox = out.bbox.union(m.bbox)
+        out.all_bold = out.all_bold && m.all_bold
+        out.all_italic = out.all_italic && m.all_italic
+        out.all_mono = out.all_mono && m.all_mono
+        out.all_strike = out.all_strike && m.all_strike
+        out.font_size_is_estimated = out.font_size_is_estimated || m.font_size_is_estimated
+    }
+    let order = Vec.from_fn(out.spans.len()) { i => i }
+    order.sort_by { a, b => total_cmp(out.spans[a].x, out.spans[b].x) }
+    let spans = order.map { i => out.spans[i].clone() }
+    // a line without the places of its items would shift those of the others
+    let items: Vec<u64> = if is_indexed { order.map { i => out.span_item_indices[i] } } else { [] }
+    out.spans = spans
+    out.span_item_indices = items
+    out
+}
+
+/// Whether the rows repeat a label and a page number twice: an index in two columns, which reads
+/// down each of them.
+priv fn is_two_column_index(rows: Vec<Vec<Cell>>) -> bool {
+    if rows.len() < 5 { return false }
+    let hits = rows.count { r => r.len() == 4 && has_two_letters(r[0].text) && is_page_number(r[1].text) && has_two_letters(r[2].text) && is_page_number(r[3].text) }
+    hits * 10 >= rows.len() * 8
+}
+
+priv fn has_two_letters(s: str) -> bool { count_letters(to_chars(s)) >= 2 }
+
+priv fn is_page_number(s: str) -> bool {
+    let t = trim_both(s)
+    t.len() <= 4 && is_digits(t)
+}
+
+/// Whether a table found among joined rows is one, and not text or an index.
+priv fn is_real_table(block: Block) -> bool {
+    let .Table { header, rows } = block else { return false }
+    let columns = table_column_count(block)
+    if columns < 2 { return false }
+    if columns == 4 {
+        let all: Vec<Vec<Cell>> = []
+        if header is .Some(h) { all.push(h.clone()) }
+        all.append_cloned(rows)
+        if is_two_column_index(all) { return false }
+    }
+    let cells: u64 = 0
+    let long: u64 = 0
+    for row in rows {
+        for c in row {
+            if is_blank(c.text) { continue }
+            cells += 1
+            if words_of(c.text).len() >= CR_LONG_CELL_WORDS { long += 1 }
+        }
+    }
+    cells > 0 && long.to_f32() <= CR_MAX_LONG_CELLS * cells.to_f32()
+}
+
+/// The tables that the usual search finds in the joined rows, if they cover most of them.
+priv fn tables_in_rows(merged: Vec<ProjectedLine>) -> Option<Vec<TableRun>> {
+    let runs = detect_tables(merged)
+    absorb_cross_region_headers(merged, mut runs)
+    let covered: u64 = 0
+    for r in runs {
+        if is_real_table(r.block) { covered += r.end - r.start }
+    }
+    if covered.to_f32() >= CR_MIN_COVERAGE * merged.len().to_f32() { .Some(runs) } else { .None }
+}
+
+/// A row of a table of labels and descriptions.
+@derive(Default)
+priv struct TwoColRow { label: Cell = Cell {}, text: Cell = Cell {}, bold: bool = false }
+
+/// Adds the lines `idxs` to a cell.
+priv fn grow_cell(mut cell: Cell, lines: Vec<ProjectedLine>, idxs: Vec<u64>) {
+    if !cell.text.is_empty() { cell.text.push(" ") }
+    cell.text.push(std.text.join(idxs.map { i => trim_both(lines[i].text).to_owned() }, " "))
+    for i in idxs {
+        Rect.extend(mut cell.bbox, lines[i].bbox)
+        cell.text_item_indices.append_move(line_items_in_reading_order(lines[i]))
+    }
+}
+
+/// A table of labels and descriptions, built from the two sides. The usual search leaves such
+/// text alone when, say, the labels are numbered, but here the cut shows that there are two
+/// columns. Each label starts a row, unless it goes on with the one right above it.
+priv fn label_table(lines: Vec<ProjectedLine>, clusters: Vec<RowCluster>, tolerance: f32) -> Option<Vec<TableRun>> {
+    let rows: Vec<TwoColRow> = []
+    let label_bottom: Option<f32> = .None
+    let bbox: Option<Rect> = .None
+    for c in clusters {
+        if !c.left.is_empty() {
+            let box = leaf_of(lines, c.left, 0, 0)
+            let height = (box.y1 - box.y0).max(1.0)
+            let wraps = label_bottom is .Some(b) && box.y0 - b <= CR_LABEL_WRAP_GAP * height.min(tolerance * 2.0)
+            if !wraps { rows.push(TwoColRow { bold: c.left.all { i => lines[i].all_bold } }) }
+            let last = rows.len() - 1
+            grow_cell(mut rows[last].label, lines, c.left)
+            label_bottom = .Some(box.y1)
+        }
+        if !c.right.is_empty() {
+            if rows.is_empty() { rows.push(TwoColRow {}) }
+            let last = rows.len() - 1
+            grow_cell(mut rows[last].text, lines, c.right)
+        }
+        for i in c.left { Rect.extend(mut bbox, lines[i].bbox) }
+        for i in c.right { Rect.extend(mut bbox, lines[i].bbox) }
+    }
+    if rows.len() < CR_TWO_COL_MIN_ROWS || (rows.any { r => r.label.text.char_count() > CR_LABEL_MAX_CHARS }) { return .None }
+    if (rows.count { r => !r.label.text.is_empty() && !r.text.text.is_empty() }) < 2 { return .None }
+
+    let first: view TwoColRow = rows[0]
+    let is_short = first.label.text.char_count() <= 20 && first.text.text.char_count() <= 20
+    let has_header = !first.label.text.is_empty() && !first.text.text.is_empty() && (first.bold || is_short)
+    let header: Option<Vec<Cell>> = if has_header { .Some([first.label.clone(), first.text.clone()]) } else { .None }
+    let body_start: u64 = if has_header { 1 } else { 0 }
+    let body: Vec<Vec<Cell>> = []
+    for i in body_start..rows.len() { body.push([rows[i].label.clone(), rows[i].text.clone()]) }
+    if body.len() < 2 { return .None }
+    .Some([TableRun { start: 0, end: clusters.len(), body_start, bbox, block: .Table { header, rows: body } }])
+}
+
+priv fn tables_of_clusters(lines: Vec<ProjectedLine>, clusters: Vec<RowCluster>, merged: Vec<ProjectedLine>, tolerance: f32) -> Option<Vec<TableRun>> {
+    if tables_in_rows(merged) is .Some(runs) { return .Some(runs.clone()) }
+    label_table(lines, clusters, tolerance)
+}
+
+/// The lines of a pair of sides, parted by the height of the shorter side.
+priv struct TableBand { before: Vec<u64>, band: Vec<SideLine>, after: Vec<u64> }
+
+/// The lines beside the shorter side, and those of the taller one above and below it. `.None` when
+/// there are none of these, or when a line in between is a sentence, which would be a note or text
+/// next to the table.
+priv fn trim_to_band(lines: Vec<ProjectedLine>, set: Vec<SideLine>, left: LineLeaf, right: LineLeaf, tolerance: f32) -> Option<TableBand> {
+    let tall_is_left = left.y1 - left.y0 > right.y1 - right.y0
+    let short = if tall_is_left { right } else { left }
+    let out = TableBand { before: [], band: [], after: [] }
+    for s in set {
+        let y = middle_y(lines[s.line])
+        if s.is_left == tall_is_left && y < short.y0 - tolerance {
+            out.before.push(s.line)
+            continue
+        }
+        if s.is_left == tall_is_left && y > short.y1 + tolerance {
+            out.after.push(s.line)
+            continue
+        }
+        let words = words_of(lines[s.line].text).count { w => has_more_letters(w) }
+        if words >= CR_BAND_MAX_WORDS { return .None }
+        out.band.push(s)
+    }
+    if out.before.is_empty() && out.after.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn has_more_letters(word: str) -> bool {
+    let cs = to_chars(word)
+    count_letters(cs) > cs.count { c => is_ascii_digit(c) }
+}
+
+/// Whether a region reaches over the cut by little of its width.
+priv fn is_on_one_side(leaf: LineLeaf, cut: f32) -> bool {
+    let over = if middle_x(leaf) < cut { leaf.x1 - cut } else { cut - leaf.x0 }
+    over.max(0.0) <= CR_SIBLING_MAX_OVERLAP * (leaf.x1 - leaf.x0).max(1.0)
+}
+
+/// Which side comes first, or `.None` when the regions don't lie side by side.
+priv fn as_sides(a: LineLeaf, b: LineLeaf, lines: Vec<ProjectedLine>) -> Option<(LineLeaf, LineLeaf)> {
+    if a.x1 <= b.x0 - CR_MIN_COL_GAP_PT { return .Some((a, b)) }
+    if b.x1 <= a.x0 - CR_MIN_COL_GAP_PT { return .Some((b, a)) }
+    if !are_sliced_siblings(a, b, lines) { return .None }
+    .Some(if a.x0 <= b.x0 { (a, b) } else { (b, a) })
+}
+
+/// The regions on either side of `cut` that take part: those that share half their height with
+/// the pair, and then those between them in reading order. `.None` unless their lines follow each
+/// other without a gap.
+priv fn regions_of_pair(leaves: Vec<LineLeaf>, left: LineLeaf, right: LineLeaf, cut: f32) -> Option<Vec<LineLeaf>> {
+    let top = left.y0.min(right.y0) - 2.0
+    let bottom = left.y1.max(right.y1) + 2.0
+    let out: Vec<LineLeaf> = []
+    let is_taken = Vec.filled(leaves.len(), false)
+    for k in 0..leaves.len() {
+        let leaf = leaves[k]
+        if leaf.y1.min(bottom) - leaf.y0.max(top) < 0.5 * (leaf.y1 - leaf.y0).max(1.0) || !is_on_one_side(leaf, cut) { continue }
+        out.push(leaf)
+        is_taken[k] = true
+    }
+    if out.len() < 2 { return .None }
+    loop {
+        let (lo, hi) = line_range(out)
+        let covered: u64 = 0
+        for leaf in out { covered += leaf.end - leaf.start }
+        if covered == hi - lo { return .Some(out) }
+        let n = out.len()
+        for k in 0..leaves.len() {
+            if is_taken[k] || leaves[k].start < lo || leaves[k].end > hi || !is_on_one_side(leaves[k], cut) { continue }
+            out.push(leaves[k])
+            is_taken[k] = true
+        }
+        if out.len() == n { return .None }
+    }
+}
+
+/// The first line and the end of the last one.
+priv fn line_range(leaves: Vec<LineLeaf>) -> (u64, u64) {
+    let (lo, hi) = (std.u64.MAX, 0u64)
+    for leaf in leaves {
+        lo = std.num.min(lo, leaf.start)
+        hi = std.num.max(hi, leaf.end)
+    }
+    (lo, hi)
+}
+
+/// The first table to put together again. The page may have more, so ask again with it in place.
+pub fn find_cross_region_table_merge(lines: Vec<ProjectedLine>) -> Option<CrossRegionMerge> {
+    let leaves = build_leaves(lines)
+    for i in 0..leaves.len() {
+        for j in i + 1..leaves.len() {
+            if as_sides(leaves[i], leaves[j], lines) is .Some(sides) && merge_sides(lines, leaves, sides.0, sides.1) is .Some(m) {
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
+
+priv fn merge_sides(lines: Vec<ProjectedLine>, leaves: Vec<LineLeaf>, left: LineLeaf, right: LineLeaf) -> Option<CrossRegionMerge> {
+    let shared = left.y1.min(right.y1) - left.y0.max(right.y0)
+    if shared < CR_MIN_Y_OVERLAP * (left.y1 - left.y0).min(right.y1 - right.y0).max(1.0) { return .None }
+    let cut = (left.x1.min(right.x1) + right.x0.max(left.x0)) * 0.5
+    let regions = regions_of_pair(leaves, left, right, cut)?
+    let (start, end) = line_range(regions)
+
+    let set: Vec<SideLine> = []
+    let on_left: Vec<u64> = []
+    let on_right: Vec<u64> = []
+    for leaf in regions {
+        let is_left = middle_x(leaf) < cut
+        for i in leaf.start..leaf.end {
+            set.push(SideLine { line: i, is_left })
+            if is_left { on_left.push(i) } else { on_right.push(i) }
+        }
+    }
+    if on_left.is_empty() || on_right.is_empty() { return .None }
+    let left_box = leaf_of(lines, on_left, 0, 0)
+    let right_box = leaf_of(lines, on_right, 0, 0)
+    // text on either side means that the cut was right
+    if looks_like_prose(lines, on_left, left_box) || looks_like_prose(lines, on_right, right_box) || has_prose_leaf(lines, regions) {
+        return .None
+    }
+
+    let tolerance = CR_ROW_TOLERANCE * (upper_median(set.map { s => lines[s.line].bbox.height }) ?? 0.0).max(1.0)
+    let clusters = cluster_rows(lines, set, tolerance)
+    let aligned = clusters.count { c => c.is_aligned() }
+    let fewer = std.num.min(on_left.len(), on_right.len())
+    if aligned < CR_MIN_ALIGNED_ROWS || aligned.to_f32() < CR_MIN_ALIGNED_SHARE * fewer.to_f32() { return .None }
+    let path = shared_path(lines, set)
+    let merged = clusters.map { c => fuse_row(lines, c, path) }
+    if tables_of_clusters(lines, clusters, merged, tolerance) is .Some(runs) {
+        return .Some(CrossRegionMerge { start, end, before: [], merged, after: [], runs })
+    }
+    // perhaps most lines are those of the taller side above and below the table
+    let trim = trim_to_band(lines, set, left_box, right_box, tolerance)?
+    let rows = cluster_rows(lines, trim.band, tolerance)
+    if (rows.count { c => c.is_aligned() }) < CR_MIN_ALIGNED_ROWS { return .None }
+    let fused = rows.map { c => fuse_row(lines, c, path) }
+    let runs = tables_of_clusters(lines, rows, fused, tolerance)?
+    .Some(CrossRegionMerge {
+        start
+        end
+        before: trim.before.map { i => lines[i].clone() }
+        merged: fused
+        after: trim.after.map { i => lines[i].clone() }
+        runs
+    })
+}

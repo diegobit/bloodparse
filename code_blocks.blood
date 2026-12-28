@@ -1,0 +1,141 @@
+/// Lines in a font with even widths, which may be code or just typewritten text, and lines that
+/// are only ornament. Ported from LiteParse crates/liteparse/src/markdown_layout/classify.rs.
+namespace bloodparse;
+
+/// A run of lines in such a font.
+@derive(Default)
+pub struct CodeRun { lines: Vec<str> = [], bbox: Option<Rect> = .None, items: Vec<u64> = [] }
+
+/// The run as blocks: one of code, or paragraphs if it reads as text.
+pub fn CodeRun.blocks(move run: CodeRun) -> Vec<PositionedBlock> {
+    if run.lines.is_empty() { return [] }
+    let lang = detect_code_language(run.lines)
+    if lang.is_none() && reads_as_prose(run.lines) {
+        // which lines a paragraph came from is not kept, so the items are not known
+        let bbox = run.bbox
+        return typed_paragraphs(run.lines).map { t =>
+            PositionedBlock { block: .Paragraph { text: escape_inline(t), bold: false, italic: false }, bbox }
+        }
+    }
+    [PositionedBlock { block: .CodeBlock { lines: run.lines, lang }, bbox: run.bbox, text_item_indices: run.items }]
+}
+
+/// Typewritten lines as paragraphs, parted at empty lines, and where one ends a sentence and the
+/// next starts anew.
+priv fn typed_paragraphs(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let open: Vec<str> = []
+    for line in lines {
+        let t = trim_both(line).to_owned()
+        if !open.is_empty() && (t.is_empty() || (starts_anew(t) && ends_typed_sentence(open[open.len() - 1]))) {
+            out.push(std.text.join(open, " "))
+            open = []
+        }
+        if !t.is_empty() { open.push(t) }
+    }
+    if !open.is_empty() { out.push(std.text.join(open, " ")) }
+    out
+}
+
+priv fn starts_anew(s: str) -> bool {
+    let c = first_char(s)
+    is_uppercase(c) || is_ascii_digit(c) || c == '•' || c == '-' || c == '*'
+}
+
+priv fn ends_typed_sentence(s: str) -> bool {
+    match last_char(s) {
+        '.' | '!' | '?' | ':' | ')' => true
+        _ => false
+    }
+}
+
+/// Whether lines in such a font read as text: several words in most, and hardly any signs that
+/// code is full of.
+priv fn reads_as_prose(lines: Vec<str>) -> bool {
+    let rows: u64 = 0
+    let wordy: u64 = 0
+    let words: u64 = 0
+    let (wide, signs, visible) = (0u64, 0u64, 0u64)
+    for line in lines {
+        let n = words_of(line).len()
+        if n == 0 { continue }
+        rows += 1
+        words += n
+        if n >= 4 { wordy += 1 }
+        for c in to_chars(line) {
+            if is_whitespace(c) { continue }
+            visible += 1
+            if is_full_width(c) { wide += 1 }
+            if is_code_sign(c) { signs += 1 }
+        }
+    }
+    if rows == 0 { return false }
+    // Chinese, Japanese and Korean are always set in even widths, without spaces between words
+    if wide * 10 >= visible * 3 { return true }
+    words.to_f32() / rows.to_f32() >= 4.0 && signs.to_f32() < 0.02 * visible.to_f32() && wordy * 2 >= rows
+}
+
+priv fn is_full_width(c: u32) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xFF00 && c <= 0xFFEF)
+}
+
+priv fn is_code_sign(c: u32) -> bool {
+    match c {
+        '{' | '}' | '[' | ']' | ';' | '=' | '<' | '>' | '|' | '\\' | '$' | '^' | '~' | '`' => true
+        _ => false
+    }
+}
+
+const CPP_SIGNS: [str; 7] = ["#include", "std::", "int main", "nullptr", "->", "::", "template<"]
+const PYTHON_SIGNS: [str; 15] = [
+    "self.", "import ", "from ", "def ", "class ", "print(", "lambda ", "elif ", "f'", "f\"", "__", " for ", "len(", "sorted(", "range("
+]
+const PYTHON_BLOCKS: [str; 10] = ["if ", "for ", "while ", "def ", "class ", "elif ", "else", "try", "except", "with "]
+
+/// The language of code, where it clearly shows.
+priv fn detect_code_language(lines: Vec<str>) -> Option<str> {
+    let body = std.text.join(lines, "\n")
+    let first = first_char(trim_front(body))
+    if (first == '{' || first == '[') && body.contains("\":") { return .Some("json") }
+    let cpp: u64 = 0
+    for s in CPP_SIGNS {
+        if body.contains(s) { cpp += 1 }
+    }
+    if cpp >= 2 { return .Some("cpp") }
+    let python: u64 = 0
+    for s in PYTHON_SIGNS {
+        if body.contains(s) { python += 1 }
+    }
+    if python >= 2 || (python == 1 && (lines.any { l => opens_python_block(l) })) { return .Some("python") }
+    .None
+}
+
+/// Whether a line is like `if x > 0:`.
+priv fn opens_python_block(line: str) -> bool {
+    let t = trim_both(line)
+    if !t.ends_with(":") { return false }
+    for word in PYTHON_BLOCKS {
+        if t.starts_with(word) { return true }
+    }
+    false
+}
+
+/// How many signs of ornament a line has, such as `* * * *` or a lone dash. 0 when it has
+/// anything else, or nothing.
+pub fn count_divider_signs(text: str) -> u64 {
+    let n: u64 = 0
+    for c in to_chars(text) {
+        if is_whitespace(c) { continue }
+        if !is_divider_sign(c) { return 0 }
+        n += 1
+    }
+    n
+}
+
+priv fn is_divider_sign(c: u32) -> bool {
+    match c {
+        '*' | '-' | '_' | '–' | '—' | '•' | '·' | '●' | '▪' | '■' | '◦' | '★' | '☆' => true
+        _ => false
+    }
+}

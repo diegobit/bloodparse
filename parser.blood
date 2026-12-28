@@ -2,7 +2,7 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// OCR, Markdown, other file types, table models, layout blocks, screenshots and complexity signals
+/// OCR, other file types, table models, layout blocks, screenshots and complexity signals
 /// are not ported yet; `check_ported` refuses a configuration that asks for them.
 namespace bloodparse;
 
@@ -10,6 +10,8 @@ pub struct ParseResult {
     /// The pages of the document, also those this parse left out.
     total_pages: u32
     pages: Vec<ParsedPage>
+    /// The document as Markdown, when that is the output format.
+    markdown: str = ""
     /// Pages that failed, when the configuration says to go on after one.
     page_errors: Vec<PageError> = []
     outline: Vec<OutlineTarget> = []
@@ -39,7 +41,6 @@ pub fn check_output_config(c: LiteParseConfig) fails { ParseError } {
 /// Refuses what LiteParse can do and this port can't yet, so that nothing is left out unsaid.
 pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
     if c.ocr_enabled { fail .Other("OCR is not ported yet; pass --no-ocr to read only the text in the PDF") }
-    if c.output_format == .Markdown { fail .Other("Markdown output is not ported yet; use text or json") }
     let missing: Vec<str> = []
     if c.effective_table_model().is_some() { missing.push("table models") }
     if c.extract_blocks { missing.push("extracting layout blocks") }
@@ -133,16 +134,20 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
     let extracted = std.sys.Clock.now()
     log_time(config, "extract", extracted - start, " (${pages.len()} pages)")
 
+    let wants_markdown = config.output_format == .Markdown
     let parsed: Vec<ParsedPage> = []
-    for p in move pages {
-        let page = project_page(move p, false)
-        turn_page_back(mut page)
-        parsed.push(move page)
+    for p in move pages { parsed.push(project_page(move p, wants_markdown)) }
+    let projected = std.sys.Clock.now()
+    log_time(config, "project", projected - extracted, "")
+    let markdown = ""
+    if wants_markdown {
+        markdown = write_markdown(mut parsed, outline, config)
+        canonicalize_image_refs(mut parsed, mut markdown, images)
+        log_time(config, "markdown", std.sys.Clock.now() - projected, "")
     }
-    let done = std.sys.Clock.now()
-    log_time(config, "project", done - extracted, "")
-    log_time(config, "total", done - start, "")
-    ParseResult { total_pages, pages: parsed, page_errors, outline, images, image_error_count, form_type, creator, producer, doc_meta, xfa_packets }
+    for page in mut parsed { turn_page_back(mut page) }
+    log_time(config, "total", std.sys.Clock.now() - start, "")
+    ParseResult { total_pages, pages: parsed, markdown, page_errors, outline, images, image_error_count, form_type, creator, producer, doc_meta, xfa_packets }
 }
 
 /// The facts about the file `data`. `doc` is that file opened, or its repaired copy.

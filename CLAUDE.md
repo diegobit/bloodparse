@@ -5,7 +5,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 ## Commands
 - `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`
 - Loop: `blood check`, `blood test`, `blood build -o ./bp`, `scripts/compare.py`
-- `scripts/compare.py` compares the text and JSON output byte for byte.
+- `scripts/compare.py` compares the text, JSON and Markdown output byte for byte.
 - `scripts/compare_items.py -v` compares every text item and page field with LiteParse's, before layout, and
   `scripts/compare_layout.py -v` compares the pages after it. They read the hidden command
   `bp dump FILE [--layout] [--markdown]`
@@ -43,7 +43,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `scripts/dump_signals.rs`). `fixtures/text_tables` is the tables without drawn lines (made with
   `scripts/dump_text_tables.rs`) and `fixtures/ruled_tables` those with (made with
   `scripts/dump_ruled_tables.rs`), each with a generated PDF of its own. `fixtures/extras` is its extras, image
-  digests and metadata for generated PDFs (saved with `scripts/compare_extras.py --save`). `fixtures/shapes`
+  digests and metadata for generated PDFs (saved with `scripts/compare_extras.py --save`). `fixtures/markdown` is its
+  Markdown (`--no-ocr`) for `made_up_pages.pdf` there and for the generated PDFs of the other checks. `fixtures/shapes`
   is its output for fonts it doesn't trust, with a made-up glyph database (from `scripts/dump_shapes.rs`).
   Never edit any of them to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on

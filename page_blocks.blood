@@ -1,0 +1,332 @@
+/// Turns a page into blocks. First come the tables that no region holds whole; then each region is
+/// read on its own, so that columns don't mix; then a paragraph that goes on in the next region is
+/// joined. Ported from LiteParse crates/liteparse/src/markdown_layout/classify.rs. The tables of
+/// its learned model are left out, as is its debug output.
+namespace bloodparse;
+
+/// What the blocks of a page depend on besides the page.
+pub struct BlockOptions {
+    sizes: Vec<HeadingSize> = []
+    /// The texts that repeat at the top or foot of the pages.
+    running: Set<str> = Set.new()
+    /// The page's lines, by place, that are no part of its text.
+    chrome: Set<u64> = Set.new()
+    /// The bookmarks that point at the page.
+    outline: Vec<OutlineTarget> = []
+    image_mode: ImageMode = .Placeholder
+}
+
+/// How many cut tables are put together again on one page.
+const MAX_CROSS_REGION_MERGES: u64 = 3
+
+/// The columns of a table, by its first row; 0 for another block.
+pub fn table_column_count(block: Block) -> u64 {
+    let .Table { header, rows } = block else { return 0 }
+    if header is .Some(h) { return h.len() }
+    if rows.is_empty() { 0 } else { rows[0].len() }
+}
+
+/// How many cells of a table have text, and how many a digit.
+priv fn filled_and_numeric(block: Block) -> (u64, u64) {
+    let .Table { header, rows } = block else { return (0, 0) }
+    let filled: u64 = 0
+    let numeric: u64 = 0
+    let all: Vec<Vec<Cell>> = []
+    if header is .Some(h) { all.push(h.clone()) }
+    all.append_cloned(rows)
+    for row in all {
+        for c in row {
+            if !is_blank(c.text) { filled += 1 }
+            if (to_chars(c.text).any { u => is_ascii_digit(u) }) { numeric += 1 }
+        }
+    }
+    (filled, numeric)
+}
+
+/// Whether the table found in one region has two columns or more, and 60% of the numbers of one found on the whole page, or
+/// of its filled cells when that has no numbers.
+priv fn covers_whole_table(local: Block, whole: Block) -> bool {
+    if table_column_count(local) < 2 { return false }
+    let (filled, numeric) = filled_and_numeric(local)
+    let (all_filled, all_numeric) = filled_and_numeric(whole)
+    if all_numeric == 0 { return filled.to_f32() >= 0.6 * all_filled.to_f32() }
+    numeric.to_f32() >= 0.6 * all_numeric.to_f32()
+}
+
+/// The lines that are running headers and footers: those in `chrome`, and repeated ones from the
+/// page's edges inwards. A repeated line with one of the page's own between it and the edge is
+/// text, such as "Hall B, doors open 08:30" below each day's heading.
+priv fn running_lines_from_the_edges(page: ParsedPage, running: Set<str>, chrome: Set<u64>) -> Set<u64> {
+    let dropped = chrome.clone()
+    if running.len() == 0 { return dropped }
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    let headers = open_lines(lines, dropped).filter { i => is_running_header(lines[i], page, running) }
+    headers.sort_by { a, b => total_cmp(lines[a].bbox.y, lines[b].bbox.y) }
+    for i in headers {
+        if !(open_lines(lines, dropped).any { j => !is_blank(lines[j].text) && line_bottom(lines[j]) <= lines[i].bbox.y }) { dropped.insert(i) }
+    }
+    let footers = open_lines(lines, dropped).filter { i => is_running_footer(lines[i], page, running) }
+    footers.sort_by { a, b => total_cmp(line_bottom(lines[b]), line_bottom(lines[a])) }
+    for i in footers {
+        if !(open_lines(lines, dropped).any { j => !is_blank(lines[j].text) && lines[j].bbox.y >= line_bottom(lines[i]) }) { dropped.insert(i) }
+    }
+    dropped
+}
+
+priv fn open_lines(lines: Vec<ProjectedLine>, dropped: Set<u64>) -> Vec<u64> { Vec.from_fn(lines.len()) { i => i }.filter { i => !dropped.contains(i) } }
+
+/// The page's images that go into the text. One as large as the page is its background, or the
+/// scan that its text was read from.
+pub fn placed_images(page: ParsedPage) -> Vec<ImageRef> {
+    page.image_refs.filter { r => !covers_size(r.bbox.width, r.bbox.height, page.page_width, page.page_height) }
+}
+
+/// Whether the page is a table of contents: by its entries, or by its title when layout lost the
+/// page numbers after the dots. A few long lines of text below the title mean that it is not.
+priv fn is_contents_page(page: ParsedPage) -> bool {
+    if page_is_toc(page) { return true }
+    let has_title = false
+    let long_lines: u64 = 0
+    for line in page.projected_lines {
+        if is_rotated_line(line) || is_blank(line.text) { continue }
+        let text = trim_both(line.text)
+        let chars = text.char_count()
+        if !has_title {
+            if is_toc_title(text) {
+                has_title = true
+            } else if chars > 40 { return false }
+            continue
+        }
+        // rows of dots belong to the entries
+        if chars < 80 || count_letters(to_chars(text)).to_f32() / chars.to_f32() < 0.3 { continue }
+        long_lines += 1
+        if long_lines >= 3 { return false }
+    }
+    has_title
+}
+
+/// Tables that stand on their own, and the lines that are in them.
+priv struct GlobalTables { found: Vec<Interruption> = [], used: Set<u64> = Set.new() }
+
+/// The tables with drawn lines whose rows lie in several regions. One that a region also has, or
+/// most of it, is left to the region.
+priv fn tables_across_regions(lines: Vec<ProjectedLine>, page: ParsedPage, segs: RuleSegments) -> GlobalTables {
+    let out = GlobalTables {}
+    for t in detect_ruled_tables_global(lines, segs, page.page_width, page.page_height) {
+        // a box around text, without a line inside, is a table of one column
+        if table_column_count(t.run.block) < 2 { continue }
+        let groups = by_region(lines, t.consumed)
+        if groups.len() < 2 || (groups.any { g => region_has_table(lines, g, t, page, segs) }) { continue }
+        let top = std.f32.INFINITY
+        for i in t.consumed {
+            top = top.min(lines[i].bbox.y)
+            out.used.insert(i)
+        }
+        for note in t.run.interstitials {
+            if !is_blank(note.text) { out.found.push(Interruption { y: top, is_table: true, block: note_block(note) }) }
+        }
+        let block = PositionedBlock { block: t.run.block.clone(), bbox: t.run.bbox, text_item_indices: t.run.item_indices.clone() }
+        out.found.push(Interruption { y: top, is_table: true, block })
+    }
+    out
+}
+
+/// The lines `idxs` by the region they are in.
+priv fn by_region(lines: Vec<ProjectedLine>, idxs: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in idxs {
+        let at: Option<u64> = .None
+        for g in 0..out.len() {
+            if lines[out[g][0]].region_path == lines[i].region_path { at = .Some(g) }
+        }
+        if at is .Some(g) { out[g].push(i) } else { out.push([i]) }
+    }
+    out
+}
+
+/// Whether the lines `idxs` of one region already make most of table `t`.
+priv fn region_has_table(lines: Vec<ProjectedLine>, idxs: Vec<u64>, t: RuledTable, page: ParsedPage, segs: RuleSegments) -> bool {
+    if idxs.len() < 2 || idxs.len() * 4 < t.consumed.len() { return false }
+    let own = idxs.map { i => lines[i].clone() }
+    (detect_ruled_tables(own, segs, page.page_width, page.page_height).any { r => covers_whole_table(r.block, t.run.block) })
+        || (detect_tables(own).any { r => covers_whole_table(r.block, t.run.block) })
+}
+
+/// The tables of the lines from `start` to `end`, which were joined from several regions.
+priv struct JoinedRows { start: u64, end: u64, runs: Vec<TableRun> }
+
+/// Puts tables together that were cut between their columns. Answers the lines with their rows
+/// whole, and where these are.
+priv fn join_cut_tables(move lines: Vec<ProjectedLine>) -> (Vec<ProjectedLine>, Vec<JoinedRows>) {
+    let joined: Vec<JoinedRows> = []
+    for _ in 0..MAX_CROSS_REGION_MERGES {
+        let .Some(m) = find_cross_region_table_merge(lines) else { break }
+        let start = m.start + m.before.len()
+        let end = start + m.merged.len()
+        let next = lines.slice(0, m.start)
+        next.append_cloned(m.before)
+        next.append_cloned(m.merged)
+        next.append_cloned(m.after)
+        let after = next.len()
+        next.append_move(lines.slice(m.end, lines.len()))
+        // rows joined before are joined anew, or move with the lines above them
+        joined.retain { j => j.end <= m.start || j.start >= m.end }
+        for j in mut joined {
+            if j.start >= m.end {
+                j.start = after + (j.start - m.end)
+                j.end = after + (j.end - m.end)
+            }
+        }
+        joined.push(JoinedRows { start, end, runs: m.runs.clone() })
+        lines = next
+    }
+    (lines, joined)
+}
+
+/// Whether region of line `i` ends before it. Joined rows stay apart from what is around them, as
+/// two tables may have the same path.
+priv fn starts_region(lines: Vec<ProjectedLine>, joined: Vec<JoinedRows>, i: u64) -> bool {
+    lines[i].region_path != lines[i - 1].region_path || (joined.any { j => j.start == i || j.end == i })
+}
+
+/// The page's rules, figures and tables across regions, from the top.
+priv fn page_interruptions(page: ParsedPage, image_mode: ImageMode, move tables: Vec<Interruption>) -> Vec<Interruption> {
+    let out: Vec<Interruption> = []
+    for r in detect_horizontal_rules(page) {
+        out.push(Interruption { y: r.y, is_table: false, block: PositionedBlock { block: .HorizontalRule, bbox: .Some(r) } })
+    }
+    if image_mode != .Off {
+        for r in placed_images(page) {
+            let block = PositionedBlock { block: .Figure { id: r.id.clone(), format: r.format.clone() }, bbox: .Some(r.bbox) }
+            out.push(Interruption { y: r.bbox.y, is_table: false, block })
+        }
+    }
+    out.append_move(tables)
+    out.sort_by { a, b => total_cmp(a.y, b.y) }
+    out
+}
+
+/// The blocks of a page, in reading order.
+pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlock> {
+    let dropped = running_lines_from_the_edges(page, options.running, options.chrome)
+    let lines: Vec<ProjectedLine> = []
+    let footers: Vec<PositionedBlock> = []
+    for i in 0..page.projected_lines.len() {
+        if dropped.contains(i) { continue }
+        let line: view ProjectedLine = page.projected_lines[i]
+        // Page numbers at the foot come last. In a table's region they could spoil the table.
+        if !footers.is_empty() || (line.region_path.len() == 1 && line.region_path[0] == FOOTER_PATH) {
+            footers.push(block_of_line(.Paragraph { text: line.text.clone(), bold: false, italic: false }, line))
+        } else { lines.push(page.projected_lines[i].clone()) }
+    }
+    let rules = PageRules {
+        segs: extract_rule_segments(page.graphics)
+        sizes: options.sizes.clone()
+        outline: options.outline.clone()
+        is_toc: is_contents_page(page)
+        is_turned: rotated_text_is_content(page)
+    }
+    let global = tables_across_regions(lines, page, rules.segs)
+    let used = std.mem.take(mut global.used)
+    if used.len() > 0 {
+        let rest: Vec<ProjectedLine> = []
+        for i in 0..lines.len() {
+            if !used.contains(i) { rest.push(lines[i].clone()) }
+        }
+        lines = rest
+    }
+    // the numbers and titles of a table of contents would make a fine table
+    let joined: Vec<JoinedRows> = []
+    if !rules.is_toc {
+        let (whole, found) = join_cut_tables(lines)
+        lines = whole
+        joined = found
+    }
+
+    let interruptions = page_interruptions(page, options.image_mode, global.found)
+    let next: u64 = 0
+    let blocks: Vec<PositionedBlock> = []
+    // where the blocks of each region start
+    let starts: Vec<u64> = []
+    let from: u64 = 0
+    for to in 1..=lines.len() {
+        if to < lines.len() && !starts_region(lines, joined, to) { continue }
+        let own_lines = lines.slice(from, to)
+        let top = std.f32.INFINITY
+        let bottom = -std.f32.INFINITY
+        for l in own_lines {
+            top = top.min(l.bbox.y)
+            bottom = bottom.max(line_bottom(l))
+        }
+        while next < interruptions.len() && interruptions[next].y < top {
+            blocks.push(interruptions[next].block.clone())
+            next += 1
+        }
+        let own: Vec<Interruption> = []
+        while next < interruptions.len() && interruptions[next].y <= bottom {
+            own.push(Interruption { y: interruptions[next].y, is_table: interruptions[next].is_table, block: interruptions[next].block.clone() })
+            next += 1
+        }
+        let known: Option<Vec<TableRun>> = .None
+        for j in joined {
+            if j.start == from && j.end == to { known = .Some(j.runs.clone()) }
+        }
+        let start = blocks.len()
+        blocks.append_move(classify_region(own_lines, own, page, rules, known))
+        if blocks.len() > start { starts.push(start) }
+        from = to
+    }
+    while next < interruptions.len() {
+        blocks.push(interruptions[next].block.clone())
+        next += 1
+    }
+
+    let out: Vec<PositionedBlock> = []
+    for pb in stitch_regions(blocks, starts) {
+        let block = pb.block.clone()
+        block = if has_covered_cells(block) { defer_table_cleanup(block) } else { decorate_table(clean_table(block), page.text_items) }
+        out.push(PositionedBlock { block, bbox: pb.bbox, text_item_indices: pb.text_item_indices.clone() })
+    }
+    out.append_move(footers)
+    out
+}
+
+/// Joins a paragraph at the end of a region with one at the start of the next, when a word or a
+/// sentence goes on there. `starts` says where the blocks of each region start.
+priv fn stitch_regions(move blocks: Vec<PositionedBlock>, starts: Vec<u64>) -> Vec<PositionedBlock> {
+    if starts.len() <= 1 { return blocks }
+    let is_start = Vec.filled(blocks.len(), false)
+    for k in 1..starts.len() { is_start[starts[k]] = true }
+    let out: Vec<PositionedBlock> = []
+    let i: u64 = 0
+    for pb in move blocks {
+        let may_join = is_start[i] && !out.is_empty()
+        i += 1
+        if may_join && joined_across(out[out.len() - 1].block, pb.block) is .Some(block) {
+            let last = out.len() - 1
+            out[last].block = block.clone()
+            absorb(mut out[last], pb)
+            continue
+        }
+        out.push(pb)
+    }
+    out
+}
+
+/// Both paragraphs as one, if `b` goes on with `a`.
+priv fn joined_across(a: Block, b: Block) -> Option<Block> {
+    let .Paragraph { text, bold, italic } = a else { return .None }
+    let .Paragraph { text: more, bold: false, italic: false } = b else { return .None }
+    if !starts_lowercase(trim_front(more)) { return .None }
+    let joined = text.clone()
+    if ends_open_hyphen(text) {
+        joined = trim_back(text).to_owned()
+        // the hyphen stays after a digit, as in "pyridine-3-"
+        if is_soft_hyphen_break(text, more) { drop_end(mut joined, 1) }
+    } else {
+        if is_closing(last_char(trim_back(text))) { return .None }
+        joined.push(" ")
+    }
+    joined.push(trim_front(more))
+    .Some(.Paragraph { text: joined, bold, italic })
+}
