@@ -1,0 +1,158 @@
+/// Joining what the searches for tables found. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs (`merge_table_runs` and what it needs) and
+/// crates/liteparse/src/markdown_layout/classify.rs (`table_block_is_prose`).
+namespace bloodparse;
+
+/// How many cells of a table have text. 0 for another block.
+pub fn run_filled_cells(run: TableRun) -> u64 {
+    let .Table { header, rows } = run.block else { return 0 }
+    let n: u64 = 0
+    if header is .Some(cells) { n += filled_cells(cells) }
+    for row in rows { n += filled_cells(row) }
+    n
+}
+
+priv fn filled_cells(cells: Vec<Cell>) -> u64 { cells.count { c => !is_blank(c.text) } }
+
+/// The columns of a table, by its first row below the header.
+priv fn body_width(run: TableRun) -> u64 {
+    let .Table { rows, .. } = run.block else { return 0 }
+    if rows.is_empty() { 0 } else { rows[0].len() }
+}
+
+priv fn runs_overlap(a: TableRun, b: TableRun) -> bool { !(b.end <= a.start || b.start >= a.end) }
+
+/// All tables of a region in order, from those with drawn lines and those without. Where two
+/// overlap the drawn one stays, unless it has a single column and the other more, or the other
+/// has far more text in cells: then the lines were a decoration around it.
+pub fn merge_table_runs(move ruled: Vec<TableRun>, move borderless: Vec<TableRun>) -> Vec<TableRun> {
+    let kept: Vec<TableRun> = []
+    for r in move ruled {
+        let is_single = r.block is .Table { .. } && body_width(r) <= 1
+        let filled = r.filled_without_merges.unwrap_or(run_filled_cells(r))
+        let is_beaten = borderless.any { b =>
+            runs_overlap(r, b) && ((is_single && body_width(b) >= 2) || run_filled_cells(b) >= filled * 2 + 4)
+        }
+        if !is_beaten { kept.push(r) }
+    }
+    for b in move borderless {
+        if !(kept.any { r => runs_overlap(r, b) }) { kept.push(b) }
+    }
+    kept.sort_by { a, b => a.start.cmp(b.start) }
+    for run in mut kept { join_wrapped_rows(mut run.block) }
+    kept
+}
+
+priv fn join_wrapped_rows(mut block: Block) {
+    match move std.mem.replace(mut block, .HorizontalRule) {
+        .Table { header, rows } => {
+            let joined = rows
+            merge_continuation_rows(mut joined)
+            block = .Table { header, rows: joined }
+        }
+        other => { block = other }
+    }
+}
+
+/// Joins the rows that only go on with the text of the row above, as each line of a wrapped cell
+/// makes a row. They have no label in the first column, so at least half of the rows must have
+/// one: in a table with a sparse first column every row would look like that.
+pub fn merge_continuation_rows(mut rows: Vec<Vec<Cell>>) {
+    if rows.len() < 2 { return }
+    let labelled = rows.count { r => !r.is_empty() && !is_blank(r[0].text) }
+    if labelled * 2 < rows.len() { return }
+    let out: Vec<Vec<Cell>> = []
+    for row in move std.mem.take(mut rows) {
+        if out.is_empty() || !is_continuation_row(out[out.len() - 1], row) {
+            out.push(row)
+            continue
+        }
+        let k = out.len() - 1
+        for i in 0..row.len() {
+            if is_blank(row[i].text) { continue }
+            out[k][i].text.push(" ")
+            out[k][i].text.push(trim_both(row[i].text))
+            if row[i].bbox is .Some(b) { Rect.extend(mut out[k][i].bbox, b) }
+            out[k][i].text_item_indices.append_copy(row[i].text_item_indices)
+        }
+    }
+    rows = out
+}
+
+/// Whether `row` goes on with the one before it: it has no label, only fills columns with text,
+/// has no value, as numbers don't wrap, and in some column reads on.
+priv fn is_continuation_row(prev: Vec<Cell>, row: Vec<Cell>) -> bool {
+    if row.len() != prev.len() || row.len() < 2 || !is_blank(row[0].text) || is_blank(prev[0].text) { return false }
+    let reads_on = false
+    for i in 1..row.len() {
+        if is_blank(row[i].text) { continue }
+        if is_blank(prev[i].text) || is_value_like(row[i].text) { return false }
+        if !(ends_with_any(prev[i].text, ".!?") && starts_uppercase(row[i].text)) { reads_on = true }
+    }
+    reads_on
+}
+
+/// Whether the last character of `text`, before spaces, is one of `marks`, which are ASCII.
+priv fn ends_with_any(text: str, marks: str) -> bool {
+    let t = trim_back(text)
+    if t.is_empty() { return false }
+    for i in 0..marks.len() {
+        if t.byte(t.len() - 1) == marks.byte(i) { return true }
+    }
+    false
+}
+
+/// Whether the first letter of `text` is a capital.
+priv fn starts_uppercase(text: str) -> bool {
+    for c in to_chars(text) {
+        if is_alphabetic(c) { return is_uppercase(c) }
+    }
+    false
+}
+
+/// Whether the cells of a table read as columns of running text: most are no numbers, and the
+/// text of a cell often goes on in the one below.
+pub fn table_block_is_prose(block: Block) -> bool {
+    let grid: Vec<Vec<str>> = []
+    match block {
+        .Table { header, rows } => {
+            if header is .Some(cells) { grid.push(cells.map { c => c.text.clone() }) }
+            for r in rows { grid.push(r.map { c => c.text.clone() }) }
+        }
+        .MergedTable { rows, .. } => {
+            for r in rows { grid.push(r.map { c => c.text.clone() }) }
+        }
+        _ => return false
+    }
+    let counts: Vec<u64> = []
+    let numeric: u64 = 0
+    let n_cols: u64 = 0
+    for r in grid {
+        n_cols = std.num.max(n_cols, r.len())
+        for t in r {
+            if is_blank(t) { continue }
+            let n = words_of(t).len()
+            counts.push(n)
+            if n <= 3 && (to_chars(t).any { c => is_ascii_digit(c) }) { numeric += 1 }
+        }
+    }
+    if counts.len() < 6 || numeric * 10 >= counts.len() * 3 { return false }
+    counts.sort()
+    let usual = counts[counts.len() / 2]
+    if usual < 2 { return false }
+    let pairs: u64 = 0
+    let flowing: u64 = 0
+    for c in 0..n_cols {
+        let above: Option<u64> = .None
+        for r in 0..grid.len() {
+            if c >= grid[r].len() || is_blank(grid[r][c]) { continue }
+            if above is .Some(a) && r <= a + 2 {
+                pairs += 1
+                if !ends_with_any(grid[a][c], ".!?:;") && starts_lowercase(trim_front(grid[r][c])) { flowing += 1 }
+            }
+            above = .Some(r)
+        }
+    }
+    // cells of a few words are lines of narrow columns, where chance pairs are more common
+    pairs >= 3 && flowing * 10 >= pairs * (if usual >= 4 { 4 } else { 6 })
+}

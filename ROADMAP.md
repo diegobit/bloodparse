@@ -46,9 +46,10 @@ Refused with a message until all of its parts are in (`markdown_layout/`, about 
       each page and line equals LiteParse's on every fixture (`scripts/compare_signals.py`), and did on 20 papers from
       arXiv and thousands of generated PDFs and pages. Left out: running lines found by the layout model
 - [x] Tables without drawn lines (`tables.rs`, to line 4010). The tables equal LiteParse's on every fixture
-      (`scripts/compare_text_tables.py`), and did on 34 papers from arXiv and thousands of generated pages.
-      `validated_ruled_table_rects` is left for the next part, as it needs drawn lines
-- [ ] Tables with drawn lines (the rest of `tables.rs`)
+      (`scripts/compare_text_tables.py`), and did on 34 papers from arXiv and thousands of generated pages
+- [x] Tables with drawn lines (the rest of `tables.rs`). The tables found equal LiteParse's on every fixture
+      (`scripts/compare_ruled_tables.py`), and did on 16 papers from arXiv and thousands of generated pages. Left out:
+      its test with OCR words, until OCR is in
 - [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Nothing calls it yet. Its output equalled
       LiteParse's for the blocks LiteParse finds in the fixtures and 32 papers from arXiv, and for thousands of
       generated ones. Left out: joining the header above a table that the table model found (`absorb_header_band`)

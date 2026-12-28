@@ -1,0 +1,75 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+test "gutters go, but a narrow column with text stays" {
+    // padded cell borders leave gutters 20 points wide between the columns
+    let xs: Vec<f32> = [40.0, 140.0, 160.0, 260.0, 280.0, 380.0]
+    let rows = [
+        line_with_spans([("alpha", 45.0), ("beta", 165.0), ("gamma", 285.0)], 100.0, 10.0),
+        line_with_spans([("delta", 45.0), ("eps", 165.0), ("zeta", 285.0)], 120.0, 10.0),
+    ]
+    collapse_gutters(mut xs, ink_centres(rows.to_vec(), true))
+    assert xs.len() == 4
+
+    let narrow: Vec<f32> = [40.0, 60.0, 200.0, 380.0]
+    let numbered = [
+        line_with_spans([("1", 45.0), ("desc", 65.0), ("more text", 205.0)], 100.0, 10.0),
+        line_with_spans([("2", 45.0), ("desc two", 65.0), ("text here", 205.0)], 120.0, 10.0),
+    ]
+    collapse_gutters(mut narrow, ink_centres(numbered.to_vec(), true))
+    assert narrow == [40.0, 60.0, 200.0, 380.0]
+}
+
+test "an empty column of usual width is no gutter" {
+    let xs: Vec<f32> = [40.0, 240.0, 440.0, 640.0]
+    let rows = [line_with_spans([("K+", 45.0)], 100.0, 10.0), line_with_spans([("Na+", 45.0)], 120.0, 10.0)]
+    collapse_gutters(mut xs, ink_centres(rows.to_vec(), true))
+    assert xs == [40.0, 240.0, 440.0, 640.0]
+}
+
+/// Four columns' rules, `short` of them no higher than the box around a phrase at x 140 to 162.
+priv fn rules_with_box(short: u64) -> RuleGroup {
+    let vs: Vec<Rule> = []
+    for i in 0..4u64 {
+        let at = i.to_f32() * 100.0
+        vs.push(if i >= 4 - short { Rule { at, from: 40.0, to: 49.0 } } else { Rule { at, from: 0.0, to: 100.0 } })
+    }
+    vs.push(Rule { at: 140.0, from: 40.0, to: 49.0 })
+    vs.push(Rule { at: 162.0, from: 40.0, to: 49.0 })
+    RuleGroup { hs: Vec.from_fn(5) { r => Rule { at: r.to_f32() * 25.0, from: 0.0, to: 300.0 } }, vs }
+}
+
+test "a box around a phrase in a cell makes no column" {
+    assert long_vertical_rules(rules_with_box(0)).map { v => v.at } == [0.0, 100.0, 200.0, 300.0]
+}
+
+test "short rules stay when they leave fewer than two columns" {
+    assert long_vertical_rules(rules_with_box(2)).len() == 6
+}
+
+priv fn reaching(from: [f32], to: [f32]) -> Vec<Rule> { Vec.from_fn(from.len()) { i => Rule { at: i.to_f32(), from: from[i], to: to[i] } } }
+
+test "the outer columns come from the horizontal rules" {
+    let xs: Vec<f32> = [123.8, 382.9, 652.1]
+    extend_edges(mut xs, reaching([29.7, 29.7, 29.8], [930.3, 930.3, 930.2]), 0.0, [50.0, 900.0])
+    assert xs == [29.7, 123.8, 382.9, 652.1, 930.3]
+}
+
+test "a band lower than any row is a rule that goes on too far" {
+    let ys: Vec<f32> = [181.4, 207.8, 234.2]
+    extend_edges(mut ys, reaching([181.4], [249.7]), 26.4, [240.0])
+    assert ys == [181.4, 207.8, 234.2]
+}
+
+test "an outer band without text is no column" {
+    let xs: Vec<f32> = [123.8, 382.9, 652.1]
+    extend_edges(mut xs, reaching([29.7], [930.3]), 0.0, [])
+    assert xs == [123.8, 382.9, 652.1]
+}
+
+test "one rule that goes on too far makes no column" {
+    let xs: Vec<f32> = [123.8, 382.9, 652.1]
+    extend_edges(mut xs, reaching([29.7, 124.0, 123.9], [652.0, 652.2, 930.3]), 0.0, [50.0, 900.0])
+    assert xs == [123.8, 382.9, 652.1]
+}

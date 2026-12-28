@@ -1,0 +1,101 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+test "a run over several columns splits at spaces near their rules" {
+    let parts = split_span_at_rules(text_item("214015-E 234459-E 394897-E", 82.6, 0.0, 26.0 * 6.67, 8.0), [70.0, 139.3, 200.0, 270.0])
+    assert parts.map { p => p.text.clone() } == ["214015-E", "234459-E", "394897-E"]
+    assert parts[1].x > 139.3 && parts[0].x + parts[0].width < 142.0
+    assert split_span_at_rules(text_item("Continuous prose crossing", 82.6, 0.0, 150.0, 8.0), [70.0, 120.0, 270.0]).len() == 1
+}
+
+test "a turned run is not split" {
+    let it = text_item("66 St Lincoln", 119.0, 0.0, 25.0, 40.0)
+    it.rotation = 270.0
+    assert split_span_at_rules(it, [100.0, 132.6, 200.0]).map { p => p.text.clone() } == ["66 St Lincoln"]
+}
+
+/// Words from `x` on, each letter `letter` wide and `space` between them.
+priv fn spaced_run(text: str, x: f32, letter: f32, space: f32) -> TextItem {
+    let it = text_item(text, x, 0.0, 0.0, 10.0)
+    it.font_size = .Some(10.0)
+    let at = x
+    for w in words_of(text) {
+        let width = w.char_count().to_f32() * letter
+        it.words.push(WordBox { text: w.clone(), x: at, y: 0.0, width, height: 10.0 })
+        at += width + space
+    }
+    it.width = at - space - x
+    it
+}
+
+priv fn line_of_runs(move runs: Vec<TextItem>, y: f32) -> ProjectedLine {
+    let text = std.text.join(runs.map { r => r.text.clone() }, " ")
+    let line = plain_line(text, runs[0].x, y, 10.0, 10.0)
+    let last: view TextItem = runs[runs.len() - 1]
+    line.bbox.width = last.x + last.width - runs[0].x
+    for r in mut runs {
+        r.y = y
+        for w in mut r.words { w.y = y }
+    }
+    line.span_item_indices = Vec.from_fn(runs.len()) { i => i }
+    line.spans = runs
+    line
+}
+
+priv fn prose_line(y: f32) -> ProjectedLine {
+    line_of_runs([spaced_run("During the year ended September 30, 2025, compensation expense increased $1.3 billion, or 2.8%, compared", 10.0, 3.0, 2.0)], y)
+}
+
+priv fn data_line(cells: [str], y: f32) -> ProjectedLine {
+    line_of_runs(Vec.from_fn(cells.len()) { c => spaced_run(cells[c], 10.0 + 100.0 * c.to_f32(), 5.0, 2.0) }, y)
+}
+
+const PROSE_TEST_XS: [f32; 4] = [0.0, 100.0, 200.0, 330.0]
+
+/// The lines that a global search puts in a grid with rows 20 points high.
+priv fn taken_lines(lines: Vec<ProjectedLine>) -> Vec<u64> {
+    let ys = Vec.from_fn(lines.len() + 1) { r => r.to_f32() * 20.0 }
+    let .Some(grid) = assign_cells(lines, PROSE_TEST_XS.to_vec(), ys, [], true) else { return [] }
+    grid.consumed.clone()
+}
+
+test "running text over three columns stops the table" {
+    let line = prose_line(0.0)
+    let words: view Vec<WordBox> = line.spans[0].words
+    let xs = [0.0f32, words[5].x + words[5].width + 1.0, words[10].x + words[10].width + 1.0, 330.0]
+    assert is_running_prose(line) && is_prose_across(line, xs.to_vec())
+}
+
+test "a first row with wide gaps between its cells goes on" {
+    let line = line_of_runs([
+        spaced_run("1 Ashley Gables Buckhead 530 E Paces", 10.0, 2.0, 2.0),
+        spaced_run("Ferry Rd NE 2019 Residential", 120.0, 2.0, 2.0),
+        spaced_run("94% 325 0.6 Miles $2,443", 220.0, 2.0, 2.0),
+    ], 0.0)
+    assert is_running_prose(line)
+    assert assign_cells([line], [0.0, 100.0, 200.0, 300.0], [0.0, 20.0], [], true) is .Some(grid) && grid.consumed == [0]
+}
+
+test "a note across the table keeps the rows below it" {
+    assert is_prose_across(prose_line(25.0), PROSE_TEST_XS.to_vec())
+    let lines = [data_line(["Cash", "1,000", "900"], 5.0), prose_line(25.0), data_line(["Debt", "500", "600"], 45.0), data_line(["Equity", "500", "300"], 65.0)]
+    assert taken_lines(lines.to_vec()) == [0, 1, 2, 3]
+}
+
+test "a paragraph between two tables stops the first" {
+    let lines = [data_line(["Cash", "1,000", "900"], 5.0), prose_line(25.0), prose_line(45.0), data_line(["Debt", "500", "600"], 65.0), data_line(["Equity", "500", "300"], 85.0)]
+    assert taken_lines(lines.to_vec()) == [0]
+}
+
+test "running text below the table stops it" {
+    let lines = [data_line(["Cash", "1,000", "900"], 5.0), data_line(["Debt", "500", "600"], 25.0), prose_line(45.0), prose_line(65.0)]
+    assert taken_lines(lines.to_vec()) == [0, 1]
+}
+
+test "a long label beside numbers is no running text" {
+    let label = "The subject property benefits from recent renovations and convenient access to neighborhood services."
+    let line = line_of_runs([text_item(label, 10.0, 0.0, 270.0, 10.0), text_item("$1,250", 330.0, 0.0, 30.0, 10.0), text_item("2025", 520.0, 0.0, 24.0, 10.0)], 0.0)
+    assert is_running_prose(line)
+    assert !is_prose_across(line, [0.0, 300.0, 500.0, 680.0])
+}

@@ -37,8 +37,10 @@ pub fn detect_table_grids(graphics: Vec<GraphicPrimitive>, page_width: f32, page
     let vs = merge_rules(down)
     if hs.len() < 2 || vs.len() < 2 { return [] }
     let out: Vec<TableGrid> = []
-    for (ys, xs) in move grid_components(hs, vs) {
+    for group in move grid_components(hs, vs) {
         // both ascend, as the merged rules do
+        let ys = group.hs.map { r => r.at }
+        let xs = group.vs.map { r => r.at }
         let (left, top) = (xs[0], ys[0])
         let w = xs[xs.len() - 1] - left
         let h = ys[ys.len() - 1] - top
@@ -137,9 +139,11 @@ priv fn merge_rules(move rules: Vec<Rule>) -> Vec<Rule> {
     out
 }
 
-/// The y and x of the rules in each group that cross one another, for groups with two or more
-/// of each, by their topmost rule.
-priv fn grid_components(hs: Vec<Rule>, vs: Vec<Rule>) -> Vec<(Vec<f32>, Vec<f32>)> {
+/// Rules that cross one another: the horizontal ones by y, the vertical ones by x.
+pub struct RuleGroup { hs: Vec<Rule>, vs: Vec<Rule> }
+
+/// The groups with two or more rules of each direction, by their topmost rule.
+priv fn grid_components(hs: Vec<Rule>, vs: Vec<Rule>) -> Vec<RuleGroup> {
     let n = hs.len()
     let parent = Vec.from_fn(n + vs.len()) { i => i }
     let tol = TABLE_CROSS_TOLERANCE_PT
@@ -152,18 +156,18 @@ priv fn grid_components(hs: Vec<Rule>, vs: Vec<Rule>) -> Vec<(Vec<f32>, Vec<f32>
         }
     }
     // a rule that crosses nothing is a group of one
-    let groups: Map<u64, (Vec<f32>, Vec<f32>)> = Map.new()
+    let groups: Map<u64, RuleGroup> = Map.new()
     for i in 0..parent.len() {
         let root = uf_find(mut parent, i)
-        let k = groups.ensure(root, ([], []))
+        let k = groups.ensure(root, RuleGroup { hs: [], vs: [] })
         groups.with_value_mut(k) { g =>
-            if i < n { g.0.push(hs[i].at) } else { g.1.push(vs[i - n].at) }
+            if i < n { g.hs.push(hs[i]) } else { g.vs.push(vs[i - n]) }
         }
     }
-    let out: Vec<(Vec<f32>, Vec<f32>)> = []
+    let out: Vec<RuleGroup> = []
     for entry in move groups.into_entries() {
         let (_, g) = entry
-        if g.0.len() >= 2 && g.1.len() >= 2 { out.push(g) }
+        if g.hs.len() >= 2 && g.vs.len() >= 2 { out.push(g) }
     }
     out
 }

@@ -1,0 +1,39 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+priv fn row_word_at(text: str, x: f32, right: f32) -> RowWord { row_word(x, right, text, 0, 10.0) }
+
+test "digits in groups of three are one number" {
+    assert is_digit_group_pair(row_word_at("10", 0.0, 10.0), row_word_at("000", 13.0, 28.0))
+    assert is_digit_group_pair(row_word_at("$1", 0.0, 10.0), row_word_at("250.50", 13.0, 40.0))
+    assert is_digit_group_pair(row_word_at("¥10", 0.0, 15.0), row_word_at("000", 18.0, 33.0))
+    assert is_digit_group_pair(row_word_at("–12", 0.0, 15.0), row_word_at("500", 18.0, 33.0))
+    // a gap wider than half the font size
+    assert !is_digit_group_pair(row_word_at("10", 0.0, 10.0), row_word_at("000", 16.0, 31.0))
+    // the right part must have three digits, the left one to three
+    assert !is_digit_group_pair(row_word_at("10", 0.0, 10.0), row_word_at("00", 13.0, 23.0))
+    assert !is_digit_group_pair(row_word_at("1000", 0.0, 20.0), row_word_at("000", 23.0, 38.0))
+}
+
+test "a year may have footnote marks and nothing else" {
+    for t in ["2023", "1999", "2024(1)(5)", "2022*", "2021†", "2020¹"] { assert is_year_label(to_chars(t)) }
+    for t in ["1850", "202", "20234", "2023%", "2023.5", "FY2023"] { assert !is_year_label(to_chars(t)) }
+}
+
+test "which words are numbers" {
+    for t in ["1,234", "-0.94", "(5.1)", "$12", "45%", "4*", "\u{2212}3"] { assert row_word_at(t, 0.0, 1.0).is_number }
+    for t in ["$", "-", "Total", "12a", "N/A"] { assert !row_word_at(t, 0.0, 1.0).is_number }
+}
+
+test "a cell without a rule above it goes with the one above" {
+    let hs = [Rule { at: 0.0, from: 0.0, to: 100.0 }, Rule { at: 20.0, from: 50.0, to: 100.0 }, Rule { at: 40.0, from: 0.0, to: 100.0 }]
+    let merges = find_row_merges(hs.to_vec(), [Rule { at: 50.0, from: 0.0, to: 40.0 }], [0.0, 50.0, 100.0], [0.0, 20.0, 40.0])
+    assert merges == [[false, false], [true, false]]
+}
+
+test "no cells are merged where no vertical rule goes on" {
+    let hs = Vec.from_fn(3) { r => Rule { at: r.to_f32() * 20.0, from: 0.0, to: 10.0 } }
+    let merges = find_row_merges(hs, [Rule { at: 50.0, from: 0.0, to: 15.0 }], [0.0, 50.0, 100.0], [0.0, 20.0, 40.0])
+    assert merges == [[false, false], [false, false]]
+}

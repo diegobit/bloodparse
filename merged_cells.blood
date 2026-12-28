@@ -1,0 +1,418 @@
+/// Which cells of a table with drawn lines are merged with the one beside or above them. Ported
+/// from LiteParse crates/liteparse/src/markdown_layout/tables.rs (`colspan_mask`,
+/// `unmerge_glued_numbers`, `rowspan_mask`).
+namespace bloodparse;
+
+/// A rule covers a row when it runs along this share of its height.
+const COLSPAN_MIN_RULE_COVERAGE: f32 = 0.2
+
+/// A run over the edge of a column belongs to one cell when another run follows in the columns
+/// it covers, after a gap of this many font heights.
+const OVERFLOW_GAP_EM: f32 = 1.5
+
+/// The merged cells of each row.
+pub struct ColumnMerges {
+    /// Whether a column goes with the one to its left, by row.
+    joins: Vec<Vec<bool>>
+    /// The cells of each merged group with a rule, or the table's edge, on either side, but not
+    /// of one over all columns. The rules show which columns its label is for.
+    ruled_group: Vec<Vec<bool>>
+    /// The left and right edge of the top line of text of each row.
+    text_extent: Vec<Option<(f32, f32)>>
+}
+
+/// A word of a row.
+priv struct RowWord {
+    x: f32
+    right: f32
+    text: Vec<u32>
+    line: u64
+    /// The height of its run, as the font size.
+    em: f32
+    /// As "1,234", "-0.94", "(5.1)", "$12", "45%" or "4*".
+    is_number: bool
+}
+
+priv fn row_word(x: f32, right: f32, text: str, line: u64, em: f32) -> RowWord {
+    let cs = to_chars(trim_both(text))
+    RowWord { x, right, is_number: is_number_word(cs), text: cs, line, em }
+}
+
+priv fn is_sign(c: u32) -> bool { c == '-' || c == '+' || c == '(' || c == 0x2212 || c == 0x2013 }
+priv fn is_currency_sign(c: u32) -> bool { c == '$' || c == 0x20AC || c == 0xA3 || c == 0xA5 }
+
+priv fn is_number_word(cs: Vec<u32>) -> bool {
+    let from: u64 = 0
+    let to = cs.len()
+    while from < to && is_sign(cs[from]) { from += 1 }
+    while from < to && is_currency_sign(cs[from]) { from += 1 }
+    while to > from && (cs[to - 1] == ')' || cs[to - 1] == '%' || cs[to - 1] == '*') { to -= 1 }
+    let any = false
+    for i in from..to {
+        if is_ascii_digit(cs[i]) { any = true } else if cs[i] != ',' && cs[i] != '.' { return false }
+    }
+    any
+}
+
+/// The words of a run by their boxes, or, without them, as if all characters were equally wide.
+priv fn row_words(it: TextItem, line: u64) -> Vec<RowWord> {
+    let em = it.height.max(1.0)
+    if verified_words(it) is .Some(words) { return words.map { w => row_word(w.x, w.x + w.width, w.text, line, em) } }
+    let cs = to_chars(it.text)
+    let n = std.num.max(cs.len(), 1).to_f32()
+    let out: Vec<RowWord> = []
+    let from: u64 = 0
+    for i in 0..=cs.len() {
+        if i < cs.len() && !is_whitespace(cs[i]) { continue }
+        if i > from {
+            let text = from_chars(cs.view_of()[from..i])
+            out.push(row_word(it.x + it.width * from.to_f32() / n, it.x + it.width * i.to_f32() / n, text, line, em))
+        }
+        from = i + 1
+    }
+    out
+}
+
+/// Whether the text of a run goes on across `x`: a word covers it, or the gap there is no wider
+/// than a space. Two cells that PDFium joined have a wider one.
+priv fn flows_across(it: TextItem, words: Vec<RowWord>, x: f32) -> bool {
+    let own: Vec<(f32, f32)> = []
+    for w in words {
+        if w.right > w.x { own.push((w.x, w.right)) }
+    }
+    own.sort_by { a, b => total_cmp(a.0, b.0) }
+    if (own.any { w => w.0 < x && x < w.1 }) { return true }
+    let em = it.height.max(1.0)
+    if (if it.font_height.is_some() { it.font_height } else { it.font_size }) is .Some(h) && h.is_finite() && h > 0.0 { em = h }
+    for i in 1..own.len() {
+        if own[i - 1].1 <= x && x <= own[i].0 { return own[i].0 - own[i - 1].1 < em * 0.5 }
+    }
+    false
+}
+
+priv fn no_marks(rows: u64, cols: u64) -> Vec<Vec<bool>> { Vec.from_fn(rows) { _ => Vec.filled(cols, false) } }
+
+/// Where the text of each row lies between the columns. The marks of an edge are at the column
+/// to its right.
+priv struct RowTexts {
+    words: Vec<Vec<RowWord>>
+    has_text: Vec<Vec<bool>>
+    /// Text goes on across the edge.
+    crosses: Vec<Vec<bool>>
+    /// A line has separate text on both sides of it, so it parts cells there.
+    splits: Vec<Vec<bool>>
+}
+
+/// A run of one line in a row, by its place and font height.
+@derive(Copy)
+priv struct RowRun { row: u64, x: f32, right: f32, em: f32 }
+
+priv fn texts_by_row(lines: Vec<ProjectedLine>, xs: Vec<f32>, ys: Vec<f32>) -> RowTexts {
+    let n_rows = ys.len() - 1
+    let n_cols = xs.len() - 1
+    let out = RowTexts {
+        words: Vec.from_fn(n_rows) { _ => [] }
+        has_text: no_marks(n_rows, n_cols)
+        crosses: no_marks(n_rows, n_cols)
+        splits: no_marks(n_rows, n_cols)
+    }
+    for i in 0..lines.len() {
+        // `assign_cells` leaves it out too
+        if !is_within_grid(lines[i], xs) { continue }
+        let runs: Vec<RowRun> = []
+        // the rows it has text in, with the columns, and the edges that text flows across
+        let rows: Vec<u64> = []
+        let filled: Vec<Vec<bool>> = []
+        let flows: Vec<Vec<bool>> = []
+        for s in lines[i].spans {
+            if is_blank(s.text) { continue }
+            let .Some(r) = find_bucket(ys, s.y + s.height * 0.5) else { continue }
+            let words = row_words(s, i)
+            runs.push(RowRun { row: r, x: s.x, right: s.x + s.width, em: s.height.max(1.0) })
+            let k = rows.len()
+            for j in 0..rows.len() {
+                if rows[j] == r { k = j }
+            }
+            if k == rows.len() {
+                rows.push(r)
+                filled.push(Vec.filled(n_cols, false))
+                flows.push(Vec.filled(n_cols, false))
+            }
+            let from = s.x + STRADDLE_MARGIN_PT
+            let to = s.x + s.width - STRADDLE_MARGIN_PT
+            for c in 0..n_cols {
+                if from < xs[c + 1] && to > xs[c] { filled[k][c] = true }
+                if c > 0 && from < xs[c] && to > xs[c] && flows_across(s, words, xs[c]) { flows[k][c] = true }
+            }
+            out.words[r].append_move(words)
+        }
+        let overflows = overflowed_edges(runs, xs)
+        for k in 0..rows.len() {
+            let r = rows[k]
+            for c in 0..n_cols {
+                if filled[k][c] { out.has_text[r][c] = true }
+                if c == 0 { continue }
+                let is_overflow = overflows.contains((r, c))
+                if flows[k][c] && !is_overflow {
+                    out.crosses[r][c] = true
+                } else if is_overflow || (filled[k][c - 1] && filled[k][c]) {
+                    out.splits[r][c] = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The edges that a run crosses only because its text is too long for its cell: another run of
+/// the line is in the columns it reaches, after a wide gap.
+priv fn overflowed_edges(runs: Vec<RowRun>, xs: Vec<f32>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (left, right) = (xs[0], xs[xs.len() - 1])
+    for a in runs {
+        let .Some(lo) = find_bucket(xs, (a.x + STRADDLE_MARGIN_PT).clamp(left, right)) else { continue }
+        let .Some(hi) = find_bucket(xs, (a.right - STRADDLE_MARGIN_PT).clamp(left, right)) else { continue }
+        if lo >= hi { continue }
+        let is_crowded = runs.any { b =>
+            let middle = (b.x + b.right) * 0.5
+            b.row == a.row && middle > xs[lo] && middle < xs[hi + 1]
+                && (b.x - a.right >= OVERFLOW_GAP_EM * a.em || a.x - b.right >= OVERFLOW_GAP_EM * a.em)
+        }
+        if !is_crowded { continue }
+        for c in lo + 1..=hi { out.push((a.row, c)) }
+    }
+    out
+}
+
+/// The left and right edge of the top line among a row's words.
+priv fn top_line_extent(words: Vec<RowWord>, lines: Vec<ProjectedLine>) -> Option<(f32, f32)> {
+    if words.is_empty() { return .None }
+    let top = words[0].line
+    for w in words {
+        if total_cmp(lines[w.line].bbox.y, lines[top].bbox.y) == .Less { top = w.line }
+    }
+    let x = std.f32.INFINITY
+    let right = std.f32.NEG_INFINITY
+    for w in words {
+        if w.line != top { continue }
+        x = x.min(w.x)
+        right = right.max(w.right)
+    }
+    .Some((x, right))
+}
+
+/// The drawn rules near each inner column edge, as from and to.
+priv fn rules_by_edge(raw_vs: Vec<Rule>, xs: Vec<f32>, ys: Vec<f32>) -> Vec<Vec<(f32, f32)>> {
+    let n_cols = xs.len() - 1
+    let out: Vec<Vec<(f32, f32)>> = Vec.from_fn(n_cols) { _ => [] }
+    for v in raw_vs {
+        if v.to < ys[0] || v.from > ys[ys.len() - 1] { continue }
+        let i = xs.view_of().partition_point { x => x < v.at }
+        let nearest: Option<u64> = .None
+        if i > 1 && i - 1 < n_cols { nearest = .Some(i - 1) }
+        if i > 0 && i < n_cols {
+            let is_nearer = nearest.is_none() || total_cmp((xs[i] - v.at).abs(), (xs[i - 1] - v.at).abs()) == .Less
+            if is_nearer { nearest = .Some(i) }
+        }
+        if nearest is .Some(c) && (xs[c] - v.at).abs() <= TABLE_COL_BOUNDARY_CLUSTER_PT { out[c].push((v.from, v.to)) }
+    }
+    out
+}
+
+/// Whether drawn rules part a row at an edge. A rule that only reaches its corner doesn't.
+priv fn is_ruled(rules: Vec<(f32, f32)>, top: f32, bottom: f32) -> bool {
+    let tol = TABLE_CROSS_TOLERANCE_PT.min((bottom - top) * 0.25)
+    let (lo, hi) = (top + tol, bottom - tol)
+    let covered: f32 = 0.0
+    for r in rules { covered += (r.1.min(hi) - r.0.max(lo)).max(0.0) }
+    covered >= (hi - lo).max(1.0) * COLSPAN_MIN_RULE_COVERAGE
+}
+
+/// Finds the cells that span over columns. An edge is open in a row when no rule is drawn there
+/// and text goes on across it, but no line has separate text on both sides. The merged cells
+/// then grow over the empty ones beside them, up to a rule or text.
+pub fn find_column_merges(raw_vs: Vec<Rule>, lines: Vec<ProjectedLine>, xs: Vec<f32>, ys: Vec<f32>) -> ColumnMerges {
+    let n_rows = ys.len() - 1
+    let n_cols = xs.len() - 1
+    let out = ColumnMerges {
+        joins: no_marks(n_rows, n_cols)
+        ruled_group: no_marks(n_rows, n_cols)
+        text_extent: Vec.filled(n_rows, .None)
+    }
+    if n_cols < 2 { return out }
+    let texts = texts_by_row(lines, xs, ys)
+    out.text_extent = texts.words.map { w => top_line_extent(w, lines) }
+    if !(texts.crosses.any { r => r.contains(true) }) { return out }
+    let rules = rules_by_edge(raw_vs, xs, ys)
+    for r in 0..n_rows {
+        if !texts.crosses[r].contains(true) { continue }
+        // the table's own edges count as ruled
+        let ruled = Vec.from_fn(n_cols + 1) { c => c == 0 || c == n_cols || is_ruled(rules[c], ys[r], ys[r + 1]) }
+        let joins = Vec.from_fn(n_cols) { c => !ruled[c] && texts.crosses[r][c] && !texts.splits[r][c] }
+        if !joins.contains(true) { continue }
+        grow_merges(mut joins, ruled, texts.has_text[r])
+        unmerge_values(mut joins, r, xs, texts.words, ruled)
+        let head: u64 = 0
+        while head < n_cols {
+            let end = head + 1
+            while end < n_cols && joins[end] { end += 1 }
+            if end > head + 1 && ruled[head] && ruled[end] && end - head < n_cols {
+                for c in head..end { out.ruled_group[r][c] = true }
+            }
+            head = end
+        }
+        out.joins[r] = joins
+    }
+    out
+}
+
+/// Grows merged cells over the empty ones beside them. An empty cell that two of them reach
+/// stays on its own.
+priv fn grow_merges(mut joins: Vec<bool>, ruled: Vec<bool>, has_text: Vec<bool>) {
+    let n = joins.len()
+    let from_left: Vec<bool> = Vec.filled(n, false)
+    let from_right: Vec<bool> = Vec.filled(n, false)
+    for c in 1..n {
+        if !joins[c] { continue }
+        let k = c + 1
+        while k < n && !ruled[k] && !has_text[k] {
+            from_left[k] = true
+            k += 1
+        }
+        k = c - 1
+        while k >= 1 && !ruled[k] && !has_text[k - 1] {
+            from_right[k - 1] = true
+            k -= 1
+        }
+    }
+    for k in 1..n {
+        if (from_left[k] && !from_right[k]) || (from_right[k - 1] && !from_left[k - 1]) { joins[k] = true }
+    }
+}
+
+/// Whether the left or the right edges of two words line up.
+priv fn lines_up(a: RowWord, b: RowWord) -> bool { (a.right - b.right).abs() <= 2.5 || (a.x - b.x).abs() <= 2.5 }
+
+/// Whether `b` goes on with the number `a` after a space, as in "10 000".
+priv fn is_digit_group_pair(a: RowWord, b: RowWord) -> bool {
+    let from: u64 = 0
+    while from < a.text.len() && (is_sign(a.text[from]) || is_currency_sign(a.text[from])) { from += 1 }
+    let digits = a.text.len() - from
+    if digits < 1 || digits > 3 || b.x - a.right > 0.5 * a.em.max(b.em) { return false }
+    for i in from..a.text.len() {
+        if !is_ascii_digit(a.text[i]) { return false }
+    }
+    let to = b.text.len()
+    while to > 0 && (b.text[to - 1] == ')' || b.text[to - 1] == '%') { to -= 1 }
+    if to < 3 { return false }
+    // three digits, then perhaps a decimal part
+    for i in 0..to {
+        if i == 3 && (b.text[i] == '.' || b.text[i] == ',') { continue }
+        if i == 3 || !is_ascii_digit(b.text[i]) { return false }
+    }
+    true
+}
+
+/// A year, perhaps with the mark of a footnote: "2023", "2024(1)(5)" or "2022*".
+priv fn is_year_label(cs: Vec<u32>) -> bool {
+    if cs.len() < 4 { return false }
+    for i in 0u64..4 {
+        if !is_ascii_digit(cs[i]) { return false }
+    }
+    if !(cs[0] == '1' && cs[1] == '9') && !(cs[0] == '2' && cs[1] == '0') { return false }
+    if cs.len() == 4 { return true }
+    let marks: [u32; 7] = ['(', '*', 0x2020, 0x2021, 0xB9, 0xB2, 0xB3]
+    for m in marks {
+        if cs[4] == m { return true }
+    }
+    false
+}
+
+/// Lines up with a number in another row. `rows` has the words of the table by row.
+priv fn is_aligned_number(w: RowWord, r: u64, rows: Vec<Vec<RowWord>>) -> bool {
+    for k in 0..rows.len() {
+        if k != r && (rows[k].any { o => o.is_number && lines_up(o, w) }) { return true }
+    }
+    false
+}
+
+/// Lines up with words that lie in one column in two other rows. Words of running text line up
+/// by chance in one.
+priv fn is_aligned_value(w: RowWord, r: u64, rows: Vec<Vec<RowWord>>, xs: Vec<f32>) -> bool {
+    let n: u64 = 0
+    for k in 0..rows.len() {
+        if k == r { continue }
+        if (rows[k].any { o => lines_up(o, w) && find_bucket(xs, o.x + 0.5) == find_bucket(xs, o.right - 0.5) }) { n += 1 }
+        if n == 2 { return true }
+    }
+    false
+}
+
+/// Parts the merged cells that hold two values, or one that belongs in a single column. PDFium
+/// can join values from two cells into one run.
+///
+/// Two words beside each other are separate values when both are numbers that line up with
+/// numbers of other rows, or when an edge lies between them, one is such a number, and the other
+/// lines up too. A cell with numbers alone is merged only between two rules, or as a year over
+/// its columns.
+priv fn unmerge_values(mut joins: Vec<bool>, r: u64, xs: Vec<f32>, rows: Vec<Vec<RowWord>>, ruled: Vec<bool>) {
+    let n = joins.len()
+    let head: u64 = 0
+    while head < n {
+        let end = head + 1
+        while end < n && joins[end] { end += 1 }
+        if end > head + 1 && holds_values(rows[r], r, head, end, xs, rows, ruled) {
+            for c in head + 1..end { joins[c] = false }
+        }
+        head = end
+    }
+}
+
+/// For the cells from `head` up to but without `end` in row `r`, whose words are in `row`.
+priv fn holds_values(row: Vec<RowWord>, r: u64, head: u64, end: u64, xs: Vec<f32>, rows: Vec<Vec<RowWord>>, ruled: Vec<bool>) -> bool {
+    let order: Vec<u64> = []
+    for i in 0..row.len() {
+        let middle = (row[i].x + row[i].right) * 0.5
+        if middle >= xs[head] && middle <= xs[end] { order.push(i) }
+    }
+    order.sort_by { a, b => row[a].line.cmp(row[b].line).then(total_cmp(row[a].x, row[b].x)) }
+    let numbers = order.count { i => row[i].is_number }
+    // a lone currency sign goes with the number after it
+    let words = order.filter { i => !(row[i].text.len() == 1 && is_currency_sign(row[i].text[0])) }
+    if numbers > 0 && (words.all { i => row[i].is_number }) && !(order.len() == 1 && is_year_label(row[order[0]].text))
+        && !(ruled[head] && ruled[end]) {
+        return true
+    }
+    for k in 1..words.len() {
+        let a: view RowWord = row[words[k - 1]]
+        let b: view RowWord = row[words[k]]
+        if a.line != b.line || is_digit_group_pair(a, b) || !(a.is_number || b.is_number) { continue }
+        let a_number = a.is_number && is_aligned_number(a, r, rows)
+        let b_number = b.is_number && is_aligned_number(b, r, rows)
+        if a_number && b_number { return true }
+        let on_edge = false
+        for c in head + 1..end {
+            if a.right <= xs[c] + 1.0 && b.x >= xs[c] - 1.0 { on_edge = true }
+        }
+        if !on_edge { continue }
+        if (a_number && is_aligned_value(b, r, rows, xs)) || (b_number && is_aligned_value(a, r, rows, xs)) { return true }
+    }
+    false
+}
+
+/// Marks the cells that the rules join with the one above: no rule is drawn between them, but
+/// the grid goes on there, as a vertical rule runs through.
+pub fn find_row_merges(hs: Vec<Rule>, vs: Vec<Rule>, xs: Vec<f32>, ys: Vec<f32>) -> Vec<Vec<bool>> {
+    let tol = TABLE_GRID_CLUSTER_PT
+    let out = no_marks(ys.len() - 1, xs.len() - 1)
+    for r in 1..ys.len() - 1 {
+        let y = ys[r]
+        if !(vs.any { v => v.from <= y - tol && v.to >= y + tol }) { continue }
+        for c in 0..xs.len() - 1 {
+            // the rules around cells stop short of the edges, so look at the middle
+            let middle = (xs[c] + xs[c + 1]) * 0.5
+            out[r][c] = !(hs.any { h => (h.at - y).abs() <= tol && h.from <= middle && h.to >= middle })
+        }
+    }
+    out
+}

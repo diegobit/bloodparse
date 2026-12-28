@@ -12,6 +12,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `scripts/compare_signals.py -v` compares what the Markdown text rules say about each page and line
   (`bp dump FILE --signals`)
 - `scripts/compare_text_tables.py -v` compares the tables without drawn lines (`bp dump FILE --text-tables`)
+- `scripts/compare_ruled_tables.py -v` compares those with drawn lines (`bp dump FILE --ruled-tables`)
 - `scripts/compare_extras.py` compares the opt-in extras, image files and metadata (`bp dump FILE --metadata`)
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
@@ -39,8 +40,9 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `fixtures/expected` is LiteParse's own output (`--no-ocr`), and `fixtures/items` what it reads before
   layout (made with `scripts/dump_items.rs`); `fixtures/layout` is the pages after layout, gzipped (made with
   `scripts/dump_layout.rs`). `fixtures/signals` is what its Markdown text rules say (made with
-  `scripts/dump_signals.rs`), and `fixtures/text_tables` the tables without drawn lines (made with
-  `scripts/dump_text_tables.rs`), with a generated PDF of its own. `fixtures/extras` is its extras, image
+  `scripts/dump_signals.rs`). `fixtures/text_tables` is the tables without drawn lines (made with
+  `scripts/dump_text_tables.rs`) and `fixtures/ruled_tables` those with (made with
+  `scripts/dump_ruled_tables.rs`), each with a generated PDF of its own. `fixtures/extras` is its extras, image
   digests and metadata for generated PDFs (saved with `scripts/compare_extras.py --save`). `fixtures/shapes`
   is its output for fonts it doesn't trust, with a made-up glyph database (from `scripts/dump_shapes.rs`).
   Never edit any of them to make a check pass.

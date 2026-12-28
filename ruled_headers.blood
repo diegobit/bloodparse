@@ -1,0 +1,233 @@
+/// The header of a table with drawn lines: titles above it, labels over several columns, and
+/// labels split over several rows. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// A title that covers at least this share of the table's width is a caption, as is one that
+/// starts within this share of it from the left edge.
+const CAPTION_MIN_WIDTH: f32 = 0.6
+const CAPTION_LEFT_EDGE: f32 = 0.05
+
+/// A row this many times as high as usual holds a paragraph, not a label.
+const GROUP_LABEL_MAX_HEIGHT: f32 = 3.0
+
+/// A title row, taken out of its table.
+pub struct TitleRow { cells: Vec<Cell>, is_caption: bool }
+
+/// Takes out the rows at the top that have one cell over all columns, with the empty rows among
+/// them, or that title would be in the label of each column. Two rows must stay below.
+///
+/// A caption runs along the table, and goes before it as text; a short title in the middle is
+/// a label over the table. With another full-width row further down that has cells below it,
+/// all are the headings of sections, and none is a caption.
+pub fn RuledGrid.take_titles(mut g: RuledGrid) -> Vec<TitleRow> {
+    let n = g.rows.len()
+    if g.cols.len() < 2 { return [] }
+    let end: u64 = 0
+    let found = false
+    while end < n && (!g.rows[end].has_text() || g.rows[end].is_full_width()) {
+        if g.rows[end].is_full_width() { found = true }
+        end += 1
+    }
+    if !found || n - end < 2 { return [] }
+    let has_sections = false
+    let section = false
+    for r in end..n {
+        if g.rows[r].is_full_width() { section = true } else if section && g.rows[r].has_text() { has_sections = true }
+    }
+    let left = g.edges.0
+    let width = (g.edges.1 - left).max(1.0)
+    let out: Vec<TitleRow> = []
+    for r in 0..end {
+        if !g.rows[r].is_full_width() { continue }
+        let runs_along = g.rows[r].text_extent is .Some(e)
+            && (e.1 - e.0 >= CAPTION_MIN_WIDTH * width || e.0 - left <= CAPTION_LEFT_EDGE * width)
+        out.push(TitleRow { cells: own_cells(g.rows[r]), is_caption: runs_along && !has_sections })
+    }
+    g.rows.drop_front(end)
+    out
+}
+
+pub fn own_cells(r: GridRow) -> Vec<Cell> { r.cells.map { c => c.own.clone() } }
+
+/// Whether the cell at `c` spans over the next one.
+priv fn spans_next(r: GridRow, c: u64) -> bool { c + 1 < r.cells.len() && r.cells[c + 1].own.covered }
+
+/// How full a row is, for finding the first row with something in nearly every column.
+@derive(Copy)
+pub struct RowFill {
+    /// The share of columns with text, counting those that a cell with text spans over. 0 for a
+    /// row of group labels.
+    share: f32
+    /// All its text is in cells over several columns, so it is part of the header.
+    is_group_label: bool
+}
+
+pub fn row_fills(rows: Vec<GridRow>) -> Vec<RowFill> {
+    let highest = upper_median(rows.map { r => r.height() }).unwrap_or(std.f32.INFINITY) * GROUP_LABEL_MAX_HEIGHT
+    rows.map { r =>
+        let is_label = r.has_text() && r.height() <= highest
+        let filled: u64 = 0
+        let head_has_text = false
+        for c in 0..r.cells.len() {
+            let has_text = r.cells[c].has_text
+            if !r.cells[c].own.covered { head_has_text = has_text }
+            if has_text || head_has_text { filled += 1 }
+            if has_text && !spans_next(r, c) { is_label = false }
+        }
+        RowFill { share: if is_label { 0.0 } else { filled.to_f32() / r.cells.len().to_f32() }, is_group_label: is_label }
+    }
+}
+
+priv fn first_full_row(fills: Vec<RowFill>) -> Option<u64> { fills.find_index { f => f.share >= TABLE_ROW_MIN_FILL } }
+
+/// The cell that labels column `c` in row `r` of a header whose last row is `last`.
+///
+/// Between rules, a merged cell labels all columns in it, even where its text is narrower. In
+/// the last row, one run of text can hold the labels of several columns, so beside merged cells
+/// its split text counts.
+priv fn header_label(rows: Vec<GridRow>, r: u64, c: u64, last: u64, has_merges: bool) -> view Cell {
+    let row: view GridRow = rows[r]
+    if row.cells[c].ruled_group {
+        let head = c
+        while head > 0 && row.cells[head].own.covered { head -= 1 }
+        return row.cells[head].own
+    }
+    if r == last && has_merges && !row.cells[c].own.covered && !spans_next(row, c) { return row.cells[c].own }
+    row.cells[c].whole
+}
+
+/// A header with labels over several columns, as one row: "North America" over "Revenue" and
+/// "Units" gives "North America Revenue" and "North America Units". It ends with the first full
+/// row, which must be labels: a value there means that the table's rows have begun. Returns the
+/// number of its rows too.
+pub fn flatten_group_header(rows: Vec<GridRow>, fills: Vec<RowFill>) -> Option<(Vec<Cell>, u64)> {
+    let last = first_full_row(fills)?
+    if last < 1 || last > 3 || last + 1 >= rows.len() { return .None }
+    let labels: u64 = 0
+    let filled: u64 = 0
+    for c in rows[last].cells {
+        if !c.has_text { continue }
+        filled += 1
+        if is_alpha_dominant(c.own.text) { labels += 1 }
+        if is_value_like(c.own.text) { return .None }
+    }
+    let has_label = false
+    let has_merges = false
+    for r in 0..=last {
+        if r < last && rows[r].has_spanning_label { has_label = true }
+        if (rows[r].cells.any { c => c.own.covered }) { has_merges = true }
+    }
+    if !has_label || labels * 2 < filled { return .None }
+    let header = Vec.from_fn(rows[0].cells.len()) { c =>
+        let out = Cell {}
+        let before = ""
+        for r in 0..=last {
+            let label: view Cell = header_label(rows, r, c, last, has_merges)
+            out.text_item_indices.append_copy(label.text_item_indices)
+            if rows[r].cells[c].own.bbox is .Some(b) { Rect.extend(mut out.bbox, b) }
+            if label.text.is_empty() || label.text == before { continue }
+            if !out.text.is_empty() { out.text.push(" ") }
+            out.text.push(label.text)
+            before = label.text.clone()
+        }
+        out
+    }
+    if (header.all { c => c.text.is_empty() }) { return .None }
+    .Some((header, last + 1))
+}
+
+/// Joins the rows of a header whose labels were ruled line by line ("Rated", "Voltage", "(VDC)")
+/// into one: two or more rows above the first full one that together have text in most columns
+/// and are clearly lower than the rows below. Returns whether it did.
+pub fn merge_header_lines(mut rows: Vec<GridRow>, fills: Vec<RowFill>) -> bool {
+    let n = first_full_row(fills).unwrap_or(0)
+    if n < 2 || (rows[n].cells.any { c => c.own.covered }) { return false }
+    let n_cols = rows[0].cells.len()
+    let labelled: u64 = 0
+    for c in 0..n_cols {
+        for r in 0..n {
+            if rows[r].cells[c].has_text {
+                labelled += 1
+                break
+            }
+        }
+    }
+    if labelled.to_f32() < 0.7 * n_cols.to_f32() { return false }
+    let below: Vec<f32> = []
+    for r in n..rows.len() { below.push(rows[r].height()) }
+    let usual = upper_median(below).unwrap_or(0.0)
+    for r in 0..n {
+        // a label over a group is often higher
+        if !fills[r].is_group_label && !(rows[r].height() <= 0.75 * usual) { return false }
+    }
+    let cells = Vec.from_fn(n_cols) { c =>
+        let out = RuledCell { own: Cell {} }
+        for r in 0..n {
+            let cell: view RuledCell = rows[r].cells[c]
+            if cell.own.bbox is .Some(b) { Rect.extend(mut out.own.bbox, b) }
+            if !cell.has_text { continue }
+            if !out.own.text.is_empty() { out.own.text.push(" ") }
+            out.own.text.push(cell.own.text)
+            out.own.text_item_indices.append_copy(cell.own.text_item_indices)
+            out.has_text = true
+            if !cell.bold { out.bold = false }
+        }
+        out
+    }
+    let top = rows[0].top
+    rows.drop_front(n - 1)
+    rows[0] = GridRow { cells, top, bottom: rows[0].bottom }
+    true
+}
+
+/// The topmost box behind most of a cell, by its place in `shaded`. Borders and badges cover less.
+priv fn shade_behind(shaded: Vec<ShadedRect>, row: GridRow, col: (f32, f32)) -> Option<u64> {
+    let width = col.1 - col.0
+    let height = row.height()
+    if !(width > 0.0 && height > 0.0) { return .None }
+    let x = (col.0 + col.1) * 0.5
+    let y = (row.top + row.bottom) * 0.5
+    for back in 1..=shaded.len() {
+        let k = shaded.len() - back
+        let box = shaded[k].bbox
+        let (right, bottom) = (box.x + box.width, box.y + box.height)
+        if x < box.x - 1.0 || x > right + 1.0 || y < box.y - 1.0 || y > bottom + 1.0 { continue }
+        let w = (col.1.min(right) - col.0.max(box.x)).max(0.0)
+        let h = (row.bottom.min(bottom) - row.top.max(box.y)).max(0.0)
+        if w >= width * 0.5 && h >= height * 0.5 { return .Some(k) }
+    }
+    .None
+}
+
+/// The one color behind all text of a row. A single cell with text only counts when the whole
+/// row is shaded.
+priv fn row_shade(shaded: Vec<ShadedRect>, row: GridRow, cols: Vec<(f32, f32)>) -> Option<str> {
+    let found: Option<u64> = .None
+    let shaded_cols: u64 = 0
+    let text_cols: u64 = 0
+    for c in 0..cols.len() {
+        let shade = shade_behind(shaded, row, cols[c])
+        if shade.is_some() { shaded_cols += 1 }
+        if !row.cells[c].has_text { continue }
+        text_cols += 1
+        let k = shade?
+        if found is .Some(f) && shaded[f].fill != shaded[k].fill { return .None }
+        found = .Some(k)
+    }
+    if text_cols == 0 || (text_cols == 1 && shaded_cols < cols.len()) { return .None }
+    .Some(shaded[found?].fill.clone())
+}
+
+/// Whether the first row is shaded in a color that no other row has.
+pub fn is_shaded_header(shaded: Vec<ShadedRect>, rows: Vec<GridRow>, cols: Vec<(f32, f32)>) -> bool {
+    if rows.len() < 2 || shaded.is_empty() { return false }
+    let .Some(color) = row_shade(shaded, rows[0], cols) else { return false }
+    for r in 1..rows.len() {
+        if row_shade(shaded, rows[r], cols) is .Some(other) && other == color { return false }
+    }
+    true
+}
+
+/// Whether the first row has text, all of it bold.
+pub fn is_bold_header(row: GridRow) -> bool { row.has_text() && (row.cells.all { c => !c.has_text || c.bold }) }

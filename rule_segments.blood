@@ -1,0 +1,352 @@
+/// The drawn rules and shaded boxes of a page, and where they part it into rows and columns.
+/// Ported from LiteParse crates/liteparse/src/markdown_layout/tables.rs; its debug output
+/// (`LITEPARSE_DEBUG_RULED`) is left out.
+namespace bloodparse;
+
+/// Column edges this close together are one. Boxes around neighbouring cells draw theirs 4 to 6
+/// points apart, and real columns are at least 10 points wide.
+const TABLE_COL_BOUNDARY_CLUSTER_PT: f32 = 6.0
+
+/// What a page's graphics say about tables, read once for all searches on the page.
+pub struct RuleSegments {
+    /// The rules after joining those that lie together: by y, and by x.
+    hs: Vec<Rule>
+    vs: Vec<Rule>
+    /// The vertical rules as drawn. Joining them closes the gaps between them.
+    raw_vs: Vec<Rule>
+    /// Edges of white boxes, by y. They show nothing, so they make no grid, but can part rows
+    /// within one.
+    soft_hs: Vec<Rule>
+    /// Boxes filled with a visible color, in painting order.
+    shaded: Vec<ShadedRect>
+}
+
+/// A filled box and its color, in lower case.
+pub struct ShadedRect { bbox: Rect, fill: str }
+
+pub fn extract_rule_segments(graphics: Vec<GraphicPrimitive>) -> RuleSegments {
+    let (across, down) = page_rules(graphics)
+    let shaded: Vec<ShadedRect> = []
+    for g in graphics {
+        if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) {
+            shaded.push(ShadedRect { bbox, fill: std.text.ascii_lower_str(trimmed(to_chars(f))) })
+        }
+    }
+    let tinted = shaded.map { s => s.bbox }
+    let soft: Vec<Rule> = []
+    for g in graphics {
+        let .Rect { bbox, fill: .Some(f), stroke } = g else { continue }
+        if !is_invisible_ink(f) || !(bbox.width > 1.0 && bbox.height > 1.0) { continue }
+        if stroke.is_some() && is_visible_at(stroke, tinted, bbox.x + bbox.width * 0.5, bbox.y + bbox.height * 0.5) { continue }
+        soft.push(Rule { at: bbox.y, from: bbox.x, to: bbox.x + bbox.width })
+        soft.push(Rule { at: bbox.y + bbox.height, from: bbox.x, to: bbox.x + bbox.width })
+    }
+    RuleSegments { hs: merge_rules(across), vs: merge_rules(down.clone()), raw_vs: down, soft_hs: merge_rules(soft), shaded }
+}
+
+/// The row or column between two neighbouring `edges` that holds `v`; the first when it lies on
+/// an edge.
+priv fn find_bucket(edges: Vec<f32>, v: f32) -> Option<u64> {
+    for i in 1..edges.len() {
+        if v >= edges[i - 1] && v <= edges[i] { return .Some(i - 1) }
+    }
+    .None
+}
+
+/// The middle value, or the upper of the two.
+priv fn upper_median(values: Vec<f32>) -> Option<f32> {
+    if values.is_empty() { return .None }
+    let sorted = values.clone()
+    sorted.sort_by { a, b => total_cmp(a, b) }
+    .Some(sorted[sorted.len() / 2])
+}
+
+/// The space between each two neighbours in `edges`.
+priv fn steps_of(edges: Vec<f32>) -> Vec<f32> {
+    if edges.is_empty() { return [] }
+    Vec.from_fn(edges.len() - 1) { i => edges[i + 1] - edges[i] }
+}
+
+/// Splits a group of rules where no single drawn vertical rule crosses a wide gap between its
+/// rows. Joining the rules had made one group of tables that lie above each other, each with
+/// its own short rules. A merged cell's rule goes on, so it splits nothing. The vertical rules
+/// are cut to the height of their part.
+priv fn split_at_row_gaps(move group: RuleGroup, raw_vs: Vec<Rule>) -> Vec<RuleGroup> {
+    // each part is a table: three rules around two rows
+    let least_rules: u64 = 3
+    let n = group.hs.len()
+    if n < least_rules * 2 { return [group] }
+    let pitch = upper_median(Vec.from_fn(n - 1) { i => group.hs[i + 1].at - group.hs[i].at }).unwrap_or(0.0)
+    // rows this low are a drawing, such as a formula's
+    if pitch < 8.0 { return [group] }
+    let least_gap = (pitch * 2.5).max(30.0)
+    let tol = TABLE_CROSS_TOLERANCE_PT
+    let bounds: Vec<u64> = [0]
+    for i in 1..n {
+        let (lo, hi) = (group.hs[i - 1].at, group.hs[i].at)
+        if hi - lo < least_gap || (raw_vs.any { v => v.from <= lo + tol && v.to >= hi - tol }) { continue }
+        bounds.push(i)
+    }
+    bounds.push(n)
+    if bounds.len() == 2 { return [group] }
+    for k in 1..bounds.len() {
+        if bounds[k] - bounds[k - 1] < least_rules { return [group] }
+    }
+    Vec.from_fn(bounds.len() - 1) { k =>
+        let hs = group.hs.slice(bounds[k], bounds[k + 1])
+        let (top, bottom) = (hs[0].at, hs[hs.len() - 1].at)
+        let vs = group.vs.filter { v => v.to > top + tol && v.from < bottom - tol }
+        RuleGroup { hs, vs: vs.map { v => Rule { at: v.at, from: v.from.max(top), to: v.to.min(bottom) } } }
+    }
+}
+
+/// The vertical rules that cover at least this share of the table's height part columns. A box
+/// around a phrase in a cell is shorter. A rule through the header alone is not.
+const RULED_VLINE_MIN_COVERAGE: f32 = 0.2
+
+/// The rules of `group` without its short vertical ones, or all when that leaves fewer than three.
+priv fn long_vertical_rules(group: RuleGroup) -> Vec<Rule> {
+    let height = (group.hs[group.hs.len() - 1].at - group.hs[0].at).max(1.0)
+    let kept = group.vs.filter { v => (v.to - v.from) / height >= RULED_VLINE_MIN_COVERAGE }
+    if kept.len() >= 3 { kept } else { group.vs.clone() }
+}
+
+/// Where text lies along one axis: the middle of each run that has any.
+priv fn ink_centres(lines: Vec<ProjectedLine>, across: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for l in lines {
+        for s in l.spans {
+            if !is_blank(s.text) { out.push(if across { s.x + s.width * 0.5 } else { s.y + s.height * 0.5 }) }
+        }
+    }
+    out
+}
+
+/// Adds the outer rows or columns that have no rule of their own on the outside. The rules in
+/// the other direction, `perp`, tell how far they go: the median one, as one may overshoot. There
+/// must be text in the band, and it must be wider than `least`, or it is an overshoot too.
+priv fn extend_edges(mut edges: Vec<f32>, perp: Vec<Rule>, least: f32, centres: Vec<f32>) {
+    let .Some(lo) = upper_median(perp.map { r => r.from }) else { return }
+    let .Some(hi) = upper_median(perp.map { r => r.to }) else { return }
+    if edges.is_empty() { return }
+    let step = least.max(TABLE_COL_BOUNDARY_CLUSTER_PT)
+    let first = edges[0]
+    let last = edges[edges.len() - 1]
+    if lo < first - step && (centres.any { c => c >= lo && c < first }) { edges = with_first(lo, edges) }
+    if hi > last + step && (centres.any { c => c >= last && c < hi }) { edges.push(hi) }
+}
+
+priv fn with_first(x: f32, more: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = [x]
+    out.append_copy(more)
+    out
+}
+
+/// Each chain of edges that lie close together becomes their mean, so that a border drawn
+/// around each cell parts them in the middle.
+priv fn cluster_edges(edges: Vec<f32>, tol: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let from: u64 = 0
+    for i in 1..=edges.len() {
+        if i < edges.len() && edges[i] - edges[i - 1] <= tol { continue }
+        let sum = edges[from]
+        for k in from + 1..i { sum += edges[k] }
+        out.push(sum / (i - from).to_f32())
+        from = i
+    }
+    out
+}
+
+/// Of edges closer than `tol` only the first stays.
+priv fn dedup_edges(mut edges: Vec<f32>, tol: f32) {
+    let out: Vec<f32> = []
+    for x in edges {
+        if !out.is_empty() && (x - out[out.len() - 1]).abs() <= tol { continue }
+        out.push(x)
+    }
+    edges = out
+}
+
+/// Closes the narrow columns between the borders of neighbouring cells. No run of text has its
+/// middle in one, and it is less than half as wide as a usual column with text. An empty column
+/// to write in is as wide as the others.
+priv fn collapse_gutters(mut xs: Vec<f32>, centres: Vec<f32>) {
+    while xs.len() > 3 {
+        let widths = steps_of(xs)
+        let is_used = Vec.from_fn(widths.len()) { i => centres.any { c => c >= xs[i] && c < xs[i + 1] } }
+        let used: Vec<f32> = []
+        for i in 0..widths.len() {
+            if is_used[i] { used.push(widths[i]) }
+        }
+        let .Some(usual) = upper_median(used) else { return }
+        let narrowest: Option<u64> = .None
+        for i in 0..widths.len() {
+            if is_used[i] || !(widths[i] < usual * 0.5) { continue }
+            if narrowest is .Some(k) && total_cmp(widths[i], widths[k]) != .Less { continue }
+            narrowest = .Some(i)
+        }
+        let .Some(k) = narrowest else { return }
+        let left = xs[k]
+        let right = xs[k + 1]
+        xs = Vec.from_fn(xs.len() - 1) { i =>
+            if i < k { xs[i] } else if i == k { (left + right) * 0.5 } else { xs[i + 1] }
+        }
+    }
+}
+
+/// The horizontal rules that cover at least this share of the table's width part rows.
+const RULED_HLINE_MIN_COVERAGE: f32 = 0.5
+
+/// The y of the rules in `hs` that part rows of a table with column edges `xs`. A stray box, such
+/// as an accent beside a heading, can hang on the table's outer border, and its short rules
+/// would take the text around it into the table.
+///
+/// `global` keeps only rules across most of the table. Otherwise a shorter rule also counts when
+/// it lies among those, covers a whole column, or continues the rows outward without a gap.
+priv fn row_edges(hs: Vec<Rule>, xs: Vec<f32>, global: bool) -> Vec<f32> {
+    let all = hs.map { h => h.at }
+    if xs.len() < 2 { return all }
+    let left = xs[0]
+    let right = xs[xs.len() - 1]
+    let width = (right - left).max(1.0)
+    let tol = TABLE_GRID_CLUSTER_PT
+    let kept = hs.map { h => (h.to.min(right) - h.from.max(left)).max(0.0) / width >= RULED_HLINE_MIN_COVERAGE }
+    let full: Vec<f32> = []
+    for i in 0..hs.len() {
+        if kept[i] { full.push(all[i]) }
+    }
+    if !global {
+        let covers = hs.map { h => covers_column(h, xs) }
+        if !full.is_empty() {
+            let top = full[0]
+            let bottom = full[full.len() - 1]
+            for i in 0..hs.len() {
+                if all[i] >= top - tol && all[i] <= bottom + tol { kept[i] = true }
+            }
+            if upper_median(steps_of(full)) is .Some(row) {
+                let edge = top
+                for back in 1..=hs.len() {
+                    let i = hs.len() - back
+                    if !(all[i] < top - tol) || covers[i] { continue }
+                    if edge - all[i] > row + tol { break }
+                    edge = all[i]
+                    kept[i] = true
+                }
+                edge = bottom
+                for i in 0..hs.len() {
+                    if !(all[i] > bottom + tol) || covers[i] { continue }
+                    if all[i] - edge > row + tol { break }
+                    edge = all[i]
+                    kept[i] = true
+                }
+            }
+        }
+        for i in 0..hs.len() {
+            if covers[i] { kept[i] = true }
+        }
+    }
+    let out: Vec<f32> = []
+    for i in 0..hs.len() {
+        if kept[i] { out.push(all[i]) }
+    }
+    if out.len() >= 3 { out } else { all }
+}
+
+priv fn covers_column(h: Rule, xs: Vec<f32>) -> bool {
+    for k in 1..xs.len() {
+        if h.from <= xs[k - 1] + TABLE_GRID_CLUSTER_PT && h.to >= xs[k] - TABLE_GRID_CLUSTER_PT { return true }
+    }
+    false
+}
+
+/// Adds the edges of white boxes that part rows within a grid of two rows and columns or more.
+priv fn add_soft_rows(mut ys: Vec<f32>, soft_hs: Vec<Rule>, xs: Vec<f32>, lines: Vec<ProjectedLine>) {
+    if ys.len() < 3 || xs.len() < 3 { return }
+    let tol = TABLE_GRID_CLUSTER_PT
+    let top = ys[0]
+    let bottom = ys[ys.len() - 1]
+    let soft: Vec<f32> = []
+    for h in soft_hs {
+        if !(h.at > top + tol && h.at < bottom - tol) || (ys.any { y => (y - h.at).abs() <= tol }) { continue }
+        for k in 1..xs.len() {
+            // most of one column at least
+            if h.to.min(xs[k]) - h.from.max(xs[k - 1]) >= 0.8 * (xs[k] - xs[k - 1]) {
+                soft.push(h.at)
+                break
+            }
+        }
+    }
+    if soft.is_empty() { return }
+    dedup_edges(mut soft, tol)
+    let edges: Vec<SoftEdge> = ys.map { y => SoftEdge { at: y, soft: false } }
+    for y in soft { edges.push(SoftEdge { at: y, soft: true }) }
+    edges.sort_by { a, b => total_cmp(a.at, b.at) }
+    ys = without_soft_in_prose(edges, xs, lines)
+}
+
+@derive(Copy)
+priv struct SoftEdge { at: f32, soft: bool }
+
+/// Leaves out the soft edges between the lines of a paragraph, as Word gives each line of a cell
+/// a white box of its own: those where every cell in the line below is mostly letters and has
+/// text above it. Rows of times, codes or figures keep theirs. One with no text on either side
+/// goes too.
+priv fn without_soft_in_prose(edges: Vec<SoftEdge>, xs: Vec<f32>, lines: Vec<ProjectedLine>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..edges.len() {
+        let y = edges[i].at
+        if edges[i].soft && !out.is_empty() && i + 1 < edges.len() {
+            let above = nearest_line(lines, out[out.len() - 1], y, true)
+            let below = nearest_line(lines, y, edges[i + 1].at, false)
+            if wraps_over(lines, xs, above, below) { continue }
+        }
+        out.push(y)
+    }
+    out
+}
+
+/// The last or first line whose middle lies between `lo` and `hi`.
+priv fn nearest_line(lines: Vec<ProjectedLine>, lo: f32, hi: f32, last: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..lines.len() {
+        let middle = lines[i].bbox.y + lines[i].bbox.height * 0.5
+        if !(middle > lo && middle < hi) { continue }
+        if best is .Some(b) {
+            let order = total_cmp(lines[i].bbox.y, lines[b].bbox.y)
+            if if last { order == .Less } else { order != .Less } { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn wraps_over(lines: Vec<ProjectedLine>, xs: Vec<f32>, above: Option<u64>, below: Option<u64>) -> bool {
+    let .Some(a) = above else { return true }
+    let .Some(b) = below else { return true }
+    let upper = column_texts(lines[a], xs)
+    let lower = column_texts(lines[b], xs)
+    let any = false
+    for c in 0..lower.len() {
+        if lower[c].is_empty() { continue }
+        if !is_mostly_letters(lower[c]) || upper[c].is_empty() { return false }
+        any = true
+    }
+    any
+}
+
+/// The text of a line by column, each run by its middle.
+priv fn column_texts(line: ProjectedLine, xs: Vec<f32>) -> Vec<str> {
+    let out = Vec.from_fn(xs.len() - 1) { _ => "" }
+    for s in line.spans {
+        if is_blank(s.text) { continue }
+        let .Some(c) = find_bucket(xs, s.x + s.width * 0.5) else { continue }
+        if !out[c].is_empty() { out[c].push(" ") }
+        out[c].push(trim_both(s.text))
+    }
+    out
+}
+
+priv fn is_mostly_letters(text: str) -> bool {
+    let letters = to_chars(text).count { c => is_alphabetic(c) }
+    letters >= 2 && letters * 10 >= ink_count(text) * 7
+}

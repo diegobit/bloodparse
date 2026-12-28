@@ -1,0 +1,407 @@
+/// The text of a table with drawn lines, by cell. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs (`CellGrid`, `assign_cells`).
+namespace bloodparse;
+
+/// A run crosses the edge of a column when it goes this far past it on both sides.
+const STRADDLE_MARGIN_PT: f32 = 3.0
+
+/// A line may go this far past the grid's left or right edge and still be the table's.
+const GRID_X_SLACK_PT: f32 = 6.0
+
+/// One cell of a drawn grid while its table is put together.
+pub struct RuledCell {
+    /// Its text, with a run over several columns split where they meet.
+    own: Cell
+    has_text: bool = false
+    /// No text in it is from a line that isn't bold.
+    bold: bool = true
+    /// As `own`, but a run over several columns is in each of them whole. Only headers use it: a
+    /// label over several columns names each, while a row of values that PDFium joined doesn't.
+    whole: Cell = Cell {}
+    /// The rules join it with the cell above, so it is empty by design.
+    spanned: bool = false
+    /// It is in a group of merged cells with a rule on either side. See `ColumnMerges`.
+    ruled_group: bool = false
+}
+
+pub struct GridRow {
+    cells: Vec<RuledCell>
+    top: f32
+    bottom: f32
+    /// A run over several columns in it is made of words.
+    has_spanning_label: bool = false
+    /// The left and right edge of its top line of text.
+    text_extent: Option<(f32, f32)> = .None
+}
+
+pub fn GridRow.has_text(r: GridRow) -> bool { r.cells.any { c => c.has_text } }
+pub fn GridRow.height(r: GridRow) -> f32 { r.bottom - r.top }
+/// Its only text is in one cell that spans over all columns.
+pub fn GridRow.is_full_width(r: GridRow) -> bool {
+    if !r.cells[0].has_text { return false }
+    for c in 1..r.cells.len() {
+        if !r.cells[c].own.covered { return false }
+    }
+    true
+}
+
+/// A grid with the text of the lines in it.
+pub struct RuledGrid {
+    rows: Vec<GridRow>
+    /// The left and right edge of each column.
+    cols: Vec<(f32, f32)>
+    /// Its own left and right edge.
+    edges: (f32, f32)
+    /// The lines whose text it took, top to bottom.
+    consumed: Vec<u64>
+    /// The share of runs that cross the edge of a column.
+    straddle_share: f32
+}
+
+priv fn empty_rows(xs: Vec<f32>, ys: Vec<f32>) -> Vec<GridRow> {
+    Vec.from_fn(ys.len() - 1) { r =>
+        let height = ys[r + 1] - ys[r]
+        GridRow {
+            cells: Vec.from_fn(xs.len() - 1) { c =>
+                RuledCell { own: Cell { bbox: .Some(Rect { x: xs[c], y: ys[r], width: xs[c + 1] - xs[c], height }) } }
+            }
+            top: ys[r]
+            bottom: ys[r + 1]
+        }
+    }
+}
+
+/// Adds text and its item to a cell. Returns whether there was any.
+priv fn push_cell_text(mut cell: Cell, text: str, items: Vec<u64>) -> bool {
+    let t = trim_both(text)
+    if t.is_empty() { return false }
+    if !cell.text.is_empty() { cell.text.push(" ") }
+    cell.text.push(t)
+    cell.text_item_indices.append_copy(items)
+    true
+}
+
+priv fn put_text(mut row: GridRow, col: u64, text: str, items: Vec<u64>, bold: bool) {
+    if push_cell_text(mut row.cells[col].own, text, items) { row.cells[col].has_text = true }
+    if !bold { row.cells[col].bold = false }
+}
+
+/// The first column of the merged cells that `col` is in. `joins` tells of each column whether
+/// it goes with the one to its left; without any, no cells are merged.
+priv fn head_of(joins: Vec<Vec<bool>>, row: u64, col: u64) -> u64 {
+    if row >= joins.len() { return col }
+    let c = col
+    while c > 0 && joins[row][c] { c -= 1 }
+    c
+}
+
+/// A run in a row, or the part of it between two rules.
+priv struct RowPiece {
+    /// Without word boxes; its span has them.
+    it: TextItem
+    span: u64
+}
+
+/// The runs of a line with text, left to right, split at the rules `xs`.
+priv fn row_pieces(line: ProjectedLine, xs: Vec<f32>) -> Vec<RowPiece> {
+    let out: Vec<RowPiece> = []
+    for i in 0..line.spans.len() {
+        if is_blank(line.spans[i].text) { continue }
+        for it in move split_span_at_rules(line.spans[i], xs) { out.push(RowPiece { it, span: i }) }
+    }
+    out.sort_by { a, b => total_cmp(a.it.x, b.it.x) }
+    out
+}
+
+/// Splits a run at the spaces that the inner edges of `xs` go through. PDFium reads a row as one
+/// run when a single space lies between its cells. A space must be within one character of the
+/// edge, if all characters were equally wide. The parts have no word boxes.
+priv fn split_span_at_rules(it: TextItem, xs: Vec<f32>) -> Vec<TextItem> {
+    let cs = to_chars(it.text)
+    let n = cs.len()
+    let turn = it.rotation.rem_euclid(180.0)
+    let step = it.width / n.to_f32()
+    let cuts: Vec<u64> = []
+    // a turned run doesn't read across its width
+    if n >= 3 && it.width > 0.0 && (turn < 1.0 || turn > 179.0) {
+        for k in 1..xs.len() - 1 {
+            let edge = xs[k]
+            if edge <= it.x + step || edge >= it.x + it.width - step { continue }
+            let best: Option<(u64, f32)> = .None
+            for i in 1..n - 1 {
+                if cs[i] != ' ' { continue }
+                let d = (it.x + (i.to_f32() + 0.5) * step - edge).abs()
+                if best is .Some(b) && total_cmp(d, b.1) != .Less { continue }
+                best = .Some((i, d))
+            }
+            if best is .Some(b) && b.1 <= step && !cuts.contains(b.0) { cuts.push(b.0) }
+        }
+    }
+    if cuts.is_empty() { return [span_part(it, it.text, it.x, it.width)] }
+    cuts.sort()
+    cuts.push(n)
+    let out: Vec<TextItem> = []
+    let from: u64 = 0
+    for to in cuts {
+        let text = trimmed(cs.view_of()[from..to])
+        if !text.is_empty() { out.push(span_part(it, text, it.x + from.to_f32() * step, (to - from).to_f32() * step)) }
+        from = to + 1
+    }
+    out
+}
+
+priv fn span_part(it: TextItem, text: str, x: f32, width: f32) -> TextItem {
+    TextItem { text: text.clone(), x, y: it.y, width, height: it.height }
+}
+
+/// The text of each column that a run's words lie in. `.None` when they are all in one, are not
+/// in order, or have no boxes.
+priv fn words_by_column(it: TextItem, xs: Vec<f32>) -> Option<Vec<(u64, str)>> {
+    let words = verified_words(it)?
+    let out: Vec<(u64, str)> = []
+    for w in words {
+        let centre = (w.x + w.width.max(0.0) * 0.5).clamp(xs[0], xs[xs.len() - 1])
+        let col = find_bucket(xs, centre)?
+        if !out.is_empty() {
+            let k = out.len() - 1
+            if out[k].0 == col {
+                out[k].1.push(" ")
+                out[k].1.push(trim_both(w.text))
+                continue
+            }
+            if col < out[k].0 { return .None }
+        }
+        out.push((col, trim_both(w.text).to_owned()))
+    }
+    if out.len() < 2 { .None } else { .Some(out) }
+}
+
+/// Whether a run from `x` to `right` crosses the edge of a column by a clear margin.
+priv fn is_straddling(xs: Vec<f32>, x: f32, right: f32) -> bool {
+    let last = xs[xs.len() - 1]
+    let from = (x + STRADDLE_MARGIN_PT).clamp(xs[0], last)
+    let to = (right - STRADDLE_MARGIN_PT).clamp(xs[0], last)
+    to > from && find_bucket(xs, from) != find_bucket(xs, to)
+}
+
+/// Whether a line lies within the grid from left to right. One that doesn't is, at least in
+/// part, text around the table.
+priv fn is_within_grid(line: ProjectedLine, xs: Vec<f32>) -> bool {
+    !(line.bbox.x < xs[0] - GRID_X_SLACK_PT || line.bbox.x + line.bbox.width > xs[xs.len() - 1] + GRID_X_SLACK_PT)
+}
+
+/// The row that holds the middle of a line, if the line has text.
+priv fn row_of_line(line: ProjectedLine, ys: Vec<f32>) -> Option<u64> {
+    if is_blank(line.text) { return .None }
+    find_bucket(ys, line.bbox.y + line.bbox.height * 0.5)
+}
+
+/// Puts the text of the lines in the cells of the grid. A line often covers several columns, so
+/// each run goes by its own middle, and one over several columns is split where they meet,
+/// unless `joins` merges them. With `global`, text below the table that runs across it ends it.
+///
+/// `.None` when no line lies in the grid, or so many runs cross its columns that it is a
+/// decoration around text.
+pub fn assign_cells(lines: Vec<ProjectedLine>, xs: Vec<f32>, ys: Vec<f32>, joins: Vec<Vec<bool>>, global: bool) -> Option<RuledGrid> {
+    let n_cols = xs.len() - 1
+    let (left, right) = (xs[0], xs[n_cols])
+    let (top, bottom) = (ys[0], ys[ys.len() - 1])
+    let rows = empty_rows(xs, ys)
+    // Lines of the whole page come column by column, which would mix up a cell's lines.
+    let order = Vec.from_fn(lines.len()) { i => i }
+    order.sort_by { a, b => total_cmp(lines[a].bbox.y, lines[b].bbox.y) }
+    let stop: Option<u64> = if global { find_prose_stop(lines, order, xs, ys) } else { .None }
+    let consumed: Vec<u64> = []
+    let runs: u64 = 0
+    let straddling: u64 = 0
+    for idx in order {
+        let line: view ProjectedLine = lines[idx]
+        let .Some(line_row) = row_of_line(line, ys) else { continue }
+        if stop is .Some(s) && s == idx { break }
+        if !is_within_grid(line, xs) { continue }
+        let bold = line.all_bold
+        let pieces = row_pieces(line, xs)
+        if pieces.is_empty() {
+            let middle = (line.bbox.x + line.bbox.width * 0.5).clamp(left, right)
+            let .Some(c) = find_bucket(xs, middle) else { continue }
+            let col = head_of(joins, line_row, c)
+            let items = line_items_in_reading_order(line)
+            put_text(mut rows[line_row], col, line.text, items, bold)
+            push_cell_text(mut rows[line_row].cells[col].whole, line.text, items)
+            consumed.push(idx)
+            continue
+        }
+        for p in pieces {
+            let it: view TextItem = p.it
+            let items: Vec<u64> = []
+            if p.span < line.span_item_indices.len() { items.push(line.span_item_indices[p.span]) }
+            // a line can hold runs from several rows, such as those of a wrapped header
+            let r = find_bucket(ys, (it.y + it.height * 0.5).clamp(top, bottom)).unwrap_or(line_row)
+            let lo = find_bucket(xs, it.x.clamp(left, right)).unwrap_or(0)
+            let hi = find_bucket(xs, (it.x + it.width).clamp(left, right)).unwrap_or(n_cols - 1)
+            runs += 1
+            if is_straddling(xs, it.x, it.x + it.width) { straddling += 1 }
+            let first = head_of(joins, r, lo)
+            let is_merged = first == head_of(joins, r, hi)
+            for c in lo..=hi { push_cell_text(mut rows[r].cells[c].whole, it.text, items) }
+            if lo != hi && is_alpha_dominant(it.text) { rows[r].has_spanning_label = true }
+            if is_merged {
+                put_text(mut rows[r], first, it.text, items, bold)
+                continue
+            }
+            let whole: TextItem = p.it.clone()
+            whole.words = line.spans[p.span].words.clone()
+            if words_by_column(whole, xs) is .Some(parts) {
+                for part in parts { put_text(mut rows[r], head_of(joins, r, part.0), part.1, items, bold) }
+                continue
+            }
+            let covered: Vec<u64> = []
+            for c in lo..=hi { covered.push(c) }
+            if split_span_at_anchors(it, covered, xs) is .Some(parts) {
+                for k in 0..parts.len() { put_text(mut rows[r], head_of(joins, r, lo + k), parts[k], items, bold) }
+                continue
+            }
+            // no space to split at
+            if find_bucket(xs, (it.x + it.width * 0.5).clamp(left, right)) is .Some(c) {
+                put_text(mut rows[r], head_of(joins, r, c), it.text, items, bold)
+            }
+        }
+        consumed.push(idx)
+    }
+    if consumed.is_empty() { return .None }
+    for r in 0..rows.len() {
+        for c in 1..n_cols {
+            let first = head_of(joins, r, c)
+            // merged cells without text stay plain ones
+            if first == c || !rows[r].cells[first].has_text { continue }
+            rows[r].cells[c].own.covered = true
+            if rows[r].cells[c].own.bbox is .Some(b) { Rect.extend(mut rows[r].cells[first].own.bbox, b) }
+        }
+    }
+    let straddle_share = if runs > 0 { straddling.to_f32() / runs.to_f32() } else { 0.0 }
+    if runs >= 6 && straddle_share > 0.45 { return .None }
+    .Some(RuledGrid { rows, cols: Vec.from_fn(n_cols) { c => (xs[c], xs[c + 1]) }, edges: (left, right), consumed, straddle_share })
+}
+
+/// Drops rows without text that are lower than the others: the strips that some programs draw as
+/// borders. Empty rows of a form are as high as the rest.
+pub fn RuledGrid.drop_border_rows(mut g: RuledGrid) {
+    let used: Vec<f32> = []
+    for r in g.rows {
+        if r.has_text() { used.push(r.height()) }
+    }
+    if used.is_empty() { used = g.rows.map { r => r.height() } }
+    let usual = upper_median(used).unwrap_or(0.0)
+    g.rows.retain { r => r.has_text() || r.height() >= usual * 0.8 }
+}
+
+/// The same for narrow columns.
+pub fn RuledGrid.drop_border_cols(mut g: RuledGrid) {
+    let n = g.cols.len()
+    let has_text = Vec.from_fn(n) { c => g.rows.any { r => r.cells[c].has_text } }
+    let used: Vec<f32> = []
+    for c in 0..n {
+        if has_text[c] { used.push(g.cols[c].1 - g.cols[c].0) }
+    }
+    if used.is_empty() { used = g.cols.map { c => c.1 - c.0 } }
+    let usual = upper_median(used).unwrap_or(0.0)
+    for back in 1..=n {
+        let c = n - back
+        if has_text[c] || g.cols[c].1 - g.cols[c].0 >= usual * 0.3 { continue }
+        let _ = g.cols.try_remove(c)
+        for r in mut g.rows {
+            let _ = r.cells.try_remove(c)
+        }
+    }
+}
+
+/// Whether a line reads as part of a sentence: long, mostly letters, with a full stop.
+priv fn is_running_prose(line: ProjectedLine) -> bool {
+    let cs = to_chars(trim_both(line.text))
+    let ink = cs.count { c => !is_whitespace(c) }
+    let letters = cs.count { c => is_alphabetic(c) }
+    cs.len() >= 90 && words_of(line.text).len() >= 12 && letters.to_f32() >= ink.to_f32() * 0.6
+        && (cs.any { c => c == '.' || c == '!' || c == '?' })
+}
+
+/// Whether the text of a line at `x` goes on across it.
+priv fn is_crossed_at(x: f32, words: Vec<(f32, f32)>, runs: Vec<(f32, f32)>, space: f32) -> bool {
+    // this far in from its ends
+    let margin: f32 = 1.5
+    if (words.any { w => x >= w.0 + margin && x <= w.1 - margin }) { return true }
+    for i in 1..words.len() {
+        let gap = words[i].0 - words[i - 1].1
+        if gap >= 0.0 && x >= words[i - 1].1 && x <= words[i].0 { return gap < space }
+    }
+    if (words.any { w => x > w.0 && x < w.1 }) { return false }
+    runs.any { w => x >= w.0 + margin && x <= w.1 - margin }
+}
+
+/// The usual height of a line's text, as its font size.
+priv fn line_font_height(line: ProjectedLine) -> f32 {
+    let heights: Vec<f32> = []
+    for s in line.spans {
+        if (if s.font_height.is_some() { s.font_height } else { s.font_size }) is .Some(h) && h.is_finite() && h > 0.0 { heights.push(h) }
+    }
+    if upper_median(heights) is .Some(h) { return h }
+    if line.dominant_font_size.is_finite() && line.dominant_font_size > 0.0 { line.dominant_font_size } else { line.bbox.height.max(1.0) }
+}
+
+/// Whether a line is running text that takes no notice of the columns.
+pub fn is_prose_across(line: ProjectedLine, xs: Vec<f32>) -> bool {
+    if !is_running_prose(line) { return false }
+    let words: Vec<(f32, f32)> = []
+    let runs: Vec<(f32, f32)> = []
+    for s in line.spans {
+        if is_blank(s.text) { continue }
+        if verified_words(s) is .Some(own) {
+            for w in own {
+                if w.width > 0.0 && (w.x + w.width).is_finite() { words.push((w.x, w.x + w.width)) }
+            }
+        } else if s.width > 0.0 {
+            runs.push((s.x, s.x + s.width))
+        }
+    }
+    words.sort_by { a, b => total_cmp(a.0, b.0) }
+    let space = line_font_height(line) * 0.5
+    let reached: u64 = 0
+    let crossed: u64 = 0
+    for k in 1..xs.len() {
+        let x = xs[k]
+        if k + 1 == xs.len() || !(x >= line.bbox.x && x <= line.bbox.x + line.bbox.width) { continue }
+        reached += 1
+        if is_crossed_at(x, words, runs, space) { crossed += 1 }
+    }
+    crossed >= 2 && crossed.to_f32() / reached.to_f32() >= 0.67
+}
+
+/// Whether a line has text in two or more columns and no run crosses between them.
+priv fn is_row_of_cells(line: ProjectedLine, xs: Vec<f32>) -> bool {
+    if !is_within_grid(line, xs) { return false }
+    let cols: Vec<u64> = []
+    for s in line.spans {
+        if is_blank(s.text) { continue }
+        if is_straddling(xs, s.x, s.x + s.width) { return false }
+        if find_bucket(xs, (s.x + s.width * 0.5).clamp(xs[0], xs[xs.len() - 1])) is .Some(c) && !cols.contains(c) { cols.push(c) }
+    }
+    cols.len() >= 2
+}
+
+/// The line of running text that ends the table. A note over all columns looks the same, but has
+/// rows below it: two at least, as a single line in columns can be the page's footer. A second
+/// line of running text makes the first one the end wherever it is.
+priv fn find_prose_stop(lines: Vec<ProjectedLine>, order: Vec<u64>, xs: Vec<f32>, ys: Vec<f32>) -> Option<u64> {
+    let inside = order.filter { i => row_of_line(lines[i], ys).is_some() }
+    let first: Option<u64> = .None
+    for pos in 0..inside.len() {
+        if !is_prose_across(lines[inside[pos]], xs) { continue }
+        if first is .Some(f) { return .Some(inside[f]) }
+        first = .Some(pos)
+    }
+    let at = first?
+    let rows_below: u64 = 0
+    for pos in at..inside.len() {
+        if is_row_of_cells(lines[inside[pos]], xs) { rows_below += 1 }
+    }
+    if rows_below < 2 { .Some(inside[at]) } else { .None }
+}

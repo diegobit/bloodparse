@@ -1,0 +1,273 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// Rules at all of `xs` and `ys`, as far as the outermost go.
+priv fn drawn_grid(xs: [f32], ys: [f32]) -> Vec<GraphicPrimitive> {
+    let out: Vec<GraphicPrimitive> = []
+    for y in ys { out.push(rule(xs[0], y, xs[xs.len() - 1], y)) }
+    for x in xs { out.push(rule(x, ys[0], x, ys[ys.len() - 1])) }
+    out
+}
+
+priv fn plain_box(x: f32, y: f32, width: f32, height: f32, color: str) -> GraphicPrimitive {
+    .Rect { bbox: Rect { x, y, width, height }, fill: .Some(color.clone()), stroke: .None }
+}
+
+/// A line per row, each text 5 points right of its column's edge.
+priv fn lines_in_grid(rows: [[str]], xs: [f32], ys: [f32]) -> Vec<ProjectedLine> {
+    Vec.from_fn(rows.len()) { r =>
+        let line = plain_line(std.text.join(rows[r].to_vec().map { t => t.clone() }, "   "), 0.0, 0.0, 10.0, 10.0)
+        let items: Vec<TextItem> = []
+        for c in 0..rows[r].len() { items.push(text_item(rows[r][c], xs[c] + 5.0, ys[r] + 5.0, rows[r][c].char_count().to_f32() * 5.0, 10.0)) }
+        let last: view TextItem = items[items.len() - 1]
+        line.bbox = Rect { x: items[0].x, y: items[0].y, width: last.x + last.width - items[0].x, height: 10.0 }
+        line.span_item_indices = Vec.from_fn(items.len()) { i => i }
+        line.spans = items
+        line
+    }
+}
+
+priv fn ruled_runs(lines: Vec<ProjectedLine>, graphics: Vec<GraphicPrimitive>) -> Vec<TableRun> {
+    detect_ruled_tables(lines, extract_rule_segments(graphics), 612.0, 792.0)
+}
+
+priv fn row_of_texts(cells: Vec<Cell>) -> Vec<str> { cells.map { c => c.text.clone() } }
+
+/// The header and rows of the only table.
+priv fn only_ruled_table(lines: Vec<ProjectedLine>, graphics: Vec<GraphicPrimitive>) -> (Option<Vec<str>>, Vec<Vec<str>>) {
+    let runs = ruled_runs(lines, graphics)
+    assert runs.len() == 1
+    let .Table { header, rows } = runs[0].block else { return (.None, []) }
+    let first: Option<Vec<str>> = .None
+    if header is .Some(cells) { first = .Some(row_of_texts(cells)) }
+    (first, rows.map { r => row_of_texts(r) })
+}
+
+/// Its rows with the header first.
+priv fn ruled_rows(lines: Vec<ProjectedLine>, graphics: Vec<GraphicPrimitive>) -> Vec<Vec<str>> {
+    let (header, rows) = only_ruled_table(lines, graphics)
+    let out: Vec<Vec<str>> = []
+    if header is .Some(h) { out.push(h.clone()) }
+    for r in rows { out.push(r.clone()) }
+    out
+}
+
+/// Rules at `xs` from `top` to `bottom` and at `rules`, with a white box per cell and line of text.
+priv fn grid_of_white_boxes(xs: [f32], top: f32, bottom: f32, rules: [f32], pitch: f32) -> Vec<GraphicPrimitive> {
+    let out: Vec<GraphicPrimitive> = []
+    for y in rules { out.push(rule(xs[0], y, xs[xs.len() - 1], y)) }
+    for x in xs {
+        out.push(rule(x, top, x, bottom))
+        out.push(rule(x, rules[0], x, top))
+    }
+    let y = top
+    while y + pitch <= bottom + 0.1 {
+        for c in 1..xs.len() { out.push(plain_box(xs[c - 1], y, xs[c] - xs[c - 1], pitch, "ffffffff")) }
+        y += pitch
+    }
+    out
+}
+
+test "white boxes part the rows of a timetable between its rules" {
+    let graphics = grid_of_white_boxes([50.0, 150.0, 250.0, 350.0], 100.0, 220.0, [70.0, 100.0, 220.0], 30.0)
+    let lines = [
+        line_with_spans([("South Ferry", 60.0), ("Chambers St", 160.0), ("Times Sq", 260.0)], 80.0, 10.0),
+        line_with_spans([("8:37", 90.0), ("8:42", 190.0), ("8:55", 290.0)], 110.0, 10.0),
+        line_with_spans([("8:41", 90.0), ("8:46", 190.0), ("8:59", 290.0)], 140.0, 10.0),
+        line_with_spans([("8:45", 90.0), ("8:50", 190.0), ("9:03", 290.0)], 170.0, 10.0),
+        line_with_spans([("8:48", 90.0), ("8:53", 190.0), ("9:06", 290.0)], 200.0, 10.0),
+    ]
+    assert ruled_rows(lines.to_vec(), graphics) == [
+        ["South Ferry", "Chambers St", "Times Sq"],
+        ["8:37", "8:42", "8:55"],
+        ["8:41", "8:46", "8:59"],
+        ["8:45", "8:50", "9:03"],
+        ["8:48", "8:53", "9:06"],
+    ]
+}
+
+test "white boxes behind the lines of a wrapped cell part nothing" {
+    let graphics = grid_of_white_boxes([50.0, 250.0, 450.0], 130.0, 250.0, [100.0, 130.0, 250.0], 30.0)
+    let lines = [
+        line_with_spans([("Strengths", 60.0), ("Weaknesses", 260.0)], 110.0, 10.0),
+        line_with_spans([("Strong brand recognition and", 60.0), ("Long supplier lead times and", 260.0)], 140.0, 10.0),
+        line_with_spans([("a loyal customer base across", 60.0), ("a narrow product range that", 260.0)], 170.0, 10.0),
+        line_with_spans([("every region where we sell", 60.0), ("leaves us exposed when one", 260.0)], 200.0, 10.0),
+        line_with_spans([("our flagship product line", 60.0), ("category slows down", 260.0)], 230.0, 10.0),
+    ]
+    let rows = ruled_rows(lines.to_vec(), graphics)
+    assert rows.len() == 2
+    assert rows[1] == [
+        "Strong brand recognition and a loyal customer base across every region where we sell our flagship product line",
+        "Long supplier lead times and a narrow product range that leaves us exposed when one category slows down",
+    ]
+}
+
+/// Four lines, one for each cell of two rows and columns.
+priv fn lines_of_four() -> Vec<ProjectedLine> {
+    [plain_line("a", 90.0, 115.0, 10.0, 10.0), plain_line("b", 190.0, 115.0, 10.0, 10.0), plain_line("c", 90.0, 155.0, 10.0, 10.0), plain_line("d", 190.0, 155.0, 10.0, 10.0)]
+}
+priv fn grid_of_four() -> Vec<GraphicPrimitive> { drawn_grid([50.0, 150.0, 250.0], [100.0, 140.0, 180.0]) }
+
+test "a drawn grid with text in its cells is a table" {
+    let (header, rows) = only_ruled_table(lines_of_four(), grid_of_four())
+    assert header.is_none()
+    assert rows == [["a", "b"], ["c", "d"]]
+}
+
+test "a cell's box is that of the grid" {
+    let runs = ruled_runs(lines_of_four(), grid_of_four())
+    let boxes: Vec<(f32, f32, f32, f32)> = []
+    if runs[0].block is .Table { rows, .. } {
+        for r in rows {
+            for c in r {
+                let b = c.bbox.unwrap_or(Rect {})
+                boxes.push((b.x, b.y, b.width, b.height))
+            }
+        }
+    }
+    assert boxes == [(50.0, 100.0, 100.0, 40.0), (150.0, 100.0, 100.0, 40.0), (50.0, 140.0, 100.0, 40.0), (150.0, 140.0, 100.0, 40.0)]
+}
+
+test "boxes around cells make a grid" {
+    let graphics: Vec<GraphicPrimitive> = []
+    for (x, y) in [(50.0f32, 100.0f32), (150.0, 100.0), (50.0, 140.0), (150.0, 140.0)] {
+        graphics.append_move(drawn_grid([x, x + 100.0], [y, y + 40.0]))
+    }
+    assert ruled_runs(lines_of_four(), graphics).len() == 1
+}
+
+test "the border of the page is no table" {
+    assert ruled_runs([plain_line("body text", 50.0, 400.0, 10.0, 10.0)], drawn_grid([10.0, 600.0], [10.0, 780.0])).is_empty()
+}
+
+test "a mostly empty grid is no table" {
+    let graphics = drawn_grid([50.0, 150.0, 250.0, 350.0], [100.0, 130.0, 160.0, 190.0])
+    assert ruled_runs([plain_line("only", 90.0, 115.0, 10.0, 10.0)], graphics).is_empty()
+}
+
+test "a bold first row is the header" {
+    let lines = [plain_line("Name", 90.0, 115.0, 10.0, 10.0), plain_line("Score", 190.0, 115.0, 10.0, 10.0), plain_line("alice", 90.0, 155.0, 10.0, 10.0), plain_line("99", 190.0, 155.0, 10.0, 10.0)].to_vec()
+    lines[0].all_bold = true
+    lines[1].all_bold = true
+    let (header, rows) = only_ruled_table(lines, grid_of_four())
+    assert header == .Some(["Name", "Score"])
+    assert rows == [["alice", "99"]]
+}
+
+test "the bar beside a heading does not bring it into the table" {
+    let xs = [35.0f32, 131.0, 227.0, 323.0, 419.0, 515.0]
+    let graphics = drawn_grid(xs, [98.0, 125.0, 152.0, 179.0])
+    graphics.push(plain_box(35.0, 44.0, 2.0, 11.0, "ff666666"))
+    let lines = [
+        line_with_spans([("Overview", 43.0)], 45.0, 12.0),
+        line_with_spans([("The gardeners planted red tulips beside the path while the morning was cool.", 35.0)], 63.0, 10.0),
+        line_with_spans([("Blue flowers opened after noon.", 35.0)], 75.0, 10.0),
+        line_with_spans([("1", 37.0), ("2", 133.0), ("3", 229.0), ("4", 325.0), ("5", 421.0)], 102.0, 9.0),
+        line_with_spans([("6", 37.0), ("7", 133.0), ("8", 229.0), ("9", 325.0), ("10", 421.0)], 129.0, 9.0),
+        line_with_spans([("11", 37.0), ("12", 133.0), ("13", 229.0), ("14", 325.0), ("15", 421.0)], 156.0, 9.0),
+    ]
+    let runs = detect_ruled_tables(lines.to_vec(), extract_rule_segments(graphics), 550.0, 300.0)
+    assert runs.len() == 1 && runs[0].start == 3
+    assert ruled_rows(lines.to_vec(), graphics) == [["1", "2", "3", "4", "5"], ["6", "7", "8", "9", "10"], ["11", "12", "13", "14", "15"]]
+}
+
+test "titles right on top of the grid stay in the table" {
+    let graphics = [plain_box(35.0, 70.0, 1.5, 15.0, "ff666666"), rule(35.0, 70.0, 35.0, 145.0)].to_vec()
+    for y in [100.0f32, 115.0, 130.0, 145.0] { graphics.push(rule(35.0, y, 323.0, y)) }
+    for x in [131.0f32, 227.0, 323.0] { graphics.push(rule(x, 100.0, x, 145.0)) }
+    let lines = [
+        line_with_spans([("Schedule", 38.0)], 73.0, 9.0),
+        line_with_spans([("Section", 38.0)], 88.0, 9.0),
+        line_with_spans([("1", 37.0), ("2", 133.0), ("3", 229.0)], 103.0, 9.0),
+        line_with_spans([("4", 37.0), ("5", 133.0), ("6", 229.0)], 118.0, 9.0),
+        line_with_spans([("7", 37.0), ("8", 133.0), ("9", 229.0)], 133.0, 9.0),
+    ]
+    let rows = ruled_rows(lines.to_vec(), graphics)
+    assert rows.len() == 5
+    assert rows[0][0] == "Schedule" && rows[1][0] == "Section"
+}
+
+test "an outer rule over one column bounds a row" {
+    let graphics = [rule(35.0, 60.0, 131.0, 60.0), rule(35.0, 60.0, 35.0, 165.0), rule(131.0, 60.0, 131.0, 165.0)].to_vec()
+    for y in [90.0f32, 115.0, 140.0, 165.0] { graphics.push(rule(35.0, y, 419.0, y)) }
+    for x in [227.0f32, 323.0, 419.0] { graphics.push(rule(x, 90.0, x, 165.0)) }
+    let lines = [
+        line_with_spans([("Group", 38.0)], 70.0, 9.0),
+        line_with_spans([("1", 37.0), ("2", 133.0), ("3", 229.0), ("4", 325.0)], 95.0, 9.0),
+        line_with_spans([("5", 37.0), ("6", 133.0), ("7", 229.0), ("8", 325.0)], 120.0, 9.0),
+        line_with_spans([("9", 37.0), ("10", 133.0), ("11", 229.0), ("12", 325.0)], 145.0, 9.0),
+    ]
+    let rows = ruled_rows(lines.to_vec(), graphics)
+    assert rows.len() == 4 && rows[0][0] == "Group"
+}
+
+/// The items of each cell, row by row.
+priv fn items_of_cells(lines: Vec<ProjectedLine>, graphics: Vec<GraphicPrimitive>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if ruled_runs(lines, graphics)[0].block is .Table { rows, .. } {
+        for r in rows {
+            for c in r { out.push(c.text_item_indices.clone()) }
+        }
+    }
+    out
+}
+
+test "a cell keeps the items it was read from" {
+    let lines = [line_with_spans([("a", 90.0), ("b", 190.0)], 115.0, 10.0), line_with_spans([("c", 90.0), ("d", 190.0)], 155.0, 10.0)].to_vec()
+    lines[0].span_item_indices = [10, 11]
+    lines[1].span_item_indices = [12, 13]
+    assert items_of_cells(lines, grid_of_four()) == [[10], [11], [12], [13]]
+}
+
+test "both cells keep the item of a run over them" {
+    let lines = [line_with_spans([("a", 90.0), ("b", 190.0)], 115.0, 10.0), line_with_spans([("aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbb", 55.0)], 155.0, 10.0)].to_vec()
+    lines[1].span_item_indices = [2]
+    assert items_of_cells(lines, grid_of_four()) == [[0], [1], [2], [2]]
+}
+
+test "a shaded first row is the header" {
+    let (xs, ys) = ([50.0f32, 150.0, 250.0, 350.0], [100.0f32, 120.0, 140.0, 160.0])
+    let graphics = drawn_grid(xs, ys)
+    graphics.push(plain_box(50.0, 100.0, 300.0, 20.0, "#ffe6e6e6"))
+    let (header, rows) = only_ruled_table(lines_in_grid([["Line", "Item", "Qty"], ["10", "Bolt", "4"], ["20", "Nut", "8"]], xs, ys), graphics)
+    assert header == .Some(["Line", "Item", "Qty"])
+    assert rows.len() == 2
+}
+
+test "a shaded header over striped rows is the header when its color differs" {
+    let (xs, ys) = ([50.0f32, 200.0, 350.0], [100.0f32, 120.0, 140.0, 160.0, 180.0])
+    let cells: [[str]] = [["Column A", "Column B"], ["Row 1", "10"], ["Row 2", "20"], ["Row 3", "30"]]
+    let graphics = drawn_grid(xs, ys)
+    graphics.push(plain_box(50.0, 100.0, 300.0, 20.0, "#ff1f4e79"))
+    graphics.push(plain_box(50.0, 140.0, 300.0, 20.0, "#ffd9e1f2"))
+    let (header, rows) = only_ruled_table(lines_in_grid(cells, xs, ys), graphics)
+    assert header == .Some(["Column A", "Column B"])
+    assert rows.len() == 3
+
+    let striped = drawn_grid(xs, ys)
+    striped.push(plain_box(50.0, 100.0, 300.0, 20.0, "#ffe6e6e6"))
+    striped.push(plain_box(50.0, 140.0, 300.0, 20.0, "#ffe6e6e6"))
+    let (none, all) = only_ruled_table(lines_in_grid(cells, xs, ys), striped)
+    assert none.is_none() && all.len() == 4
+}
+
+test "a table shaded as a whole has no header unless a darker box is on it" {
+    let (xs, ys) = ([50.0f32, 200.0, 350.0], [100.0f32, 120.0, 140.0, 160.0])
+    let cells: [[str]] = [["Item", "Qty"], ["Bolt", "4"], ["Nut", "8"]]
+    let graphics = drawn_grid(xs, ys)
+    graphics.push(plain_box(50.0, 100.0, 300.0, 60.0, "#fff0f0f0"))
+    let (none, all) = only_ruled_table(lines_in_grid(cells, xs, ys), graphics)
+    assert none.is_none() && all.len() == 3
+    graphics.push(plain_box(50.0, 100.0, 300.0, 20.0, "#ffd0d0d0"))
+    let (header, rows) = only_ruled_table(lines_in_grid(cells, xs, ys), graphics)
+    assert header == .Some(["Item", "Qty"])
+    assert rows.len() == 2
+}
+
+test "the rects are around the lines of each table" {
+    let rects = validated_ruled_table_rects(lines_of_four(), grid_of_four(), 612.0, 792.0)
+    assert rects.len() == 1
+    assert rects[0].x == 90.0 && rects[0].y == 115.0 && rects[0].width == 105.0 && rects[0].height == 50.0
+}

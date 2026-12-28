@@ -1,0 +1,110 @@
+/// What the search for tables with drawn lines finds, for `scripts/compare_ruled_tables.py`,
+/// which compares it with what `scripts/dump_ruled_tables.rs` writes.
+namespace bloodparse;
+
+@derive(std.Json)
+struct RuledCellDump { text: str, bbox: Option<Rect>, items: Vec<u64>, covered: bool, header: bool }
+
+@derive(std.Json)
+struct RuledRunDump {
+    start: u64
+    end: u64
+    body_start: u64
+    bbox: Option<Rect>
+    filled: Option<u64>
+    is_prose: bool
+    captions: Vec<RuledCellDump>
+    header: Option<Vec<RuledCellDump>>
+    rows: Vec<Vec<RuledCellDump>>
+}
+
+@derive(std.Json)
+struct GlobalRunDump { run: RuledRunDump, consumed: Vec<u64> }
+
+@derive(std.Json)
+struct RuledPageDump {
+    page_number: u64
+    rects: Vec<Rect>
+    /// The tables among all lines, as for those with rows in several regions.
+    global: Vec<GlobalRunDump>
+    /// As if all lines were one region.
+    whole: Vec<RuledRunDump>
+    /// By lines next to each other in the same region.
+    regions: Vec<Vec<RuledRunDump>>
+    /// `whole` joined with a plain guess at the tables without drawn lines.
+    merged: Vec<RuledRunDump>
+}
+
+priv fn dump_cells(cells: Vec<Cell>) -> Vec<RuledCellDump> {
+    cells.map { c => RuledCellDump { text: c.text.clone(), bbox: c.bbox, items: c.text_item_indices.clone(), covered: c.covered, header: c.header } }
+}
+
+priv fn dump_run(run: TableRun) -> RuledRunDump {
+    let out = RuledRunDump {
+        start: run.start
+        end: run.end
+        body_start: run.body_start
+        bbox: run.bbox
+        filled: run.filled_without_merges
+        is_prose: table_block_is_prose(run.block)
+        captions: dump_cells(run.interstitials)
+        header: .None
+        rows: []
+    }
+    if run.block is .Table { header, rows } {
+        if header is .Some(cells) { out.header = .Some(dump_cells(cells)) }
+        out.rows = rows.map { r => dump_cells(r) }
+    }
+    out
+}
+
+/// Lines below each other with two or more cells each. One that starts further right than the
+/// first gets an empty cell in front.
+priv fn guess_tables(lines: Vec<ProjectedLine>) -> Vec<TableRun> {
+    let out: Vec<TableRun> = []
+    let rows: Vec<Vec<Cell>> = []
+    let start: u64 = 0
+    for i in 0..=lines.len() {
+        let cells: Vec<Cell> = []
+        if i < lines.len() { cells = split_cells(lines[i]).map { c => Cell.of(c.text) } }
+        if cells.len() >= 2 {
+            if rows.is_empty() { start = i }
+            if lines[i].bbox.x > lines[start].bbox.x + 5.0 {
+                let filled: Vec<Cell> = [Cell {}]
+                filled.append_move(cells)
+                cells = filled
+            }
+            rows.push(cells)
+            continue
+        }
+        if rows.len() >= 2 {
+            out.push(TableRun { start, end: i, body_start: start, block: .Table { header: .None, rows: rows.clone() } })
+        }
+        rows = []
+    }
+    out
+}
+
+fn ruled_page_line(page: ParsedPage) -> str {
+    let (w, h) = (page.page_width, page.page_height)
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    let segs = extract_rule_segments(page.graphics)
+    let whole = detect_ruled_tables(lines, segs, w, h)
+    let regions: Vec<Vec<RuledRunDump>> = []
+    let from: u64 = 0
+    while from < lines.len() {
+        let to = from + 1
+        while to < lines.len() && lines[to].region_path == lines[from].region_path { to += 1 }
+        let own = lines.slice(from, to)
+        regions.push(detect_ruled_tables(own, segs, w, h).map { r => dump_run(r) })
+        from = to
+    }
+    std.json.encode(RuledPageDump {
+        page_number: page.page_number
+        rects: validated_ruled_table_rects(lines, page.graphics, w, h)
+        global: detect_ruled_tables_global(lines, segs, w, h).map { t => GlobalRunDump { run: dump_run(t.run), consumed: t.consumed.clone() } }
+        whole: whole.map { r => dump_run(r) }
+        regions
+        merged: merge_table_runs(whole, guess_tables(lines)).map { r => dump_run(r) }
+    })
+}
