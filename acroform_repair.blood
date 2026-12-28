@@ -1,0 +1,247 @@
+/// Files whose pages have form fields but whose catalog doesn't say so: PDFium reads no fields
+/// from them. Ported from LiteParse crates/liteparse/src/acroform_repair.rs, with the objects read
+/// by pkg/pdf in place of lopdf.
+namespace bloodparse;
+
+/// What a repair adds: the fields, and the first page that has one, counted from 0.
+priv struct OrphanedFields { fields: Vec<(u32, u16)>, first_page: u64 }
+
+priv const PAGE_TREE_DEPTH_LIMIT: u64 = 256
+
+/// The new object's number, above any that pkg/pdf accepts. The file's `/Size` can't give one: where
+/// it is too small, that number belongs to an object, which the new one would replace.
+priv const UNUSED_OBJECT: u64 = pdf.MAX_XREF_SIZE
+
+/// The file with a form for its fields added at the end, as a saved change would be. `.None` when
+/// it has a form already, has no fields, or PDFium reads no fields from the result.
+pub fn repair_orphaned_widgets(data: [u8], password: Option<str>) -> Option<Vec<u8>> needs { Pdfium } {
+    if find_from(data, 0, "/Widget").is_none() { return .None }
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    let before = load_document(data, password)?
+    let (pages, form_type) = (Pdfium.page_count(before), Pdfium.form_type(before))
+    Pdfium.close(before)
+    if form_type != 0 { return .None }
+    let added: Option<Option<(Vec<u8>, u64)>> = try add_form(data)
+    let (repaired, first_page) = (added?)?
+    if has_fields(repaired, password, pages, first_page) { .Some(repaired) } else { .None }
+}
+
+priv fn has_fields(data: [u8], password: Option<str>, pages: i32, first_page: u64) -> bool needs { Pdfium } {
+    defer keep(data)
+    let .Some(doc) = load_document(data, password) else { return false }
+    defer Pdfium.close(doc)
+    if Pdfium.page_count(doc) != pages { return false }
+    let .Some(form) = FormEnvironment.open(doc) else { return false }
+    let found = false
+    if Pdfium.load_page(doc, first_page.to_i32()) is .Some(page) {
+        found = !page_form_fields(page, read_geometry(page), form, first_page.to_u32() + 1).is_empty()
+        Pdfium.close_page(page)
+    }
+    form.close()
+    found
+}
+
+/// The changed file and its first page with a field, for a file that needs the change.
+priv fn add_form(data: [u8]) -> Option<(Vec<u8>, u64)> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let .Some(root) = doc.root_ref else { return .None }
+    let catalog = pdf.get_obj(data, mut doc, root.0)?
+    if !(pdf.arena_get(doc.arena, catalog) is .Dict { .. }) || dict_entry(data, doc, catalog, "AcroForm").is_some() { return .None }
+    let .Some(found) = orphaned_fields(data, mut doc, catalog)? else { return .None }
+
+    // places in the file count from its header
+    let header = find_from(data, 0, "%PDF-") ?? 0
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    if data[data.len() - 1] != '\n' { out.push_str("\n") }
+    let form = UNUSED_OBJECT
+    let catalog_at = out.len() - header
+    out.push_str("${root.0} ${root.1} obj\n<<")
+    if pdf.arena_get(doc.arena, catalog) is .Dict { start, len } {
+        for e in doc.arena.entries()[start.to_u64()..(start + len).to_u64()] {
+            write_name(mut out, data, doc, e.key)
+            write_value(mut out, data, doc, e.val)
+        }
+    }
+    out.push_str("/AcroForm $form 0 R>>\nendobj\n")
+    let form_at = out.len() - header
+    out.push_str("$form 0 obj\n<</Fields[")
+    for f in found.fields { out.push_str("${f.0} ${f.1} R ") }
+    out.push_str("]/NeedAppearances true/DA(/Helv 0 Tf 0 g)>>\nendobj\n")
+
+    let .Some(old) = last_startxref(data) else { return .None }
+    let xref_at = out.len() - header
+    let old_table = header + old
+    let info = if doc.info_ref is .Some(i) { "/Info ${i.0} ${i.1} R" } else { "" }
+    if old_table + 4 <= data.len() && std.bytes.eq(data[old_table..old_table + 4], b"xref") {
+        out.push_str("xref\n0 0\n${root.0} 1\n${padded(catalog_at, 10)} ${padded(root.1.to_u64(), 5)} n \n$form 1\n${padded(form_at, 10)} 00000 n \n")
+        out.push_str("trailer\n<</Size ${form + 1}/Root ${root.0} ${root.1} R$info/Prev $old>>\n")
+    } else {
+        // a file whose objects are listed in a stream gets another one of those
+        let rows = [(root.0.to_u64(), catalog_at, root.1.to_u64()), (form, form_at, 0), (form + 1, xref_at, 0)]
+        out.push_str("${form + 1} 0 obj\n<</Type/XRef/Size ${form + 2}/W[1 4 2]/Index[${root.0} 1 $form 2]/Root ${root.0} ${root.1} R$info/Prev $old/Length 21>>\nstream\n")
+        for r in rows {
+            out.push_byte(1)
+            for shift in [24u32, 16, 8, 0] { out.push_byte(((r.1 >> shift) & 0xFF).to_u8()) }
+            for shift in [8u32, 0] { out.push_byte(((r.2 >> shift) & 0xFF).to_u8()) }
+        }
+        out.push_str("\nendstream\nendobj\n")
+    }
+    out.push_str("startxref\n$xref_at\n%%EOF\n")
+    .Some((std.bytes.Bytes.into_vec(move out), found.first_page))
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// The number after the last `startxref`.
+priv fn last_startxref(data: [u8]) -> Option<u64> {
+    let at = std.bytes.rfind(data, b"startxref")? + 9
+    while at < data.len() && (data[at] == ' ' || data[at] == '\r' || data[at] == '\n' || data[at] == '\t') { at += 1 }
+    let n: u64 = 0
+    let digits: u64 = 0
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' && digits < 12 {
+        n = n * 10 + (data[at] - '0').to_u64()
+        digits += 1
+        at += 1
+    }
+    if digits == 0 { .None } else { .Some(n) }
+}
+
+/// The value of `key` as the dictionary has it, which may be a reference.
+priv fn dict_entry(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, std.bytes.of_str(key))
+}
+
+priv fn has_name(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str, name: str) -> bool {
+    let .Some(v) = dict_entry(data, doc, dict, key) else { return false }
+    pdf.arena_get(doc.arena, v) is .Name(_) && pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), v, std.bytes.of_str(name))
+}
+
+/// The items of the array in `dict` under `key`, itself or by reference; none if it is no array.
+priv fn array_items(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let .Some(v) = dict_entry(data, doc, dict, key) else { return [] }
+    let array = pdf.resolve_obj(data, mut doc, v)?
+    let .Array { start, len } = pdf.arena_get(doc.arena, array) else { return [] }
+    doc.arena.items()[start.to_u64()..(start + len).to_u64()].to_vec()
+}
+
+/// The fields that the pages' widgets belong to, each once, in the order of the pages.
+priv fn orphaned_fields(data: [u8], mut doc: pdf.Doc, catalog: pdf.ObjId) -> Option<OrphanedFields> fails { pdf.Error } {
+    let fields: Vec<(u32, u16)> = []
+    let first_page: Option<u64> = .None
+    let pages = page_dicts(data, mut doc, catalog)?
+    for p in 0..pages.len() {
+        for entry in array_items(data, mut doc, pages[p], "Annots")? {
+            let .Ref { num, gen } = pdf.arena_get(doc.arena, entry) else { continue }
+            let object: Option<pdf.ObjId> = try pdf.get_obj(data, mut doc, num)
+            let .Some(widget) = object else { continue }
+            if !has_name(data, doc, widget, "Subtype", "Widget") { continue }
+            let field: Option<(u32, u16)> = .None
+            if dict_entry(data, doc, widget, "FT").is_some() { field = .Some((num, gen)) }
+            if dict_entry(data, doc, widget, "Parent") is .Some(v) && pdf.arena_get(doc.arena, v) is .Ref { num: parent, gen: g } {
+                field = .Some((parent, g))
+            }
+            let .Some(f) = field else { continue }
+            if first_page.is_none() { first_page = .Some(p) }
+            if !(fields.any { old => old == f }) { fields.push(f) }
+        }
+    }
+    .Some(OrphanedFields { fields, first_page: first_page? })
+}
+
+/// The pages' dictionaries in order. Entries of the page tree that are neither a page nor a
+/// group of pages are passed over.
+priv fn page_dicts(data: [u8], mut doc: pdf.Doc, catalog: pdf.ObjId) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let out: Vec<pdf.ObjId> = []
+    let .Some(top) = dict_entry(data, doc, catalog, "Pages") else { return [] }
+    // the kids still to visit at each level, next one last
+    let levels: Vec<Vec<pdf.ObjId>> = []
+    let root = pdf.resolve_obj(data, mut doc, top)?
+    levels.push(kids_reversed(data, mut doc, root)?)
+    // a tree with a loop never ends otherwise
+    let left = pdf.MAX_XREF_SIZE
+    while !levels.is_empty() {
+        let last = levels.len() - 1
+        if levels[last].is_empty() {
+            levels.truncate(last)
+            continue
+        }
+        let kid = levels[last][levels[last].len() - 1]
+        levels[last].truncate(levels[last].len() - 1)
+        if left == 0 { break }
+        left -= 1
+        let .Ref { num, .. } = pdf.arena_get(doc.arena, kid) else { continue }
+        let object: Option<pdf.ObjId> = try pdf.get_obj(data, mut doc, num)
+        let .Some(node) = object else { continue }
+        if has_name(data, doc, node, "Type", "Page") {
+            out.push(node)
+        } else if has_name(data, doc, node, "Type", "Pages") && levels.len() <= PAGE_TREE_DEPTH_LIMIT {
+            levels.push(kids_reversed(data, mut doc, node)?)
+        }
+    }
+    out
+}
+
+priv fn kids_reversed(data: [u8], mut doc: pdf.Doc, node: pdf.ObjId) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let kids = array_items(data, mut doc, node, "Kids")?
+    kids.reverse()
+    kids
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, data: [u8], doc: pdf.Doc, id: pdf.ObjId) {
+    match pdf.arena_get(doc.arena, id) {
+        .Bool(b) => out.push_str(if b { " true" } else { " false" })
+        .Int(n) => out.push_str(" $n")
+        .Real(s) => {
+            out.push_str(" ")
+            pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), s)
+        }
+        .Str(s) => {
+            let text = std.bytes.Bytes.new()
+            pdf.push_span(mut text, data, doc.arena.pool(), doc.objstm_pool.view_of(), s)
+            out.push_str("<")
+            for b in text.view_of() { push_hex(mut out, b) }
+            out.push_str(">")
+        }
+        .Name(s) => write_name(mut out, data, doc, s)
+        .Array { start, len } => {
+            out.push_str("[")
+            for item in doc.arena.items()[start.to_u64()..(start + len).to_u64()] { write_value(mut out, data, doc, item) }
+            out.push_str("]")
+        }
+        .Dict { start, len } => {
+            out.push_str("<<")
+            for e in doc.arena.entries()[start.to_u64()..(start + len).to_u64()] {
+                write_name(mut out, data, doc, e.key)
+                write_value(mut out, data, doc, e.val)
+            }
+            out.push_str(">>")
+        }
+        .Ref { num, gen } => out.push_str(" $num $gen R")
+        // a stream is never inside another object
+        .Null | .Stream { .. } => out.push_str(" null")
+    }
+}
+
+priv fn write_name(mut out: std.bytes.Bytes, data: [u8], doc: pdf.Doc, s: pdf.ByteSpan) {
+    let name = std.bytes.Bytes.new()
+    pdf.push_span(mut name, data, doc.arena.pool(), doc.objstm_pool.view_of(), s)
+    out.push_str("/")
+    for b in name.view_of() {
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) } else {
+            out.push_str("#")
+            push_hex(mut out, b)
+        }
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, b: u8) {
+    for d in [b >> 4, b & 15] { out.push_byte(if d < 10 { '0' + d } else { 'A' + d - 10 }) }
+}

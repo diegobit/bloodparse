@@ -1,0 +1,101 @@
+/// What a page holds besides its text, each part read only when asked for. Ported from
+/// `extract_single_page` in LiteParse crates/liteparse/src/extract.rs, with the parts of
+/// `rotate_back_auto_upright` from stages.rs that concern them.
+namespace bloodparse;
+
+@derive(Copy, Default)
+pub struct ExtraOptions {
+    content_bounds: bool = false
+    vector_graphics: bool = false
+    annotations: bool = false
+    structure_tree: bool = false
+    form_fields: bool = false
+    images: bool = false
+}
+
+@derive(Default)
+pub struct PageExtras {
+    content_bounds: Option<Rect> = .None
+    vector_graphics: Option<VectorGraphics> = .None
+    annotations: Option<Vec<DocumentAnnotation>> = .None
+    structure_tree: Option<StructureTree> = .None
+    form_fields: Option<Vec<FormField>> = .None
+    images: Vec<ExtractedImage> = []
+    /// Images that couldn't be read.
+    image_errors: u32 = 0
+}
+
+/// Reads page `number`, counted from 1, before its form fields are made part of it. Boxes are
+/// where the page shows them: `turns` says how far it was turned to set it upright. Fills in
+/// `refs` where images are read.
+pub fn read_page_extras(doc: Doc, page: PageH, g: PageGeometry, number: u64, turns: u8, options: ExtraOptions, form: Option<FormEnvironment>, mut refs: Vec<ImageRef>, mut cache: ImageCache) -> PageExtras needs { Pdfium } {
+    let out = PageExtras {}
+    if options.content_bounds || options.vector_graphics {
+        let bounds = content_bounds(page, g)
+        if options.vector_graphics { out.vector_graphics = .Some(build_vector_graphics(vector_paths(page, g.view), bounds)) }
+        if options.content_bounds { out.content_bounds = bounds }
+    }
+    if options.annotations || options.structure_tree {
+        let found = page_annotations(doc, page, g)
+        if options.structure_tree { out.structure_tree = .Some(page_structure_tree(doc, page, found)) }
+        if options.annotations {
+            let all: Vec<DocumentAnnotation> = []
+            for a in found { all.push(a.annotation.clone()) }
+            out.annotations = .Some(all)
+        }
+    }
+    if options.form_fields {
+        out.form_fields = .Some(if form is .Some(f) { page_form_fields(page, g, f, number.to_u32()) } else { [] })
+    }
+    if options.images && !refs.is_empty() {
+        let (images, failed) = read_images(doc, page, number, mut refs, mut cache)
+        out.images = images
+        out.image_errors = failed
+    }
+    if turns != 0 { turn_extras_back(mut out, turns, (g.width, g.height)) }
+    out
+}
+
+priv fn turn_extras_back(mut e: PageExtras, turns: u8, size: (f32, f32)) {
+    if e.content_bounds is .Some(b) { e.content_bounds = .Some(turned_back(turns, size, b)) }
+    if e.vector_graphics is .Some(found) {
+        let v = found.clone()
+        for s in mut v.shapes { s.bbox = turned_back(turns, size, s.bbox) }
+        for l in mut v.lines {
+            let r = turned_back(turns, size, Rect { x: l.x1, y: l.y1, width: l.x2 - l.x1, height: l.y2 - l.y1 })
+            l.x1 = r.x
+            l.y1 = r.y
+            l.x2 = r.x + r.width
+            l.y2 = r.y + r.height
+        }
+        e.vector_graphics = .Some(move v)
+    }
+    if e.annotations is .Some(found) {
+        let all = found.clone()
+        for a in mut all { turn_annotation_back(mut a, turns, size) }
+        e.annotations = .Some(move all)
+    }
+    if e.structure_tree is .Some(found) {
+        let tree = found.clone()
+        for root in mut tree.roots { turn_element_back(mut root, turns, size) }
+        e.structure_tree = .Some(move tree)
+    }
+    if e.form_fields is .Some(found) {
+        let fields = found.clone()
+        for f in mut fields {
+            if f.rect is .Some(r) { f.rect = .Some(turned_back(turns, size, r)) }
+        }
+        e.form_fields = .Some(move fields)
+    }
+    for i in mut e.images { i.bbox = turned_back(turns, size, i.bbox) }
+}
+
+priv fn turn_annotation_back(mut a: DocumentAnnotation, turns: u8, size: (f32, f32)) {
+    if a.rect is .Some(r) { a.rect = .Some(turned_back(turns, size, r)) }
+    for q in mut a.quadpoint_rects { q = turned_back(turns, size, q) }
+}
+
+priv fn turn_element_back(mut e: StructureTreeElement, turns: u8, size: (f32, f32)) {
+    for a in mut e.annotations { turn_annotation_back(mut a, turns, size) }
+    for c in mut e.children { turn_element_back(mut c, turns, size) }
+}

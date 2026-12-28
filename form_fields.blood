@@ -1,0 +1,99 @@
+/// A page's form fields and their values. Ported from `form_fields` in LiteParse
+/// crates/pdfium/src/page.rs and `form_environment` in crates/pdfium/src/document.rs.
+namespace bloodparse;
+
+/// PDFium's form reader for an open document. Close it before the document.
+pub struct FormEnvironment {
+    priv handle: FormH
+    /// The `FPDF_FORMFILLINFO` PDFium keeps pointing at. It lives on the heap, so it stays put.
+    priv info: Vec<u64>
+}
+
+/// `.None` for a document without a form. No callback is set and nothing in the document is run.
+pub fn FormEnvironment.open(doc: Doc) -> Option<FormEnvironment> needs { Pdfium } {
+    if Pdfium.form_type(doc) == 0 { return .None }
+    // the struct is an int, then 35 pointers and an int, each in 8 bytes; more room does no harm
+    let info = Vec.filled(64, 0u64)
+    // its version; the callbacks of version 1 only
+    info[0] = 1
+    let handle = Pdfium.open_form(doc, mut info)?
+    .Some(FormEnvironment { handle, info })
+}
+
+pub fn FormEnvironment.close(f: FormEnvironment) needs { Pdfium } {
+    Pdfium.close_form(f.handle)
+    keep(f.info)
+}
+
+/// What `FPDFAnnot_GetFormFieldType` returns.
+priv const FIELD_NAMES: [str; 8] = ["unknown", "pushbutton", "checkbox", "radio", "combobox", "listbox", "text", "signature"]
+priv const FIELD_CHECKBOX: i32 = 2
+priv const FIELD_RADIO: i32 = 3
+
+/// The page's form fields, one for each widget, with their boxes in viewport points. `number` is
+/// the page's, counted from 1.
+pub fn page_form_fields(page: PageH, geometry: PageGeometry, form: FormEnvironment, number: u32) -> Vec<FormField> needs { Pdfium } {
+    let out: Vec<FormField> = []
+    for i in 0..Pdfium.count_annots(page) {
+        let .Some(a) = Pdfium.annot(page, i) else { continue }
+        defer Pdfium.close_annot(a)
+        if Pdfium.annot_subtype(a) == ANNOT_WIDGET { out.push(read_field(page, geometry, form.handle, a, number, i, out.len().to_i32())) }
+    }
+    out
+}
+
+priv fn read_field(page: PageH, geometry: PageGeometry, form: FormH, a: AnnotH, number: u32, index: i32, widget: i32) -> FormField needs { Pdfium } {
+    let parent = Pdfium.annot_linked(a, c"Parent")
+    defer { if parent is .Some(p) { Pdfium.close_annot(p) } }
+    let name = first_text(read_wide() { mut b: [u8] => Pdfium.field_name(form, a, mut b) }, own_or_parents(a, parent, c"T"))
+    let alternate = first_text(read_wide() { mut b: [u8] => Pdfium.field_alternate_name(form, a, mut b) }, own_or_parents(a, parent, c"TU"))
+    let value = first_text(read_wide() { mut b: [u8] => Pdfium.field_value(form, a, mut b) }, own_or_parents(a, parent, c"V"))
+    let state = annot_text(a, c"AS")
+    let turned_on = state is .Some(s) && s != "Off"
+    let export = first_text(read_wide() { mut b: [u8] => Pdfium.field_export_value(form, a, mut b) }, annot_text(a, c"V"))
+    if export.is_none() && turned_on { export = state }
+
+    let kind = Pdfium.field_type(form, a)
+    let object = Pdfium.annot_object_number(a)
+    let id = if name is .Some(n) { n.clone() } else if object > 0 { "pdf-object-$object" } else { "page-$number-widget-$widget" }
+    let options: Vec<str> = []
+    let selected: Vec<str> = []
+    for o in 0..Pdfium.field_count_options(form, a) {
+        let none: Vec<u8> = []
+        if Pdfium.field_option(form, a, o, mut none) == 0 { continue }
+        // an empty label is a real option, such as the blank first line of a list
+        let label = read_wide() { mut b: [u8] => Pdfium.field_option(form, a, o, mut b) } ?? ""
+        if Pdfium.field_option_selected(form, a, o) != 0 { selected.push(label.clone()) }
+        options.push(label)
+    }
+    let checkable = kind == FIELD_CHECKBOX || kind == FIELD_RADIO
+    FormField {
+        id
+        field_type: if kind > 0 && kind < 8 { FIELD_NAMES[kind.to_u64()].clone() } else { "unknown" }
+        page: number
+        annotation_index: index
+        widget_index: widget
+        object_number: if object > 0 { .Some(object) } else { .None }
+        name
+        alternate_name: alternate
+        value
+        export_value: export
+        field_flags: Pdfium.field_flags(form, a)
+        control_count: if checkable { not_negative(Pdfium.field_count_controls(form, a)) } else { .None }
+        control_index: if checkable { not_negative(Pdfium.field_control_index(form, a)) } else { .None }
+        checked: if checkable { .Some(Pdfium.field_checked(form, a) != 0 || turned_on) } else { .None }
+        rect: annot_box(page, geometry, a)
+        options
+        selected_options: selected
+    }
+}
+
+priv fn not_negative(n: i32) -> Option<i32> { if n >= 0 { .Some(n) } else { .None } }
+
+priv fn first_text(move a: Option<str>, move b: Option<str>) -> Option<str> { if a.is_some() { a } else { b } }
+
+/// A string of the widget's dictionary, or of its field's.
+priv fn own_or_parents(a: AnnotH, parent: Option<AnnotH>, key: std.ffi.CStr) -> Option<str> needs { Pdfium } {
+    if annot_text(a, key) is .Some(s) { return .Some(s) }
+    annot_text(parent?, key)
+}

@@ -24,4 +24,5 @@ if [ ! -f "vendor/lib/$lib" ]; then
   [ "${got%% *}" = "$sum" ] || { echo "PDFium checksum mismatch" >&2; exit 1; }
   tar -xzf vendor/pdfium.tgz -C vendor
 fi
+blood pkg fetch # the packages in package.lock
 echo 'Ready. Add Blood to your PATH: export PATH="$HOME/.blood/bin:$PATH"'

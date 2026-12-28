@@ -1,0 +1,63 @@
+/// Ported from the tests of vector graphics in LiteParse crates/liteparse/src/extract.rs, and
+/// tests/vector_figures.rs.
+namespace bloodparse;
+
+/// A path through `points`, painted in one colour.
+priv fn painted(bbox: RectF, points: [(i32, f32, f32)], stroke: bool, fill: bool, color: str) -> VectorPath {
+    let segments: Vec<Segment> = []
+    for p in points { segments.push(Segment { kind: p.0, x: p.1, y: p.2, close: false }) }
+    VectorPath {
+        bbox
+        stroke_color: if stroke { .Some(color.clone()) } else { .None }
+        fill_color: if fill { .Some(color.clone()) } else { .None }
+        stroke_width: if stroke { 1.0 } else { 0.0 }
+        stroked: stroke
+        filled: fill
+        segments
+    }
+}
+
+priv fn edges(left: f32, top: f32, right: f32, bottom: f32) -> RectF { RectF { left, top, right, bottom } }
+
+const CONTENT: Rect = Rect { x: 10.0, y: 5.0, width: 500.0, height: 700.0 }
+
+test "paint and curves are reported, and lines on one axis joined" {
+    let g = build_vector_graphics([
+        painted(edges(10.0, 10.0, 30.0, 11.0), [(SEG_MOVE, 10.0, 10.0), (SEG_LINE, 20.0, 10.0), (SEG_CURVE, 20.0, 10.0)], true, false, "ff000000")
+        painted(edges(20.0, 10.2, 30.0, 11.0), [(SEG_MOVE, 20.0, 10.0), (SEG_LINE, 30.0, 10.0)], true, false, "ff000000")
+    ], .None)
+    assert g.shapes.len() == 2 && g.shapes[0].has_curve && g.shapes[0].stroke_color == .Some("ff000000")
+    assert g.lines.len() == 1
+    assert (g.lines[0].x1 - 10.0).abs() < 0.001 && (g.lines[0].x2 - 30.0).abs() < 0.001
+    assert g.lines[0].stroke_width == .Some(1.0)
+}
+
+test "a white fill at the content's margin gives no lines but keeps its shape" {
+    let box = [(SEG_MOVE, 10f32, 10f32), (SEG_LINE, 100.0, 10.0), (SEG_LINE, 100.0, 50.0), (SEG_LINE, 10.0, 50.0)]
+    let paths = [painted(edges(10.0, 10.0, 100.0, 50.0), box, false, true, "ffffffff")]
+    let g = build_vector_graphics(paths, .Some(CONTENT))
+    assert g.shapes.len() == 1 && g.lines.is_empty()
+    assert !build_vector_graphics(paths, .None).lines.is_empty()
+}
+
+test "a white fill extends to the next one that overlaps it" {
+    let g = build_vector_graphics([
+        painted(edges(10.0, 10.0, 60.0, 50.0), [(SEG_MOVE, 10.0, 10.0), (SEG_LINE, 60.0, 10.0)], false, true, "ffffffff")
+        painted(edges(59.0, 10.0, 120.0, 50.0), [(SEG_MOVE, 59.0, 10.0), (SEG_LINE, 120.0, 10.0)], false, true, "ffffffff")
+    ], .Some(CONTENT))
+    assert g.lines.is_empty()
+}
+
+test "a fill inside the one before it, of the same colour, is joined to it" {
+    let g = build_vector_graphics([
+        painted(edges(0.0, 0.0, 20.0, 20.0), [], false, true, "ff0000ff")
+        painted(edges(2.0, 2.0, 10.0, 10.0), [], false, true, "ff0000ff")
+    ], .None)
+    assert g.shapes.len() == 1 && g.shapes[0].bbox.width == 20.0 && g.shapes[0].fill_color == .Some("ff0000ff")
+}
+
+test "paths that are not painted, and slanted lines, are left out" {
+    let g = build_vector_graphics([painted(edges(0.0, 0.0, 10.0, 10.0), [(SEG_MOVE, 0.0, 0.0), (SEG_LINE, 10.0, 10.0)], false, false, "00000000")], .None)
+    assert g.shapes.is_empty() && g.lines.is_empty()
+    assert build_vector_graphics([painted(edges(0.0, 0.0, 10.0, 10.0), [(SEG_MOVE, 0.0, 0.0), (SEG_LINE, 10.0, 10.0)], true, false, "ff000000")], .None).lines.is_empty()
+}

@@ -1,0 +1,190 @@
+/// The pictures on a page, as files. Ported from `image_objects_clipped`, `image_object_data` and
+/// `image_filters` in LiteParse crates/pdfium/src/page.rs, `render_page_images` and `ImageCache`
+/// in crates/liteparse/src/extract.rs, and `write_extracted_images` in
+/// crates/liteparse/src/parser.rs.
+namespace bloodparse;
+
+/// The images of a parse so far, to find those shown more than once.
+@derive(Default)
+pub struct ImageCache {
+    priv entries: Vec<CachedImage> = []
+}
+
+priv struct CachedImage {
+    /// The image's data as the file has it, and what else decides how it looks.
+    raw: Vec<u8>
+    width: u32
+    height: u32
+    bits_per_pixel: u32
+    colorspace: i32
+    id: str
+    page: u64
+    format: str
+}
+
+/// Forgets the images of a page that failed: they aren't in the output, so nothing may name them.
+pub fn ImageCache.remove_page(mut c: ImageCache, page: u64) { c.entries.retain { e => e.page != page } }
+
+/// The id and format of an image before that looks the same.
+priv fn find_image(c: ImageCache, r: ImageRef, raw: [u8]) -> Option<(str, str)> {
+    for e in c.entries {
+        if e.width == r.pixel_width && e.height == r.pixel_height && e.bits_per_pixel == r.bits_per_pixel && e.colorspace == r.colorspace && std.bytes.eq(e.raw, raw) {
+            return .Some((e.id.clone(), e.format.clone()))
+        }
+    }
+    .None
+}
+
+/// Reads the images `refs` stand for, and fills in what `refs` don't say yet. A JPEG is kept as
+/// it is in the file, the rest become PNG. Also answers how many couldn't be read; those are
+/// left out.
+pub fn read_images(doc: Doc, page: PageH, number: u64, mut refs: Vec<ImageRef>, mut cache: ImageCache) -> (Vec<ExtractedImage>, u32) needs { Pdfium } {
+    let objects: Vec<ObjH> = []
+    for o in page_objects(page) {
+        if Pdfium.object_type(o) == OBJ_IMAGE { objects.push(o) }
+    }
+    let out: Vec<ExtractedImage> = []
+    let failed: u32 = 0
+    for r in mut refs {
+        let obj = objects[r.obj_index]
+        if !describe_image(page, obj, mut r) { failed += 1 }
+        let raw = image_data(obj, false)
+        let jpeg: Option<Vec<u8>> = .None
+        if has_jpeg_filter(obj) { jpeg = image_data(obj, true) }
+        if jpeg is .Some(data) && !is_jpeg(data) { jpeg = .None }
+        r.format = if jpeg.is_some() { "jpg" } else { "png" }
+        if raw is .Some(data) && find_image(cache, r, data) is .Some(same) {
+            out.push(extracted(r, number, same.1, .Some(same.0), []))
+            continue
+        }
+        if jpeg is .Some(data) {
+            out.push(extracted(r, number, r.format, .None, data.clone()))
+        } else if image_as_png(doc, page, obj) is .Some(png) {
+            out.push(extracted(r, number, r.format, .None, png))
+        } else {
+            failed += 1
+            continue
+        }
+        if raw is .Some(data) {
+            cache.entries.push(CachedImage {
+                raw: data.clone()
+                width: r.pixel_width
+                height: r.pixel_height
+                bits_per_pixel: r.bits_per_pixel
+                colorspace: r.colorspace
+                id: r.id.clone()
+                page: number
+                format: r.format.clone()
+            })
+        }
+    }
+    (out, failed)
+}
+
+priv fn extracted(r: ImageRef, number: u64, format: str, move original: Option<str>, move bytes: Vec<u8>) -> ExtractedImage {
+    ExtractedImage {
+        id: r.id.clone()
+        name: "img_${r.id}.$format"
+        page: number.to_u32()
+        bbox: r.bbox
+        width: r.pixel_width
+        height: r.pixel_height
+        rotation: r.rotation
+        format: format.clone()
+        duplicate_of: original
+        bytes
+    }
+}
+
+/// Fills in the image's size in pixels, its colours, and how far it is turned. False when PDFium
+/// doesn't know its size.
+priv fn describe_image(page: PageH, obj: ObjH, mut r: ImageRef) -> bool needs { Pdfium } {
+    let info = RawImageInfo {}
+    let known = Pdfium.image_info(obj, page, mut info) != 0
+    let (width, height) = (info.width, info.height)
+    let sized = Pdfium.image_size(obj, mut width, mut height) != 0
+    let ok = known || sized
+    r.pixel_width = if ok { width } else { 0 }
+    r.pixel_height = if ok { height } else { 0 }
+    r.bits_per_pixel = info.bits_per_pixel
+    r.colorspace = info.colorspace
+    if object_matrix(obj) is .Some(m) { r.rotation = to_degrees(m.b.atan2(m.a)).rem_euclid(360.0) }
+    ok
+}
+
+/// The image's data as the file has it, or without all filters but those of images.
+priv fn image_data(obj: ObjH, decoded: bool) -> Option<Vec<u8>> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let size = if decoded { Pdfium.image_decoded(obj, mut none) } else { Pdfium.image_raw(obj, mut none) }
+    if size == 0 { return .None }
+    let buf = Vec.filled(size, 0u8)
+    let written = if decoded { Pdfium.image_decoded(obj, mut buf) } else { Pdfium.image_raw(obj, mut buf) }
+    if written == 0 || written > size { return .None }
+    buf.truncate(written)
+    .Some(buf)
+}
+
+priv fn has_jpeg_filter(obj: ObjH) -> bool needs { Pdfium } {
+    for i in 0..Pdfium.image_count_filters(obj) {
+        let none: Vec<u8> = []
+        let size = Pdfium.image_filter(obj, i, mut none)
+        if size == 0 || size > 256 { continue }
+        let buf = Vec.filled(size, 0u8)
+        if Pdfium.image_filter(obj, i, mut buf) != 0 && std.bytes.eq(until_zero(buf), std.bytes.of_str("DCTDecode")) { return true }
+    }
+    false
+}
+
+/// Whether the data starts and ends as a whole JPEG file does.
+priv fn is_jpeg(b: [u8]) -> bool {
+    let n = b.len()
+    n >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF && b[n - 2] == 0xFF && b[n - 1] == 0xD9
+}
+
+/// The image as PDFium draws it, with its mask.
+priv fn image_as_png(doc: Doc, page: PageH, obj: ObjH) -> Option<Vec<u8>> needs { Pdfium } {
+    let bitmap = Pdfium.image_bitmap(doc, page, obj)?
+    defer Pdfium.close_bitmap(bitmap)
+    let (width, height, stride) = (Pdfium.bitmap_width(bitmap), Pdfium.bitmap_height(bitmap), Pdfium.bitmap_stride(bitmap))
+    if width <= 0 || height <= 0 || stride < width * 4 { return .None }
+    let buffer = Pdfium.bitmap_buffer(bitmap)?
+    // the bitmap has `height` rows of `stride` bytes
+    let size = height.to_u64() * stride.to_u64()
+    let data = Vec.filled(size, 0u8)
+    let _ = Pdfium.copy_memory(mut data, buffer, size)
+    let rgba = Vec.filled(width.to_u64() * height.to_u64() * 4, 0u8)
+    let to: u64 = 0
+    for y in 0..height.to_u64() {
+        let from = y * stride.to_u64()
+        for _ in 0..width {
+            // blue, green, red, alpha
+            rgba[to] = data[from + 2]
+            rgba[to + 1] = data[from + 1]
+            rgba[to + 2] = data[from]
+            rgba[to + 3] = data[from + 3]
+            from += 4
+            to += 4
+        }
+    }
+    .Some(encode_png(rgba, width.to_u32(), height.to_u32()))
+}
+
+/// Writes the images to `dir` and notes where. A duplicate gets no file of its own but the path
+/// of its original.
+pub fn write_images(dir: str, mut images: Vec<ExtractedImage>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // an empty name is the current directory
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let written: Map<str, str> = Map.new()
+    for i in mut images {
+        if i.duplicate_of is .Some(original) && written.lookup(original) is .Some(path) {
+            i.path = .Some(path)
+            continue
+        }
+        let path = if dir.is_empty() || dir.ends_with("/") { "$dir${i.name}" } else { "$dir/${i.name}" }
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, i.bytes)?
+        written.insert(i.id.clone(), path.clone())
+        i.path = .Some(path)
+    }
+}

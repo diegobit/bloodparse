@@ -1,0 +1,166 @@
+/// Where a document comes from: its dates, encryption, signatures, how often it was saved, and
+/// its XMP packet. Ported from LiteParse crates/liteparse/src/document_metadata.rs, with
+/// `signature_summary` and `xfa_packets` from crates/pdfium/src/document.rs and `xfa_packets` from
+/// crates/liteparse/src/stages.rs.
+namespace bloodparse;
+
+/// How much of the end of the file is searched for its /ID.
+priv const TAIL_BYTES: u64 = 1 << 20
+priv const XMP_MAX_BYTES: u64 = 64 * 1024
+/// Larger files report no XMP, as reading their objects takes too long.
+priv const XMP_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024
+
+/// `data` is the file as it came, and `doc` that file opened.
+pub fn read_document_metadata(data: [u8], doc: Doc) -> DocumentMetadata needs { Pdfium } {
+    let m = raw_file_facts(data)
+    m.creation_date = info_text(doc, c"CreationDate")
+    m.mod_date = info_text(doc, c"ModDate")
+    let version: i32 = 0
+    if Pdfium.file_version(doc, mut version) != 0 { m.file_version = .Some(version) }
+    let revision = Pdfium.security_revision(doc)
+    m.is_encrypted = .Some(revision != -1)
+    if revision != -1 {
+        m.security_handler_revision = .Some(revision)
+        m.permissions = .Some(Pdfium.permissions(doc))
+    }
+    let signatures = std.num.max(Pdfium.count_signatures(doc), 0)
+    m.signature_count = .Some(signatures.to_u32())
+    m.signature_byte_range_reaches_eof = signatures_reach_end(doc, signatures, data.len())
+    if data.len() <= XMP_MAX_FILE_BYTES && catalog_xmp(data) is .Some(xmp) {
+        let cut = xmp.len() > XMP_MAX_BYTES
+        let text = std.text.from_utf8_lossy(xmp[0..std.num.min(xmp.len(), XMP_MAX_BYTES)])
+        if (to_chars(text).any { c => !is_whitespace(c) }) {
+            m.xmp = .Some(text)
+            m.xmp_truncated = .Some(cut)
+        }
+    }
+    m
+}
+
+priv fn info_text(doc: Doc, key: std.ffi.CStr) -> Option<str> needs { Pdfium } {
+    read_wide() { mut b: [u8] => Pdfium.meta_text(doc, key, mut b) }
+}
+
+/// What the bytes alone tell.
+priv fn raw_file_facts(data: [u8]) -> DocumentMetadata {
+    DocumentMetadata {
+        raw_file_size: .Some(data.len())
+        eof_section_count: .Some(count_marker(data, "%%EOF"))
+        startxref_count: .Some(count_marker(data, "startxref"))
+        trailer_id_pair_differs: id_halves_differ(data[data.len() - std.num.min(data.len(), TAIL_BYTES)..])
+    }
+}
+
+priv fn count_marker(data: [u8], marker: str) -> u32 {
+    let n: u32 = 0
+    let at: u64 = 0
+    while find_from(data, at, marker) is .Some(i) {
+        n += 1
+        at = i + marker.len()
+    }
+    n
+}
+
+/// Where `what` next is in `data`, at `from` or after.
+priv fn find_from(data: [u8], from: u64, what: str) -> Option<u64> {
+    let at = std.bytes.find(data, from, data.len(), std.bytes.of_str(what))
+    if at < data.len() { .Some(at) } else { .None }
+}
+
+/// Whether the two halves of the last /ID differ. The second changes each time a file is saved.
+priv fn id_halves_differ(b: [u8]) -> Option<bool> {
+    let answer: Option<bool> = .None
+    let from: u64 = 0
+    while find_from(b, from, "/ID") is .Some(i) {
+        from = i + 3
+        let at = from
+        while at < b.len() && (b[at] == ' ' || b[at] == '\r' || b[at] == '\n' || b[at] == '\t') { at += 1 }
+        if at >= b.len() || b[at] != '[' { continue }
+        at += 1
+        let halves: Vec<(u64, u64)> = []
+        while at < b.len() && b[at] != ']' && halves.len() < 2 {
+            if b[at] == '<' && find_from(b, at + 1, ">") is .Some(end) {
+                halves.push((at + 1, end))
+                at = end
+            }
+            at += 1
+        }
+        if halves.len() == 2 {
+            let (x, y) = (halves[0], halves[1])
+            answer = .Some(!std.bytes.eq(b[x.0..x.1], b[y.0..y.1]))
+        }
+    }
+    answer
+}
+
+/// Whether the last range of every signature goes to the end of the file, so nothing was added
+/// after signing. `.None` when no signature has a range that can be read.
+priv fn signatures_reach_end(doc: Doc, count: i32, file_size: u64) -> Option<bool> needs { Pdfium } {
+    let known = false
+    let reached = true
+    for i in 0..count {
+        let .Some(s) = Pdfium.signature(doc, i) else { continue }
+        let range = Vec.filled(8, 0i32)
+        let n = Pdfium.signature_range(s, mut range)
+        if n < 2 || n > 8 { continue }
+        known = true
+        let (start, length) = (range[n - 2].to_i64(), range[n - 1].to_i64())
+        if start < 0 || length < 0 || (start + length).to_u64() < file_size { reached = false }
+    }
+    if known { .Some(reached) } else { .None }
+}
+
+/// The XMP packet the catalog names, the only one sure to be the document's own.
+priv fn catalog_xmp(data: [u8]) -> Option<Vec<u8>> {
+    // a file pkg/pdf can't read, such as an encrypted one, reports no XMP
+    let found: Option<Option<Vec<u8>>> = try read_catalog_xmp(data)
+    found?
+}
+
+priv fn read_catalog_xmp(data: [u8]) -> Option<Vec<u8>> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let .Some(root) = doc.root_ref else { return .None }
+    let catalog = pdf.get_obj(data, mut doc, root.0)?
+    let .Some(entry) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), catalog, b"Metadata") else { return .None }
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, pdf.resolve_obj(data, mut doc, entry)?) else { return .None }
+    let raw = data[data_start..data_start + data_len]
+    let decoded: Option<Vec<u8>> = try pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, pdf.MAX_STREAM_DECODE)
+    if decoded.is_some() { decoded } else { .Some(raw.to_vec()) }
+}
+
+/// The parts of the document's XFA form; none if it has no such form.
+pub fn read_xfa_packets(doc: Doc) -> Vec<XfaPacket> needs { Pdfium } {
+    let out: Vec<XfaPacket> = []
+    for i in 0..Pdfium.count_xfa(doc) {
+        let content = xfa_content(doc, i)
+        out.push(XfaPacket {
+            index: i.to_u32()
+            name: xfa_name(doc, i)
+            content_length: if content is .Some(c) { c.len().to_u32() } else { 0 }
+            content: if content is .Some(c) { .Some(std.text.from_utf8_lossy(c)) } else { .None }
+        })
+    }
+    out
+}
+
+priv fn xfa_name(doc: Doc, index: i32) -> Option<str> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len = Pdfium.xfa_name(doc, index, mut none)
+    if len == 0 { return .None }
+    let buf = Vec.filled(len, 0u8)
+    let end = std.num.min(Pdfium.xfa_name(doc, index, mut buf), len)
+    if end == 0 { return .None }
+    while end > 0 && buf[end - 1] == 0 { end -= 1 }
+    .Some(std.text.from_utf8_lossy(buf[0..end]))
+}
+
+priv fn xfa_content(doc: Doc, index: i32) -> Option<Vec<u8>> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len: u64 = 0
+    if Pdfium.xfa_content(doc, index, mut none, mut len) == 0 || len == 0 { return .None }
+    let buf = Vec.filled(len, 0u8)
+    let written: u64 = 0
+    if Pdfium.xfa_content(doc, index, mut buf, mut written) == 0 { return .None }
+    buf.truncate(std.num.min(written, len))
+    .Some(buf)
+}

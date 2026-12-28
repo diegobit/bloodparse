@@ -7,7 +7,7 @@ namespace bloodparse;
 pub struct PageOptions {
     text: ExtractOptions = ExtractOptions {}
     links: bool = false
-    content_bounds: bool = false
+    extras: ExtraOptions = ExtraOptions {}
     /// Shares of the page to cut off each side.
     crop_box: Option<CropBox> = .None
     skip_diagonal: bool = false
@@ -18,6 +18,8 @@ pub struct ExtractedPage {
     /// Its form fields were made part of the page in the open document, which takes the form
     /// itself away from the pages after it.
     flattened: bool
+    images: Vec<ExtractedImage> = []
+    image_errors: u32 = 0
 }
 
 pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
@@ -31,15 +33,29 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
             preserve_punctuation: !c.normalize_punctuation
         }
         links: markdown && c.extract_links
-        content_bounds: c.extract_content_bounds
+        extras: ExtraOptions {
+            content_bounds: c.extract_content_bounds
+            vector_graphics: c.extract_vector_graphics
+            annotations: c.extract_annotations
+            structure_tree: c.extract_structure_tree
+            form_fields: c.extract_form_fields
+            images: c.effective_extract_images()
+        }
         crop_box: c.crop_box
         skip_diagonal: c.skip_diagonal_text
     }
 }
 
-/// Reads page `index`, counted from 0. A page whose text reads sideways is turned upright, in
-/// the open document too.
+/// Reads one page on its own, without its form fields.
 pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage needs { Pdfium } fails { ParseError } {
+    let images = ImageCache {}
+    extract_page_with(doc, index, options, .None, mut images)?
+}
+
+/// Reads page `index`, counted from 0. `form` is the document's, and `cache` has the images of
+/// the pages before. A page whose text reads sideways is turned upright, in
+/// the open document too.
+pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Option<FormEnvironment>, mut cache: ImageCache) -> ExtractedPage needs { Pdfium } fails { ParseError } {
     let .Some(page) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
     let turns = upright_turns(page)
     if turns != 0 {
@@ -54,11 +70,12 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage
 
     let g = read_geometry(page)
     let links = if options.links { page_links(doc, page, g) } else { [] }
-    let bounds: Option<Rect> = if options.content_bounds { content_bounds(page, g) } else { .None }
     let paths = page_paths(page, g)
     let graphics = paths.graphics
     let struct_nodes = page_struct_nodes(doc, page, g.view)
-    let image_refs = page_image_refs(page, g, index.to_u64() + 1)
+    let number = index.to_u64() + 1
+    let image_refs = page_image_refs(page, g, number)
+    let extras = read_page_extras(doc, page, g, number, turns, options.extras, form, mut image_refs, mut cache)
     // lines and links are matched to words, so read those even if the caller doesn't want them
     let text = options.text
     let extra_words = !text.emit_word_boxes && (has_text_lines(graphics) || !links.is_empty())
@@ -87,22 +104,25 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage
     if extra_words {
         for it in mut items { it.words = [] }
     }
-    // the rest of the page stays upright for layout; what the caller gets as it is, is turned back
-    if turns != 0 && bounds is .Some(b) { bounds = .Some(turned_back(turns, (g.width, g.height), b)) }
+    // stays upright for layout, but for the extras
     let out = Page {
-        page_number: index.to_u64() + 1
+        page_number: number
         auto_upright_turns: turns
         page_label: read_page_label(doc, index)
         page_width: g.width
         page_height: g.height
-        content_bounds: bounds
+        content_bounds: extras.content_bounds
         text_items: items
         graphics
         struct_nodes
         image_refs
+        vector_graphics: extras.vector_graphics
+        annotations: extras.annotations
+        structure_tree: extras.structure_tree
+        form_fields: extras.form_fields
     }
     apply_content_filters(mut out, options.crop_box, options.skip_diagonal)
-    ExtractedPage { page: out, flattened }
+    ExtractedPage { page: out, flattened, images: extras.images, image_errors: extras.image_errors }
 }
 
 priv fn read_items(doc: Doc, page: PageH, g: PageGeometry, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } fails { ParseError } {

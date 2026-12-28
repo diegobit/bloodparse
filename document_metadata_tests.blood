@@ -1,0 +1,45 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/document_metadata.rs.
+namespace bloodparse;
+
+test "the bytes tell how often a file was saved" {
+    let pdf = "%PDF-1.4\n/ID [<aaaa><bbbb>]\nstartxref\n1\n%%EOF\nupdate\n/ID [ <cccc> <dddd> ]\nstartxref\n2\n%%EOF\ntail"
+    let m = raw_file_facts(std.bytes.of_str(pdf))
+    assert m.raw_file_size == .Some(pdf.len()) && m.eof_section_count == .Some(2) && m.startxref_count == .Some(2)
+    assert m.trailer_id_pair_differs == .Some(true) && m.xmp.is_none()
+}
+
+test "the last whole ID counts" {
+    assert id_halves_differ(b"/ID [<aa><bb>] junk /ID [<cc><cc>]") == .Some(false)
+    assert id_halves_differ(b"/ID [<aa><bb>] junk /ID [<cc>]") == .Some(true)
+    assert id_halves_differ(b"no trailer id").is_none()
+    assert id_halves_differ(b"/ID").is_none()
+}
+
+test "markers far into a file are found once each" {
+    let pdf = Vec.filled((1u64 << 20) - 7, 'x')
+    pdf.push_bytes(b"startxref\n%%EOF\npayload")
+    let m = raw_file_facts(pdf)
+    assert m.startxref_count == .Some(1) && m.eof_section_count == .Some(1)
+}
+
+test "a document says when and by what it was made, and gives its XMP and XFA" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R /AcroForm << /Fields [] /XFA [(template) 5 0 R (datasets) 6 0 R] >> >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"
+            stream_of("<x:xmpmeta/>")
+            stream_of("<template/>")
+            stream_of("")
+        ])
+        let c = LiteParseConfig { quiet: true, extract_document_metadata: true, extract_xfa_packets: true }
+        let r = parse_bytes(data, c)?
+        let m = r.doc_meta.clone().get()?
+        assert m.file_version == .Some(17) && m.is_encrypted == .Some(false) && m.permissions.is_none()
+        assert m.creation_date.is_none() && m.signature_count == .Some(0) && m.signature_byte_range_reaches_eof.is_none()
+        assert m.xmp == .Some("<x:xmpmeta/>") && m.xmp_truncated == .Some(false)
+        let x = r.xfa_packets.clone().get()?
+        assert x.len() == 2 && x[0].name == .Some("template") && x[0].content == .Some("<template/>") && x[0].content_length == 11
+        assert x[1].index == 1 && x[1].content.is_none() && x[1].content_length == 0
+    }
+}

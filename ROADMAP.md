@@ -19,16 +19,20 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Math set by TeX, turned into LaTeX (`tex_math/`, about 2,500). Text and JSON were also equal on 72 papers from
       arXiv
 - [ ] Extraction, what is left:
-  - The opt-in extras: image files, vector graphics, annotations, form field and structure tree lists, and
-    the lookup of unknown glyphs by their outline (LiteParse's `LITEPARSE_FONT_DB_DIR`, ignored here so far)
-  - The document metadata, which LiteParse gives its library callers but not its command line
+  - The lookup of unknown glyphs by their outline (LiteParse's `LITEPARSE_FONT_DB_DIR`, ignored here so far)
+- [x] The opt-in extras: image files, vector graphics, annotations, form field and structure tree lists, XFA packets,
+      and the document metadata, which LiteParse gives its library callers but not its command line (parts of
+      `extract.rs`, `parser.rs` and `acroform_repair.rs`). Checked by `scripts/compare_extras.py`. LiteParse reads
+      two things with lopdf, and Blood's `pkg/pdf` does here, which can differ: the XMP metadata, and form fields the
+      file's catalog doesn't list. So an encrypted file has no XMP and such fields stay unlisted, as `pkg/pdf` reads
+      no encrypted files; damaged files can differ in both; and XMP packed with LZW or ASCII85 comes out packed
 - [x] Layout: lines, columns, spacing (`projection.rs`, about 6,500, with `figure_cluster.rs` and the grid search
       of `markdown_layout/tables.rs`). Text, items, lines, regions and figures equal LiteParse's on every fixture
       (`scripts/compare_layout.py`). The signals for the table models are left out, like the models
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
       Left out until their parts are ported, and refused with a message: OCR (so `--no-ocr` is needed), Markdown,
-      files other than PDF, the opt-in extras above, layout blocks and complexity, and the commands `screenshot` and
+      files other than PDF, layout blocks and complexity, and the commands `screenshot` and
       `is-complex`. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 

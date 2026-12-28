@@ -1,0 +1,138 @@
+/// A page's whole structure tree, for the caller. Ported from `structure_tree` in LiteParse
+/// crates/pdfium/src/struct_tree.rs, with `structure_tree_element` from
+/// crates/liteparse/src/extract.rs. `struct_nodes.blood` reads the part layout needs.
+namespace bloodparse;
+
+/// What `FPDF_StructElement_Attr_GetType` returns.
+priv const VALUE_BOOLEAN: i32 = 1
+priv const VALUE_NUMBER: i32 = 2
+priv const VALUE_STRING: i32 = 3
+priv const VALUE_NAME: i32 = 4
+
+/// The page's structure tree; without roots for an untagged page. Elements that stand for one of
+/// `annotations` hold it, if it is a link.
+pub fn page_structure_tree(doc: Doc, page: PageH, annotations: [PageAnnotation]) -> StructureTree needs { Pdfium } {
+    let .Some(tree) = Pdfium.struct_tree(page) else { return StructureTree { roots: [] } }
+    defer Pdfium.close_struct_tree(tree)
+    let links: Map<i32, DocumentAnnotation> = Map.new()
+    for a in annotations {
+        if a.annotation.subtype == "link" && a.object_number is .Some(n) { links.insert(n, a.annotation.clone()) }
+    }
+    let single_page = Pdfium.page_count(doc) == 1
+    let roots: Vec<StructureTreeElement> = []
+    for i in 0..Pdfium.tree_count(tree) {
+        if Pdfium.tree_child(tree, i) is .Some(e) { roots.push(read_element(e, links, single_page)) }
+    }
+    StructureTree { roots }
+}
+
+priv fn read_element(e: StructElementH, links: Map<i32, DocumentAnnotation>, single_page: bool) -> StructureTreeElement needs { Pdfium } {
+    let children: Vec<StructureTreeElement> = []
+    let annotations: Vec<DocumentAnnotation> = []
+    for i in 0..Pdfium.element_count(e) {
+        if Pdfium.element_child(e, i) is .Some(child) {
+            children.push(read_element(child, links, single_page))
+        } else if links.lookup(Pdfium.element_child_object(e, i)) is .Some(a) {
+            annotations.push(a)
+        }
+    }
+    StructureTreeElement {
+        element_type: element_text() { mut b: [u8] => Pdfium.element_type(e, mut b) } ?? ""
+        id: element_text() { mut b: [u8] => Pdfium.element_id(e, mut b) }
+        actual_text: element_text() { mut b: [u8] => Pdfium.element_actual_text(e, mut b) }
+        alt_text: element_text() { mut b: [u8] => Pdfium.element_alt(e, mut b) }
+        title: element_text() { mut b: [u8] => Pdfium.element_title(e, mut b) }
+        attributes: element_attributes(e)
+        marked_content_ids: element_content_ids(e, single_page)
+        children
+        annotations
+    }
+}
+
+/// Like `read_wide`, but all zeros at the end go.
+priv fn element_text(get: (mut [u8]) -> u64) -> Option<str> {
+    let none: Vec<u8> = []
+    let needed = get(mut none)
+    if needed < 2 { return .None }
+    let buf = Vec.filled(needed, 0u8)
+    let written = std.num.min(get(mut buf), needed)
+    let text = wide_text(buf[0..written])
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// A document of one page may number its content without saying which page it means.
+priv fn element_content_ids(e: StructElementH, single_page: bool) -> Vec<i32> needs { Pdfium } {
+    let out: Vec<i32> = []
+    for i in 0..(if single_page { Pdfium.element_mcid_count(e) } else { Pdfium.element_count(e) }) {
+        let id = if single_page { Pdfium.element_mcid_at(e, i) } else { Pdfium.element_child_mcid(e, i) }
+        if id >= 0 { out.push(id) }
+    }
+    out
+}
+
+/// The booleans, numbers and strings among the element's attributes, sorted by name. Of two with
+/// one name the last counts.
+priv fn element_attributes(e: StructElementH) -> Map<str, std.json.Value> needs { Pdfium } {
+    let found: Map<str, std.json.Value> = Map.new()
+    for i in 0..Pdfium.element_count_attrs(e) {
+        let .Some(attr) = Pdfium.element_attr(e, i) else { continue }
+        for k in 0..Pdfium.attr_count(attr) {
+            let .Some(name) = attribute_name(attr, k) else { continue }
+            if attribute_value(attr, name) is .Some(v) { found.insert(name, v) }
+        }
+    }
+    let names: Vec<str> = []
+    for n in found.keys_view() { names.push(n.clone()) }
+    names.sort()
+    let out: Map<str, std.json.Value> = Map.new()
+    for n in names {
+        if found.lookup(n) is .Some(v) { out.insert(n.clone(), v) }
+    }
+    out
+}
+
+priv fn attribute_name(attr: StructAttrH, index: i32) -> Option<str> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len: u64 = 0
+    let _ = Pdfium.attr_name(attr, index, mut none, mut len)
+    if len == 0 { return .None }
+    let buf = Vec.filled(len, 0u8)
+    if Pdfium.attr_name(attr, index, mut buf, mut len) == 0 { return .None }
+    try std.text.from_utf8_slice(until_zero(buf))
+}
+
+/// The bytes before the first zero.
+priv fn until_zero(b: [u8]) -> [u8] from { b } {
+    let end: u64 = 0
+    while end < b.len() && b[end] != 0 { end += 1 }
+    b[0..end]
+}
+
+priv fn attribute_value(attr: StructAttrH, name: str) -> Option<std.json.Value> needs { Pdfium } {
+    let value: Option<StructAttrValueH> = .None
+    provide { std.mem.Arena } {
+        let key: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(name)
+        if key is .Some(k) { value = Pdfium.attr_value(attr, k) }
+    }
+    let v = value?
+    let kind = Pdfium.attr_value_type(v)
+    if kind == VALUE_BOOLEAN {
+        let b: i32 = 0
+        if Pdfium.attr_bool(v, mut b) == 0 { return .None }
+        return .Some(.Bool(b != 0))
+    }
+    if kind == VALUE_NUMBER {
+        let n: f32 = 0.0
+        if Pdfium.attr_number(v, mut n) == 0 { return .None }
+        // by way of its shortest text, as a 64-bit number would print more digits
+        return try std.json.Value.parse(std.json.encode(n))
+    }
+    if kind != VALUE_STRING && kind != VALUE_NAME { return .None }
+    let none: Vec<u8> = []
+    let len: u64 = 0
+    let _ = Pdfium.attr_string(v, mut none, mut len)
+    if len < 2 { return .None }
+    let buf = Vec.filled(len, 0u8)
+    if Pdfium.attr_string(v, mut buf, mut len) == 0 { return .None }
+    .Some(.Str(wide_text(buf[0..std.num.min(len, buf.len())])))
+}

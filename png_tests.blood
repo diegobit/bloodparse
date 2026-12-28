@@ -1,0 +1,30 @@
+/// The expected numbers are of the files LiteParse's `encode_pixels_png` writes for the same pixels.
+namespace bloodparse;
+
+/// FNV-1a.
+priv fn checksum(b: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for x in b { h = (h ^ x.to_u32()).wrapping_mul(16777619) }
+    h
+}
+
+test "PNG files are LiteParse's byte for byte" {
+    let (w, h) = (300u64, 70u64)
+    let smooth: Vec<u8> = []
+    let flat: Vec<u8> = []
+    let noise: Vec<u8> = []
+    let seed: u32 = 1
+    for i in 0..w * h * 4 {
+        smooth.push(if i % 4 == 3 { 255 } else { (((i / 4 % w) / 3 + i / (4 * w) * 2) & 0xFF).to_u8() })
+        flat.push(if (i / 4 % w) / 50 % 2 == 0 { 0 } else { 200 })
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        noise.push((seed >> 24).to_u8())
+    }
+    // filtered rows, long runs, and pixels that are stored as they are
+    for (data, len, sum) in [(smooth, 19463u64, 1578548562u32), (flat, 732u64, 2666876586u32), (noise, 84143u64, 2790845701u32)] {
+        let png = encode_png(data, 300, 70)
+        assert png.len() == len && checksum(png) == sum
+    }
+    let one = encode_png([1, 2, 3, 4], 1, 1)
+    assert one.len() == 73 && checksum(one) == 213854830
+}

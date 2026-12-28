@@ -21,6 +21,13 @@ namespace bloodparse;
 /// The caller closes it, before its page. Elements live as long as their tree.
 @repr(transparent) @derive(Copy) pub struct StructTreeH { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct StructElementH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct StructAttrH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct StructAttrValueH { priv raw: u64 }
+/// What reads form fields. The caller closes it, before its document; see `FormEnvironment`.
+@repr(transparent) @derive(Copy) pub struct FormH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SignatureH { priv raw: u64 }
+/// The caller closes it.
+@repr(transparent) @derive(Copy) pub struct BitmapH { priv raw: u64 }
 
 /// The address of a handle: equal for the same object, 0 for none. Never read through.
 pub fn ObjH.id(o: ObjH) -> u64 { o.raw }
@@ -55,6 +62,18 @@ pub struct RawQuad {
     x3: f32 = 0.0, y3: f32 = 0.0, x4: f32 = 0.0, y4: f32 = 0.0
 }
 
+/// `FPDF_IMAGEOBJ_METADATA`.
+@repr(C) @derive(Copy, Default)
+pub struct RawImageInfo {
+    width: u32 = 0
+    height: u32 = 0
+    dpi_x: f32 = 0.0
+    dpi_y: f32 = 0.0
+    bits_per_pixel: u32 = 0
+    colorspace: i32 = 0
+    mcid: i32 = 0
+}
+
 /// What `FPDFPageObj_GetType` returns.
 const OBJ_TEXT: i32 = 1
 const OBJ_PATH: i32 = 2
@@ -70,6 +89,16 @@ pub extern service Pdfium {
     fn close(doc: Doc) = "FPDF_CloseDocument";
     fn page_count(doc: Doc) -> i32 = "FPDF_GetPageCount";
     fn page_label(doc: Doc, index: i32, mut buf: [u8]) -> u64 = "FPDF_GetPageLabel";
+    fn meta_text(doc: Doc, key: std.ffi.CStr, mut buf: [u8]) -> u64 = "FPDF_GetMetaText";
+    fn file_version(doc: Doc, mut version: i32) -> i32 = "FPDF_GetFileVersion";
+    fn security_revision(doc: Doc) -> i32 = "FPDF_GetSecurityHandlerRevision";
+    fn permissions(doc: Doc) -> u64 = "FPDF_GetDocPermissions";
+    fn count_signatures(doc: Doc) -> i32 = "FPDF_GetSignatureCount";
+    fn signature(doc: Doc, index: i32) -> Option<SignatureH> = "FPDF_GetSignatureObject";
+    fn signature_range(signature: SignatureH, mut range: [i32]) -> u64 = "FPDFSignatureObj_GetByteRange";
+    fn count_xfa(doc: Doc) -> i32 = "FPDF_GetXFAPacketCount";
+    fn xfa_name(doc: Doc, index: i32, mut buf: [u8]) -> u64 = "FPDF_GetXFAPacketName";
+    fn xfa_content(doc: Doc, index: i32, mut buf: [u8], mut len: u64) -> i32 = "FPDF_GetXFAPacketContent";
     fn viewer_name(doc: Doc, key: std.ffi.CStr, mut buf: [u8]) -> u64 = "FPDF_VIEWERREF_GetName";
 
     /// `.None` for the first bookmark of the document.
@@ -105,6 +134,33 @@ pub extern service Pdfium {
     fn annot_count_objects(annot: AnnotH) -> i32 = "FPDFAnnot_GetObjectCount";
     fn annot_object(annot: AnnotH, index: i32) -> Option<ObjH> = "FPDFAnnot_GetObject";
 
+    fn annot_object_number(annot: AnnotH) -> i32 = "FPDFAnnot_GetObjNum";
+    fn annot_string(annot: AnnotH, key: std.ffi.CStr, mut buf: [u8]) -> u64 = "FPDFAnnot_GetStringValue";
+    fn annot_link(annot: AnnotH) -> Option<LinkH> = "FPDFAnnot_GetLink";
+    /// The caller closes it too.
+    fn annot_linked(annot: AnnotH, key: std.ffi.CStr) -> Option<AnnotH> = "FPDFAnnot_GetLinkedAnnot";
+    fn annot_has_quads(annot: AnnotH) -> i32 = "FPDFAnnot_HasAttachmentPoints";
+    fn annot_count_quads(annot: AnnotH) -> u64 = "FPDFAnnot_CountAttachmentPoints";
+    fn annot_quad(annot: AnnotH, index: u64, mut q: RawQuad) -> i32 = "FPDFAnnot_GetAttachmentPoints";
+
+    /// 0 without a form, 1 for an AcroForm, 2 and 3 for XFA.
+    fn form_type(doc: Doc) -> i32 = "FPDF_GetFormType";
+    /// PDFium keeps pointing at `info`, a zeroed `FPDF_FORMFILLINFO`, until `close_form`.
+    fn open_form(doc: Doc, @ptr mut info: [u64]) -> Option<FormH> = "FPDFDOC_InitFormFillEnvironment";
+    fn close_form(form: FormH) = "FPDFDOC_ExitFormFillEnvironment";
+    fn field_type(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetFormFieldType";
+    fn field_flags(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetFormFieldFlags";
+    fn field_name(form: FormH, annot: AnnotH, mut buf: [u8]) -> u64 = "FPDFAnnot_GetFormFieldName";
+    fn field_alternate_name(form: FormH, annot: AnnotH, mut buf: [u8]) -> u64 = "FPDFAnnot_GetFormFieldAlternateName";
+    fn field_value(form: FormH, annot: AnnotH, mut buf: [u8]) -> u64 = "FPDFAnnot_GetFormFieldValue";
+    fn field_export_value(form: FormH, annot: AnnotH, mut buf: [u8]) -> u64 = "FPDFAnnot_GetFormFieldExportValue";
+    fn field_count_options(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetOptionCount";
+    fn field_option(form: FormH, annot: AnnotH, index: i32, mut buf: [u8]) -> u64 = "FPDFAnnot_GetOptionLabel";
+    fn field_option_selected(form: FormH, annot: AnnotH, index: i32) -> i32 = "FPDFAnnot_IsOptionSelected";
+    fn field_checked(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_IsChecked";
+    fn field_count_controls(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetFormControlCount";
+    fn field_control_index(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetFormControlIndex";
+
     fn next_link(page: PageH, mut pos: i32, mut link: Option<LinkH>) -> i32 = "FPDFLink_Enumerate";
     fn link_rect(link: LinkH, mut r: RectF) -> i32 = "FPDFLink_GetAnnotRect";
     fn link_count_quads(link: LinkH) -> i32 = "FPDFLink_CountQuadPoints";
@@ -119,6 +175,19 @@ pub extern service Pdfium {
     fn tree_child(tree: StructTreeH, index: i32) -> Option<StructElementH> = "FPDF_StructTree_GetChildAtIndex";
     fn element_type(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetType";
     fn element_alt(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetAltText";
+    fn element_id(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetID";
+    fn element_actual_text(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetActualText";
+    fn element_title(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetTitle";
+    fn element_child_object(e: StructElementH, index: i32) -> i32 = "FPDF_StructElement_GetChildObjNum";
+    fn element_count_attrs(e: StructElementH) -> i32 = "FPDF_StructElement_GetAttributeCount";
+    fn element_attr(e: StructElementH, index: i32) -> Option<StructAttrH> = "FPDF_StructElement_GetAttributeAtIndex";
+    fn attr_count(a: StructAttrH) -> i32 = "FPDF_StructElement_Attr_GetCount";
+    fn attr_name(a: StructAttrH, index: i32, mut buf: [u8], mut len: u64) -> i32 = "FPDF_StructElement_Attr_GetName";
+    fn attr_value(a: StructAttrH, name: std.ffi.CStr) -> Option<StructAttrValueH> = "FPDF_StructElement_Attr_GetValue";
+    fn attr_value_type(v: StructAttrValueH) -> i32 = "FPDF_StructElement_Attr_GetType";
+    fn attr_bool(v: StructAttrValueH, mut out: i32) -> i32 = "FPDF_StructElement_Attr_GetBooleanValue";
+    fn attr_number(v: StructAttrValueH, mut out: f32) -> i32 = "FPDF_StructElement_Attr_GetNumberValue";
+    fn attr_string(v: StructAttrValueH, mut buf: [u8], mut len: u64) -> i32 = "FPDF_StructElement_Attr_GetStringValue";
     fn element_count(e: StructElementH) -> i32 = "FPDF_StructElement_CountChildren";
     fn element_child(e: StructElementH, index: i32) -> Option<StructElementH> = "FPDF_StructElement_GetChildAtIndex";
     fn element_child_mcid(e: StructElementH, index: i32) -> i32 = "FPDF_StructElement_GetChildMarkedContentID";
@@ -139,6 +208,22 @@ pub extern service Pdfium {
     fn mark_blob(mark: MarkH, key: std.ffi.CStr, mut buf: [u8], mut len: u64) -> i32 = "FPDFPageObjMark_GetParamBlobValue";
     fn form_count(obj: ObjH) -> i32 = "FPDFFormObj_CountObjects";
     fn form_object(obj: ObjH, index: u64) -> Option<ObjH> = "FPDFFormObj_GetObject";
+
+    fn image_raw(obj: ObjH, mut buf: [u8]) -> u64 = "FPDFImageObj_GetImageDataRaw";
+    fn image_decoded(obj: ObjH, mut buf: [u8]) -> u64 = "FPDFImageObj_GetImageDataDecoded";
+    fn image_count_filters(obj: ObjH) -> i32 = "FPDFImageObj_GetImageFilterCount";
+    fn image_filter(obj: ObjH, index: i32, mut buf: [u8]) -> u64 = "FPDFImageObj_GetImageFilter";
+    fn image_info(obj: ObjH, page: PageH, mut info: RawImageInfo) -> i32 = "FPDFImageObj_GetImageMetadata";
+    fn image_size(obj: ObjH, mut width: u32, mut height: u32) -> i32 = "FPDFImageObj_GetImagePixelSize";
+    fn image_bitmap(doc: Doc, page: PageH, obj: ObjH) -> Option<BitmapH> = "FPDFImageObj_GetRenderedBitmap";
+    fn bitmap_width(b: BitmapH) -> i32 = "FPDFBitmap_GetWidth";
+    fn bitmap_height(b: BitmapH) -> i32 = "FPDFBitmap_GetHeight";
+    fn bitmap_stride(b: BitmapH) -> i32 = "FPDFBitmap_GetStride";
+    /// The bitmap's rows, `bitmap_stride` bytes each, until it is closed.
+    fn bitmap_buffer(b: BitmapH) -> Option<std.ffi.Ptr<u8>> = "FPDFBitmap_GetBuffer";
+    /// C's own, to read what a pointer from PDFium points at. `to` has room for `count` bytes.
+    fn copy_memory(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, count: u64) -> u64 = "memcpy";
+    fn close_bitmap(b: BitmapH) = "FPDFBitmap_Destroy";
 
     fn path_mode(obj: ObjH, mut fill: i32, mut stroke: i32) -> i32 = "FPDFPath_GetDrawMode";
     fn path_count(obj: ObjH) -> i32 = "FPDFPath_CountSegments";

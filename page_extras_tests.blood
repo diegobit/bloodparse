@@ -1,0 +1,350 @@
+/// Ported from the tests of annotations in LiteParse crates/pdfium/src/page.rs, those in
+/// crates/liteparse/src/acroform_repair.rs, and tests/structure_tree.rs, tests/clipped_images.rs,
+/// tests/full_page_images.rs, tests/turned_page_boxes.rs and tests/vector_figures.rs.
+namespace bloodparse;
+
+priv fn every_extra() -> LiteParseConfig {
+    LiteParseConfig {
+        quiet: true
+        extract_annotations: true
+        extract_content_bounds: true
+        extract_form_fields: true
+        extract_images: true
+        extract_structure_tree: true
+        extract_vector_graphics: true
+        extract_xfa_packets: true
+    }
+}
+
+test "extras are left out unless asked for" {
+    provide { std.sys.Host, Pdfium } {
+        let r = parse_bytes(form_pdf(true), plain())?
+        let p = r.pages[0]
+        assert p.annotations.is_none() && p.form_fields.is_none() && p.structure_tree.is_none() && p.vector_graphics.is_none()
+        assert r.form_type.is_none() && r.xfa_packets.is_none() && r.doc_meta.is_none() && r.images.is_empty()
+        let all = parse_bytes(one_page_pdf("Helvetica", "BT /F1 12 Tf 72 700 Td (Here) Tj ET"), every_extra())?
+        let q = all.pages[0]
+        // asked for but not there
+        assert q.annotations.clone().get()?.is_empty() && q.form_fields.clone().get()?.is_empty() && q.structure_tree.clone().get()?.roots.is_empty()
+        assert all.form_type == .Some(0) && all.xfa_packets.clone().get()?.is_empty()
+    }
+}
+
+test "annotations have their text, dates, boxes and links" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R] >>"
+            "<< /Type /Annot /Subtype /Highlight /Rect [10 20 100 40] /QuadPoints [10 40 100 40 10 20 100 20] /Contents (review this) /T (Reviewer) /CreationDate (D:20260102030405Z) /M (D:20260103040506Z) >>"
+            "<< /Type /Annot /Subtype /Link /Rect [10 50 100 70] /Border [0 0 0] /A << /S /URI /URI (https://example.com) >> >>"
+        ])
+        let found = parse_bytes(data, every_extra())?.pages[0].annotations.clone().get()?
+        assert found.len() == 2
+        let h = found[0]
+        assert h.subtype == "highlight" && h.contents == .Some("review this") && h.title == .Some("Reviewer")
+        assert h.created == .Some("D:20260102030405Z") && h.modified == .Some("D:20260103040506Z")
+        assert h.rect == .Some(Rect { x: 10.0, y: 160.0, width: 90.0, height: 20.0 }) && h.quadpoint_rects.len() == 1
+        assert found[1].subtype == "link" && found[1].uri == .Some("https://example.com")
+        assert found[1].rect.get()?.y == 130.0
+    }
+}
+
+priv fn form_pdf(with_acroform: bool) -> Vec<u8> {
+    let form = if with_acroform { "/AcroForm << /Fields [4 0 R] /NeedAppearances true /DA (/Helv 0 Tf 0 g) >>" } else { "" }
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R /Lang (en\\)x) $form >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] /Contents 5 0 R >>"
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (customer_name) /V (Ada Lovelace) /Rect [10 10 200 35] /F 4 >>"
+        stream_of("")
+    ])
+}
+
+test "form fields are read, also from a file that lost its form" {
+    provide { std.sys.Host, Pdfium } {
+        Pdfium.init()
+        for with_acroform in [true, false] {
+            let data = form_pdf(with_acroform)
+            assert repair_orphaned_widgets(data, .None).is_some() == !with_acroform
+            let r = parse_bytes(data, every_extra())?
+            let fields = r.pages[0].form_fields.clone().get()?
+            assert r.form_type == .Some(1) && fields.len() == 1
+            assert fields[0].name == .Some("customer_name") && fields[0].value == .Some("Ada Lovelace") && fields[0].field_type == "text"
+        }
+    }
+}
+
+test "repairing a form keeps every object of a file that states too few" {
+    provide { std.sys.Host, Pdfium } {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] /Contents 6 0 R /Resources << /Font << /F1 5 0 R >> >> >>"
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [10 10 200 35] /F 4 >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            stream_of("BT /F1 12 Tf 72 700 Td (Here) Tj ET")
+        ]
+        let whole = std.text.from_utf8_slice(pdf_of(objects))?
+        for size in [7u64, 6, 5, 4, 3, 2, 1] {
+            let data = std.bytes.Bytes.new()
+            data.push_str(whole.replace("/Size 7", "/Size $size"))
+            let r = parse_bytes(std.bytes.Bytes.into_vec(move data), every_extra())?
+            assert r.pages[0].text.contains("Here") && r.pages[0].form_fields.clone().get()?.len() == 1
+        }
+    }
+}
+
+test "facts about a repaired file are those of the file as it came" {
+    provide { std.sys.Host, Pdfium } {
+        let c = every_extra()
+        c.extract_document_metadata = true
+        let data = form_pdf(false)
+        let meta = parse_bytes(data, c)?.doc_meta.clone().get()?
+        assert meta.raw_file_size == .Some(data.len()) && meta.eof_section_count == .Some(1) && meta.startxref_count == .Some(1)
+    }
+}
+
+test "a structure tree on a page of its own keeps plain numbers" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /StructParents 0 >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            stream_of("/P << /MCID 0 >> BDC BT /F1 12 Tf 50 713 Td (One paragraph) Tj ET EMC")
+            "<< /Type /StructTreeRoot /K 7 0 R /ParentTree 8 0 R /ParentTreeNextKey 1 >>"
+            "<< /Type /StructElem /S /P /P 6 0 R /K 0 /A << /O /Layout /Width 0.1 /Bold true /Scope /Row >> >>"
+            "<< /Nums [0 [7 0 R]] >>"
+        ])
+        let root = parse_bytes(data, every_extra())?.pages[0].structure_tree.clone().get()?.roots[0].clone()
+        assert root.element_type == "P" && root.marked_content_ids == [0]
+        assert std.json.encode(root.attributes) == "{\"Bold\":true,\"O\":\"Layout\",\"Scope\":\"Row\",\"Width\":0.1}"
+    }
+}
+
+test "a structure tree has only the numbers of its own page" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R /MarkInfo << /Marked true >> >>"
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R /StructParents 0 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R /StructParents 1 >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            stream_of("/H1 << /MCID 0 >> BDC BT /F1 16 Tf 50 745 Td (Introduction) Tj ET EMC\n/P << /MCID 1 >> BDC BT /F1 12 Tf 50 713 Td (A paragraph begins here) Tj ET EMC")
+            stream_of("/P << /MCID 0 >> BDC BT /F1 12 Tf 50 745 Td (and finishes here.) Tj ET EMC\n/P << /MCID 1 >> BDC BT /F1 12 Tf 50 713 Td (A different paragraph.) Tj ET EMC")
+            "<< /Type /StructTreeRoot /K 9 0 R /ParentTree 13 0 R /ParentTreeNextKey 2 >>"
+            "<< /Type /StructElem /S /Document /P 8 0 R /K [10 0 R 11 0 R 12 0 R] >>"
+            "<< /Type /StructElem /S /H1 /P 9 0 R /Pg 3 0 R /K 0 >>"
+            "<< /Type /StructElem /S /P /P 9 0 R /Pg 3 0 R /K [1 << /Type /MCR /Pg 4 0 R /MCID 0 >>] >>"
+            "<< /Type /StructElem /S /P /P 9 0 R /Pg 4 0 R /K 1 >>"
+            "<< /Nums [0 [10 0 R 11 0 R] 1 [11 0 R 12 0 R]] >>"
+        ])
+        for (pages, expected) in [("1-2", "1 H1[0] P[1] 2 P[0] P[1]"), ("1", "1 H1[0] P[1]"), ("2", "2 P[0] P[1]")] {
+            let c = every_extra()
+            c.target_pages = .Some(pages.clone())
+            let seen: Vec<str> = []
+            for p in parse_bytes(data, c)?.pages {
+                seen.push("${p.page_number}")
+                for e in p.structure_tree.clone().get()?.roots[0].children { seen.push("${e.element_type}${std.json.encode(e.marked_content_ids)}") }
+            }
+            assert std.text.join(seen, " ") == expected
+        }
+    }
+}
+
+const JPEG: str = "ffd8ffe000104a46494600010100000100010000ffdb00430050373c463c32504641465a55505f78c882786e6e78f5afb991c8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc0000b080001000101011100ffc40014000100000000000000000000000000000000ffc40014100100000000000000000000000000000000ffda0008010100003f003fffd9"
+
+/// A page with a caption, a JPEG and a gray pixel, drawn by `content` as /Jpeg and /Pixel.
+priv fn picture_pdf(content: str) -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> /XObject << /Jpeg 6 0 R /Pixel 7 0 R >> >> /Contents 5 0 R >>"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        stream_of(content)
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [/ASCIIHexDecode /DCTDecode] /Length ${JPEG.len() + 1} >>\nstream\n$JPEG>\nendstream"
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nDD>\nendstream"
+    ])
+}
+
+const CAPTION: str = "\nBT /F1 11 Tf 72 60 Td (A caption at the foot of the page.) Tj ET"
+
+priv fn image_boxes(content: str) -> Vec<Rect> needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    parse_bytes(picture_pdf(content), every_extra())?.images.map { i => i.bbox }
+}
+
+test "an image is reported by the part that its clip leaves" {
+    provide { std.sys.Host, Pdfium } {
+        assert image_boxes("q 300 0 0 300 100 400 cm /Jpeg Do Q$CAPTION")? == [Rect { x: 100.0, y: 142.0, width: 300.0, height: 300.0 }]
+        assert image_boxes("q 200 500 100 100 re W n 300 0 0 300 100 400 cm /Jpeg Do Q$CAPTION")? == [Rect { x: 200.0, y: 242.0, width: 100.0, height: 100.0 }]
+        // as large as the page, but only a corner shows
+        assert image_boxes("q 50 600 200 200 re W n 595 0 0 842 0 0 cm /Jpeg Do Q$CAPTION")? == [Rect { x: 50.0, y: 42.0, width: 200.0, height: 200.0 }]
+        assert image_boxes("q 450 100 50 50 re W n 300 0 0 300 100 400 cm /Jpeg Do Q$CAPTION")?.is_empty()
+    }
+}
+
+test "a page that is one image returns it, and a background behind text is left out" {
+    provide { std.sys.Host, Pdfium } {
+        assert image_boxes("q 595 0 0 842 0 0 cm /Jpeg Do Q")?.len() == 1
+        assert image_boxes("q 595 0 0 842 0 0 cm /Jpeg Do Q$CAPTION")?.is_empty()
+    }
+}
+
+test "a JPEG stays as it is, other images become PNG, and one shown twice is noted" {
+    provide { std.sys.Host, Pdfium } {
+        let r = parse_bytes(picture_pdf("q 90 0 0 90 0 0 cm /Jpeg Do Q q 0 90 -90 0 300 200 cm /Pixel Do Q q 90 0 0 90 300 300 cm /Jpeg Do Q"), every_extra())?
+        assert r.images.len() == 3 && r.image_error_count == 0
+        let gray: Vec<u8> = []
+        for i in 0..90 * 90 * 4 { gray.push(if i % 4 == 3 { 255 } else { 0xDD }) }
+        let jpeg = r.images[0]
+        let png = r.images[1]
+        let again = r.images[2]
+        assert jpeg.format == "jpg" && jpeg.name == "img_p1_1.jpg" && is_jpeg(jpeg.bytes) && jpeg.bytes.len() == JPEG.len() / 2
+        assert png.format == "png" && png.width == 1 && png.rotation == 90.0
+        // PDFium draws it as large as on the page
+        assert std.bytes.eq(png.bytes, encode_png(gray, 90, 90))
+        assert again.duplicate_of == .Some("p1_1") && again.name == "img_p1_3.jpg" && again.bytes.is_empty()
+    }
+}
+
+test "a JPEG has to be whole" {
+    assert is_jpeg([0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9])
+    assert !is_jpeg([0xFF, 0xD8, 0xFF, 0xE0]) && !is_jpeg([0xD8, 0xFF, 0xFF, 0xD9]) && !is_jpeg([])
+}
+
+priv fn cached(id: str, page: u64, raw: str) -> CachedImage {
+    CachedImage { raw: std.bytes.of_str(raw), width: 1, height: 1, bits_per_pixel: 32, colorspace: 0, id: id.clone(), page, format: "png" }
+}
+
+test "images of a page that failed are forgotten" {
+    let cache = ImageCache { entries: [cached("p2_1", 2, "two"), cached("p3_1", 3, "three")] }
+    let r = ImageRef { id: "p5_1", bbox: Rect {}, obj_index: 0, format: "png", pixel_width: 1, pixel_height: 1, rotation: 0.0, bits_per_pixel: 32, colorspace: 0 }
+    cache.remove_page(2)
+    assert find_image(cache, r, std.bytes.of_str("two")).is_none()
+    assert find_image(cache, r, std.bytes.of_str("three")).clone().get()?.0 == "p3_1"
+}
+
+priv fn file_image(id: str, move duplicate_of: Option<str>) -> ExtractedImage {
+    ExtractedImage {
+        id: id.clone()
+        name: "img_$id.png"
+        page: 1
+        bbox: Rect {}
+        width: 2
+        height: 2
+        rotation: 0.0
+        format: "png"
+        duplicate_of
+        bytes: if duplicate_of.is_none() { std.bytes.of_str("canonical") } else { [] }
+    }
+}
+
+test "a duplicate has the path of its original, and no file" {
+    provide { std.sys.Host } {
+        // the test runner removes it
+        let root = "${std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)}/images"
+        let images: Vec<ExtractedImage> = [file_image("p1_1", .None), file_image("p2_1", .Some("p1_1"))]
+        write_images(root, mut images)?
+        assert images[0].name == "img_p1_1.png" && images[1].name == "img_p2_1.png"
+        assert images[0].path == .Some("$root/img_p1_1.png") && images[1].path == images[0].path
+        assert std.bytes.eq(std.sys.Fs.read("$root/img_p1_1.png")?, std.bytes.of_str("canonical"))
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+/// A bar down the left side, boxes joined by lines (a figure to the layout) and a picture.
+const DRAWING: str = "20 90 4 470 re f 1 w 60 300 80 30 re S 220 300 80 30 re S 60 200 80 30 re S 220 200 80 30 re S 140 315 m 220 315 l S 260 300 m 260 230 l S 220 215 m 140 215 l S 220 300 m 100 230 l S q 90 0 0 40 60 100 cm /Im1 Do Q"
+
+/// `DRAWING` and `text`, and a tagged link and a form field.
+priv fn turned_pdf(rotate: i32, text: str) -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R /MarkInfo << /Marked true >> /AcroForm << /Fields [8 0 R] >> >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Rotate $rotate /Annots [7 0 R 8 0 R] /Contents 4 0 R /StructParents 0 /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>"
+        stream_of("/Link << /MCID 0 >> BDC BT /F1 12 Tf 14 TL 40 540 Td $text ET EMC\n$DRAWING")
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nDD>\nendstream"
+        "<< /Type /Annot /Subtype /Link /Rect [38 536 200 554] /QuadPoints [38 554 200 554 38 536 200 536] /Border [0 0 0] /StructParent 1 /A << /S /URI /URI (https://example.com/) >> >>"
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (city) /V (Delhi) /F 4 /Rect [40 440 190 460] /AP << /N 9 0 R >> >>"
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 150 20] /Resources << /Font << /F1 5 0 R >> >> /Length 35 >>\nstream\nBT /F1 10 Tf 4 6 Td (Delhi) Tj ET   \nendstream"
+        "<< /Type /StructTreeRoot /K 11 0 R /ParentTree << /Nums [0 [12 0 R] 1 12 0 R] >> >>"
+        "<< /Type /StructElem /S /Document /P 10 0 R /Pg 3 0 R /K 12 0 R >>"
+        "<< /Type /StructElem /S /Link /P 11 0 R /Pg 3 0 R /K [0 << /Type /OBJR /Obj 7 0 R /Pg 3 0 R >>] >>"
+    ])
+}
+
+/// Every box in the result but those of text, in tenths of a point.
+priv fn boxes(r: ParseResult) -> Vec<str> fails { std.NotFound } {
+    let out: Vec<str> = []
+    let p = r.pages[0]
+    add_box(mut out, "content", p.content_bounds)
+    for a in p.annotations.clone().get()? {
+        add_box(mut out, "annotation", a.rect)
+        for q in a.quadpoint_rects { add_box(mut out, "quad", .Some(q)) }
+    }
+    for root in p.structure_tree.clone().get()?.roots {
+        for e in root.children {
+            for a in e.annotations { add_box(mut out, "tagged link", a.rect) }
+        }
+    }
+    for f in p.form_fields.clone().get()? { add_box(mut out, "field", f.rect) }
+    let v = p.vector_graphics.clone().get()?
+    for s in v.shapes { add_box(mut out, "shape", .Some(s.bbox)) }
+    for f in v.figures { add_box(mut out, "figure", .Some(f)) }
+    for l in v.lines { add_box(mut out, "line", .Some(Rect { x: l.x1, y: l.y1, width: l.x2 - l.x1, height: l.y2 - l.y1 })) }
+    for i in r.images { add_box(mut out, "image", .Some(i.bbox)) }
+    out.sort()
+    out
+}
+
+priv fn add_box(mut out: Vec<str>, name: str, r: Option<Rect>) {
+    let b = r ?? Rect {}
+    out.push("$name ${(b.x * 10.0).round().to_i32()} ${(b.y * 10.0).round().to_i32()} ${(b.width * 10.0).round().to_i32()} ${(b.height * 10.0).round().to_i32()}")
+}
+
+test "a page that was turned upright keeps its boxes where they are shown" {
+    provide { std.sys.Host, Pdfium } {
+        for rotate in [90i32, 180, 270] {
+            let turned = parse_bytes(turned_pdf(rotate, "(First line of the text) Tj T* (Second line) Tj"), every_extra())?
+            // too few characters to tell that the page reads sideways, so it is not turned
+            let shown = parse_bytes(turned_pdf(rotate, "(First line) Tj"), every_extra())?
+            assert boxes(turned)? == boxes(shown)? && boxes(turned)?.len() >= 12
+            let (text, link) = (turned.pages[0].text_items[0].clone(), turned.pages[0].annotations.clone().get()?[0].rect.get()?)
+            let (x, y) = (text.x + text.width / 2.0, text.y + text.height / 2.0)
+            assert x >= link.x && x <= link.x + link.width && y >= link.y && y <= link.y + link.height
+        }
+    }
+}
+
+/// Four labelled boxes joined by arrows, one of them slanted.
+priv fn flow_chart() -> str {
+    let out = "1 w\n"
+    for (x, y, label) in [(100i32, 602i32, "Request"), (300, 602, "Review"), (300, 482, "Approve"), (100, 482, "Reject")] {
+        out.push("$x $y 120 40 re S\nBT /F1 10 Tf ${x + 10} ${y + 15} Td ($label) Tj ET\n")
+    }
+    out.push("220 622 m 300 622 l S\n360 602 m 360 522 l S\n300 502 m 220 502 l S\n300 602 m 220 522 l S\n")
+    out
+}
+
+priv fn drawing_pdf(drawing: str) -> Vec<u8> {
+    one_page_pdf("Helvetica", "BT /F1 12 Tf 72 762 Td (Report on the onboarding process and its owners.) Tj ET\n$drawing\nBT /F1 11 Tf 72 82 Td (The figure above shows the steps in order.) Tj ET\n")
+}
+
+test "a drawn diagram is one figure, a table of lines is none" {
+    provide { std.sys.Host, Pdfium } {
+        let found = parse_bytes(drawing_pdf(flow_chart()), every_extra())?.pages[0].vector_graphics.clone().get()?
+        assert found.figures.len() == 1 && found.shapes.len() == 8
+        let f = found.figures[0]
+        assert (f.x - 100.0).abs() < 2.0 && (f.y - 200.0).abs() < 2.0 && (f.width - 320.0).abs() < 2.0 && (f.height - 160.0).abs() < 2.0
+
+        let grid = "0.5 w\n"
+        for row in 0..5 { grid.push("80 ${642 - row * 25} m 500 ${642 - row * 25} l S\n") }
+        for column in 0..4 { grid.push("${80 + column * 140} 642 m ${80 + column * 140} 542 l S\n") }
+        for row in 0..4 {
+            for column in 0..3 { grid.push("BT /F1 10 Tf ${90 + column * 140} ${625 - row * 25} Td (cell $row$column) Tj ET\n") }
+        }
+        let table = parse_bytes(drawing_pdf(grid), every_extra())?.pages[0].vector_graphics.clone().get()?
+        assert table.figures.is_empty() && table.lines.len() == 9
+    }
+}

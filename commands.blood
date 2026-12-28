@@ -56,7 +56,7 @@ struct ParseCommand {
     num_workers: Option<u64>
     /// How to surface raster images in markdown output: off, placeholder or embed
     @cli.Command(default: "placeholder") image_mode: str = "placeholder"
-    /// Extract embedded image bytes and metadata (not ported yet)
+    /// Extract embedded image bytes and metadata
     extract_images: bool
     /// Directory to write embedded images to; requires --extract-images
     image_output_dir: Option<str>
@@ -68,15 +68,15 @@ struct ParseCommand {
     table_model: Option<str>
     /// Keep text hidden by rectangular clips (e.g. overflow from a fixed-height table cell)
     keep_clipped_text: bool
-    /// Include document annotations in JSON output (not ported yet)
+    /// Include document annotations in JSON output
     extract_annotations: bool
-    /// Include form fields and their values in JSON output (not ported yet)
+    /// Include form fields and their values in JSON output
     extract_form_fields: bool
-    /// Include the tagged-PDF logical structure tree (not ported yet)
+    /// Include the tagged-PDF logical structure tree
     extract_structure_tree: bool
     /// Include each page's classified layout blocks (not ported yet)
     extract_blocks: bool
-    /// Include raw XFA packets in JSON output (not ported yet)
+    /// Include raw XFA packets in JSON output
     extract_xfa_packets: bool
     /// Include the box around each page's content in JSON output
     extract_content_bounds: bool
@@ -84,7 +84,7 @@ struct ParseCommand {
     complexity: bool
     /// Include rich PDF text metadata in JSON output
     extract_text_metadata: bool
-    /// Include vector shapes and lines in JSON output (not ported yet)
+    /// Include vector shapes and lines in JSON output
     extract_vector_graphics: bool
 }
 
@@ -130,21 +130,21 @@ struct BatchParseCommand {
     complexity: bool
     /// Include rich PDF text metadata in JSON output
     extract_text_metadata: bool
-    /// Extract embedded image bytes and metadata (not ported yet)
+    /// Extract embedded image bytes and metadata
     extract_images: bool
-    /// Include vector shapes and lines in JSON output (not ported yet)
+    /// Include vector shapes and lines in JSON output
     extract_vector_graphics: bool
     /// Learned table-structure model, a weights file (not ported yet)
     table_model: Option<str>
-    /// Include document annotations in JSON output (not ported yet)
+    /// Include document annotations in JSON output
     extract_annotations: bool
-    /// Include form fields and their values in JSON output (not ported yet)
+    /// Include form fields and their values in JSON output
     extract_form_fields: bool
-    /// Include the tagged-PDF logical structure tree (not ported yet)
+    /// Include the tagged-PDF logical structure tree
     extract_structure_tree: bool
     /// Include each page's classified layout blocks (not ported yet)
     extract_blocks: bool
-    /// Include raw XFA packets in JSON output (not ported yet)
+    /// Include raw XFA packets in JSON output
     extract_xfa_packets: bool
     /// Include the box around each page's content in JSON output
     extract_content_bounds: bool
@@ -158,7 +158,12 @@ struct DumpCommand {
     layout: bool
     /// Read what the Markdown output needs
     markdown: bool
+    /// The facts about the document, which no other command prints, not its pages
+    metadata: bool
 }
+
+@derive(std.Json)
+struct DocumentFacts { creator: Option<str>, producer: Option<str>, meta: Option<DocumentMetadata> }
 
 /// Why a command stopped. A usage error exits with 2, as an unknown option does.
 @derive(Show)
@@ -397,7 +402,14 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clo
 }
 
 /// What `scripts/compare_items.py` and `scripts/compare_layout.py` read.
-fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    if c.metadata {
+        let config = LiteParseConfig { quiet: true, extract_document_metadata: true, extract_form_fields: true }
+        let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }
+        let line = std.json.encode(DocumentFacts { creator: r.creator.clone(), producer: r.producer.clone(), meta: r.doc_meta.clone() })
+        try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+        return 0
+    }
     let config = LiteParseConfig {}
     if c.markdown {
         config = LiteParseConfig { output_format: .Markdown, emit_word_boxes: true, extract_text_metadata: true, extract_content_bounds: true }

@@ -1,0 +1,247 @@
+/// A page's shapes and ruled lines, for the caller. Ported from `build_vector_graphics` in LiteParse
+/// crates/liteparse/src/extract.rs and `collect_path_objects` in crates/pdfium/src/page.rs.
+namespace bloodparse;
+
+const PATH_EPSILON: f32 = 0.001
+/// How far a segment may lean and still be horizontal or vertical.
+const LINE_AXIS_TOLERANCE: f32 = 1.0
+/// How close a white box must come to the page's margin to be its background.
+const MARGIN_TOLERANCE: f32 = 1.0
+
+/// One path in viewport points, y down. The colours are given for paths that don't use them too.
+pub struct VectorPath {
+    bbox: RectF
+    stroke_color: Option<str>
+    fill_color: Option<str>
+    stroke_width: f32
+    stroked: bool
+    filled: bool
+    segments: Vec<Segment>
+}
+
+/// A line, and the painted path it is from.
+priv struct LineCandidate { line: VectorLine, shape: u64 }
+
+pub fn vector_paths(page: PageH, view: Matrix) -> Vec<VectorPath> needs { Pdfium } {
+    let out: Vec<VectorPath> = []
+    for o in page_objects(page) { collect_vector_paths(mut out, o, Matrix {}, view, 0) }
+    out
+}
+
+priv fn collect_vector_paths(mut out: Vec<VectorPath>, obj: ObjH, parent: Matrix, view: Matrix, depth: u64) needs { Pdfium } {
+    let kind = Pdfium.object_type(obj)
+    if kind == OBJ_FORM {
+        if depth >= MAX_FORM_DEPTH { return }
+        let m = compose(parent, object_matrix(obj) ?? Matrix {})
+        for child in form_objects(obj) { collect_vector_paths(mut out, child, m, view, depth + 1) }
+        return
+    }
+    if kind != OBJ_PATH { return }
+    let .Some(b) = object_bounds(obj) else { return }
+    let (fill, stroke) = (0i32, 0i32)
+    let mode_known = Pdfium.path_mode(obj, mut fill, mut stroke) != 0
+    let (red, green, blue, alpha) = (0u32, 0u32, 0u32, 0u32)
+    let stroke_color: Option<str> = .None
+    if Pdfium.object_stroke(obj, mut red, mut green, mut blue, mut alpha) != 0 { stroke_color = .Some(argb_hex(red, green, blue, alpha)) }
+    let fill_color: Option<str> = .None
+    if Pdfium.object_fill(obj, mut red, mut green, mut blue, mut alpha) != 0 { fill_color = .Some(argb_hex(red, green, blue, alpha)) }
+    let stroke_width: f32 = 0.0
+    let _ = Pdfium.object_stroke_width(obj, mut stroke_width)
+    let own = compose(parent, object_matrix(obj) ?? Matrix {})
+    let segments: Vec<Segment> = []
+    for i in 0..Pdfium.path_count(obj) {
+        let .Some(handle) = Pdfium.path_segment(obj, i) else { continue }
+        let .Some(s) = read_segment(handle) else { continue }
+        if s.kind != SEG_LINE && s.kind != SEG_CURVE && s.kind != SEG_MOVE { continue }
+        let on_page = own.apply(s.x, s.y)
+        let (x, y) = view.apply(on_page.0, on_page.1)
+        segments.push(Segment { x, y, ..s })
+    }
+    out.push(VectorPath {
+        // the object's box is in the units of the form it is in
+        bbox: view.bounds(page_box(parent, b))
+        stroke_color
+        fill_color
+        stroke_width
+        stroked: mode_known && stroke != 0
+        filled: mode_known && fill != 0
+        segments
+    })
+}
+
+/// The painted paths as shapes, and their horizontal and vertical pieces as lines. `content` is
+/// the box around all the page's content.
+pub fn build_vector_graphics(paths: [VectorPath], content: Option<Rect>) -> VectorGraphics {
+    let painted: Vec<u64> = []
+    for i in 0..paths.len() {
+        if paths[i].stroked || paths[i].filled { painted.push(i) }
+    }
+    let background = background_fills(paths, painted, content)
+    let shapes: Vec<VectorShape> = []
+    for i in painted {
+        let p = paths[i]
+        shapes.push(VectorShape {
+            bbox: p.bbox.to_rect()
+            stroke: p.stroked
+            stroke_color: if p.stroked { p.stroke_color.clone() } else { .None }
+            fill: p.filled
+            fill_color: if p.filled { p.fill_color.clone() } else { .None }
+            has_curve: p.segments.any { s => s.kind == SEG_CURVE }
+        })
+    }
+    let keep = merge_fills(shapes)
+
+    let horizontal: Vec<LineCandidate> = []
+    let vertical: Vec<LineCandidate> = []
+    for shape in 0..painted.len() {
+        if background[shape] { continue }
+        let p = paths[painted[shape]]
+        let last: Option<(f32, f32)> = .None
+        for s in p.segments {
+            if s.kind == SEG_LINE && last is .Some(q) { push_axis_line(mut horizontal, mut vertical, p, shape, q, (s.x, s.y)) }
+            last = .Some((s.x, s.y))
+        }
+    }
+    horizontal.sort_by { a, b => total_cmp(a.line.y1, b.line.y1).then(total_cmp(a.line.x1, b.line.x1)) }
+    vertical.sort_by { a, b => total_cmp(a.line.x1, b.line.x1).then(total_cmp(a.line.y1, b.line.y1)) }
+    let lines = merge_axis_lines(move horizontal, true, shapes, keep)
+    for l in merge_axis_lines(move vertical, false, shapes, keep) { lines.push(l.clone()) }
+    let kept: Vec<VectorShape> = []
+    for i in 0..shapes.len() {
+        if keep[i] { kept.push(shapes[i].clone()) }
+    }
+    VectorGraphics { shapes: kept, lines }
+}
+
+/// White boxes that only paint the page's background: one at the content's margin, or one drawn
+/// right after such a box and overlapping it. Their edges would look like a table's.
+priv fn background_fills(paths: [VectorPath], painted: [u64], content: Option<Rect>) -> Vec<bool> {
+    let out = Vec.filled(painted.len(), false)
+    let .Some(c) = content else { return out }
+    for i in 0..painted.len() {
+        let p = paths[painted[i]]
+        if p.stroked || !p.filled { continue }
+        let .Some(color) = p.fill_color else { continue }
+        if !color.ends_with("ffffff") { continue }
+        let b = p.bbox
+        if (b.left - c.x).abs() < MARGIN_TOLERANCE
+            || (b.top - c.y).abs() < MARGIN_TOLERANCE
+            || (b.right - (c.x + c.width)).abs() < MARGIN_TOLERANCE
+            || (b.bottom - (c.y + c.height)).abs() < MARGIN_TOLERANCE
+        {
+            out[i] = true
+        } else if i > 0 && out[i - 1] && painted[i] == painted[i - 1] + 1 && boxes_overlap(paths[painted[i - 1]].bbox, b) {
+            out[i] = true
+        }
+    }
+    out
+}
+
+priv fn boxes_overlap(a: RectF, b: RectF) -> bool {
+    !(a.left - PATH_EPSILON > b.right || a.right + PATH_EPSILON < b.left || a.top - PATH_EPSILON > b.bottom || a.bottom + PATH_EPSILON < b.top)
+}
+
+/// Which shapes stay when boxes filled one after the other in one colour are joined, where one
+/// holds the other.
+priv fn merge_fills(shapes: [VectorShape]) -> Vec<bool> {
+    let keep = Vec.filled(shapes.len(), true)
+    for i in 0..shapes.len() {
+        if !keep[i] || !is_plain_fill(shapes[i]) { continue }
+        for j in i + 1..shapes.len() {
+            if !keep[j] { continue }
+            if !is_plain_fill(shapes[j]) || shapes[i].fill_color != shapes[j].fill_color { break }
+            if box_holds(shapes[i].bbox, shapes[j].bbox) {
+                keep[j] = false
+            } else if box_holds(shapes[j].bbox, shapes[i].bbox) {
+                keep[i] = false
+            } else {
+                break
+            }
+        }
+    }
+    keep
+}
+
+priv fn is_plain_fill(s: VectorShape) -> bool { s.fill && !s.stroke && s.fill_color.is_some() }
+
+priv fn box_holds(a: Rect, b: Rect) -> bool {
+    a.x - PATH_EPSILON <= b.x + PATH_EPSILON
+        && a.y - PATH_EPSILON <= b.y + PATH_EPSILON
+        && a.x + a.width + PATH_EPSILON >= b.x + b.width - PATH_EPSILON
+        && a.y + a.height + PATH_EPSILON >= b.y + b.height - PATH_EPSILON
+}
+
+priv fn push_axis_line(mut horizontal: Vec<LineCandidate>, mut vertical: Vec<LineCandidate>, p: VectorPath, shape: u64, a: (f32, f32), b: (f32, f32)) {
+    let (x1, y1) = a
+    let (x2, y2) = b
+    let level = (y2 - y1).abs() < LINE_AXIS_TOLERANCE
+    if !level && !((x2 - x1).abs() < LINE_AXIS_TOLERANCE) { return }
+    // only the long way is put in order
+    if level && x2 < x1 { std.mem.swap(mut x1, mut x2) }
+    if !level && y2 < y1 { std.mem.swap(mut y1, mut y2) }
+    let line = VectorLine {
+        x1
+        y1
+        x2
+        y2
+        stroke: p.stroked
+        stroke_width: if p.stroked { .Some(p.stroke_width) } else { .None }
+        stroke_color: if p.stroked { p.stroke_color.clone() } else { .None }
+        fill: p.filled
+        fill_color: if p.filled { p.fill_color.clone() } else { .None }
+    }
+    if level { horizontal.push(LineCandidate { line, shape }) } else { vertical.push(LineCandidate { line, shape }) }
+}
+
+/// Joins lines on one axis that touch and look the same. Edges of shapes that `merge_fills`
+/// dropped go.
+priv fn merge_axis_lines(move lines: Vec<LineCandidate>, horizontal: bool, shapes: [VectorShape], kept: [bool]) -> Vec<VectorLine> {
+    let keep = Vec.filled(lines.len(), true)
+    for i in 0..lines.len() {
+        if !keep[i] || is_dropped_edge(lines[i], horizontal, shapes, kept) {
+            keep[i] = false
+            continue
+        }
+        for j in i + 1..lines.len() {
+            let apart = if horizontal { lines[i].line.y1 - lines[j].line.y1 } else { lines[i].line.x1 - lines[j].line.x1 }
+            if !(apart.abs() < PATH_EPSILON) { break }
+            if !keep[j] || is_dropped_edge(lines[j], horizontal, shapes, kept) {
+                keep[j] = false
+                continue
+            }
+            if !looks_same(lines[i].line, lines[j].line) { continue }
+            let b = lines[j].line.clone()
+            let reach = PATH_EPSILON + (lines[i].line.stroke_width ?? 0.0)
+            if horizontal {
+                if !(b.x1 < lines[i].line.x2 + reach && b.x2 > lines[i].line.x1 - reach) { continue }
+                lines[i].line.x1 = lines[i].line.x1.min(b.x1)
+                lines[i].line.x2 = lines[i].line.x2.max(b.x2)
+            } else {
+                if !(b.y1 < lines[i].line.y2 + reach && b.y2 > lines[i].line.y1 - reach) { continue }
+                lines[i].line.y1 = lines[i].line.y1.min(b.y1)
+                lines[i].line.y2 = lines[i].line.y2.max(b.y2)
+            }
+            keep[j] = false
+        }
+    }
+    let out: Vec<VectorLine> = []
+    for i in 0..lines.len() {
+        if keep[i] { out.push(lines[i].line.clone()) }
+    }
+    out
+}
+
+/// Only painted lines get here, so two that aren't stroked are filled.
+priv fn looks_same(a: VectorLine, b: VectorLine) -> bool {
+    if a.stroke != b.stroke { return false }
+    if !a.stroke { return a.fill_color == b.fill_color }
+    ((a.stroke_width ?? 0.0) - (b.stroke_width ?? 0.0)).abs() < PATH_EPSILON
+        && (a.stroke_color.is_none() || b.stroke_color.is_none() || a.stroke_color == b.stroke_color)
+}
+
+priv fn is_dropped_edge(c: LineCandidate, horizontal: bool, shapes: [VectorShape], kept: [bool]) -> bool {
+    if kept[c.shape] { return false }
+    let b = shapes[c.shape].bbox
+    let (at, near, far) = if horizontal { (c.line.y1, b.y, b.y + b.height) } else { (c.line.x1, b.x, b.x + b.width) }
+    (at - near).abs() < PATH_EPSILON || (at - far).abs() < PATH_EPSILON
+}

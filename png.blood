@@ -1,0 +1,250 @@
+/// Writes PNG files byte for byte as LiteParse does. Ported from `encode_png` in LiteParse
+/// crates/liteparse/src/extract.rs and what it calls in the `png` 0.18.1 (src/encoder.rs,
+/// src/filter) and `fdeflate` 0.3.7 (src/compress.rs, src/lib.rs, src/tables.rs) crates.
+namespace bloodparse;
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+/// The start of every stream: the zlib header, and a deflate block's fixed code lengths, which
+/// are `CODE_LENGTHS`. Of the last byte only 5 bits count.
+priv const STREAM_START: [u8; 54] = [
+    120, 1, 237, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167
+    114, 75, 99, 174, 109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150
+    74, 175, 158, 50, 51, 34, 238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213, 15
+]
+
+/// How many bits each symbol takes: the 256 bytes, the end of the block, 29 match lengths.
+priv const CODE_LENGTHS: [u8; 286] = [
+    2, 3, 4, 5, 5, 6, 6, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10
+    10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12
+    12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 11, 10, 10, 10, 10, 10, 10, 10, 10
+    10, 9, 9, 9, 9, 9, 8, 9, 8, 8, 8, 8, 8, 7, 7, 7, 6, 6, 6, 5, 4, 3, 12, 12, 12, 9
+    9, 11, 10, 11, 11, 10, 11, 11, 11, 11, 11, 11, 12, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 9
+]
+priv const END_OF_BLOCK: u64 = 256
+/// The symbol of a match of 258 bytes, the longest.
+priv const LONGEST_MATCH: u64 = 285
+priv const MOST_IN_STORED_BLOCK: u64 = 65535
+
+/// Deflate with one fixed code, whose only matches are runs of zeros.
+priv struct ZeroRunDeflate {
+    codes: Vec<u64>
+    out: Vec<u8>
+    /// Bits not yet in `out`, lowest first.
+    pending: u64
+    count: u64
+    adler: u32
+}
+
+/// The PNG file for `width` x `height` pixels of 4 bytes: red, green, blue, alpha.
+pub fn encode_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(PNG_SIGNATURE)
+    let header: Vec<u8> = []
+    push_be(mut header, width)
+    push_be(mut header, height)
+    // 8 bits each, red green blue alpha, and the only compression and filter there are, not interlaced
+    for b in [8u8, 6, 0, 0, 0] { header.push(b) }
+    push_chunk(mut out, "IHDR", header)
+    push_chunk(mut out, "IDAT", compress_rows(rgba, width.to_u64() * 4))
+    push_chunk(mut out, "IEND", [])
+    out
+}
+
+priv fn push_be(mut out: Vec<u8>, v: u32) {
+    for shift in [24u32, 16, 8, 0] { out.push(((v >> shift) & 0xFF).to_u8()) }
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: str, data: [u8]) {
+    push_be(mut out, data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(data)
+    push_be(mut out, std.hash.crc32(out[from..]))
+}
+
+/// The rows, each filtered and with the filter's number before it, as a zlib stream.
+priv fn compress_rows(data: [u8], row_len: u64) -> Vec<u8> {
+    let z = ZeroRunDeflate { codes: symbol_codes(), out: [], pending: 0, count: 0, adler: 1 }
+    z.out.push_bytes(STREAM_START[0..53])
+    put_bits(mut z, STREAM_START[53].to_u64(), 5)
+    let rows = data.len() / row_len
+    let above = Vec.filled(row_len, 0u8)
+    let best = Vec.filled(row_len + 1, 0u8)
+    let tried = Vec.filled(row_len + 1, 0u8)
+    for r in 0..rows {
+        let row = data[r * row_len..(r + 1) * row_len]
+        filter_row(row, if r == 0 { above[0..] } else { data[(r - 1) * row_len..r * row_len] }, mut best, mut tried)
+        put_data(mut z, best)
+    }
+    put_symbol(mut z, END_OF_BLOCK)
+    let odd = z.count % 8
+    if odd != 0 { put_bits(mut z, 0, 8 - odd) }
+    for i in 0..z.count / 8 { z.out.push(((z.pending >> (8 * i).to_u32()) & 0xFF).to_u8()) }
+    push_be(mut z.out, z.adler)
+
+    let raw_len = (row_len + 1) * rows
+    if z.out.len() > stored_len(raw_len) { return store_rows(data, row_len) }
+    move z.out
+}
+
+/// How long a zlib stream with `n` bytes as they are is.
+priv fn stored_len(n: u64) -> u64 {
+    if n == 0 { return 11 }
+    (n - 1) / MOST_IN_STORED_BLOCK * (MOST_IN_STORED_BLOCK + 5) + (n % MOST_IN_STORED_BLOCK + 5) + 6
+}
+
+/// The rows as they are, for pixels that don't compress.
+priv fn store_rows(data: [u8], row_len: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for r in 0..data.len() / row_len {
+        raw.push(0)
+        raw.push_bytes(data[r * row_len..(r + 1) * row_len])
+    }
+    let out: Vec<u8> = [0x78, 0x01]
+    let at: u64 = 0
+    while true {
+        let n = std.num.min(raw.len() - at, MOST_IN_STORED_BLOCK)
+        let last = at + n == raw.len()
+        out.push(if last { 1 } else { 0 })
+        for v in [n, 0xFFFF - n] {
+            out.push((v & 0xFF).to_u8())
+            out.push((v >> 8).to_u8())
+        }
+        out.push_bytes(raw[at..at + n])
+        at += n
+        if last { break }
+    }
+    push_be(mut out, std.compress.deflate.adler32(raw))
+    out
+}
+
+/// Writes to `best` the filter's number and the row it leaves, for the filter that leaves the
+/// smallest numbers. Of two as good the later wins, in the order up, left, average, Paeth.
+/// `tried` is for scratch.
+priv fn filter_row(row: [u8], above: [u8], mut best: Vec<u8>, mut tried: Vec<u8>) {
+    let least = std.u64.MAX
+    for kind in [2u8, 1, 3, 4] {
+        tried[0] = kind
+        let cost: u64 = 0
+        for i in 0..row.len() {
+            let left = if i >= 4 { row[i - 4].to_i32() } else { 0 }
+            let up = above[i].to_i32()
+            let guess = if kind == 2 { up } else if kind == 1 { left } else if kind == 3 { (left + up) / 2 } else {
+                paeth(left, up, if i >= 4 { above[i - 4].to_i32() } else { 0 })
+            }
+            let d = (row[i].to_i32() - guess) & 0xFF
+            tried[i + 1] = d.to_u8()
+            cost += (if d < 128 { d } else { 256 - d }).to_u64()
+        }
+        if cost <= least {
+            least = cost
+            std.mem.swap(mut best, mut tried)
+        }
+        if cost == 0 { return }
+    }
+}
+
+/// Whichever of left, up and the corner between them is closest to left + up - corner.
+priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
+    let (a, b, c) = ((up - corner).abs(), (left - corner).abs(), (left + up - corner - corner).abs())
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}
+
+/// The bits of each symbol: deflate's canonical code for `CODE_LENGTHS`, first bit lowest.
+priv fn symbol_codes() -> Vec<u64> {
+    let codes = Vec.filled(CODE_LENGTHS.len(), 0u64)
+    let code: u64 = 0
+    for len in 1u8..17 {
+        for i in 0..CODE_LENGTHS.len() {
+            if CODE_LENGTHS[i] != len { continue }
+            let turned: u64 = 0
+            for b in 0u32..len.to_u32() { turned = (turned << 1) | ((code >> b) & 1) }
+            codes[i] = turned
+            code += 1
+        }
+        code = code << 1
+    }
+    codes
+}
+
+/// Adds the lowest `n` bits of `bits`, at most 32; the others are 0.
+priv fn put_bits(mut z: ZeroRunDeflate, bits: u64, n: u64) {
+    z.pending = z.pending | (bits << z.count.to_u32())
+    z.count += n
+    while z.count >= 32 {
+        z.out.push((z.pending & 0xFF).to_u8())
+        z.out.push(((z.pending >> 8) & 0xFF).to_u8())
+        z.out.push(((z.pending >> 16) & 0xFF).to_u8())
+        z.out.push(((z.pending >> 24) & 0xFF).to_u8())
+        z.pending = z.pending >> 32
+        z.count -= 32
+    }
+}
+
+priv fn put_symbol(mut z: ZeroRunDeflate, s: u64) { put_bits(mut z, z.codes[s], CODE_LENGTHS[s].to_u64()) }
+
+/// The Rust reads 8 bytes at a time, and sees a run of zeros only where one ends or fills such
+/// a group. That decides which zeros become a match, so it is the same here.
+priv fn put_data(mut z: ZeroRunDeflate, data: [u8]) {
+    z.adler = std.compress.deflate.adler32_from(z.adler, data)
+    let run: u64 = 0
+    let whole = data.len() / 8 * 8
+    let at: u64 = 0
+    while at < whole {
+        let (first, after) = (at, at + 8)
+        at = after
+        while first < after && data[first] == 0 { first += 1 }
+        if first == after {
+            run += 8
+            continue
+        }
+        // zeros at the start of a group belong to a run only if one was open
+        let open = run > 0
+        let leading = first - (after - 8)
+        if open { put_run(mut z, run + leading) } else { first = after - 8 }
+        run = 0
+        // a run that ended with the last group lets this one be read as if none was open
+        let end = after
+        while data[end - 1] == 0 { end -= 1 }
+        for i in first..end { put_symbol(mut z, data[i].to_u64()) }
+        run = after - end
+    }
+    if run > 0 { put_run(mut z, run) }
+    for i in whole..data.len() { put_symbol(mut z, data[i].to_u64()) }
+}
+
+/// A zero, then matches that repeat it.
+priv fn put_run(mut z: ZeroRunDeflate, zeros: u64) {
+    put_symbol(mut z, 0)
+    let left = zeros - 1
+    // each match is followed by its distance, always 1, which takes one 0 bit
+    while left >= 258 {
+        put_symbol(mut z, LONGEST_MATCH)
+        put_bits(mut z, 0, 1)
+        left -= 258
+    }
+    if left <= 4 {
+        for _ in 0..left { put_symbol(mut z, 0) }
+        return
+    }
+    let (symbol, extra) = match_symbol(left)
+    put_symbol(mut z, symbol)
+    put_bits(mut z, (left - 3) & ((1u64 << extra.to_u32()) - 1), extra + 1)
+}
+
+/// Deflate's symbol for a match of `len` bytes, 3 to 257, and how many more bits tell which.
+priv fn match_symbol(len: u64) -> (u64, u64) {
+    let n = len - 3
+    if n < 8 { return (257 + n, 0) }
+    // four symbols for each doubling
+    let extra: u64 = 1
+    while n >> (extra + 3).to_u32() != 0 { extra += 1 }
+    (257 + 4 * extra + (n >> extra.to_u32()), extra)
+}

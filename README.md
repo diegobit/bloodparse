@@ -22,4 +22,7 @@ The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password
 `-o FILE` and more (`./bp parse --help`). LiteParse runs OCR unless told not to; as that isn't ported,
 `--no-ocr` is needed for now. An option that needs a part not ported yet stops with a message.
 
+Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,
+`--extract-vector-graphics`, `--extract-xfa-packets` and `--extract-images --image-output-dir DIR`.
+
 Apache-2.0. See [NOTICE](NOTICE).

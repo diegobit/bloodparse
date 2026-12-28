@@ -2,8 +2,8 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// OCR, Markdown, other file types and the opt-in extras are not ported yet; `check_ported` refuses
-/// a configuration that asks for them.
+/// OCR, Markdown, other file types, table models, layout blocks, screenshots and complexity signals
+/// are not ported yet; `check_ported` refuses a configuration that asks for them.
 namespace bloodparse;
 
 pub struct ParseResult {
@@ -16,6 +16,11 @@ pub struct ParseResult {
     images: Vec<ExtractedImage> = []
     image_error_count: u32 = 0
     form_type: Option<i32> = .None
+    /// The programs that made the document and the PDF, by its own account.
+    creator: Option<str> = .None
+    producer: Option<str> = .None
+    /// Facts about the document as it came. Not in the JSON output, as in LiteParse.
+    doc_meta: Option<DocumentMetadata> = .None
     xfa_packets: Option<Vec<XfaPacket>> = .None
 }
 
@@ -36,21 +41,14 @@ pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
     if c.ocr_enabled { fail .Other("OCR is not ported yet; pass --no-ocr to read only the text in the PDF") }
     if c.output_format == .Markdown { fail .Other("Markdown output is not ported yet; use text or json") }
     let missing: Vec<str> = []
-    if c.effective_extract_images() { missing.push("extracting images") }
     if c.effective_table_model().is_some() { missing.push("table models") }
-    if c.extract_annotations { missing.push("extracting annotations") }
-    if c.extract_form_fields { missing.push("extracting form fields") }
-    if c.extract_structure_tree { missing.push("extracting the structure tree") }
     if c.extract_blocks { missing.push("extracting layout blocks") }
-    if c.extract_xfa_packets { missing.push("extracting XFA packets") }
-    if c.extract_vector_graphics { missing.push("extracting vector graphics") }
-    if c.extract_document_metadata { missing.push("extracting document metadata") }
     if c.extract_screenshots { missing.push("screenshots") }
     if c.include_complexity { missing.push("complexity signals") }
     if !missing.is_empty() { fail .Other("not ported yet: ${std.text.join(missing, ", ")}") }
 }
 
-/// Parses the PDF at `path`.
+/// Parses the PDF at `path`, and writes its images if the configuration names a directory.
 pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
     check_input(path)?
@@ -60,12 +58,25 @@ pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdf
 }
 
 /// Parses a PDF held in memory.
-pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
-    // PDFium keeps pointing at `data` until the document is closed
-    defer keep(data)
+pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
+    Pdfium.init()
+    // the whole parse reads the repaired file, but for the facts about the file itself
+    let result = if config.extract_form_fields && repair_orphaned_widgets(data, config.password) is .Some(repaired) {
+        parse_pages(repaired, .Some(data), config, start)?
+    } else { parse_pages(data, .None, config, start)? }
+    if config.effective_extract_images() && config.image_output_dir is .Some(dir) {
+        try { write_images(dir, mut result.images)? } catch { e => fail ParseError.from_io(e) }
+    }
+    result
+}
+
+/// Parses `data`. `original` is the file as it came, where `data` is a repaired one.
+priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig, start: u64) -> ParseResult needs { Pdfium, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
     let targets: Option<Set<u32>> = .None
     if config.target_pages is .Some(s) {
         let numbers = try { parse_target_pages(s)? } catch { e => fail .Other("invalid --target-pages: ${e.message}") }
@@ -74,15 +85,23 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
         targets = .Some(move set)
     }
 
-    Pdfium.init()
     let doc = open_document(data, config)?
     let open = true
     defer { if open { Pdfium.close(doc) } }
+    let form_type: Option<i32> = if config.extract_form_fields { .Some(Pdfium.form_type(doc)) } else { .None }
+    let creator = info_text(doc, c"Creator")
+    let producer = info_text(doc, c"Producer")
+    let doc_meta: Option<DocumentMetadata> = .None
+    if config.extract_document_metadata { doc_meta = .Some(document_metadata(original ?? data, doc, original.is_some(), config)) }
+    let xfa_packets: Option<Vec<XfaPacket>> = if config.extract_xfa_packets { .Some(read_xfa_packets(doc)) } else { .None }
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
     let outline = read_outline(doc)
     let options = PageOptions.from_config(config)
     let pages: Vec<Page> = []
     let page_errors: Vec<PageError> = []
+    let images: Vec<ExtractedImage> = []
+    let image_error_count: u32 = 0
+    let cache = ImageCache {}
     let flattened = false
     let first = true
     for group in page_groups(data.len(), total_pages, targets, config.max_pages) {
@@ -95,12 +114,18 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
             open = true
         }
         first = false
+        let form: Option<FormEnvironment> = .None
+        if config.extract_form_fields { form = FormEnvironment.open(doc) }
+        // closed before the document
+        defer { if form is .Some(f) { f.close() } }
         for number in group {
-            let read = try extract_page(doc, (number - 1).to_i32(), options)
+            let read = try extract_page_with(doc, (number - 1).to_i32(), options, form, mut cache)
             if page_or_error(number, move read, config.continue_on_page_error, mut page_errors)? is .Some(p) {
                 if p.flattened { flattened = true }
+                image_error_count += p.image_errors
+                images.append_move(move p.images)
                 pages.push(p.page)
-            }
+            } else { cache.remove_page(number.to_u64()) }
         }
     }
     Pdfium.close(doc)
@@ -117,7 +142,17 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
     let done = std.sys.Clock.now()
     log_time(config, "project", done - extracted, "")
     log_time(config, "total", done - start, "")
-    ParseResult { total_pages, pages: parsed, page_errors, outline }
+    ParseResult { total_pages, pages: parsed, page_errors, outline, images, image_error_count, form_type, creator, producer, doc_meta, xfa_packets }
+}
+
+/// The facts about the file `data`. `doc` is that file opened, or its repaired copy.
+priv fn document_metadata(data: [u8], doc: Doc, repaired: bool, c: LiteParseConfig) -> DocumentMetadata needs { Pdfium } {
+    if !repaired { return read_document_metadata(data, doc) }
+    defer keep(data)
+    let opened: Option<Doc> = try open_document(data, c)
+    let .Some(source) = opened else { return read_document_metadata(data, doc) }
+    defer Pdfium.close(source)
+    read_document_metadata(data, source)
 }
 
 priv fn log_time(c: LiteParseConfig, what: str, ns: u64, more: str) needs { std.sys.Stdio } {
@@ -165,18 +200,24 @@ priv fn page_groups(file_len: u64, total_pages: u32, targets: Option<Set<u32>>, 
     groups
 }
 
+/// Opens the document as it is. `data` has to outlive it.
+priv fn load_document(data: [u8], password: Option<str>) -> Option<Doc> needs { Pdfium } {
+    let .Some(p) = password else { return Pdfium.load(data, .None) }
+    let loaded: Option<Doc> = .None
+    provide { std.mem.Arena } {
+        // PDFium reads the password while it loads and doesn't keep it. One with a zero in it
+        // can't be passed on, so it fits no document.
+        let text: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(p)
+        if text.is_some() { loaded = Pdfium.load(data, text) }
+    }
+    loaded
+}
+
 /// Opens the document with the caller's corrections to its pages' rotation, which last only as
 /// long as it is open.
 priv fn open_document(data: [u8], c: LiteParseConfig) -> Doc needs { Pdfium } fails { ParseError } {
-    let loaded: Option<Doc> = .None
-    if c.password is .Some(p) {
-        provide { std.mem.Arena } {
-            // PDFium reads the password while it loads and doesn't keep it
-            let password = try { std.ffi.CStr.from_str(p)? } catch { _ => fail .Pdf(.OperationFailed) }
-            loaded = Pdfium.load(data, .Some(password))
-        }
-    } else { loaded = Pdfium.load(data, .None) }
-    let .Some(doc) = loaded else { fail .Pdf(PdfError.from_code(Pdfium.last_error())) }
+    if c.password is .Some(p) && p.contains("\0") { fail .Pdf(.OperationFailed) }
+    let .Some(doc) = load_document(data, c.password) else { fail .Pdf(PdfError.from_code(Pdfium.last_error())) }
     let done = false
     defer { if !done { Pdfium.close(doc) } }
     let count = Pdfium.page_count(doc)

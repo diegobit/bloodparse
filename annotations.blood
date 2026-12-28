@@ -1,0 +1,91 @@
+/// A page's annotations. Ported from `annotations` in LiteParse crates/pdfium/src/page.rs, with
+/// `document_annotation` from crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+priv const ANNOT_LINK: i32 = 2
+
+/// PDFium's annotation subtypes, by number.
+priv const ANNOT_NAMES: [str; 29] = [
+    "unknown", "text", "link", "freetext", "line", "square", "circle", "polygon", "polyline", "highlight"
+    "underline", "squiggly", "strikeout", "stamp", "caret", "ink", "popup", "fileattachment", "sound", "movie"
+    "widget", "screen", "printermark", "trapnet", "watermark", "threed", "richmedia", "xfawidget", "redact"
+]
+
+pub struct PageAnnotation {
+    /// The number of its object in the file, which the structure tree names it by.
+    object_number: Option<i32>
+    annotation: DocumentAnnotation
+}
+
+/// The page's annotations of every kind, with their boxes in viewport points.
+pub fn page_annotations(doc: Doc, page: PageH, geometry: PageGeometry) -> Vec<PageAnnotation> needs { Pdfium } {
+    let out: Vec<PageAnnotation> = []
+    for i in 0..Pdfium.count_annots(page) {
+        let .Some(a) = Pdfium.annot(page, i) else { continue }
+        defer Pdfium.close_annot(a)
+        let kind = Pdfium.annot_subtype(a)
+        let quads: Vec<Rect> = []
+        if Pdfium.annot_has_quads(a) != 0 {
+            for q in 0..Pdfium.annot_count_quads(a) {
+                let c = RawQuad {}
+                if Pdfium.annot_quad(a, q, mut c) != 0 { quads.push(to_viewport(page, geometry, quad_box(c)).to_rect()) }
+            }
+        }
+        let number = Pdfium.annot_object_number(a)
+        out.push(PageAnnotation {
+            object_number: if number > 0 { .Some(number) } else { .None }
+            annotation: DocumentAnnotation {
+                subtype: if kind >= 0 && kind < 29 { ANNOT_NAMES[kind.to_u64()].clone() } else { "unknown" }
+                contents: annot_text(a, c"Contents")
+                created: annot_text(a, c"CreationDate")
+                modified: annot_text(a, c"M")
+                title: annot_text(a, c"T")
+                rect: annot_box(page, geometry, a)
+                quadpoint_rects: quads
+                uri: if kind == ANNOT_LINK { annot_uri(doc, a) } else { .None }
+            }
+        })
+    }
+    out
+}
+
+/// The box around a quadrilateral, on the page (y up).
+priv fn quad_box(c: RawQuad) -> RectF {
+    RectF {
+        left: c.x1.min(c.x2).min(c.x3).min(c.x4)
+        top: c.y1.max(c.y2).max(c.y3).max(c.y4)
+        right: c.x1.max(c.x2).max(c.x3).max(c.x4)
+        bottom: c.y1.min(c.y2).min(c.y3).min(c.y4)
+    }
+}
+
+priv fn annot_box(page: PageH, geometry: PageGeometry, a: AnnotH) -> Option<Rect> needs { Pdfium } {
+    let r = RectF {}
+    if Pdfium.annot_rect(a, mut r) == 0 { return .None }
+    .Some(to_viewport(page, geometry, r).to_rect())
+}
+
+priv fn annot_uri(doc: Doc, a: AnnotH) -> Option<str> needs { Pdfium } {
+    let link = Pdfium.annot_link(a)?
+    let action = Pdfium.link_action(link)?
+    action_uri(doc, action)
+}
+
+/// A string of the annotation's dictionary; `.None` when it is missing or empty.
+priv fn annot_text(a: AnnotH, key: std.ffi.CStr) -> Option<str> needs { Pdfium } {
+    read_wide() { mut b: [u8] => Pdfium.annot_string(a, key, mut b) }
+}
+
+/// The text of a PDFium function that writes UTF-16 with a zero at its end into the buffer it is
+/// given, and answers how many bytes it takes. `.None` when there is none.
+priv fn read_wide(get: (mut [u8]) -> u64) -> Option<str> {
+    let none: Vec<u8> = []
+    let needed = get(mut none)
+    if needed < 2 { return .None }
+    let buf = Vec.filled(needed, 0u8)
+    let written = std.num.min(get(mut buf), needed) / 2 * 2
+    if written < 2 { return .None }
+    if buf[written - 1] == 0 && buf[written - 2] == 0 { written -= 2 }
+    if written == 0 { return .None }
+    .Some(utf16_text(buf[0..written]))
+}
