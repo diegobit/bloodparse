@@ -27,7 +27,7 @@ test "a parse can return screenshots" {
     }
 }
 
-priv fn screenshot_error(path: str, numbers: Option<Vec<u32>>) -> str needs { Pdfium, std.sys.Fs, std.sys.Stdio } {
+priv fn screenshot_error(path: str, numbers: Option<Vec<u32>>) -> str needs { Pdfium, std.sys.Stdio } {
     match (try screenshot_file(path, numbers, LiteParseConfig {})) {
         .Ok(_) => "no error"
         .Err(e) => e.message()
@@ -72,10 +72,7 @@ test "a page turned upright is shown as it was" {
             let turned = parse_bytes(data, c)?
             let (page, shot) = (turned.pages[0].clone(), turned.screenshots[0].clone())
             assert shot.width.to_f32() == page.page_width && shot.height.to_f32() == page.page_height
-            provide { std.sys.MemFs } {
-                std.sys.Fs.write("a.pdf", data)?
-                assert screenshot_file("a.pdf", .None, c)?[0].image_bytes == shot.image_bytes
-            }
+            assert screenshot_input(.Bytes(data), .None, c)?[0].image_bytes == shot.image_bytes
         }
     }
 }
@@ -105,7 +102,7 @@ test "a page that can't be rendered is skipped only when asked" {
         ])
         defer keep(data)
         Pdfium.init()
-        let doc = open_document(data, LiteParseConfig {})?
+        let doc = open_document(.Bytes(data), LiteParseConfig {})?
         defer Pdfium.close(doc)
         let options = ScreenshotOptions.from_config(shot_config())
         assert (try take_screenshots(doc, .None, options)).is_err()

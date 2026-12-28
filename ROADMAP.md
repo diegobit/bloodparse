@@ -83,6 +83,12 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       `Content-Length` and `Transfer-Encoding` can't be set, an address with characters such as `|` or `[` in its path is
       refused, and a redirect is followed without a `Referer`
 
+## Speed and memory
+- [x] Less memory and faster pictures, with the output unchanged. PDFium reads a file from the disk as it needs it, where
+      the whole file was held in memory; it is still read whole for form fields (as in LiteParse) and for the document
+      metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
+      than once are found by a hash
+
 ## LiteParse's own bugs
 - [x] Those noticed while porting that change no result saved from LiteParse are fixed; see [DIFFERENCES.md](DIFFERENCES.md)
 - [ ] Three that do change such results: form fields on oddly cropped pages, text drawn as shapes on turned pages, and

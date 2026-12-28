@@ -38,8 +38,8 @@ test "a watermark covers nothing" {
     assert "${std.json.encode(usable_text(page).1)}" == "0.0"
 }
 
-priv fn signals_of(data: [u8], config: LiteParseConfig) -> PageComplexity needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
-    document_complexity(data, config)?[0].clone()
+priv fn signals_of(data: [u8], config: LiteParseConfig) -> PageComplexity needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    document_complexity(.Bytes(data), config)?[0].clone()
 }
 
 /// A page of 600 by 800 with an image `/Im1`, and a form `/Fx1` that draws it.
@@ -85,11 +85,11 @@ test "only a scan on the page itself makes hidden text a layer to replace" {
 
 test "text drawn by an annotation is told from a blank page" {
     provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
-        let pages = document_complexity(fixture("annotation_text")?, plain())?
+        let pages = document_complexity(.Bytes(fixture("annotation_text")?), plain())?
         assert pages.len() == 1 && pages[0].text_length == 0 && pages[0].needs_ocr
         assert pages[0].reasons == [ComplexityReason.NoText, ComplexityReason.AnnotationText]
         // the value of a form field is read, so it needs no OCR
-        let form = document_complexity(fixture("filled_acroform")?, plain())?
+        let form = document_complexity(.Bytes(fixture("filled_acroform")?), plain())?
         assert form.len() == 3 && !form[1].reasons.contains(ComplexityReason.AnnotationText)
     }
 }
@@ -109,7 +109,7 @@ test "images are found through nested forms" {
         ])
         defer keep(data)
         Pdfium.init()
-        let doc = open_document(data, plain())?
+        let doc = open_document(.Bytes(data), plain())?
         defer Pdfium.close(doc)
         let .Some(page) = Pdfium.load_page(doc, 0) else { fail ParseError.Pdf(.PageNotFound) }
         defer Pdfium.close_page(page)

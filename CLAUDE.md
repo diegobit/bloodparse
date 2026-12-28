@@ -32,8 +32,11 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 
 ## PDFium safety
 - The ownership checker does not catch C code holding a pointer. PDFium keeps pointing at the PDF bytes
-  after `FPDF_LoadMemDocument64`, so `parser.blood` holds them with `defer keep(data)`. Without it, pages came
-  back empty or failed, once with exit code 0. Check the PDFium header for lifetime rules on every new call.
+  after `FPDF_LoadMemDocument64`, so whatever opens a document from bytes holds them with `defer keep(input)`.
+  Without it, pages came back empty or failed, once with exit code 0. Check the PDFium header for lifetime rules on
+  every new call.
+- A file on disk is opened by its path (`PdfInput.File`), and PDFium reads from it as needed. Don't read it whole for an
+  ordinary parse: that made a 64 MB PDF take 64 MB more memory.
 - Pair every open with a `defer` close, in order: text page, page, document.
 - PDFium is not thread-safe. Keep calls on one thread. While OCR requests run in tasks, only the task that parses
   renders pages.

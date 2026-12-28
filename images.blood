@@ -7,7 +7,8 @@ namespace bloodparse;
 /// The images of a parse so far, to find those shown more than once.
 @derive(Default)
 pub struct ImageCache {
-    priv entries: Vec<CachedImage> = []
+    /// By a hash of the image's data.
+    priv entries: Map<u64, Vec<CachedImage>> = Map.new()
 }
 
 priv struct CachedImage {
@@ -23,11 +24,19 @@ priv struct CachedImage {
 }
 
 /// Forgets the images of a page that failed: they aren't in the output, so nothing may name them.
-pub fn ImageCache.remove_page(mut c: ImageCache, page: u64) { c.entries.retain { e => e.page != page } }
+pub fn ImageCache.remove_page(mut c: ImageCache, page: u64) {
+    c.entries.for_each_mut { _, mut same => same.retain { e => e.page != page } }
+}
+
+pub fn ImageCache.add(mut c: ImageCache, move image: CachedImage) {
+    let key = std.hash.xxh64(image.raw, 0)
+    c.entries.push_entry(key, move image)
+}
 
 /// The id and format of an image before that looks the same.
 priv fn find_image(c: ImageCache, r: ImageRef, raw: [u8]) -> Option<(str, str)> {
-    for e in c.entries {
+    let .Some(same) = c.entries.get_view(std.hash.xxh64(raw, 0)) else { return .None }
+    for e in same {
         if e.width == r.pixel_width && e.height == r.pixel_height && e.bits_per_pixel == r.bits_per_pixel && e.colorspace == r.colorspace && std.bytes.eq(e.raw, raw) {
             return .Some((e.id.clone(), e.format.clone()))
         }
@@ -66,7 +75,7 @@ pub fn read_images(doc: Doc, page: PageH, number: u64, mut refs: Vec<ImageRef>, 
             continue
         }
         if raw is .Some(data) {
-            cache.entries.push(CachedImage {
+            cache.add(CachedImage {
                 raw: data.clone()
                 width: r.pixel_width
                 height: r.pixel_height

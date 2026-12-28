@@ -83,6 +83,27 @@ test "why a file can't be opened" {
     }
 }
 
+test "a file and its bytes parse the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+        let c = plain()
+        c.extract_form_fields = true
+        c.extract_document_metadata = true
+        for name in ["sample", "filled_acroform"] {
+            let path = "fixtures/pdf/$name.pdf"
+            let data = fixture(name)?
+            assert PdfInput.File(path.clone()).len() == data.len()
+            let (a, b) = (parse_file(path, c)?, parse_bytes(data, c)?)
+            assert std.json.encode(a.pages) == std.json.encode(b.pages)
+            assert std.json.encode(a.doc_meta) == std.json.encode(b.doc_meta) && a.doc_meta.clone().get()?.raw_file_size == .Some(data.len())
+        }
+        assert PdfInput.File("no/such/file.pdf").len() == 0
+        match (try parse_file("a\0b.pdf", plain())) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "PDF error: file not found"
+        }
+    }
+}
+
 test "an image folder needs image extraction" {
     let c = plain()
     c.image_output_dir = .Some("images")

@@ -131,24 +131,24 @@ priv fn read_jobs(jobs: std.sync.Channel<OcrJob>, finished: std.sync.Channel<Ocr
     }
 }
 
-/// Reads the pages of the PDF in `data` that need OCR. `pages` are the same pages as they were extracted, and
+/// Reads the pages of the PDF that need OCR. `pages` are the same pages as they were extracted, and
 /// `flattened` the numbers of those whose form fields that made part of them.
-pub fn ocr_document(data: [u8], pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
     let options = OcrRunOptions.from_config(config)
     // every request and its duplicates hold a thread while they wait
     let most = std.tasks.Tasks.carrier_limit() / (2 + config.ocr_hedge_delays_ms.len())
     let workers = std.num.max(std.num.min(options.workers, most), 1u64)
     let at: u64 = 0
-    run_ocr(workers, || try next_ocr_page(data, pages, mut at, flattened, config, options))?
+    run_ocr(workers, || try next_ocr_page(input, pages, mut at, flattened, config, options))?
 }
 
 /// The next page from `pages[at]` on that needs OCR. Opens the document anew each time, so that no page's streams
 /// stay in memory while the engine works.
-priv fn next_ocr_page(data: [u8], pages: [Page], mut at: u64, flattened: Set<u32>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+priv fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
     if at >= pages.len() { return .None }
     // PDFium keeps pointing at the bytes until the document is closed
-    defer keep(data)
-    let doc = open_document(data, config)?
+    defer keep(input)
+    let doc = open_document(input, config)?
     defer Pdfium.close(doc)
     let form: Option<FormEnvironment> = .None
     if options.render_form_fields { form = FormEnvironment.open(doc) }

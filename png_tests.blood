@@ -43,3 +43,74 @@ test "the kind of pixels follows from how many bytes there are" {
         }
     }
 }
+
+/// What `filter_row` answers, worked out a byte at a time.
+priv fn plain_filter(row: [u8], above: [u8], channels: u64) -> Vec<u8> {
+    let (best, least): (Vec<u8>, u64) = ([], std.u64.MAX)
+    for kind in [2u8, 1, 3, 4] {
+        let line: Vec<u8> = [kind]
+        let cost: u64 = 0
+        for i in 0..row.len() {
+            let (left, corner) = if i >= channels { (row[i - channels].to_i32(), above[i - channels].to_i32()) } else { (0i32, 0i32) }
+            let up = above[i].to_i32()
+            let guess = if kind == 2 { up } else if kind == 1 { left } else if kind == 3 { (left + up) / 2 } else { paeth(left, up, corner) }
+            let d = (row[i].to_i32() - guess) & 0xFF
+            line.push(d.to_u8())
+            cost += (if d < 128 { d } else { 256 - d }).to_u64()
+        }
+        if cost <= least {
+            least = cost
+            best = line
+        }
+        if cost == 0 { break }
+    }
+    best
+}
+
+test "rows are filtered 32 bytes at a time as they are one by one" {
+    let seed: u32 = 7
+    let chosen: Set<u8> = Set.new()
+    for round in 0u64..600 {
+        let channels = [1u64, 3, 4][round % 3]
+        let len = (1 + round % 40) * channels
+        // few different values give many ties, all of them every sign
+        let spread = [2u32, 5, 40, 256][round / 3 % 4]
+        let (above, row): (Vec<u8>, Vec<u8>) = ([], [])
+        for i in 0..len {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let (a, b) = ((seed >> 8) % spread, (seed >> 20) % spread)
+            above.push((a * (255 / (spread - 1))).to_u8())
+            let near = if i < channels { 0u8 } else { row[i - channels] }
+            row.push(match round % 5 {
+                0 => above[i]
+                1 => near
+                2 => near.wrapping_add(b.to_u8())
+                3 => ((near.to_u32() + above[i].to_u32()) / 2).to_u8()
+                _ => (b * (255 / (spread - 1))).to_u8()
+            })
+        }
+        let out = FilteredRows.new(len)
+        let got = match filter_row(row, above, channels, mut out) {
+            .Up => out.up.clone()
+            .Left => out.left.clone()
+            .Average => out.average.clone()
+            .Paeth => out.paeth.clone()
+        }
+        assert got == plain_filter(row, above, channels)
+        let _ = chosen.insert(got[0])
+    }
+    assert chosen.len() == 4
+}
+
+test "the Paeth filter picks the same neighbour for 32 bytes at once" {
+    let values = [0u8, 1, 2, 63, 64, 65, 126, 127, 128, 129, 130, 191, 192, 253, 254, 255]
+    for left in values {
+        for up in values {
+            for corner in 0u32..256 {
+                let c = corner.to_u8()
+                let lanes = paeth_lanes(std.simd.u8x32.splat(left), std.simd.u8x32.splat(up), std.simd.u8x32.splat(c))
+                assert std.simd.u8x32.lane(lanes, 0).to_i32() == paeth(left.to_i32(), up.to_i32(), c.to_i32())
+            }
+        }
+    }
+}

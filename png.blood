@@ -32,9 +32,13 @@ priv const END_OF_BLOCK: u64 = 256
 priv const LONGEST_MATCH: u64 = 285
 priv const MOST_IN_STORED_BLOCK: u64 = 65535
 
+/// How much of a row is filtered 32 bytes at a time: with more, the sums of `add_sizes` might not fit.
+priv const MOST_IN_LANES: u64 = 1 << 26
+
 /// Deflate with one fixed code, whose only matches are runs of zeros.
 priv struct ZeroRunDeflate {
-    codes: Vec<u64>
+    /// For each symbol its bits, shifted left by 8, and how many there are.
+    codes: [u32; 286]
     out: Vec<u8>
     /// Bits not yet in `out`, lowest first.
     pending: u64
@@ -87,13 +91,17 @@ priv fn compress_rows(data: [u8], row_len: u64, channels: u64) -> Vec<u8> {
     z.out.push_bytes(STREAM_START[0..53])
     put_bits(mut z, STREAM_START[53].to_u64(), 5)
     let rows = data.len() / row_len
-    let above = Vec.filled(row_len, 0u8)
-    let best = Vec.filled(row_len + 1, 0u8)
-    let tried = Vec.filled(row_len + 1, 0u8)
+    let first_above = Vec.filled(row_len, 0u8)
+    let filtered = FilteredRows.new(row_len)
     for r in 0..rows {
         let row = data[r * row_len..(r + 1) * row_len]
-        filter_row(row, if r == 0 { above[0..] } else { data[(r - 1) * row_len..r * row_len] }, channels, mut best, mut tried)
-        put_data(mut z, best)
+        let above = if r == 0 { first_above[0..] } else { data[(r - 1) * row_len..r * row_len] }
+        match filter_row(row, above, channels, mut filtered) {
+            .Up => put_data(mut z, filtered.up)
+            .Left => put_data(mut z, filtered.left)
+            .Average => put_data(mut z, filtered.average)
+            .Paeth => put_data(mut z, filtered.paeth)
+        }
     }
     put_symbol(mut z, END_OF_BLOCK)
     let odd = z.count % 8
@@ -137,30 +145,108 @@ priv fn store_rows(data: [u8], row_len: u64) -> Vec<u8> {
     out
 }
 
-/// Writes to `best` the filter's number and the row it leaves, for the filter that leaves the
-/// smallest numbers. Of two as good the later wins, in the order up, left, average, Paeth.
-/// `tried` is for scratch.
-priv fn filter_row(row: [u8], above: [u8], channels: u64, mut best: Vec<u8>, mut tried: Vec<u8>) {
-    let least = std.u64.MAX
-    for kind in [2u8, 1, 3, 4] {
-        tried[0] = kind
-        let cost: u64 = 0
-        for i in 0..row.len() {
-            let left = if i >= channels { row[i - channels].to_i32() } else { 0 }
-            let up = above[i].to_i32()
-            let guess = if kind == 2 { up } else if kind == 1 { left } else if kind == 3 { (left + up) / 2 } else {
-                paeth(left, up, if i >= channels { above[i - channels].to_i32() } else { 0 })
-            }
-            let d = (row[i].to_i32() - guess) & 0xFF
-            tried[i + 1] = d.to_u8()
-            cost += (if d < 128 { d } else { 256 - d }).to_u64()
-        }
-        if cost <= least {
-            least = cost
-            std.mem.swap(mut best, mut tried)
-        }
-        if cost == 0 { return }
+/// A row as each filter leaves it, after the filter's number, in the order LiteParse tries them: up, left, average,
+/// Paeth.
+priv struct FilteredRows { up: Vec<u8>, left: Vec<u8>, average: Vec<u8>, paeth: Vec<u8> }
+
+fn FilteredRows.new(row_len: u64) -> FilteredRows {
+    let empty = Vec.filled(row_len + 1, 0u8)
+    let r = FilteredRows { up: empty.clone(), left: empty.clone(), average: empty.clone(), paeth: empty }
+    r.up[0] = 2
+    r.left[0] = 1
+    r.average[0] = 3
+    r.paeth[0] = 4
+    r
+}
+
+@derive(Copy) priv enum Filter { Up, Left, Average, Paeth }
+
+/// Fills `out` and names the filter that leaves the smallest numbers. Of two as good the later wins, but the first that
+/// leaves only zeros wins at once.
+priv fn filter_row(row: [u8], above: [u8], channels: u64, mut out: FilteredRows) -> Filter {
+    let up = filter_up(row, above, mut out.up)
+    if up == 0 { return .Up }
+    let (left, average, paeth) = filter_others(row, above, channels, mut out)
+    if left == 0 { return .Left }
+    if average == 0 { return .Average }
+    let least = std.num.min(std.num.min(up, left), std.num.min(average, paeth))
+    if paeth == least { .Paeth } else if average == least { .Average } else if left == least { .Left } else { .Up }
+}
+
+/// How far a filtered byte is from 0, either way round.
+priv fn size_of_byte(d: u8) -> u64 { std.num.min(d, 0u8.wrapping_sub(d)).to_u64() }
+
+/// The sum of `size_of_byte` over 32 bytes, added to `sums` in eight parts.
+@inline(always)
+priv fn add_sizes(sums: simd<i32, 8>, d: simd<u8, 32>) -> simd<i32, 8> {
+    let size = std.simd.u8x32.min(d, std.simd.u8x32.wrapping_sub(std.simd.u8x32.splat(0), d))
+    std.simd.u8x32.usdot(sums, size, std.simd.i8x32.splat(1))
+}
+
+/// What `add_sizes` has added up.
+priv fn total(sums: simd<i32, 8>) -> u64 {
+    let n: u64 = 0
+    for part in std.simd.i32x8.to_array(sums) { n += part.to_u64() }
+    n
+}
+
+priv fn filter_up(row: [u8], above: [u8], mut out: [u8]) -> u64 {
+    let sums = std.simd.i32x8.splat(0)
+    let at: u64 = 0
+    while at + 32 <= std.num.min(row.len(), MOST_IN_LANES) {
+        let d = std.simd.u8x32.wrapping_sub(std.simd.u8x32.load(row, at), std.simd.u8x32.load(above, at))
+        std.simd.u8x32.store(d, mut out, at + 1)
+        sums = add_sizes(sums, d)
+        at += 32
     }
+    let cost = total(sums)
+    for i in at..row.len() {
+        let d = row[i].wrapping_sub(above[i])
+        out[i + 1] = d
+        cost += size_of_byte(d)
+    }
+    cost
+}
+
+/// Fills all but `up`, 32 bytes at a time where the row has a pixel to the left and 32 bytes left.
+priv fn filter_others(row: [u8], above: [u8], channels: u64, mut out: FilteredRows) -> (u64, u64, u64) {
+    let (left_sums, average_sums, paeth_sums) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+    let (left_cost, average_cost, paeth_cost) = (0u64, 0u64, 0u64)
+    let i: u64 = 0
+    while i < row.len() {
+        if i >= channels && i + 32 <= std.num.min(row.len(), MOST_IN_LANES) {
+            let x = std.simd.u8x32.load(row, i)
+            let left = std.simd.u8x32.load(row, i - channels)
+            let up = std.simd.u8x32.load(above, i)
+            let corner = std.simd.u8x32.load(above, i - channels)
+            let d = std.simd.u8x32.wrapping_sub(x, left)
+            std.simd.u8x32.store(d, mut out.left, i + 1)
+            left_sums = add_sizes(left_sums, d)
+            // the half of a sum that may take 9 bits
+            let half = std.simd.u8x32.wrapping_add(left & up, ((left ^ up) >> 1) & std.simd.u8x32.splat(0x7F))
+            d = std.simd.u8x32.wrapping_sub(x, half)
+            std.simd.u8x32.store(d, mut out.average, i + 1)
+            average_sums = add_sizes(average_sums, d)
+            d = std.simd.u8x32.wrapping_sub(x, paeth_lanes(left, up, corner))
+            std.simd.u8x32.store(d, mut out.paeth, i + 1)
+            paeth_sums = add_sizes(paeth_sums, d)
+            i += 32
+            continue
+        }
+        let (left, corner) = if i >= channels { (row[i - channels], above[i - channels]) } else { (0u8, 0u8) }
+        let up = above[i]
+        let d = row[i].wrapping_sub(left)
+        out.left[i + 1] = d
+        left_cost += size_of_byte(d)
+        d = row[i].wrapping_sub(((left.to_u32() + up.to_u32()) / 2).to_u8())
+        out.average[i + 1] = d
+        average_cost += size_of_byte(d)
+        d = row[i].wrapping_sub(paeth(left.to_i32(), up.to_i32(), corner.to_i32()).to_u8())
+        out.paeth[i + 1] = d
+        paeth_cost += size_of_byte(d)
+        i += 1
+    }
+    (left_cost + total(left_sums), average_cost + total(average_sums), paeth_cost + total(paeth_sums))
 }
 
 /// Whichever of left, up and the corner between them is closest to left + up - corner.
@@ -169,16 +255,33 @@ priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
     if a <= b && a <= c { left } else if b <= c { up } else { corner }
 }
 
+/// `paeth` for 32 bytes.
+@inline(always)
+priv fn paeth_lanes(left: simd<u8, 32>, up: simd<u8, 32>, corner: simd<u8, 32>) -> simd<u8, 32> {
+    let (up_over, up_under) = (std.simd.u8x32.sat_sub(up, corner), std.simd.u8x32.sat_sub(corner, up))
+    let (left_over, left_under) = (std.simd.u8x32.sat_sub(left, corner), std.simd.u8x32.sat_sub(corner, left))
+    let a = up_over | up_under
+    let b = left_over | left_under
+    // Where left and up lie on different sides of the corner, the third distance is that between the first two.
+    // Elsewhere it is their sum, which the corner never wins with, so there any number as large as both will do.
+    let apart = std.simd.u8x32.sat_sub(a, b) | std.simd.u8x32.sat_sub(b, a)
+    let zero = std.simd.u8x32.splat(0)
+    let same_side = (std.simd.u8x32.min(up_over, left_over) | std.simd.u8x32.min(up_under, left_under)) > zero
+    let c = std.simd.u8x32.select(same_side, std.simd.u8x32.splat(255), apart)
+    let best = std.simd.u8x32.select(b <= c, up, corner)
+    std.simd.u8x32.select((a <= b) & (a <= c), left, best)
+}
+
 /// The bits of each symbol: deflate's canonical code for `CODE_LENGTHS`, first bit lowest.
-priv fn symbol_codes() -> Vec<u64> {
-    let codes = Vec.filled(CODE_LENGTHS.len(), 0u64)
+priv fn symbol_codes() -> [u32; 286] {
+    let codes = [0u32; 286]
     let code: u64 = 0
     for len in 1u8..17 {
         for i in 0..CODE_LENGTHS.len() {
             if CODE_LENGTHS[i] != len { continue }
             let turned: u64 = 0
             for b in 0u32..len.to_u32() { turned = (turned << 1) | ((code >> b) & 1) }
-            codes[i] = turned
+            codes[i] = (turned.to_u32() << 8) | len.to_u32()
             code += 1
         }
         code = code << 1
@@ -186,21 +289,46 @@ priv fn symbol_codes() -> Vec<u64> {
     codes
 }
 
-/// Adds the lowest `n` bits of `bits`, at most 32; the others are 0.
+/// Adds the lowest `n` bits of `bits`, at most 63; the others are 0.
+@inline
 priv fn put_bits(mut z: ZeroRunDeflate, bits: u64, n: u64) {
     z.pending = z.pending | (bits << z.count.to_u32())
     z.count += n
-    while z.count >= 32 {
-        z.out.push((z.pending & 0xFF).to_u8())
-        z.out.push(((z.pending >> 8) & 0xFF).to_u8())
-        z.out.push(((z.pending >> 16) & 0xFF).to_u8())
-        z.out.push(((z.pending >> 24) & 0xFF).to_u8())
-        z.pending = z.pending >> 32
-        z.count -= 32
+    if z.count >= 64 {
+        z.out.push_u64_le(z.pending)
+        z.count -= 64
+        // those that found no room; there was some before, as `n` is less than 64
+        z.pending = bits >> (n - z.count).to_u32()
     }
 }
 
-priv fn put_symbol(mut z: ZeroRunDeflate, s: u64) { put_bits(mut z, z.codes[s], CODE_LENGTHS[s].to_u64()) }
+@inline
+priv fn put_symbol(mut z: ZeroRunDeflate, s: u64) {
+    let c = z.codes[s].to_u64()
+    put_bits(mut z, c >> 8, c & 0xFF)
+}
+
+/// The symbols of the `n` lowest bytes of `bytes`.
+@inline
+priv fn put_bytes(mut z: ZeroRunDeflate, bytes: u64, n: u64) {
+    let rest = bytes
+    let left = n
+    // together at most 48 bits
+    while left >= 4 {
+        let (a, b) = (z.codes[rest & 0xFF].to_u64(), z.codes[(rest >> 8) & 0xFF].to_u64())
+        let (c, d) = (z.codes[(rest >> 16) & 0xFF].to_u64(), z.codes[(rest >> 24) & 0xFF].to_u64())
+        let (first, second) = ((a & 0xFF) + (b & 0xFF), (c & 0xFF) + (d & 0xFF))
+        let low = (a >> 8) | ((b >> 8) << (a & 0xFF).to_u32())
+        let high = (c >> 8) | ((d >> 8) << (c & 0xFF).to_u32())
+        put_bits(mut z, low | (high << first.to_u32()), first + second)
+        rest = rest >> 32
+        left -= 4
+    }
+    for _ in 0..left {
+        put_symbol(mut z, rest & 0xFF)
+        rest = rest >> 8
+    }
+}
 
 /// The Rust reads 8 bytes at a time, and sees a run of zeros only where one ends or fills such
 /// a group. That decides which zeros become a match, so it is the same here.
@@ -210,23 +338,21 @@ priv fn put_data(mut z: ZeroRunDeflate, data: [u8]) {
     let whole = data.len() / 8 * 8
     let at: u64 = 0
     while at < whole {
-        let (first, after) = (at, at + 8)
-        at = after
-        while first < after && data[first] == 0 { first += 1 }
-        if first == after {
+        // the first byte is the lowest
+        let group = std.bytes.load_u64_le(data, at)
+        at += 8
+        if group == 0 {
             run += 8
             continue
         }
         // zeros at the start of a group belong to a run only if one was open
-        let open = run > 0
-        let leading = first - (after - 8)
-        if open { put_run(mut z, run + leading) } else { first = after - 8 }
-        run = 0
-        // a run that ended with the last group lets this one be read as if none was open
-        let end = after
-        while data[end - 1] == 0 { end -= 1 }
-        for i in first..end { put_symbol(mut z, data[i].to_u64()) }
-        run = after - end
+        let leading: u64 = 0
+        if run > 0 {
+            leading = group.trailing_zeros() / 8
+            put_run(mut z, run + leading)
+        }
+        run = group.leading_zeros() / 8
+        put_bytes(mut z, group >> (8 * leading).to_u32(), 8 - leading - run)
     }
     if run > 0 { put_run(mut z, run) }
     for i in whole..data.len() { put_symbol(mut z, data[i].to_u64()) }

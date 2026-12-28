@@ -10,7 +10,7 @@ priv const XMP_MAX_BYTES: u64 = 64 * 1024
 /// Larger files report no XMP, as reading their objects takes too long.
 priv const XMP_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024
 
-/// `data` is the file as it came, and `doc` that file opened.
+/// `data` is the file as it came, empty if it can't be read any more, and `doc` that file opened.
 pub fn read_document_metadata(data: [u8], doc: Doc) -> DocumentMetadata needs { Pdfium } {
     let m = raw_file_facts(data)
     m.creation_date = info_text(doc, c"CreationDate")
@@ -25,7 +25,7 @@ pub fn read_document_metadata(data: [u8], doc: Doc) -> DocumentMetadata needs { 
     }
     let signatures = std.num.max(Pdfium.count_signatures(doc), 0)
     m.signature_count = .Some(signatures.to_u32())
-    m.signature_byte_range_reaches_eof = signatures_reach_end(doc, signatures, data.len())
+    if !data.is_empty() { m.signature_byte_range_reaches_eof = signatures_reach_end(doc, signatures, data.len()) }
     if data.len() <= XMP_MAX_FILE_BYTES && catalog_xmp(data) is .Some(xmp) {
         let cut = xmp.len() > XMP_MAX_BYTES
         let text = std.text.from_utf8_lossy(xmp[0..std.num.min(xmp.len(), XMP_MAX_BYTES)])
@@ -43,6 +43,8 @@ priv fn info_text(doc: Doc, key: std.ffi.CStr) -> Option<str> needs { Pdfium } {
 
 /// What the bytes alone tell.
 priv fn raw_file_facts(data: [u8]) -> DocumentMetadata {
+    // a document that could be opened has bytes, so the file is gone since
+    if data.is_empty() { return DocumentMetadata {} }
     DocumentMetadata {
         raw_file_size: .Some(data.len())
         eof_section_count: .Some(count_marker(data, "%%EOF"))

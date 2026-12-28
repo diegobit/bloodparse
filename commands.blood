@@ -503,10 +503,7 @@ priv fn dump_screenshots(path: str) needs { Pdfium, GlyphShapes, http.Client, st
         let facts = ScreenshotFacts { page: s.page_num, width: s.width, height: s.height, png: hex_digest(s.image_bytes), is_solid_fill: s.is_solid_fill, rects: s.rects.clone() }
         try { std.sys.Stdio.write_out("${std.json.encode(facts)}\n")? } catch { e => fail io_failed(e) }
     }
-    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
-    // PDFium keeps pointing at `data` until the document is closed
-    defer keep(data)
-    let doc = try { open_document(data, config)? } catch { e => fail failed(e) }
+    let doc = try { open_document(.File(path.clone()), config)? } catch { e => fail failed(e) }
     defer Pdfium.close(doc)
     for i in 0..Pdfium.page_count(doc) {
         let .Some(page) = Pdfium.load_page(doc, i) else { fail failed(.Pdf(.PageNotFound)) }
@@ -527,10 +524,15 @@ priv fn hex_digest(data: [u8]) -> str {
 
 fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
-    let data = if c.file == "-" { read_stdin()? } else {
-        try { read_document(c.file)? } catch { e => fail failed(e) }
+    let pages = if c.file == "-" {
+        let data = read_stdin()?
+        try { document_complexity(.Bytes(data), config)? } catch { e => fail failed(e) }
+    } else {
+        try {
+            check_input(c.file)?
+            document_complexity(.File(c.file.clone()), config)?
+        } catch { e => fail failed(e) }
     }
-    let pages = try { document_complexity(data, config)? } catch { e => fail failed(e) }
     let out = format_complexity(pages, c.compact)
     out.push("\n")
     try { std.sys.Stdio.write_out(out)? } catch { e => fail io_failed(e) }
@@ -582,11 +584,8 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.
         config = LiteParseConfig { output_format: .Markdown, emit_word_boxes: true, extract_text_metadata: true, extract_content_bounds: true }
     }
     let options = PageOptions.from_config(config)
-    let data = try { std.sys.Fs.read(c.file)? } catch { e => fail io_failed(e) }
-    // PDFium keeps pointing at `data` until the document is closed
-    defer keep(data)
     Pdfium.init()
-    let doc = try { open_document(data, config)? } catch { e => fail failed(e) }
+    let doc = try { open_document(.File(c.file.clone()), config)? } catch { e => fail failed(e) }
     defer Pdfium.close(doc)
     let pages: Vec<ParsedPage> = []
     let geometries: Map<u64, PageGeometry> = Map.new()
