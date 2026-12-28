@@ -51,6 +51,64 @@ test "clusters by squares of the page are those of all pairs" {
     }
 }
 
+/// Not from LiteParse's tests: it runs out of memory on the second page.
+test "large boxes are clustered with all others, however large the page" {
+    for page in [14400f32, 1.0e9f32, 1.0e20f32] {
+        for seed in 0..10u64 {
+            let boxes = random_boxes(seed)
+            // far out, and long: from the small ones, just at the gap, and by themselves
+            boxes.push(Rect { x: page * 0.5, y: page * 0.5, width: page * 0.3, height: page * 0.3 })
+            boxes.push(Rect { x: 0.0, y: 0.0, width: page * 0.6, height: page * 0.6 })
+            boxes.push(Rect { x: 0.0, y: page * 0.9, width: page * 0.8, height: page * 0.05 })
+            let last = boxes.len() - 1
+            let parent = Vec.from_fn(boxes.len()) { i => i }
+            for i in 0..boxes.len() {
+                for j in i + 1..boxes.len() {
+                    if is_near(boxes[i], boxes[j], FIG_CLUSTER_GAP_PT) { uf_union(mut parent, i, j) }
+                }
+            }
+            let firsts = cluster_firsts(cluster_boxes(boxes, page, page))
+            assert firsts == cluster_firsts(parent)
+            assert firsts[last - 1] == firsts[last - 2] && firsts[last] == last
+        }
+    }
+}
+
+/// Not from LiteParse's tests. Each line alone touches few squares of 64 points, but all together over 20 million.
+test "the squares get larger for many boxes, and the clusters stay the same" {
+    let page: f32 = 1440000.0
+    let d = Dice { state: 5 }
+    let boxes = Vec.from_fn(100000) { _ => Rect { x: d.range(0.0, page), y: d.range(0.0, page), width: 900.0, height: 900.0 } }
+    let g = figure_grid(boxes, page, page)
+    assert g.side > FIG_GRID_CELL_PT && g.has_room(boxes)
+    assert !(FigureGrid { side: g.side / 2.0, columns: squares_along(page, g.side / 2.0), rows: squares_along(page, g.side / 2.0) }).has_room(boxes)
+
+    // close enough together to touch, and few enough to compare all
+    let near = Vec.from_fn(1200) { _ => Rect { x: d.range(0.0, 40000.0), y: d.range(0.0, 40000.0), width: 900.0, height: d.range(1.0, 900.0) } }
+    assert figure_grid(near, page, page).side > FIG_GRID_CELL_PT
+    let parent = Vec.from_fn(near.len()) { i => i }
+    for i in 0..near.len() {
+        for j in i + 1..near.len() {
+            if is_near(near[i], near[j], FIG_CLUSTER_GAP_PT) { uf_union(mut parent, i, j) }
+        }
+    }
+    assert cluster_firsts(cluster_boxes(near, page, page)) == cluster_firsts(parent)
+}
+
+/// Not from LiteParse's tests.
+test "boxes without end, or without a number, still get squares" {
+    let (inf, nan) = (std.f32.INFINITY, std.f32.NAN)
+    let odd: Vec<Rect> = []
+    for x in [0f32, 1.0e38, -1.0e38, inf, -inf, nan] {
+        for w in [1f32, 3.0e38, inf, nan] { odd.push(Rect { x, y: x, width: w, height: w }) }
+    }
+    for page in [612f32, 1.0e20, 3.0e38, inf, nan] {
+        assert figure_grid(odd, page, page).side >= FIG_GRID_CELL_PT
+        assert cluster_boxes(odd, page, page).len() == odd.len()
+    }
+    assert figure_grid([Rect { x: 0.0, y: 0.0, width: 500.0, height: 500.0 }], 612.0, 792.0).side == FIG_GRID_CELL_PT
+}
+
 test "boxes just at the gap are one cluster" {
     let boxes = far_pairs()
     assert is_near(boxes[0], boxes[1], FIG_CLUSTER_GAP_PT)

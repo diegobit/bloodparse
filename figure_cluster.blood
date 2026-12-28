@@ -12,6 +12,11 @@ const FIG_MIN_AREA_PT2: f32 = 1500.0
 const FIG_MAX_FRACTION: f32 = 0.95
 const FIG_CLUSTER_GAP_PT: f32 = 10.0
 const FIG_GRID_CELL_PT: f32 = 64.0
+/// The squares get larger while the paths together touch more of them than this, and than 16 each. LiteParse keeps them
+/// small, and runs out of memory on a page many miles long, where a single line can touch half a billion.
+const FIG_GRID_MAX_TOUCHED: u64 = 100000
+/// The page counts as no larger than this, so that squares can get as large.
+const FIG_GRID_MAX_PAGE_PT: f32 = 1.0e30
 /// A long thin line across parts sections, and is no figure.
 const HR_MIN_WIDTH_FRACTION: f32 = 0.3
 const HR_MAX_THICKNESS_PT: f32 = 2.0
@@ -69,21 +74,57 @@ priv fn is_near(a: Rect, b: Rect, gap: f32) -> bool {
     (a.x - (b.x + b.width)).max(b.x - (a.x + a.width)) <= gap && (a.y - (b.y + b.height)).max(b.y - (a.y + a.height)) <= gap
 }
 
+/// The squares of the page a path can be compared in: how large they are, and how many there are along each side.
+@derive(Copy)
+struct FigureGrid { side: f32, columns: u64, rows: u64 }
+
+/// Rows from first to last, then columns, with half the gap around the box. Boxes within the gap share a square, however
+/// large the squares are.
+priv fn FigureGrid.touched(g: FigureGrid, b: Rect) -> (u64, u64, u64, u64) {
+    let half = FIG_CLUSTER_GAP_PT / 2.0
+    let (right, bottom) = (b.x + b.width, b.y + b.height)
+    (cell_at(b.y.min(bottom) - half, g.side, g.rows), cell_at(b.y.max(bottom) + half, g.side, g.rows),
+        cell_at(b.x.min(right) - half, g.side, g.columns), cell_at(b.x.max(right) + half, g.side, g.columns))
+}
+
+/// Whether the boxes touch few enough squares to list each under all of its own.
+fn FigureGrid.has_room(g: FigureGrid, boxes: Vec<Rect>) -> bool {
+    let most = std.num.max(FIG_GRID_MAX_TOUCHED, boxes.len() * 16)
+    let sum: u64 = 0
+    for b in boxes {
+        let (top, bottom, left, right) = g.touched(b)
+        let (down, across) = (bottom - top + 1, right - left + 1)
+        // checked in this order, no product gets too large
+        if down > most || across > most { return false }
+        sum += down * across
+        if sum > most { return false }
+    }
+    true
+}
+
+/// The squares for these boxes, as small as there is room for. It ends: with the largest a page has four at most.
+priv fn figure_grid(boxes: Vec<Rect>, page_width: f32, page_height: f32) -> FigureGrid {
+    let (width, height) = (page_width.min(FIG_GRID_MAX_PAGE_PT), page_height.min(FIG_GRID_MAX_PAGE_PT))
+    let side = FIG_GRID_CELL_PT
+    loop {
+        let g = FigureGrid { side, columns: squares_along(width, side), rows: squares_along(height, side) }
+        if side >= FIG_GRID_MAX_PAGE_PT || g.has_room(boxes) { return g }
+        side *= 2.0
+    }
+}
+
+priv fn squares_along(length: f32, side: f32) -> u64 { (length / side).floor().min(1.0e9).to_u64() + 1 }
+
 /// Joins boxes within the gap of each other, as a union-find forest. Boxes are compared only
 /// within the squares of the page they touch.
 priv fn cluster_boxes(boxes: Vec<Rect>, page_width: f32, page_height: f32) -> Vec<u64> {
     let parent = Vec.from_fn(boxes.len()) { i => i }
-    let half = FIG_CLUSTER_GAP_PT / 2.0
-    let columns = (page_width / FIG_GRID_CELL_PT).floor().to_u64() + 1
-    let rows = (page_height / FIG_GRID_CELL_PT).floor().to_u64() + 1
+    let g = figure_grid(boxes, page_width, page_height)
     let cells: Map<u64, Vec<u64>> = Map.new()
     for i in 0..boxes.len() {
-        let b = boxes[i]
-        let (right, bottom) = (b.x + b.width, b.y + b.height)
-        for row in cell_at(b.y.min(bottom) - half, rows)..=cell_at(b.y.max(bottom) + half, rows) {
-            for col in cell_at(b.x.min(right) - half, columns)..=cell_at(b.x.max(right) + half, columns) {
-                cells.push_entry(row * columns + col, i)
-            }
+        let (top, bottom, left, right) = g.touched(boxes[i])
+        for row in top..=bottom {
+            for col in left..=right { cells.push_entry(row * g.columns + col, i) }
         }
     }
     for cell in cells.values_view() {
@@ -99,9 +140,9 @@ priv fn cluster_boxes(boxes: Vec<Rect>, page_width: f32, page_height: f32) -> Ve
     parent
 }
 
-/// The square that a coordinate falls in, of `count`.
-priv fn cell_at(x: f32, count: u64) -> u64 {
-    std.num.min((x / FIG_GRID_CELL_PT).floor().max(0.0).to_u64(), count - 1)
+/// The square that a coordinate falls in, of `count`. The last one has all that lies further out.
+priv fn cell_at(x: f32, side: f32, count: u64) -> u64 {
+    std.num.min((x / side).floor().max(0.0).to_u64(), count - 1)
 }
 
 /// The share of `box` under lines of text, each from its first item to its last. Item by item

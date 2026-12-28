@@ -29,11 +29,11 @@ which the checks compare with instead.
 | Sends a page to OCR without need, or doesn't send it | Text drawn as shapes, on a page that is turned, starts elsewhere than at 0 or has a `/UserUnit`: the shapes are measured in the wrong place | They are measured where they are shown |
 | Leaves the page's own text, such as a stamped page number, up to some tens of points off | Slanted scans read by OCR: the text is moved to set the scan straight, and only OCR's text is moved back | The page's own text is moved back too |
 
-LiteParse stops with a crash, which also ends a whole `batch-parse`, where bloodparse always went on:
+LiteParse stops with a crash, which also ends a whole `batch-parse`, where bloodparse goes on:
 
 - a bookmark that leads to itself (its stack overflows, or it never ends);
-- a very large page with a drawn line on it, such as 14,400 by 14,400 units with a `/UserUnit` of 100 (it asks for
-  12 GB of memory, and for 585 GB on some others);
+- a very large page, such as 14,400 by 14,400 units with a `/UserUnit` of 100, with a long slanted line or a large box
+  drawn on it (it asks for 12 GB of memory, and for 585 GB on some others), or one much wider still with text in columns;
 - a TIFF file with colours in planes of their own and in tiles;
 - a PNG file whose palette ends in the middle of a colour. The colours before are used;
 - an SVG file that says it is huge, such as 60,000 by 60,000 pixels (it asks for 14 GB of memory). It is refused here;
@@ -48,6 +48,7 @@ refused if more than 16 MB are read again that way, or if unpacking it all would
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.
 
 - A bookmark that two others lead to is listed twice.
+- A page whose `/MediaBox` is a billion units wide and high takes about 2 GB of memory: PDFium itself asks for it.
 - A numbered heading in bold ends with its line, while one without a number can go on in the next.
 - A line without a level of its own joins the heading right above it when it has the same type and spacing, even if it
   is the first line of the text.

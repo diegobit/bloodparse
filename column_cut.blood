@@ -176,28 +176,18 @@ priv fn start_bucket(x: f32, left: f32) -> u64 { ((x - left) / COLUMN_BUCKET_PT)
 /// The line starts gathered into peaks from left to right; gaps of up to two empty buckets do
 /// not part a peak.
 priv fn start_peaks(starts: Vec<f32>, left: f32, width: f32) -> Vec<Peak> {
-    let hist: Vec<u64> = Vec.filled(bucket_count(width), 0)
-    for x in starts {
-        let b = start_bucket(x, left)
-        if b < hist.len() { hist[b] += 1 }
-    }
+    // only the buckets with a start: LiteParse has a list of all, which can take more memory than there is
+    let buckets = starts.map { x => start_bucket(x, left) }.filter { b => b < bucket_count(width) }
+    buckets.sort()
     let peaks: Vec<Peak> = []
     let i: u64 = 0
-    while i < hist.len() {
-        if hist[i] == 0 {
-            i += 1
-            continue
-        }
-        let first = i
-        let last = i
+    while i < buckets.len() {
+        let first = buckets[i]
+        let last = first
         let count: u64 = 0
-        while i < hist.len() {
-            if hist[i] > 0 {
-                count += hist[i]
-                last = i
-            } else if i - last > 2 {
-                break
-            }
+        while i < buckets.len() && buckets[i] - last <= 3 {
+            last = buckets[i]
+            count += 1
             i += 1
         }
         peaks.push(Peak { x: left + COLUMN_BUCKET_PT * (first.to_f32() + last.to_f32() + 1.0) * 0.5, count })

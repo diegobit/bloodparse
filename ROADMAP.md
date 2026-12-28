@@ -118,6 +118,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       the whole file was held in memory; it is still read whole for form fields (as in LiteParse) and for the document
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
+- [x] Memory for the search for figures and columns no longer grows with the size of the page.
 
 ## LiteParse's own bugs
 - [x] Those noticed while porting are fixed; see [DIFFERENCES.md](DIFFERENCES.md). Three change results saved from
