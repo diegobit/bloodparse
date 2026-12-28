@@ -1,0 +1,101 @@
+/// Text, pictures and charts in the drawings of Office files (DrawingML), which Excel, Word and PowerPoint share.
+namespace bloodparse;
+
+/// What a drawing shows, in the order of the file.
+enum DrawnThing {
+    /// The paragraphs of a text box.
+    Words(Vec<str>)
+    /// A picture, with what its author wrote about it.
+    Picture { about: str }
+    /// A chart, by the id of its relation, with its name.
+    Chart { id: str, about: str }
+}
+
+/// Reads the drawing of a sheet, in `xl/drawings/drawing1.xml`.
+fn read_drawing(s: [u8], hidden: bool) -> Vec<DrawnThing> fails { OfficeError } {
+    let out: Vec<DrawnThing> = []
+    let about = ""
+    let shown = true
+    // many pictures may have one description
+    let size: u64 = 0
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                // the same thing once more, for older programs
+                if x.is(s, "Fallback") { x.skip(s) }
+                else if x.is(s, "cNvPr") {
+                    about = x.text_of(s, "descr")
+                    if about.is_empty() { about = x.text_of(s, "title") }
+                    shown = hidden || !x.is_on(s, "hidden")
+                } else if x.is(s, "txBody") {
+                    let words = read_drawn_text(s, mut x)
+                    if shown && !words.is_empty() { out.push(.Words(words)) }
+                } else if x.is(s, "blipFill") {
+                    x.skip(s)
+                    if !shown { continue }
+                    size += about.len()
+                    check_written(size)?
+                    out.push(.Picture { about: about.trim() })
+                } else if x.is(s, "chart") {
+                    let id = x.text_of(s, "id")
+                    if !shown || id.is_empty() { continue }
+                    size += about.len()
+                    check_written(size)?
+                    out.push(.Chart { id, about: about.trim() })
+                }
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    out
+}
+
+/// The paragraphs of the text element that just started, without empty ones.
+fn read_drawn_text(s: [u8], mut x: XmlScan) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = std.bytes.Bytes.new()
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "t") {
+                    while x.next(s) == .Text { push_xml_text(mut line, s[x.from..x.to], x.raw) }
+                    continue
+                }
+                if x.is(s, "br") { line.push_byte('\n') }
+                depth += 1
+            }
+            .End => {
+                depth -= 1
+                if x.is(s, "p") {
+                    let t = std.text.from_utf8_lossy(line).trim()
+                    if !t.is_empty() { out.push(t.clone()) }
+                    line = std.bytes.Bytes.new()
+                }
+            }
+            .Text => {}
+            .Done => break
+        }
+    }
+    out
+}
+
+/// The title of a chart, in `xl/charts/chart1.xml`, or "".
+fn chart_title(s: [u8]) -> str {
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                // those of the axes come within the plot area, after the chart's own
+                if x.is(s, "plotArea") { break }
+                if x.is(s, "title") { return std.text.join(read_drawn_text(s, mut x), " ") }
+            }
+            _ => {}
+        }
+    }
+    ""
+}

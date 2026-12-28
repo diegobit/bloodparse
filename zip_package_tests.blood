@@ -1,0 +1,104 @@
+namespace bloodparse;
+
+priv fn put(mut out: std.bytes.Bytes, v: u64, bytes: u64) {
+    for i in 0..bytes { out.push_byte(((v >> (8 * i)) & 0xFF).to_u8()) }
+}
+
+/// A ZIP file with these parts, packed if `packed`.
+fn made_zip(parts: [(str, str)], packed: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for (name, text) in parts {
+        let plain: [u8] = text
+        let data = if packed { std.compress.deflate.deflate(plain) } else { plain.to_vec() }
+        let at = out.len()
+        let facts = std.bytes.Bytes.new()
+        for v in [20u64, 0, (if packed { 8 } else { 0 }), 0, 0] { put(mut facts, v, 2) }
+        put(mut facts, std.hash.crc32(plain).to_u64(), 4)
+        put(mut facts, data.len(), 4)
+        put(mut facts, plain.len(), 4)
+        put(mut facts, name.len(), 2)
+        put(mut facts, 0, 2)
+        out.push_bytes(b"PK\x03\x04")
+        out.push_bytes(facts)
+        out.push_str(name)
+        out.push_bytes(data)
+        list.push_bytes(b"PK\x01\x02\x14\x00")
+        list.push_bytes(facts)
+        put(mut list, 0, 8)
+        put(mut list, 0, 2)
+        put(mut list, at, 4)
+        list.push_str(name)
+    }
+    let at = out.len()
+    out.push_bytes(list)
+    out.push_bytes(b"PK\x05\x06\x00\x00\x00\x00")
+    put(mut out, parts.len(), 2)
+    put(mut out, parts.len(), 2)
+    put(mut out, list.len(), 4)
+    put(mut out, at, 4)
+    put(mut out, 0, 2)
+    out.view_of().to_vec()
+}
+
+priv fn part_text(d: [u8], name: str) -> str {
+    let r: Result<Option<str>, OfficeError> = try {
+        let z = ZipPackage.open(d)?
+        if z.read_xml(d, name)? is .Some(t) { .Some(std.text.from_utf8_lossy(t)) } else { .None }
+    }
+    match r { .Ok(.Some(t)) => t, .Ok(.None) => "no part", .Err(e) => e.message() }
+}
+
+test "parts are found and unpacked" {
+    for packed in [false, true] {
+        let d = made_zip([("a.xml", "<a/>"), ("Dir\\b.xml", "hello hello hello")], packed)
+        assert part_text(d, "a.xml") == "<a/>" && part_text(d, "dir/B.xml") == "hello hello hello" && part_text(d, "c") == "no part"
+    }
+}
+
+test "UTF-16 becomes UTF-8" {
+    assert std.text.from_utf8_lossy(utf16_as_utf8(b"\xFF\xFE<\x00\xE9\x00\x3D\xD8\x00\xDE\x00\xD8")) == "<é😀\u{FFFD}"
+    assert std.text.from_utf8_lossy(utf16_as_utf8(b"\xFE\xFF\x00<\x00>")) == "<>"
+}
+
+test "damaged files are refused" {
+    let d = made_zip([("a.xml", "hello hello hello hello")], true)
+    let damaged = "the file is damaged, or no Word, Excel or PowerPoint file"
+    assert part_text(b"", "a") == damaged && part_text(b"%PDF-1.7 and more than twenty-two bytes", "a") == damaged
+    // whatever byte is wrong, reading ends with the text, with an error or without the part
+    for i in 0..d.len() {
+        for v in [0u8, 0xFF, d[i] ^ 1] {
+            let copy = d.clone()
+            copy[i] = v
+            let t = part_text(copy, "a.xml")
+            assert t == "hello hello hello hello" || t == "no part" || t == damaged || t.starts_with("the file") || t.starts_with("a part")
+        }
+        let _ = part_text(d[..i], "a.xml")
+    }
+}
+
+test "a large part comes in pieces" {
+    let text = std.text.with_capacity(6_000_000)
+    for i in 0..300_000u64 { text.push("row $i of many\n") }
+    let d = made_zip([("a", text.clone())], true)
+    let r: Result<Vec<u8>, OfficeError> = try {
+        let z = ZipPackage.open(d)?
+        let .Some(p) = z.find("a") else { fail bad_package() }
+        let .Some(s) = z.stream(d, p)? else { fail bad_package() }
+        let out: Vec<u8> = []
+        let steps: u64 = 0
+        while !s.done {
+            s.next(d, mut out)?
+            steps += 1
+        }
+        assert steps > 3
+        move out
+    }
+    let want: [u8] = text
+    assert r is .Ok(out) && out == want
+}
+
+test "parts are found however their names are written" {
+    let d = made_zip([("XL\\Styles.xml", "first"), ("xl/styles.xml", "second")], false)
+    assert part_text(d, "xl/styles.xml") == "first" && part_text(d, "xl/style.xml") == "no part"
+}

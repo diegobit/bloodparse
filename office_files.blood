@@ -43,6 +43,19 @@ priv fn is_picture(path: str) -> bool {
     IMAGE_EXTENSIONS.any { e => e == ext }
 }
 
+/// Whether our own reader knows this format, see `office_direct.blood`.
+fn is_direct_format(path: str) -> bool {
+    let ext = file_extension(path)
+    ext == "xlsx" || ext == "xlsm"
+}
+
+/// The bytes of the file at `path`.
+fn read_office_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ParseError } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found.is_none() { fail .Conversion("file not found") }
+    std.sys.Fs.read(path) catch { e => fail ParseError.from_io(e) }
+}
+
 /// Refuses a file that can't be read, by its extension.
 pub fn check_input(path: str) fails { ParseError } {
     let ext = file_extension(path)
@@ -286,7 +299,7 @@ priv fn env_with_temp_dir(dir: str) -> Vec<str> needs { std.sys.Env } {
 }
 
 /// The name or path to start LibreOffice with.
-priv fn find_libre_office() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+fn find_libre_office() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     for name in ["libreoffice", "soffice"] {
         let command = std.sys.command("which")
         command.args = [name.clone()]

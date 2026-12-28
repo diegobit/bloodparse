@@ -102,6 +102,8 @@ class LiteParse:
         include_complexity: Optional[bool] = None,
         extract_vector_graphics: Optional[bool] = None,
         svg_linked_pictures: Optional[bool] = None,
+        office_reader: Optional[str] = None,
+        include_hidden_cells: Optional[bool] = None,
         pool_size: Optional[int] = None,
         parse_timeout: Optional[float] = None,
     ):
@@ -216,6 +218,13 @@ class LiteParse:
             svg_linked_pictures: Let SVG files show pictures out of other files
                 on this computer. Only for SVG files you trust. LiteParse
                 always shows them. Default False.
+            office_reader: What reads Excel files. ``"auto"`` reads them
+                directly for Markdown and text, with a page for each sheet and
+                no places on it, and has LibreOffice make a PDF for JSON and
+                whatever needs pages. ``"direct"`` never uses LibreOffice, and
+                ``"libreoffice"`` always does, as LiteParse. Default ``"auto"``.
+            include_hidden_cells: Also read hidden sheets, rows and columns of
+                Excel files. Default False.
             pool_size: Route :meth:`parse` through a pool of this many
                 persistent worker processes instead of starting one each time.
                 Call :meth:`close` (or use ``with``) to shut workers down.

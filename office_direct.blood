@@ -1,0 +1,70 @@
+/// Decides which reader an Excel file goes to, and makes a parse of what our own reader gives: Markdown and plain text
+/// come straight from the file. LibreOffice still makes a PDF for whatever needs pages with places on them, and for
+/// files that the reader can't open.
+namespace bloodparse;
+
+/// What needs pages, or "" if nothing does. What only helps to read a PDF, such as OCR, isn't needed here.
+fn LiteParseConfig.needs_pages(c: LiteParseConfig) -> str {
+    if c.output_format == .Json { return "JSON output" }
+    if c.target_pages.is_some() { return "choosing pages" }
+    if c.extract_screenshots { return "pictures of pages" }
+    if c.effective_extract_images() { return "extracting images" }
+    if c.extract_annotations || c.extract_form_fields || c.extract_structure_tree || c.extract_blocks || c.extract_content_bounds
+        || c.extract_xfa_packets || c.extract_document_metadata || c.extract_text_metadata || c.extract_vector_graphics
+        || c.include_complexity || c.emit_word_boxes || c.crop_box.is_some() { return "an option about pages" }
+    ""
+}
+
+/// Whether our own reader takes the file with this name first.
+fn reads_directly(name: str, c: LiteParseConfig) -> bool fails { ParseError } {
+    if !is_direct_format(name) || c.office_reader == .Libreoffice { return false }
+    let need = c.needs_pages()
+    if need.is_empty() { return true }
+    if c.office_reader == .Direct { fail .Config("$need needs LibreOffice, so office_reader can't be direct") }
+    false
+}
+
+/// Parses an Office file from its bytes, or gives nothing if LibreOffice has to try.
+fn parse_office(data: [u8], c: LiteParseConfig) -> Option<ParseResult> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { ParseError } {
+    let start = std.sys.Clock.now()
+    let options = OfficeOptions {
+        markdown: c.output_format == .Markdown, links: c.extract_links, images: c.image_mode != .Off
+        hidden: c.include_hidden_cells, max_pages: c.max_pages
+    }
+    let document = try { read_office(data, options)? } catch {
+        OfficeError.TooLarge(why) => fail .Conversion(why)
+        OfficeError.Unreadable(why) => {
+            if c.office_reader == .Direct { fail .Conversion(why) }
+            if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX $why, so LibreOffice reads it") }
+            return .None
+        }
+    }
+    if document.unsaved > 0 {
+        let what = "${document.unsaved} ${if document.unsaved == 1 { "formula has" } else { "formulas have" }} no saved result"
+        if c.office_reader == .Auto && find_libre_office().is_some() {
+            if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX $what, so LibreOffice works them out") }
+            return .None
+        }
+        document.notes.push("$what, so the text of formulas is shown where the file has it")
+    }
+    if !c.quiet {
+        for n in document.notes { std.sys.Stdio.eprintln("$LOG_PREFIX note: $n") }
+        std.sys.Stdio.eprintln("$LOG_PREFIX total: ${millis(std.sys.Clock.now() - start)}ms")
+    }
+    .Some(office_result(move document, options.markdown))
+}
+
+/// Each sheet as a page, without a size, as it has none.
+priv fn office_result(move document: OfficeDocument, markdown: bool) -> ParseResult {
+    let whole = if markdown { std.text.join(document.pages.map { p => p.content.clone() }, "\n") } else { "" }
+    let pages: Vec<ParsedPage> = []
+    for p in move document.pages {
+        let number = pages.len() + 1
+        let content = p.content
+        pages.push(ParsedPage {
+            page_number: number, page_label: p.label, page_width: 0.0, page_height: 0.0
+            markdown: if markdown { content.clone() } else { "" }, text: content, text_items: []
+        })
+    }
+    ParseResult { total_pages: document.total_pages.to_u32(), pages, markdown: whole }
+}

@@ -1,0 +1,806 @@
+/// Shows the number in a cell as Excel does, by the cell's number format, such as `#,##0.00;[Red]-#,##0.00`. Digits are
+/// rounded as decimal digits, never as binary fractions, so 1.005 with two decimals is 1.01, as in Excel.
+///
+/// Different on purpose: dates in the format "short date", whose look depends on the settings of whoever opens the file,
+/// are written as 2026-03-04, and `General` shows all 15 digits that Excel keeps, where a cell shows up to 11 characters.
+/// Names of months and days are English, whatever language a format asks for.
+namespace bloodparse;
+
+/// A number as decimal digits: 0.d1d2d3… times ten to the power of `point`. Zero has no digits.
+@derive(Copy)
+pub struct Decimal {
+    negative: bool = false
+    digits: [u8; 24] = [0; 24]
+    len: u64 = 0
+    point: i64 = 0
+}
+
+/// How many digits Excel keeps of a number.
+priv const MOST_DIGITS: u64 = 15
+
+/// Reads a number such as "-12.50" or "1.5E-7", to 15 digits.
+pub fn Decimal.parse(s: [u8]) -> Option<Decimal> {
+    let d = Decimal {}
+    let i: u64 = 0
+    if i < s.len() && (s[i] == '-' || s[i] == '+') {
+        d.negative = s[i] == '-'
+        i += 1
+    }
+    let seen = false
+    let after_point = false
+    let rounds_up = false
+    let dropped = false
+    while i < s.len() {
+        let c = s[i]
+        if c == '.' && !after_point { after_point = true }
+        else if c >= '0' && c <= '9' {
+            seen = true
+            if d.len == 0 && c == '0' {
+                if after_point { d.point -= 1 }
+            } else {
+                if d.len < MOST_DIGITS {
+                    d.digits[d.len] = c - '0'
+                    d.len += 1
+                } else if !dropped {
+                    dropped = true
+                    rounds_up = c >= '5'
+                }
+                if !after_point { d.point += 1 }
+            }
+        } else { break }
+        i += 1
+    }
+    if !seen { return .None }
+    if i < s.len() {
+        if s[i] != 'e' && s[i] != 'E' { return .None }
+        i += 1
+        let down = i < s.len() && s[i] == '-'
+        if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+        let e = whole_number(s[i..])?
+        if e > 400 { return .None }
+        d.point += if down { -e.to_i64() } else { e.to_i64() }
+    }
+    if rounds_up { d.add_one() }
+    d.drop_zeros()
+    .Some(d)
+}
+
+/// Adds one to the last digit.
+priv fn Decimal.add_one(mut d: Decimal) {
+    let i = d.len
+    while i > 0 {
+        i -= 1
+        if d.digits[i] < 9 {
+            d.digits[i] += 1
+            d.len = i + 1
+            return
+        }
+    }
+    // all were nines, or there were none
+    d.digits[0] = 1
+    d.len = 1
+    d.point += 1
+}
+
+priv fn Decimal.drop_zeros(mut d: Decimal) {
+    while d.len > 0 && d.digits[d.len - 1] == 0 { d.len -= 1 }
+    if d.len == 0 { d.point = 0 }
+}
+
+/// Rounds to `places` digits after the decimal point, a half away from zero.
+priv fn Decimal.round(mut d: Decimal, places: i64) {
+    let keep = d.point + places
+    if d.len == 0 || keep >= d.len.to_i64() { return }
+    if keep < 0 {
+        d.len = 0
+        d.point = 0
+        return
+    }
+    let k = keep.to_u64()
+    let up = d.digits[k] >= 5
+    d.len = k
+    if up { d.add_one() }
+    d.drop_zeros()
+}
+
+/// The digit at a place: 0 is the one before the decimal point, 1 the tens, and -1 the first after the point.
+@inline
+priv fn Decimal.digit(d: Decimal, place: i64) -> u8 {
+    let i = d.point - 1 - place
+    if i < 0 || i >= d.len.to_i64() { 0 } else { d.digits[i.to_u64()] }
+}
+
+fn Decimal.to_f64(d: Decimal) -> f64 {
+    let n: u64 = 0
+    for i in 0..d.len { n = n * 10 + d.digits[i].to_u64() }
+    let v = n.to_f64()
+    let e = d.point - d.len.to_i64()
+    // powers of ten up to 22 are exact, so one step rounds right
+    while e > 0 {
+        let step = std.num.min(e, 22)
+        v *= power_of_ten(step)
+        e -= step
+    }
+    while e < 0 {
+        let step = std.num.min(-e, 22)
+        v /= power_of_ten(step)
+        e += step
+    }
+    if d.negative { -v } else { v }
+}
+
+priv fn power_of_ten(n: i64) -> f64 {
+    let v = 1.0f64
+    for _ in 0..n { v *= 10.0 }
+    v
+}
+
+/// The number as `General` shows it.
+fn Decimal.push_general(d: Decimal, mut out: std.bytes.Bytes) {
+    if d.len == 0 {
+        out.push_byte('0')
+        return
+    }
+    if d.negative { out.push_byte('-') }
+    if d.point > 21 || d.point < -3 {
+        out.push_byte('0' + d.digits[0])
+        if d.len > 1 { out.push_byte('.') }
+        for i in 1..d.len { out.push_byte('0' + d.digits[i]) }
+        let e = d.point - 1
+        out.push_str(if e < 0 { "E-" } else { "E+" })
+        let size = e.abs()
+        if size < 10 { out.push_byte('0') }
+        out.push_i64(size)
+        return
+    }
+    if d.point <= 0 { out.push_byte('0') }
+    for i in 0..std.num.max(d.point, 0) { out.push_byte('0' + d.digit(d.point - 1 - i)) }
+    if d.len.to_i64() > d.point {
+        out.push_byte('.')
+        for p in 1..d.len.to_i64() - d.point + 1 { out.push_byte('0' + d.digit(-p)) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FormatKind { Number, General, Date, Fraction, Text }
+
+@derive(Copy, Eq)
+priv enum Test { None, Less, LessOrEqual, Equal, NotEqual, More, MoreOrEqual }
+
+priv enum FormatPart {
+    Literal(str)
+    /// The place of a digit: '0', '#' or '?'.
+    Digit(u8)
+    Point
+    /// `E+` or `E-`: whether a plus is shown.
+    Exponent(bool)
+    General
+    /// The text of the cell, `@`.
+    Text
+    /// A part of a date or time: y, m (month), d, h, n (minute) or s, and how often its letter stands there.
+    Date { unit: u8, count: u64 }
+    /// The same for a time that may be longer than a day, such as `[h]`.
+    Elapsed { unit: u8, count: u64 }
+    /// Digits of a second.
+    Subsecond(u64)
+    /// AM and PM, or A and P. Upper case or not.
+    HalfDay { long: bool, upper: bool }
+    Slash
+}
+
+priv struct FormatSection {
+    kind: FormatKind = .Number
+    parts: Vec<FormatPart> = []
+    condition: Test = .None
+    limit: f64 = 0.0
+    /// Digits before and after the decimal point, and in the exponent.
+    whole: u64 = 0
+    decimals: u64 = 0
+    exponent: u64 = 0
+    has_exponent: bool = false
+    grouped: bool = false
+    /// Powers of ten: 2 for each percent sign, -3 for each comma after the digits.
+    scale: i64 = 0
+    /// Hours count to 12.
+    half_days: bool = false
+    subsecond: u64 = 0
+}
+
+pub struct NumberFormat {
+    /// It shows nothing but the number, as `General` does.
+    general: bool = true
+    sections: Vec<FormatSection> = []
+    /// What it does with text, if anything.
+    text: Option<FormatSection> = .None
+}
+
+/// The formats that a file names by number only. Those that depend on the system's settings are the plainest.
+fn built_in_format(id: u64) -> str {
+    match id {
+        1 => "0"
+        2 => "0.00"
+        3 => "#,##0"
+        4 => "#,##0.00"
+        5 => "$$#,##0;-$$#,##0"
+        6 => "$$#,##0;[Red]-$$#,##0"
+        7 => "$$#,##0.00;-$$#,##0.00"
+        8 => "$$#,##0.00;[Red]-$$#,##0.00"
+        9 => "0%"
+        10 => "0.00%"
+        11 => "0.00E+00"
+        12 => "# ?/?"
+        13 => "# ??/??"
+        14 => "yyyy-mm-dd"
+        15 => "d-mmm-yy"
+        16 => "d-mmm"
+        17 => "mmm-yy"
+        18 => "h:mm AM/PM"
+        19 => "h:mm:ss AM/PM"
+        20 => "h:mm"
+        21 => "h:mm:ss"
+        22 => "yyyy-mm-dd h:mm"
+        37 => "#,##0;(#,##0)"
+        38 => "#,##0;[Red](#,##0)"
+        39 => "#,##0.00;(#,##0.00)"
+        40 => "#,##0.00;[Red](#,##0.00)"
+        41 => "#,##0;-#,##0;\"-\";@"
+        42 => "$$#,##0;-$$#,##0;$$\"-\";@"
+        43 => "#,##0.00;-#,##0.00;\"-\";@"
+        44 => "$$#,##0.00;-$$#,##0.00;$$\"-\";@"
+        45 => "mm:ss"
+        46 => "[h]:mm:ss"
+        47 => "mm:ss.0"
+        48 => "##0.0E+0"
+        49 => "@"
+        // dates and times of East Asian versions
+        n if n >= 27 && n <= 31 || n == 36 || n >= 50 && n <= 54 || n == 57 || n == 58 => "yyyy-mm-dd"
+        32 | 33 => "h:mm:ss"
+        34 | 35 | 55 | 56 => "h:mm:ss"
+        _ => "General"
+    }
+}
+
+pub fn NumberFormat.parse(code: str) -> NumberFormat {
+    let s: [u8] = code
+    let sections: Vec<FormatSection> = []
+    let i: u64 = 0
+    while true {
+        let end = section_end(s, i)
+        sections.push(read_section(s[i..end]))
+        if end >= s.len() || sections.len() >= 4 { break }
+        i = end + 1
+    }
+    let text: Option<FormatSection> = .None
+    if sections.len() == 4 || sections[sections.len() - 1].kind == .Text && (sections[sections.len() - 1].parts.any { p => p is .Text }) { text = (try sections.pop()).ok() }
+    let general = sections.is_empty() || sections.len() == 1 && sections[0].kind == .General && sections[0].parts.len() == 1 && sections[0].condition == .None
+    NumberFormat { general, sections, text }
+}
+
+/// Where the section that starts at `from` ends: at a semicolon outside of quotes.
+priv fn section_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != ';' {
+        if s[i] == '"' { i = find_byte(s, i + 1, '"') } else if s[i] == '\\' || s[i] == '_' || s[i] == '*' { i += 1 }
+        i += 1
+    }
+    std.num.min(i, s.len())
+}
+
+priv fn says(s: [u8], i: u64, word: str) -> bool {
+    if i + word.len() > s.len() { return false }
+    for k in 0..word.len() {
+        if std.text.ascii_lower(s[i + k]) != word.byte(k) { return false }
+    }
+    true
+}
+
+priv fn push_literal(mut parts: Vec<FormatPart>, text: str) {
+    if parts.len() > 0 && parts[parts.len() - 1] is .Literal(before) {
+        let joined = before.clone()
+        joined.push(text)
+        parts[parts.len() - 1] = .Literal(joined)
+    } else { parts.push(.Literal(text.clone())) }
+}
+
+/// The length of the character that starts with this byte.
+priv fn character_len(b: u8) -> u64 { if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 } }
+
+priv fn read_section(s: [u8]) -> FormatSection {
+    let sec = FormatSection {}
+    let i: u64 = 0
+    let after_point = false
+    let commas: i64 = 0
+    let slash = false
+    while i < s.len() {
+        let c = s[i]
+        let low = std.text.ascii_lower(c)
+        if c == '"' {
+            let end = find_byte(s, i + 1, '"')
+            push_literal(mut sec.parts, std.text.from_utf8_lossy(s[i + 1..end]))
+            i = end + 1
+            continue
+        }
+        if c == '\\' || c == '_' || c == '*' {
+            if i + 1 >= s.len() { break }
+            let n = std.num.min(character_len(s[i + 1]), s.len() - i - 1)
+            // a space as wide as the character; one that fills the cell is left out
+            if c == '\\' { push_literal(mut sec.parts, std.text.from_utf8_lossy(s[i + 1..i + 1 + n])) } else if c == '_' { push_literal(mut sec.parts, " ") }
+            i += 1 + n
+            continue
+        }
+        if c == '[' {
+            let end = find_byte(s, i, ']')
+            read_brackets(s[i + 1..end], mut sec)
+            i = end + 1
+            continue
+        }
+        if says(s, i, "general") {
+            sec.parts.push(.General)
+            if sec.kind == .Number || sec.kind == .Text { sec.kind = .General }
+            i += 7
+            continue
+        }
+        if says(s, i, "am/pm") || says(s, i, "a/p") {
+            let long = low == 'a' && std.text.ascii_lower(s[i + 1]) == 'm'
+            sec.parts.push(.HalfDay { long, upper: c == 'A' })
+            sec.half_days = true
+            sec.kind = .Date
+            i += if long { 5 } else { 3 }
+            continue
+        }
+        if low == 'e' && i + 1 < s.len() && (s[i + 1] == '+' || s[i + 1] == '-') {
+            sec.parts.push(.Exponent(s[i + 1] == '+'))
+            sec.has_exponent = true
+            i += 2
+            continue
+        }
+        if low == 'y' || low == 'm' || low == 'd' || low == 'h' || low == 's' || low == 'e' {
+            let n: u64 = 1
+            while i + n < s.len() && std.text.ascii_lower(s[i + n]) == low { n += 1 }
+            sec.parts.push(.Date { unit: if low == 'e' { 'y' } else { low }, count: if low == 'e' { 4 } else { n } })
+            sec.kind = .Date
+            i += n
+            continue
+        }
+        if c == '0' || c == '#' || c == '?' {
+            if sec.kind == .Date && c == '0' && i > 0 && (s[i - 1] == '.' || s[i - 1] == ',') {
+                let n: u64 = 1
+                while i + n < s.len() && s[i + n] == '0' { n += 1 }
+                sec.parts.push(.Subsecond(std.num.min(n, 6)))
+                sec.subsecond = std.num.max(sec.subsecond, std.num.min(n, 6))
+                i += n
+                continue
+            }
+            if commas > 0 { sec.grouped = true }
+            commas = 0
+            if sec.has_exponent { sec.exponent += 1 } else if after_point { sec.decimals += 1 } else { sec.whole += 1 }
+            sec.parts.push(.Digit(c))
+            i += 1
+            continue
+        }
+        if slash && c >= '1' && c <= '9' {
+            sec.parts.push(.Digit(c))
+            i += 1
+            continue
+        }
+        if c == ',' && sec.kind != .Date && sec.whole + sec.decimals > 0 { commas += 1 }
+        else if c == '.' && sec.kind != .Date && !after_point {
+            after_point = true
+            // a comma before the point scales, as one after all digits does
+            sec.scale -= 3 * commas
+            commas = 0
+            sec.parts.push(.Point)
+        } else if c == '%' {
+            sec.scale += 2
+            push_literal(mut sec.parts, "%")
+        } else if c == '@' { sec.parts.push(.Text) }
+        else if c == '/' && sec.kind != .Date && sec.whole > 0 {
+            slash = true
+            sec.parts.push(.Slash)
+        } else {
+            let n = std.num.min(character_len(c), s.len() - i)
+            push_literal(mut sec.parts, std.text.from_utf8_lossy(s[i..i + n]))
+            i += n
+            continue
+        }
+        i += 1
+    }
+    sec.scale -= 3 * commas
+    if sec.kind == .Date { find_minutes(mut sec.parts) }
+    else if slash { sec.kind = .Fraction }
+    else if sec.kind == .Number && sec.whole + sec.decimals == 0 { sec.kind = .Text }
+    sec
+}
+
+/// Reads what stands in brackets: a colour, a condition, a currency or a time that goes on past a day.
+priv fn read_brackets(s: [u8], mut sec: FormatSection) {
+    if s.is_empty() { return }
+    let c = std.text.ascii_lower(s[0])
+    if c == '$' {
+        let dash = find_byte(s, 1, '-')
+        if dash > 1 { push_literal(mut sec.parts, std.text.from_utf8_lossy(s[1..dash])) }
+        else if says(s, 1, "-f800") { sec.kind = .Date } else if says(s, 1, "-f400") { sec.kind = .Date }
+        return
+    }
+    if (c == 'h' || c == 'm' || c == 's') && (s.all { b => std.text.ascii_lower(b) == c }) {
+        sec.parts.push(.Elapsed { unit: if c == 'm' { 'n' } else { c }, count: s.len() })
+        sec.kind = .Date
+        return
+    }
+    if c != '<' && c != '>' && c != '=' { return }
+    let two = s.len() > 1 && (s[1] == '=' || s[1] == '>')
+    let .Some(v) = Decimal.parse(s[(if two { 2u64 } else { 1u64 })..].trim_ascii()) else { return }
+    sec.limit = v.to_f64()
+    sec.condition = if c == '=' { .Equal } else if two && s[1] == '>' { .NotEqual } else if c == '<' { if two { .LessOrEqual } else { .Less } } else if two { .MoreOrEqual } else { .More }
+}
+
+/// An `m` next to hours or seconds means minutes, any other means months.
+priv fn find_minutes(mut parts: Vec<FormatPart>) {
+    let before: u8 = 0
+    let month: Option<u64> = .None
+    for i in 0..parts.len() {
+        let unit: u8 = 0
+        let elapsed = false
+        match parts[i] {
+            .Date { unit: u, .. } => unit = u
+            .Elapsed { unit: u, .. } => {
+                unit = u
+                elapsed = true
+            }
+            _ => continue
+        }
+        if unit == 'm' && !elapsed {
+            if before == 'h' || before == 's' { as_minutes(mut parts, i) } else { month = .Some(i) }
+        } else {
+            if unit == 's' && month is .Some(k) { as_minutes(mut parts, k) }
+            month = .None
+        }
+        before = unit
+    }
+}
+
+priv fn as_minutes(mut parts: Vec<FormatPart>, i: u64) {
+    if parts[i] is .Date { count, .. } {
+        if count <= 2 { parts[i] = .Date { unit: 'n', count } }
+    }
+}
+
+priv fn FormatSection.accepts(f: FormatSection, v: f64) -> bool {
+    match f.condition {
+        .None => true
+        .Less => v < f.limit
+        .LessOrEqual => v <= f.limit
+        .Equal => v == f.limit
+        .NotEqual => v != f.limit
+        .More => v > f.limit
+        .MoreOrEqual => v >= f.limit
+    }
+}
+
+/// The section for a number, and whether its minus sign is shown. `.None` if no section wants it.
+priv fn NumberFormat.section_for(f: NumberFormat, d: Decimal) -> Option<(u64, bool)> {
+    let n = f.sections.len()
+    if !(f.sections.any { s => s.condition != .None }) {
+        if d.len == 0 && n >= 3 { return .Some((2, false)) }
+        if d.negative && d.len > 0 && n >= 2 { return .Some((1, false)) }
+        return .Some((0, d.negative))
+    }
+    let v = d.to_f64()
+    for i in 0..n {
+        let s = f.sections[i]
+        if s.condition != .None {
+            // one that takes negative numbers only shows them without their sign
+            let only_negative = s.condition == .Less && s.limit <= 0.0 || s.condition == .LessOrEqual && s.limit < 0.0
+            if s.accepts(v) { return .Some((i, d.negative && !only_negative)) }
+        } else if i + 1 == n && n > 1 {
+            return .Some((i, d.negative && !(i == 1 && n == 2 && f.sections[0].condition == .MoreOrEqual && f.sections[0].limit == 0.0)))
+        } else if i == 0 && v > 0.0 { return .Some((i, false)) }
+        else if i == 1 && v < 0.0 { return .Some((i, false)) }
+    }
+    .None
+}
+
+/// Whether `raw` is a number just as `General` shows it. That is most of them, so this is quick.
+@inline
+priv fn is_plain(raw: [u8]) -> bool {
+    if raw.is_empty() || raw.len() > MOST_DIGITS { return false }
+    let points: u64 = 0
+    for c in raw {
+        if c == '.' { points += 1 } else if c < '0' || c > '9' { return false }
+    }
+    let last = raw[raw.len() - 1]
+    if points == 0 { return raw[0] != '0' || raw.len() == 1 }
+    points == 1 && last != '0' && last != '.' && raw[0] != '.' && (raw[0] != '0' || raw[1] == '.')
+}
+
+/// Adds the number in `raw` as the format shows it, or `raw` itself if that is no number.
+pub fn NumberFormat.push_number(f: NumberFormat, mut out: std.bytes.Bytes, raw: [u8], from_1904: bool) {
+    if f.general && is_plain(raw) {
+        out.push_bytes(raw)
+        return
+    }
+    let .Some(d) = Decimal.parse(raw) else {
+        out.push_bytes(raw)
+        return
+    }
+    if f.general {
+        d.push_general(mut out)
+        return
+    }
+    let .Some((at, signed)) = f.section_for(d) else {
+        d.push_general(mut out)
+        return
+    }
+    let section = f.sections[at]
+    match section.kind {
+        .Date => if !push_date(mut out, section, d, from_1904) { d.push_general(mut out) }
+        .Fraction => push_fraction(mut out, section, d, signed)
+        .Number => push_digits(mut out, section, d, signed)
+        .General | .Text => {
+            let plain = d
+            plain.negative = false
+            if signed && d.len > 0 { out.push_byte('-') }
+            for p in section.parts {
+                if p is .Literal(t) { out.push_str(t) } else if p is .General | .Text { plain.push_general(mut out) }
+            }
+        }
+    }
+}
+
+/// Adds the text of a cell. Few formats do anything with it.
+pub fn NumberFormat.push_text(f: NumberFormat, mut out: std.bytes.Bytes, text: [u8]) {
+    let .Some(section) = f.text else {
+        out.push_bytes(text)
+        return
+    }
+    for p in section.parts {
+        if p is .Literal(t) { out.push_str(t) } else if p is .Text | .General { out.push_bytes(text) }
+    }
+}
+
+/// Whether text goes through unchanged.
+fn NumberFormat.keeps_text(f: NumberFormat) -> bool {
+    let .Some(section) = f.text else { return true }
+    section.parts.len() == 1 && section.parts[0] is .Text
+}
+
+priv fn push_digits(mut out: std.bytes.Bytes, f: FormatSection, d: Decimal, signed: bool) {
+    let d = d
+    if d.len > 0 { d.point += f.scale }
+    let power: i64 = 0
+    if f.has_exponent && d.len > 0 {
+        // with several digits before the point the exponent goes in steps of as many
+        let step = std.num.max(f.whole, 1).to_i64()
+        for _ in 0..2 {
+            let top = d.point - 1
+            let shift = if step == 1 { top } else { std.i64.div_floor(top, step) * step }
+            d.point -= shift
+            power += shift
+            // rounding can add a digit in front, such as 9.99 to 10.0
+            d.round(f.decimals.to_i64())
+        }
+    } else { d.round(f.decimals.to_i64()) }
+    if signed && d.len > 0 { out.push_byte('-') }
+    let last_decimal = d.len.to_i64() - d.point
+    let place = f.whole.to_i64() - 1
+    let first = true
+    let decimal: i64 = 0
+    let in_exponent = false
+    for p in f.parts {
+        match p {
+            .Literal(t) => out.push_str(t)
+            .Point => {
+                // "#.00" and ".00" show no digit in front of the point if there is none
+                out.push_byte('.')
+                decimal = 1
+            }
+            .Exponent(plus) => {
+                in_exponent = true
+                out.push_byte('E')
+                if power < 0 { out.push_byte('-') } else if plus { out.push_byte('+') }
+                let digits = "${power.abs()}"
+                for _ in digits.len()..std.num.max(f.exponent, digits.len()) { out.push_byte('0') }
+                out.push_str(digits)
+            }
+            .Digit(kind) => {
+                if in_exponent { continue }
+                if decimal > 0 {
+                    if kind == '0' || decimal <= last_decimal { out.push_byte('0' + d.digit(-decimal)) } else if kind == '?' { out.push_byte(' ') }
+                    decimal += 1
+                    continue
+                }
+                if first && d.point - 1 > place {
+                    let k = d.point - 1
+                    while k > place {
+                        push_grouped(mut out, d.digit(k), k, f.grouped)
+                        k -= 1
+                    }
+                }
+                first = false
+                if place < d.point || kind == '0' { push_grouped(mut out, d.digit(place), place, f.grouped) }
+                else if kind == '?' { out.push_byte(' ') }
+                place -= 1
+            }
+            .Text | .General | .Date { .. } | .Elapsed { .. } | .Subsecond(_) | .HalfDay { .. } | .Slash => {}
+        }
+    }
+}
+
+@inline
+priv fn push_grouped(mut out: std.bytes.Bytes, digit: u8, place: i64, grouped: bool) {
+    out.push_byte('0' + digit)
+    if grouped && place > 0 && place % 3 == 0 { out.push_byte(',') }
+}
+
+/// A number such as `1 3/4`.
+priv fn push_fraction(mut out: std.bytes.Bytes, f: FormatSection, d: Decimal, signed: bool) {
+    // the digits of the denominator, or the denominator itself, and whether whole numbers stand apart
+    let (places, fixed) = (0u64, 0u64)
+    let slash = false
+    let groups: u64 = 0
+    let in_group = false
+    let (first_digit, last_digit) = (f.parts.len(), 0u64)
+    for i in 0..f.parts.len() {
+        match f.parts[i] {
+            .Digit(c) => {
+                if slash {
+                    places += 1
+                    // Excel's own go up to seven digits
+                    if fixed < 1_000_000 { fixed = if c >= '1' && c <= '9' || fixed > 0 && c == '0' { fixed * 10 + (c - '0').to_u64() } else { 0 } }
+                } else if !in_group { groups += 1 }
+                in_group = true
+                first_digit = std.num.min(first_digit, i)
+                last_digit = i
+            }
+            .Slash => {
+                slash = true
+                in_group = false
+            }
+            _ => in_group = false
+        }
+    }
+    let v = d.to_f64().abs()
+    if v >= 1e11 {
+        // too large for a fraction to say anything
+        d.push_general(mut out)
+        return
+    }
+    let whole = if groups > 1 { v.floor() } else { 0.0 }
+    let rest = v - whole
+    let (best_n, best_d) = (0u64, 1u64)
+    let least = std.f64.MAX
+    let most = if fixed > 0 { fixed } else if places >= 3 { 999u64 } else if places == 2 { 99 } else { 9 }
+    for den in (if fixed > 0 { fixed } else { 1u64 })..most + 1 {
+        let n = (rest * den.to_f64()).round()
+        let off = (rest - n / den.to_f64()).abs()
+        if off < least - 1e-12 {
+            least = off
+            best_n = n.to_u64()
+            best_d = den
+        }
+    }
+    let w = whole.to_u64()
+    if groups > 1 && best_n == best_d {
+        w += 1
+        best_n = 0
+    }
+    if signed && d.len > 0 && (w > 0 || best_n > 0) { out.push_byte('-') }
+    for i in 0..first_digit { if f.parts[i] is .Literal(t) { out.push_str(t) } }
+    if groups > 1 {
+        if w > 0 || best_n == 0 { out.push_u64(w) }
+        if w > 0 && best_n > 0 { out.push_byte(' ') }
+    }
+    if groups <= 1 || best_n > 0 {
+        out.push_u64(best_n)
+        out.push_byte('/')
+        out.push_u64(best_d)
+    }
+    for i in last_digit + 1..f.parts.len() { if f.parts[i] is .Literal(t) { out.push_str(t) } }
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+
+/// The last day there is, 9999-12-31.
+priv const LAST_DAY: i64 = 2958465
+
+priv struct CalendarDay { year: i64, month: i64, day: i64 }
+
+/// The date of a day that Excel counts from 1900 on. It takes 1900 for a leap year, and has a day 0.
+priv fn calendar_day(n: i64) -> CalendarDay {
+    if n == 0 { return CalendarDay { year: 1900, month: 1, day: 0 } }
+    if n == 60 { return CalendarDay { year: 1900, month: 2, day: 29 } }
+    // days from 0000-03-01, so that leap days come last in their year
+    let z = n + (if n < 60 { 693900 } else { 693899 })
+    let era = z / 146097
+    let of_era = z % 146097
+    let year = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    CalendarDay { year: year + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: of_year - (153 * m + 2) / 5 + 1 }
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let limit: i64 = 10
+    for _ in 1..std.num.max(width, 1) {
+        if v < limit { out.push_byte('0') }
+        limit *= 10
+    }
+    out.push_i64(v)
+}
+
+/// Adds a date or time. `false` if the number is none.
+priv fn push_date(mut out: std.bytes.Bytes, f: FormatSection, d: Decimal, from_1904: bool) -> bool {
+    let span = f.parts.any { p => p is .Elapsed { .. } }
+    let v = d.to_f64() + (if from_1904 && !span { 1462.0 } else { 0.0 })
+    // a time span can be negative, a date can't
+    if v < 0.0 && span {
+        let back = d
+        back.negative = false
+        out.push_byte('-')
+        return push_date(mut out, f, back, false)
+    }
+    if v < 0.0 || v >= (LAST_DAY + 1).to_f64() { return false }
+    // seconds are rounded to the digits that are shown, and larger parts are cut off
+    let unit: i64 = 1
+    for _ in 0..f.subsecond { unit *= 10 }
+    let ticks = (v * 86400.0 * unit.to_f64()).round().to_i64()
+    let seconds = ticks / unit
+    let days = seconds / 86400
+    let of_day = seconds % 86400
+    if days > LAST_DAY { return false }
+    let date = calendar_day(days)
+    let hour = of_day / 3600
+    if f.parts.is_empty() {
+        // [$-F800] and [$-F400], the system's own way
+        push_padded(mut out, date.year, 4)
+        out.push_byte('-')
+        push_padded(mut out, date.month, 2)
+        out.push_byte('-')
+        push_padded(mut out, date.day, 2)
+        return true
+    }
+    for p in f.parts {
+        match p {
+            .Literal(t) => out.push_str(t)
+            .Point => out.push_byte('.')
+            .Slash => out.push_byte('/')
+            .Date { unit: u, count } => {
+                if u == 'y' {
+                    if count <= 2 { push_padded(mut out, date.year % 100, 2) } else { push_padded(mut out, date.year, 4) }
+                } else if u == 'm' {
+                    let name = MONTHS[(date.month - 1).to_u64()]
+                    if count <= 2 { push_padded(mut out, date.month, count) }
+                    else if count == 3 { out.push_str(name[0..3]) }
+                    else if count == 5 { out.push_str(name[0..1]) } else { out.push_str(name) }
+                } else if u == 'd' {
+                    let name = WEEKDAYS[(days % 7).to_u64()]
+                    if count <= 2 { push_padded(mut out, date.day, count) }
+                    else if count == 3 { out.push_str(name[0..3]) } else { out.push_str(name) }
+                } else if u == 'h' {
+                    let shown = if f.half_days { if hour % 12 == 0 { 12 } else { hour % 12 } } else { hour }
+                    push_padded(mut out, shown, std.num.min(count, 2))
+                } else if u == 'n' { push_padded(mut out, of_day / 60 % 60, std.num.min(count, 2)) }
+                else { push_padded(mut out, of_day % 60, std.num.min(count, 2)) }
+            }
+            .Elapsed { unit: u, count } => {
+                let whole = if u == 'h' { seconds / 3600 } else if u == 'n' { seconds / 60 } else { seconds }
+                push_padded(mut out, whole, std.num.min(count, 10))
+            }
+            .Subsecond(n) => {
+                let part = ticks % unit
+                for _ in n..f.subsecond { part /= 10 }
+                push_padded(mut out, part, n)
+            }
+            .HalfDay { long, upper } => {
+                let mark = if hour < 12 { "a" } else { "p" }
+                if long { out.push_str(if hour < 12 { "AM" } else { "PM" }) }
+                else { out.push_str(if upper { std.text.ascii_upper_str(mark) } else { mark }) }
+            }
+            .Digit(c) => out.push_byte(c)
+            .Text | .General | .Exponent(_) => {}
+        }
+    }
+    true
+}

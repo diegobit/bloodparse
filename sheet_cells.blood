@@ -1,0 +1,388 @@
+/// Reads the cells of an Excel sheet (`xl/worksheets/sheet1.xml`) in one pass, each with the text that Excel shows.
+namespace bloodparse;
+
+/// Excel's own limits.
+priv const MOST_ROWS: u64 = 1_048_576
+fn most_columns() -> u64 { 16384 }
+
+/// A cell with text. 16 bytes, as there can be millions.
+@derive(Copy)
+struct SheetCell {
+    /// Counted from 1, as the column is.
+    row: u32
+    from: u32
+    len: u32
+    column: u16
+    /// Its text is in the workbook's list of strings, not in the sheet's own.
+    shared: bool
+    number: bool
+}
+
+@derive(Copy, Eq)
+struct CellRange { top: u32, left: u32, bottom: u32, right: u32 }
+
+struct SheetLink { row: u32, column: u32, url: str }
+
+struct SheetData {
+    cells: Vec<SheetCell> = []
+    /// The text of the cells, one after another.
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    hidden_rows: Vec<u32> = []
+    /// The first and last of each run of hidden columns.
+    hidden_columns: Vec<(u32, u32)> = []
+    merges: Vec<CellRange> = []
+    /// Links made by the formula HYPERLINK.
+    formula_links: Vec<SheetLink> = []
+    /// Links by the id of their relation, and the cells they are in.
+    links: Vec<(CellRange, str)> = []
+    drawing: Option<str> = .None
+    /// How many cells have a formula without a result.
+    unsaved: u64 = 0
+    /// The last row read.
+    row: u32 = 0
+}
+
+/// The strings that cells share.
+struct SharedStrings {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each starts, and the end of the last.
+    starts: Vec<u32> = [0]
+}
+
+struct CellFormats {
+    formats: Vec<NumberFormat> = [NumberFormat {}]
+    /// The format of each cell style.
+    of_style: Vec<u32> = []
+    from_1904: bool = false
+}
+
+priv fn sheet_too_large() -> OfficeError { .TooLarge("the text of a sheet has more than 4 GB") }
+
+/// Reads "BC12" as row 12, column 55.
+fn cell_place(s: [u8]) -> Option<(u32, u32)> {
+    let column: u64 = 0
+    let row: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && i < 4 {
+        let c = s[i]
+        // absolute places have dollar signs
+        if c >= 'A' && c <= 'Z' { column = column * 26 + (c - 'A').to_u64() + 1 } else if c >= 'a' && c <= 'z' { column = column * 26 + (c - 'a').to_u64() + 1 } else { break }
+        i += 1
+    }
+    if i == s.len() || s.len() - i > 7 { return .None }
+    while i < s.len() {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        row = row * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    if column == 0 || column > most_columns() || row == 0 || row > MOST_ROWS { return .None }
+    .Some((row.to_u32(), column.to_u32()))
+}
+
+/// Reads "A1:C3" or "A1".
+fn cell_range(s: [u8]) -> Option<CellRange> {
+    let colon = find_byte(s, 0, ':')
+    let (top, left) = cell_place(s[..colon])?
+    if colon >= s.len() { return .Some(CellRange { top, left, bottom: top, right: left }) }
+    let (bottom, right) = cell_place(s[colon + 1..])?
+    if bottom < top || right < left { return .None }
+    .Some(CellRange { top, left, bottom, right })
+}
+
+/// Reads part of a sheet's XML that starts and ends between two elements in it.
+fn read_sheet_part(s: [u8], strings: SharedStrings, formats: CellFormats, mut sheet: SheetData) fails { OfficeError } {
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "row") { read_row(s, mut x, strings, formats, mut sheet)? }
+                else if x.is(s, "col") {
+                    if x.is_on(s, "hidden") && x.number_of(s, "min") is .Some(a) && x.number_of(s, "max") is .Some(b) {
+                        if a <= b && b <= most_columns() { sheet.hidden_columns.push((a.to_u32(), b.to_u32())) }
+                    }
+                } else if x.is(s, "mergeCell") {
+                    if x.attribute(s, "ref") is .Some(v) && cell_range(v) is .Some(r) { sheet.merges.push(r) }
+                } else if x.is(s, "hyperlink") {
+                    let id = x.text_of(s, "id")
+                    if !id.is_empty() && x.attribute(s, "ref") is .Some(v) && cell_range(v) is .Some(r) { sheet.links.push((r, id)) }
+                } else if x.is(s, "drawing") { sheet.drawing = .Some(x.text_of(s, "id")) }
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail bad_sheet() }
+}
+
+priv fn bad_sheet() -> OfficeError { .Unreadable("the XML of a sheet is damaged") }
+
+priv fn read_row(s: [u8], mut x: XmlScan, strings: SharedStrings, formats: CellFormats, mut sheet: SheetData) fails { OfficeError } {
+    let row = sheet.row + 1
+    if x.number_of(s, "r") is .Some(n) {
+        if n == 0 || n > MOST_ROWS { fail bad_sheet() }
+        row = n.to_u32()
+    }
+    sheet.row = row
+    if x.is_on(s, "hidden") { sheet.hidden_rows.push(row) }
+    let column: u32 = 0
+    while true {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "c") { read_cell(s, mut x, row, mut column, strings, formats, mut sheet)? } else { x.skip(s) }
+            }
+            .Text => {}
+            .End => return
+            .Done => {
+                x.broken = true
+                return
+            }
+        }
+    }
+}
+
+/// More cells than this with text aren't read: they would take over a gigabyte. Excel itself gets slow long before.
+priv const MOST_CELLS: u64 = 64_000_000
+
+/// What the attribute `t` of a cell says it holds.
+@derive(Copy, Eq)
+priv enum CellKind { Number, Shared, Text, Bool }
+
+priv fn read_cell(s: [u8], mut x: XmlScan, row: u32, mut column: u32, strings: SharedStrings, formats: CellFormats, mut sheet: SheetData) fails { OfficeError } {
+    let kind = CellKind.Number
+    let style: u64 = 0
+    column += 1
+    // all attributes in one go, as this runs for every cell
+    let i = x.to
+    while i < x.attributes_to {
+        if is_xml_space(s[i]) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < x.attributes_to && s[i] != '=' { i += 1 }
+        if i + 1 >= x.attributes_to { break }
+        let end = find_byte(s, i + 2, s[i + 1])
+        if end > x.attributes_to { break }
+        if i == from + 1 {
+            let v = s[i + 2..end]
+            if s[from] == 'r' {
+                let .Some((_, c)) = cell_place(v) else { fail bad_sheet() }
+                column = c
+            } else if s[from] == 's' { style = whole_number(v) ?? 0 }
+            else if s[from] == 't' {
+                kind = if v == b"s" { .Shared } else if v == b"b" { .Bool } else if v == b"n" { .Number } else { .Text }
+            }
+        }
+        i = end + 1
+    }
+    if column.to_u64() > most_columns() { fail bad_sheet() }
+    let from = sheet.text.len()
+    let shared: Option<u64> = .None
+    let formula: Option<(u64, u64)> = .None
+    let (has_formula, has_value) = (false, false)
+    check_written(from)?
+    if sheet.cells.len() > MOST_CELLS { fail .TooLarge("a sheet has more than $MOST_CELLS cells") }
+    while true {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "v") {
+                    // an empty value is a result only if it is text; some programs write it where they have none
+                    has_value = kind == .Text
+                    while x.next(s) == .Text {
+                        let v = s[x.from..x.to]
+                        has_value = true
+                        match kind {
+                            .Shared => shared = whole_number(v.trim_ascii())
+                            .Bool => sheet.text.push_str(if v.trim_ascii() == b"0" { "FALSE" } else { "TRUE" })
+                            .Number => {
+                                let t = v.trim_ascii()
+                                if !t.is_empty() { formats.of(style).push_number(mut sheet.text, t, formats.from_1904) }
+                            }
+                            .Text => push_office_text(mut sheet.text, s, x)
+                        }
+                    }
+                } else if x.is(s, "is") { read_rich_text(s, mut x, mut sheet.text) }
+                else if x.is(s, "f") {
+                    has_formula = true
+                    while x.next(s) == .Text { formula = .Some((x.from, x.to)) }
+                } else { x.skip(s) }
+            }
+            .Text => {}
+            .End | .Done => break
+        }
+    }
+    // a file that no spreadsheet program has saved has no results
+    if has_formula && !has_value { sheet.unsaved += 1 }
+    if formula is .Some((a, b)) {
+        if !has_value && sheet.text.len() == from {
+            sheet.text.push_byte('=')
+            push_xml_text(mut sheet.text, s[a..b], false)
+        } else if s[a..b].starts_with(b"HYPERLINK(&quot;") || s[a..b].starts_with(b"HYPERLINK(\"") {
+            let url = std.bytes.Bytes.new()
+            push_xml_text(mut url, s[a + 10..b], false)
+            let t: [u8] = url
+            let end = find_byte(t, 1, '"')
+            let address = std.text.from_utf8_lossy(t[1..end])
+            // it may be only the start of an address that is put together
+            let after = end + 1
+            while after < t.len() && t[after] == ' ' { after += 1 }
+            if !address.is_empty() && address.len() <= MOST_ADDRESS && after < t.len() && (t[after] == ',' || t[after] == ')') { sheet.formula_links.push(SheetLink { row, column, url: address }) }
+        }
+    }
+    let format = formats.of(style)
+    if shared is .Some(n) {
+        if n + 1 >= strings.starts.len() { fail bad_sheet() }
+        let (a, b) = (strings.starts[n], strings.starts[n + 1])
+        if a == b { return }
+        if format.keeps_text() {
+            sheet.cells.push(SheetCell { row, from: a, len: b - a, column: column.to_u16(), shared: true, number: false })
+            return
+        }
+        format.push_text(mut sheet.text, strings.text.view_of()[a.to_u64()..b.to_u64()])
+    } else if kind == .Text && !format.keeps_text() && sheet.text.len() > from {
+        let plain = sheet.text.view_of()[from..].to_vec()
+        sheet.text.truncate(from)
+        format.push_text(mut sheet.text, plain)
+    }
+    let (a, b) = span_in_spaces(sheet.text, from)
+    if b > std.u32.MAX.to_u64() { fail sheet_too_large() }
+    if a < b { sheet.cells.push(SheetCell { row, from: a.to_u32(), len: (b - a).to_u32(), column: column.to_u16(), shared: false, number: kind == .Number && formula_result(sheet.text, a) }) }
+}
+
+/// Whether the text at `a` is a value, not a formula shown for want of one.
+@inline
+priv fn formula_result(t: [u8], a: u64) -> bool { t[a] != '=' }
+
+@inline
+fn CellFormats.of(f: CellFormats, style: u64) -> view NumberFormat {
+    f.formats[if style < f.of_style.len() { f.of_style[style].to_u64() } else { 0 }]
+}
+
+/// Where the text from `from` to the end starts and ends without the spaces around it.
+priv fn span_in_spaces(t: [u8], from: u64) -> (u64, u64) {
+    let (a, b) = (from, t.len())
+    while a < b && (is_xml_space(t[a])) { a += 1 }
+    while b > a && (is_xml_space(t[b - 1])) { b -= 1 }
+    (a, b)
+}
+
+/// Adds the text that `x` stands at. Excel writes characters that XML can't hold as `_x000D_`.
+priv fn push_office_text(mut out: std.bytes.Bytes, s: [u8], x: XmlScan) {
+    let from = out.len()
+    push_xml_text(mut out, s[x.from..x.to], x.raw)
+    let t: [u8] = out
+    let i = from
+    while i < t.len() {
+        i = find_byte(t, i, '_')
+        if is_escape(t, i) {
+            undo_escapes(mut out, from)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn is_escape(t: [u8], i: u64) -> bool {
+    i + 7 <= t.len() && t[i] == '_' && t[i + 1] == 'x' && t[i + 6] == '_' && (t[i + 2..i + 6].all { c => std.text.is_ascii_digit(c) || std.text.ascii_lower(c) >= 'a' && std.text.ascii_lower(c) <= 'f' })
+}
+
+priv fn undo_escapes(mut out: std.bytes.Bytes, from: u64) {
+    let t = out.view_of()[from..].to_vec()
+    out.truncate(from)
+    let i: u64 = 0
+    while i < t.len() {
+        if !is_escape(t, i) {
+            out.push_byte(t[i])
+            i += 1
+            continue
+        }
+        let c: u32 = 0
+        for b in t[i + 2..i + 6] { c = c * 16 + (if b <= '9' { b - '0' } else { std.text.ascii_lower(b) - 'a' + 10 }).to_u32() }
+        // of the control characters only the line end means anything in text
+        if c == '\n' || c == '\t' || c >= ' ' { push_character(mut out, if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c }) }
+        i += 7
+    }
+}
+
+/// Adds the text of a string whose element just started, without how it is pronounced.
+priv fn read_rich_text(s: [u8], mut x: XmlScan, mut out: std.bytes.Bytes) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "rPh") {
+                    x.skip(s)
+                    continue
+                }
+                if x.is(s, "t") {
+                    while x.next(s) == .Text { push_office_text(mut out, s, x) }
+                } else { depth += 1 }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => return
+        }
+    }
+}
+
+fn read_shared_strings(s: [u8]) -> SharedStrings fails { OfficeError } {
+    let out = SharedStrings {}
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if !x.is(s, "si") { continue }
+                let from = out.text.len()
+                read_rich_text(s, mut x, mut out.text)
+                let (a, b) = span_in_spaces(out.text, from)
+                if a > from {
+                    let kept = out.text.view_of()[a..b].to_vec()
+                    out.text.truncate(from)
+                    out.text.push_bytes(kept)
+                } else { out.text.truncate(b) }
+                if out.text.len() > std.u32.MAX.to_u64() { fail sheet_too_large() }
+                out.starts.push(out.text.len().to_u32())
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail bad_sheet() }
+    out
+}
+
+/// Reads the number format of each cell style.
+fn read_cell_formats(s: [u8], from_1904: bool) -> CellFormats fails { OfficeError } {
+    let out = CellFormats { from_1904 }
+    let codes: Map<u64, str> = Map.new()
+    let places: Map<u64, u32> = Map.new()
+    let in_styles = false
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .End => if x.is(s, "cellXfs") { in_styles = false }
+            .Start => {
+                if x.is(s, "cellXfs") { in_styles = true }
+                else if x.is(s, "numFmt") && !in_styles {
+                    // those of conditional formatting come later and may use the same numbers
+                    if out.of_style.is_empty() && x.number_of(s, "numFmtId") is .Some(id) { codes.insert(id, x.text_of(s, "formatCode")) }
+                } else if in_styles && x.is(s, "xf") {
+                    let id = x.number_of(s, "numFmtId") ?? 0
+                    let place = places.lookup(id) ?? {
+                        let code = codes.lookup(id) ?? built_in_format(id)
+                        out.formats.push(NumberFormat.parse(if code.len() > 1000 { "General" } else { code }))
+                        let at = (out.formats.len() - 1).to_u32()
+                        places.insert(id, at)
+                        at
+                    }
+                    out.of_style.push(place)
+                }
+            }
+            .Text => {}
+        }
+    }
+    if x.broken { fail .Unreadable("the XML of the cell styles is damaged") }
+    out
+}

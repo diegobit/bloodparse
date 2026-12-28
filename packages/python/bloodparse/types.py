@@ -551,6 +551,10 @@ class LiteParseConfig:
     extract_content_bounds: bool = False
     #: Let SVG files show pictures out of other files on this computer.
     svg_linked_pictures: bool = False
+    #: What reads Excel files: "auto", "direct" or "libreoffice".
+    office_reader: str = "auto"
+    #: Read hidden sheets, rows and columns of Excel files too.
+    include_hidden_cells: bool = False
 
 
 class ParseError(Exception):

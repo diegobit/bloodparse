@@ -93,6 +93,10 @@ struct ParseCommand {
     extract_vector_graphics: bool
     /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
     svg_linked_pictures: bool
+    /// What reads Excel files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
+    @cli.Command(default: "auto") office_reader: str = "auto"
+    /// Also read hidden sheets, rows and columns of Excel files
+    include_hidden: bool
 }
 
 @derive(cli.Command)
@@ -157,6 +161,10 @@ struct BatchParseCommand {
     extract_content_bounds: bool
     /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
     svg_linked_pictures: bool
+    /// What reads Excel files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
+    @cli.Command(default: "auto") office_reader: str = "auto"
+    /// Also read hidden sheets, rows and columns of Excel files
+    include_hidden: bool
 }
 
 @derive(cli.Command)
@@ -287,6 +295,14 @@ priv fn backend(name: Option<str>) -> Option<OcrBackend> fails { CommandError } 
     }
 }
 
+priv fn office_reader(s: str) -> OfficeReader fails { CommandError } {
+    let name = std.text.ascii_lower_str(s)
+    if name == "auto" { return .Auto }
+    if name == "direct" { return .Direct }
+    if name == "libreoffice" { return .Libreoffice }
+    fail .Usage("invalid value '$s' for '--office-reader <OFFICE_READER>': expected auto, direct or libreoffice")
+}
+
 fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails { CommandError } {
     // usage errors come first, as LiteParse finds them while reading the arguments
     let ocr_server_headers = headers(c.ocr_server_header)?
@@ -327,6 +343,8 @@ fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails {
         extract_text_metadata: c.extract_text_metadata
         extract_vector_graphics: c.extract_vector_graphics
         svg_linked_pictures: c.svg_linked_pictures
+        office_reader: office_reader(c.office_reader)?
+        include_hidden_cells: c.include_hidden
     }
 }
 
@@ -362,6 +380,8 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
         extract_text_metadata: c.extract_text_metadata
         extract_vector_graphics: c.extract_vector_graphics
         svg_linked_pictures: c.svg_linked_pictures
+        office_reader: office_reader(c.office_reader)?
+        include_hidden_cells: c.include_hidden
     }
 }
 

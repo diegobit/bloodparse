@@ -1,0 +1,275 @@
+/// Walks through XML from start to end without building a tree, for the parts of Office files. It hands out places in the
+/// text, so it takes no memory of its own. Names come without their prefix, as Office files are known by those alone.
+/// A document type is skipped with all it declares, so no entity can grow.
+namespace bloodparse;
+
+@derive(Copy, Eq, Show)
+pub enum XmlEvent {
+    /// An element starts. One like `<a/>` ends with the next event.
+    Start
+    End
+    Text
+    Done
+}
+
+@derive(Copy)
+pub struct XmlScan {
+    /// The next byte to read.
+    at: u64 = 0
+    /// The element's name, or the text.
+    from: u64 = 0
+    to: u64 = 0
+    /// What stands after the name of an element that starts.
+    attributes_to: u64 = 0
+    /// Text in which `&` and `<` are themselves.
+    raw: bool = false
+    /// The XML ends within a tag.
+    broken: bool = false
+    /// `<a/>` was started and not ended yet.
+    closing: bool = false
+}
+
+@inline
+fn is_xml_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// The place of the next `c` from `at` on, or the end.
+@inline
+fn find_byte(s: [u8], at: u64, c: u8) -> u64 {
+    let i = at
+    let want = std.simd.u8x16.splat(c)
+    while i + 16 <= s.len() {
+        let hits = (std.simd.u8x16.load(s, i) == want).bitmask().to_u64()
+        if hits != 0 { return i + hits.trailing_zeros() }
+        i += 16
+    }
+    while i < s.len() && s[i] != c { i += 1 }
+    i
+}
+
+/// The place after the next `what` from `at` on.
+priv fn skip_past(s: [u8], at: u64, what: [u8]) -> Option<u64> {
+    let i = at
+    while true {
+        i = find_byte(s, i, what[0])
+        if i + what.len() > s.len() { return .None }
+        if s[i..i + what.len()] == what { return .Some(i + what.len()) }
+        i += 1
+    }
+    .None
+}
+
+/// Where the tag that `at` is in ends, at its `>`. One in quotes doesn't count.
+@inline
+priv fn tag_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let c = s[i]
+        if c == '>' { return i }
+        if c == '"' || c == '\'' { i = find_byte(s, i + 1, c) }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn XmlScan.break_off(mut x: XmlScan, s: [u8]) -> XmlEvent {
+    x.broken = true
+    x.at = s.len()
+    .Done
+}
+
+pub fn XmlScan.next(mut x: XmlScan, s: [u8]) -> XmlEvent {
+    if x.closing {
+        x.closing = false
+        return .End
+    }
+    while x.at < s.len() {
+        if s[x.at] != '<' {
+            x.from = x.at
+            x.to = find_byte(s, x.at, '<')
+            x.at = x.to
+            x.raw = false
+            return .Text
+        }
+        let i = x.at + 1
+        if i >= s.len() { return x.break_off(s) }
+        let c = s[i]
+        if c == '!' || c == '?' {
+            if s[i..].starts_with(b"![CDATA[") {
+                let .Some(after) = skip_past(s, i + 8, b"]]>") else { return x.break_off(s) }
+                x.from = i + 8
+                x.to = after - 3
+                x.at = after
+                x.raw = true
+                return .Text
+            }
+            let next = if c == '?' { skip_past(s, i, b"?>") } else if s[i..].starts_with(b"!--") { skip_past(s, i + 3, b"-->") } else { doctype_end(s, i) }
+            let .Some(after) = next else { return x.break_off(s) }
+            x.at = after
+            continue
+        }
+        let end = tag_end(s, i)
+        if end >= s.len() { return x.break_off(s) }
+        x.at = end + 1
+        let ends = c == '/'
+        let from = if ends { i + 1 } else { i }
+        let k = from
+        while k < end {
+            let b = s[k]
+            if b == ':' { from = k + 1 } else if b == '/' || is_xml_space(b) { break }
+            k += 1
+        }
+        x.from = from
+        x.to = k
+        if ends { return .End }
+        x.closing = s[end - 1] == '/'
+        x.attributes_to = if x.closing { std.num.max(end - 1, k) } else { end }
+        return .Start
+    }
+    .Done
+}
+
+priv fn doctype_end(s: [u8], at: u64) -> Option<u64> {
+    let i = at
+    let inside = false
+    while i < s.len() {
+        let c = s[i]
+        if c == '"' || c == '\'' { i = find_byte(s, i + 1, c) }
+        else if c == '[' { inside = true } else if c == ']' { inside = false }
+        else if c == '>' && !inside { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the element that started or ended has this name.
+@inline
+pub fn XmlScan.is(x: XmlScan, s: [u8], name: str) -> bool {
+    let n: [u8] = name
+    x.to - x.from == n.len() && s[x.from..x.to] == n
+}
+
+/// The value of an attribute as it stands in the file, or nothing. `name` has no prefix.
+pub fn XmlScan.attribute(x: XmlScan, s: [u8], name: str) -> Option<[u8]> {
+    let n: [u8] = name
+    let i = x.to
+    while i < x.attributes_to {
+        if is_xml_space(s[i]) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < x.attributes_to && s[i] != '=' {
+            if s[i] == ':' { from = i + 1 }
+            i += 1
+        }
+        let to = i
+        while to > from && is_xml_space(s[to - 1]) { to -= 1 }
+        i += 1
+        while i < x.attributes_to && is_xml_space(s[i]) { i += 1 }
+        if i >= x.attributes_to || (s[i] != '"' && s[i] != '\'') { return .None }
+        let end = std.num.min(find_byte(s, i + 1, s[i]), x.attributes_to)
+        if s[from..to] == n { return .Some(s[i + 1..end]) }
+        i = end + 1
+    }
+    .None
+}
+
+/// The attribute as text, "" if there is none.
+pub fn XmlScan.text_of(x: XmlScan, s: [u8], name: str) -> str {
+    let .Some(v) = x.attribute(s, name) else { return "" }
+    let out = std.bytes.Bytes.new()
+    push_xml_text(mut out, v, false)
+    std.text.from_utf8_lossy(out)
+}
+
+/// The attribute as a number.
+pub fn XmlScan.number_of(x: XmlScan, s: [u8], name: str) -> Option<u64> {
+    let v = x.attribute(s, name)?
+    whole_number(v)
+}
+
+/// Whether an attribute such as `hidden` is on.
+pub fn XmlScan.is_on(x: XmlScan, s: [u8], name: str) -> bool {
+    let .Some(v) = x.attribute(s, name) else { return false }
+    v == b"1" || v == b"true" || v == b"on"
+}
+
+/// Digits only, up to 18 of them.
+fn whole_number(v: [u8]) -> Option<u64> {
+    if v.is_empty() || v.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in v {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Goes on to the end of the element that just started, past all it holds.
+pub fn XmlScan.skip(mut x: XmlScan, s: [u8]) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => depth += 1
+            .End => depth -= 1
+            .Text => {}
+            .Done => return
+        }
+    }
+}
+
+/// Adds text of a file with its references, such as `&amp;` and `&#10;`, resolved. Unknown ones stay as they are.
+/// With `raw` it has none.
+pub fn push_xml_text(mut out: std.bytes.Bytes, s: [u8], raw: bool) {
+    if raw {
+        out.push_bytes(s)
+        return
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let amp = find_byte(s, i, '&')
+        out.push_bytes(s[i..amp])
+        if amp >= s.len() { return }
+        // the longest is &#x10FFFF; and some write more zeros
+        let end = find_byte(s[..std.num.min(s.len(), amp + 16)], amp, ';')
+        i = end + 1
+        let known: Option<u32> = .None
+        if end < s.len() && s[end] == ';' { known = reference(s[amp + 1..end]) }
+        if known is .Some(c) { push_character(mut out, c) }
+        else {
+            out.push_byte('&')
+            i = amp + 1
+        }
+    }
+}
+
+priv fn reference(name: [u8]) -> Option<u32> {
+    if name == b"amp" { return .Some('&') }
+    if name == b"lt" { return .Some('<') }
+    if name == b"gt" { return .Some('>') }
+    if name == b"quot" { return .Some('"') }
+    if name == b"apos" { return .Some('\'') }
+    if name.len() < 2 || name[0] != '#' { return .None }
+    let hex = name[1] == 'x' || name[1] == 'X'
+    let digits = name[(if hex { 2u64 } else { 1u64 })..]
+    if digits.is_empty() { return .None }
+    let c: u32 = 0
+    for d in digits {
+        let v = if d >= '0' && d <= '9' { d - '0' } else if hex && d >= 'a' && d <= 'f' { d - 'a' + 10 } else if hex && d >= 'A' && d <= 'F' { d - 'A' + 10 } else { return .None }
+        c = c * (if hex { 16u32 } else { 10u32 }) + v.to_u32()
+        if c > 0x10FFFF { return .None }
+    }
+    if c == 0 || c >= 0xD800 && c < 0xE000 { return .None }
+    .Some(c)
+}
+
+/// Adds a character as UTF-8.
+fn push_character(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+        return
+    }
+    let s = ""
+    s.push_char(as_char(c))
+    out.push_str(s)
+}

@@ -1,0 +1,342 @@
+/// Reads an Excel workbook (.xlsx, .xlsm) straight from its file, without LibreOffice: each sheet that shows, with its
+/// tables, the text around them, links, comments, text boxes, pictures and charts.
+namespace bloodparse;
+
+/// Whether a relation of this kind leads to a sheet. Those with macros of Excel 4 have cells like any other.
+priv fn is_sheet_kind(kind: str) -> bool {
+    kind == "worksheet" || kind == "chartsheet" || kind == "dialogsheet" || kind == "xlMacrosheet" || kind == "xlIntlMacrosheet"
+}
+
+priv struct SheetEntry { name: str, part: str, hidden: bool, chart: bool }
+
+/// What all sheets of a workbook share.
+priv struct Workbook {
+    sheets: Vec<SheetEntry>
+    strings: SharedStrings
+    formats: CellFormats
+    /// The names of those who write threaded comments, by id.
+    people: Map<str, str>
+    /// How many sheets have nothing that belongs to them.
+    missing: u64
+}
+
+priv fn open_workbook(mut z: ZipPackage, d: [u8], name: str) -> Workbook fails { OfficeError } {
+    let relations = read_relations(mut z, d, name)?
+    let .Some(s) = z.read_xml(d, name)? else { fail bad_package() }
+    let sheets: Vec<SheetEntry> = []
+    let missing: u64 = 0
+    let by_id = relations_by_id(relations)
+    let from_1904 = false
+    let is_workbook = false
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "workbook") { is_workbook = true }
+                else if x.is(s, "workbookPr") { from_1904 = x.is_on(s, "date1904") }
+                else if x.is(s, "sheet") {
+                    let state = x.text_of(s, "state")
+                    let id = x.text_of(s, "id")
+                    // as some files have it for a module of Visual Basic
+                    if id.is_empty() {
+                        missing += 1
+                        continue
+                    }
+                    let .Some(r) = by_id.lookup(id) else { fail .Unreadable("a sheet is missing in the file") }
+                    if !is_sheet_kind(r.kind) { continue }
+                    sheets.push(SheetEntry { name: x.text_of(s, "name"), part: r.target, hidden: state == "hidden" || state == "veryHidden", chart: r.kind == "chartsheet" })
+                }
+            }
+            _ => {}
+        }
+    }
+    if !is_workbook || x.broken { fail bad_package() }
+    let formats = CellFormats { from_1904 }
+    if first_of_kind(relations, "styles") is .Some(p) && z.read_xml(d, p)? is .Some(t) { formats = read_cell_formats(t, from_1904)? }
+    let strings = SharedStrings {}
+    if first_of_kind(relations, "sharedStrings") is .Some(p) && z.read_large_xml(d, p)? is .Some(t) { strings = read_shared_strings(t)? }
+    let people: Map<str, str> = Map.new()
+    if first_of_kind(relations, "person") is .Some(p) && z.read_xml(d, p)? is .Some(t) {
+        let y = XmlScan {}
+        while true {
+            match y.next(t) {
+                .Done => break
+                .Start => if y.is(t, "person") { people.insert(y.text_of(t, "id"), short_name(y.text_of(t, "displayName"))) }
+                _ => {}
+            }
+        }
+    }
+    Workbook { sheets, strings, formats, people, missing }
+}
+
+/// Reads the workbook whose main part is `name`.
+fn read_workbook(mut z: ZipPackage, d: [u8], name: str, options: OfficeOptions) -> OfficeDocument fails { OfficeError } {
+    let book = open_workbook(mut z, d, name)?
+    let out = OfficeDocument {}
+    let hidden_sheets: u64 = 0
+    let hidden_cells: u64 = 0
+    let written: u64 = 0
+    for entry in book.sheets {
+        if entry.hidden && !options.hidden {
+            hidden_sheets += 1
+            continue
+        }
+        out.total_pages += 1
+        if out.total_pages > options.max_pages { continue }
+        let (content, unseen, unsaved) = read_sheet(mut z, d, book, entry, options)?
+        hidden_cells += unseen
+        out.unsaved += unsaved
+        written += content.len()
+        check_written(written)?
+        out.pages.push(OfficePage { label: .Some(entry.name.clone()), content })
+    }
+    if book.missing > 0 { out.notes.push("${book.missing} ${if book.missing == 1 { "sheet has" } else { "sheets have" }} no content in the file") }
+    if hidden_sheets > 0 { out.notes.push("$hidden_sheets hidden ${if hidden_sheets == 1 { "sheet was" } else { "sheets were" }} left out (--include-hidden shows them)") }
+    if hidden_cells > 0 { out.notes.push("$hidden_cells ${if hidden_cells == 1 { "cell" } else { "cells" }} in hidden rows or columns ${if hidden_cells == 1 { "was" } else { "were" }} left out (--include-hidden shows them)") }
+    out
+}
+
+/// The text of a sheet, how many cells with text are hidden in it, and how many formulas have no result.
+priv fn read_sheet(mut z: ZipPackage, d: [u8], book: Workbook, entry: SheetEntry, options: OfficeOptions) -> (str, u64, u64) fails { OfficeError } {
+    let relations = read_relations(mut z, d, entry.part)?
+    let sheet = SheetData {}
+    read_cells(mut z, d, entry.part, book, mut sheet)?
+    let hidden = if options.hidden { HiddenPlaces {} } else { hidden_places(sheet) }
+    let cells = std.mem.take(mut sheet.cells)
+    sort_cells(mut cells)
+    let unseen = drop_unseen(mut cells, sheet.merges, hidden)
+    let out = std.bytes.Bytes.new()
+    // text that can't be told from Markdown's own signs is escaped, also in names
+    out.push_str(if options.markdown { "## ${escape_paragraph(entry.name.replace("\n", " "))}\n\n" } else { "${entry.name}\n\n" })
+    if options.markdown {
+        let tables: Vec<CellRange> = []
+        for r in relations {
+            if tables.len() == 1000 { break }
+            if r.kind == "table" && !r.external && z.read_xml(d, r.target)? is .Some(t) && table_place(t) is .Some(place) { tables.push(place) }
+        }
+        let links = if options.links { sheet_links(sheet, relations) } else { CellTexts {} }
+        for b in sheet_blocks(sheet, cells, tables, hidden) { push_sheet_block(mut out, sheet, book.strings, cells, b, links)? }
+    } else { push_sheet_lines(mut out, sheet, book.strings, cells, hidden)? }
+    if sheet.drawing is .Some(id) && related(relations, id) is .Some(r) { push_drawing(mut z, d, r.target, options, mut out)? }
+    push_comments(mut z, d, relations, book.people, hidden, options, mut out)?
+    let text = std.text.from_utf8_lossy(out)
+    ("${text.trim_end()}\n", unseen, sheet.unsaved)
+}
+
+/// Reads the cells of a sheet. A large one is read some rows at a time, as its XML is many times larger than the cells.
+priv fn read_cells(mut z: ZipPackage, d: [u8], name: str, book: Workbook, mut sheet: SheetData) fails { OfficeError } {
+    let .Some(part) = z.find(name) else { fail .Unreadable("a sheet is missing in the file") }
+    let .Some(stream) = z.stream(d, part)? else {
+        if z.read_large_xml(d, name)? is .Some(s) { read_sheet_part(s, book.strings, book.formats, mut sheet)? }
+        return
+    }
+    let xml: Vec<u8> = []
+    while !stream.done {
+        let known = xml.len()
+        stream.next(d, mut xml)?
+        if known == 0 && !is_known_encoding(xml) { fail other_encoding() }
+        if xml.len() >= 2 && (xml[0] == 0xFF || xml[0] == 0xFE) { fail .Unreadable("a large sheet isn't in UTF-8") }
+        if xml.len() > MOST_ROW_BYTES { fail .TooLarge("a row of a sheet has more than ${MOST_ROW_BYTES >> 20} MB") }
+        let to = if stream.done { xml.len() } else { after_last_row(xml, std.num.max(known, 20) - 20) }
+        read_sheet_part(xml[..to], book.strings, book.formats, mut sheet)?
+        let rest = xml.len() - to
+        xml.copy_within(0, to, rest)
+        xml.truncate(rest)
+    }
+}
+
+/// What a row may take, and all that comes after the rows, such as the places of links.
+priv const MOST_ROW_BYTES: u64 = 256 * 1024 * 1024
+
+/// The place after the last row that ends in `s` after `from`, or 0.
+priv fn after_last_row(s: [u8], from: u64) -> u64 {
+    let i = s.len()
+    while i > from + 6 {
+        i -= 1
+        if s[i] == '>' && s[i - 4..i] == b"/row" && s[i - 5] == '<' { return i + 1 }
+        // with a prefix, as in </x:row>
+        if s[i] == '>' && s[i - 4..i] == b":row" {
+            let k = i - 4
+            while k > from && s[k] != '<' && s[k] != '>' { k -= 1 }
+            if s[k] == '<' && s[k + 1] == '/' { return i + 1 }
+        }
+    }
+    0
+}
+
+/// Where a table of `xl/tables` is.
+priv fn table_place(s: [u8]) -> Option<CellRange> {
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => return .None
+            .Start => return cell_range(x.attribute(s, "ref")?)
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The links to other places than this workbook.
+priv fn sheet_links(sheet: SheetData, relations: [Relation]) -> CellTexts {
+    let out = CellTexts {}
+    if sheet.links.is_empty() && sheet.formula_links.is_empty() { return out }
+    let urls: Map<str, u64> = Map.new()
+    for r in relations {
+        if !r.external || r.kind != "hyperlink" || r.target.is_empty() { continue }
+        urls.insert(r.id.clone(), out.urls.len())
+        out.urls.push(r.target.clone())
+    }
+    // single cells are found at once, so links over a few cells become links of each
+    let steps: u64 = 0
+    for (r, id) in sheet.links {
+        let .Some(url) = urls.lookup(id) else { continue }
+        let count = (r.bottom - r.top + 1).to_u64() * (r.right - r.left + 1).to_u64()
+        if count > 10_000 && out.wide_links.len() < 100 {
+            out.wide_links.push((r, url))
+            continue
+        }
+        if steps + count > 1_000_000 { continue }
+        steps += count
+        for row in r.top..=r.bottom { for column in r.left..=r.right { out.links.insert((row.to_u64() << 16) + column.to_u64(), url) } }
+    }
+    // a place in this workbook starts with #
+    for l in sheet.formula_links {
+        if l.url.starts_with("#") { continue }
+        out.links.insert((l.row.to_u64() << 16) + l.column.to_u64(), out.urls.len())
+        out.urls.push(l.url.clone())
+    }
+    out
+}
+
+priv fn push_drawing(mut z: ZipPackage, d: [u8], part: str, options: OfficeOptions, mut out: std.bytes.Bytes) fails { OfficeError } {
+    let .Some(s) = z.read_xml(d, part)? else { return }
+    let relations = relations_by_id(read_relations(mut z, d, part)?)
+    if !options.markdown { out.push_byte('\n') }
+    for t in read_drawing(s, options.hidden)? {
+        match t {
+            .Words(lines) => for l in lines { out.push_str(if options.markdown { "${escape_paragraph(l)}\n\n" } else { "$l\n" }) }
+            .Picture { about } => push_picture(mut out, "Picture", about, options)
+            .Chart { id, about } => {
+                let title = ""
+                if relations.lookup(id) is .Some(r) && z.read_xml(d, r.target)? is .Some(c) { title = chart_title(c) }
+                push_picture(mut out, "Chart", if title.is_empty() { about.clone() } else { title }, options)
+            }
+        }
+        check_written(out.len())?
+    }
+}
+
+/// Shows where a picture or a chart is. Without any words about it, plain text has nothing to say.
+fn push_picture(mut out: std.bytes.Bytes, kind: str, about: str, options: OfficeOptions) {
+    let words = about.replace("\r", "").replace("\n", " ").trim().clone()
+    if !options.markdown {
+        if !words.is_empty() { out.push_str("$kind: $words\n") }
+        return
+    }
+    if !words.is_empty() { out.push_str("*$kind: ${escape_paragraph(words)}*\n\n") } else if options.images { out.push_str("*$kind*\n\n") }
+}
+
+priv struct SheetComment { row: u32, column: u32, by: str, text: str }
+
+/// Adds the comments of a sheet as a list, those of threads with their answers.
+priv fn push_comments(mut z: ZipPackage, d: [u8], relations: [Relation], people: Map<str, str>, hidden: HiddenPlaces, options: OfficeOptions, mut out: std.bytes.Bytes) fails { OfficeError } {
+    let all: Vec<SheetComment> = []
+    let threads: Set<u64> = Set.new()
+    for r in relations {
+        if r.kind != "threadedComment" || r.external { continue }
+        let .Some(s) = z.read_xml(d, r.target)? else { continue }
+        for c in read_threads(s, people)? {
+            threads.insert((c.row.to_u64() << 16) + c.column.to_u64())
+            all.push(c.clone())
+        }
+    }
+    for r in relations {
+        if r.kind != "comments" || r.external { continue }
+        let .Some(s) = z.read_xml(d, r.target)? else { continue }
+        // each thread is here once more, for older programs
+        for c in read_notes(s)? { if !threads.contains((c.row.to_u64() << 16) + c.column.to_u64()) { all.push(c.clone()) } }
+    }
+    if all.is_empty() { return }
+    if !options.markdown { out.push_byte('\n') }
+    all.sort_by_key({ c => (c.row.to_u64() << 16) + c.column.to_u64() })
+    for c in all {
+        if c.text.is_empty() || hidden.has(c.row, c.column) { continue }
+        out.push_str(if options.markdown { "- Comment on " } else { "Comment on " })
+        push_columns_name(mut out, c.column)
+        out.push_str("${c.row}")
+        if !c.by.is_empty() { out.push_str(" by ${if options.markdown { escape_paragraph(c.by) } else { c.by.clone() }}") }
+        let text = c.text.replace("\r", "")
+        out.push_str(": ${if options.markdown { escape_paragraph(text).replace("\n", "\n  ") } else { text.replace("\n", " ") }}\n")
+        check_written(out.len())?
+    }
+}
+
+/// An author's name, which stands before each of the comments: no real one is longer.
+fn short_name(t: str) -> str { t[..t.floor_char_boundary(std.num.min(t.len(), 255))].clone() }
+
+/// Reads `xl/comments1.xml`.
+priv fn read_notes(s: [u8]) -> Vec<SheetComment> fails { OfficeError } {
+    let out: Vec<SheetComment> = []
+    let authors: Vec<str> = []
+    let size: u64 = 0
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "author") {
+                    let name = std.bytes.Bytes.new()
+                    while x.next(s) == .Text { push_xml_text(mut name, s[x.from..x.to], x.raw) }
+                    authors.push(short_name(std.text.from_utf8_lossy(name).trim()))
+                } else if x.is(s, "comment") {
+                    let place: Option<(u32, u32)> = if x.attribute(s, "ref") is .Some(v) { cell_place(v) } else { .None }
+                    let author = x.number_of(s, "authorId") ?? 0
+                    let by = if author < authors.len() { authors[author].clone() } else { "" }
+                    let text = std.bytes.Bytes.new()
+                    read_rich_text(s, mut x, mut text)
+                    let .Some((row, column)) = place else { continue }
+                    let t = std.text.from_utf8_lossy(text).trim().clone()
+                    // Excel starts a comment with its author's name
+                    if !by.is_empty() && t.starts_with("$by:") { t = t[by.len() + 1..].trim().clone() }
+                    size += by.len() + t.len()
+                    check_written(size)?
+                    out.push(SheetComment { row, column, by, text: t })
+                }
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    out
+}
+
+/// Reads `xl/threadedComments/threadedComment1.xml`.
+priv fn read_threads(s: [u8], people: Map<str, str>) -> Vec<SheetComment> fails { OfficeError } {
+    let out: Vec<SheetComment> = []
+    let at: Option<(u32, u32)> = .None
+    let by = ""
+    let size: u64 = 0
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "threadedComment") {
+                    at = if x.attribute(s, "ref") is .Some(v) { cell_place(v) } else { .None }
+                    by = people.lookup(x.text_of(s, "personId")) ?? ""
+                } else if x.is(s, "text") {
+                    let text = std.bytes.Bytes.new()
+                    while x.next(s) == .Text { push_xml_text(mut text, s[x.from..x.to], x.raw) }
+                    size += by.len() + text.len()
+                    check_written(size)?
+                    if at is .Some((row, column)) { out.push(SheetComment { row, column, by: by.clone(), text: std.text.from_utf8_lossy(text).trim().clone() }) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    out
+}

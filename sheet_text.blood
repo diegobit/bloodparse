@@ -1,0 +1,206 @@
+/// Writes the cells of an Excel sheet as Markdown tables or as plain text.
+namespace bloodparse;
+
+/// Where the text of cells comes from.
+struct CellTexts {
+    urls: Vec<str> = []
+    /// Places in `urls`, by row and column.
+    links: Map<u64, u64> = Map.new()
+    /// Links that lie over very many cells.
+    wide_links: Vec<(CellRange, u64)> = []
+}
+
+@inline
+priv fn text_of_cell(sheet: SheetData, strings: SharedStrings, c: SheetCell) -> [u8] {
+    let (a, b) = (c.from.to_u64(), c.from.to_u64() + c.len.to_u64())
+    if c.shared { strings.text.view_of()[a..b] } else { sheet.text.view_of()[a..b] }
+}
+
+fn CellTexts.link(l: CellTexts, c: SheetCell) -> Option<str> {
+    if l.links.is_empty() && l.wide_links.is_empty() { return .None }
+    if l.links.lookup((c.row.to_u64() << 16) + c.column.to_u64()) is .Some(u) { return .Some(l.urls[u].clone()) }
+    for (r, u) in l.wide_links {
+        if c.row >= r.top && c.row <= r.bottom && c.column.to_u32() >= r.left && c.column.to_u32() <= r.right { return .Some(l.urls[u].clone()) }
+    }
+    .None
+}
+
+/// Whether a table would be nearly all empty. A few cells far apart can make one with billions of places.
+priv fn is_sparse(places: u64, cells: u64) -> bool { places > 1_000_000 && places / 50 > cells }
+
+priv fn push_columns_name(mut out: std.bytes.Bytes, column: u32) {
+    let name: Vec<u8> = []
+    let c = column
+    while c > 0 {
+        name.push('A' + ((c - 1) % 26).to_u8())
+        c = (c - 1) / 26
+    }
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(name[i])
+    }
+}
+
+fn push_sheet_block(mut out: std.bytes.Bytes, sheet: SheetData, strings: SharedStrings, cells: [SheetCell], b: SheetBlock, links: CellTexts) fails { OfficeError } {
+    if is_sparse(b.rows * b.columns.len(), b.cells.len()) {
+        for i in b.cells {
+            let c = cells[i.to_u64()]
+            out.push_str("- ")
+            push_columns_name(mut out, c.column.to_u32())
+            out.push_str("${c.row}: ")
+            push_cell(mut out, text_of_cell(sheet, strings, c), links.link(c))
+            out.push_byte('\n')
+            check_written(out.len())?
+        }
+        out.push_byte('\n')
+        return
+    }
+    let end = notes_below(sheet, strings, cells, b)
+    let i: u64 = 0
+    // lines above a table, such as its title, and text that isn't in a table at all
+    while i < b.cells.len() {
+        let c = cells[b.cells[i].to_u64()]
+        let alone = i + 1 == b.cells.len() || cells[b.cells[i + 1].to_u64()].row != c.row
+        if !alone || c.column.to_u32() != b.left { break }
+        push_lines_of_text(mut out, sheet, strings, cells, b.cells[i..i + 1], links)?
+        i += 1
+    }
+    if i >= end {
+        push_lines_of_text(mut out, sheet, strings, cells, b.cells[i..], links)?
+        return
+    }
+    let place: Vec<u32> = Vec.filled(b.columns[b.columns.len() - 1].to_u64() + 1, 0)
+    for k in 0..b.columns.len() { place[b.columns[k].to_u64()] = k.to_u32() }
+    let width = b.columns.len().to_u32()
+    let first = true
+    while i < end {
+        let row = cells[b.cells[i].to_u64()].row
+        let at: u32 = 0
+        out.push_byte('|')
+        while i < b.cells.len() {
+            let c = cells[b.cells[i].to_u64()]
+            if c.row != row { break }
+            let to = place[c.column.to_u64()]
+            while at < to {
+                out.push_str("  |")
+                at += 1
+            }
+            out.push_byte(' ')
+            push_cell(mut out, text_of_cell(sheet, strings, c), links.link(c))
+            out.push_str(" |")
+            at += 1
+            i += 1
+            check_written(out.len())?
+        }
+        while at < width {
+            out.push_str("  |")
+            at += 1
+        }
+        out.push_byte('\n')
+        if first {
+            out.push_byte('|')
+            for _ in 0..width { out.push_str("---|") }
+            out.push_byte('\n')
+            first = false
+        }
+    }
+    out.push_byte('\n')
+    push_lines_of_text(mut out, sheet, strings, cells, b.cells[end..], links)?
+}
+
+/// Adds each cell as a paragraph.
+priv fn push_lines_of_text(mut out: std.bytes.Bytes, sheet: SheetData, strings: SharedStrings, cells: [SheetCell], at: [u32], links: CellTexts) fails { OfficeError } {
+    for i in at {
+        let c = cells[i.to_u64()]
+        let shown = escape_paragraph(std.text.from_utf8_lossy(text_of_cell(sheet, strings, c)))
+        out.push_str(if links.link(c) is .Some(u) { office_link(shown, u) } else { shown })
+        out.push_str("\n\n")
+        check_written(out.len())?
+    }
+}
+
+/// Where the notes below a table start, among the cells of its block: rows of one cell in the first column, from the
+/// first that looks like a note on.
+priv fn notes_below(sheet: SheetData, strings: SharedStrings, cells: [SheetCell], b: SheetBlock) -> u64 {
+    let start = b.cells.len()
+    let i = b.cells.len()
+    while i > 0 {
+        i -= 1
+        let c = cells[b.cells[i].to_u64()]
+        if c.column.to_u32() != b.left || c.number { break }
+        if i + 1 < b.cells.len() && cells[b.cells[i + 1].to_u64()].row == c.row { break }
+        let t = text_of_cell(sheet, strings, c)
+        if t.len() > 60 || t[0] == '(' || t[0] == '*' || t.starts_with(b"Source") || t.starts_with(b"Note") { start = i }
+    }
+    start
+}
+
+priv fn push_cell(mut out: std.bytes.Bytes, text: [u8], link: Option<str>) {
+    let .Some(url) = link else {
+        push_escaped_cell(mut out, text)
+        return
+    }
+    let inner = std.bytes.Bytes.new()
+    push_escaped_cell(mut inner, text)
+    out.push_str(office_link(std.text.from_utf8_lossy(inner), url.replace("|", "%7C")))
+}
+
+/// Adds text so that a table keeps its cells and nothing is taken for HTML.
+fn push_escaped_cell(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        // most bytes need nothing
+        if c != '|' && c != '\\' && c != '<' && c != '\n' && c != '\r' { continue }
+        out.push_bytes(text[from..i])
+        from = i + 1
+        if c == '\n' { out.push_str("<br>") }
+        else if c == '\r' { if i + 1 == text.len() || text[i + 1] != '\n' { out.push_str("<br>") } }
+        else {
+            if c != '<' || i + 1 < text.len() && opens_tag(text[i + 1]) { out.push_byte('\\') }
+            out.push_byte(c)
+        }
+    }
+    out.push_bytes(text[from..])
+}
+
+/// Adds the cells as lines with a tab between columns, and an empty line where rows are empty.
+fn push_sheet_lines(mut out: std.bytes.Bytes, sheet: SheetData, strings: SharedStrings, cells: [SheetCell], hidden: HiddenPlaces) fails { OfficeError } {
+    if cells.is_empty() { return }
+    let left = cells[0].column
+    for c in cells { left = std.num.min(left, c.column) }
+    let tabs: u64 = 0
+    for i in 0..cells.len() {
+        if i + 1 == cells.len() || cells[i + 1].row != cells[i].row { tabs += (cells[i].column - left).to_u64() }
+    }
+    let sparse = is_sparse(tabs, cells.len())
+    let row = cells[0].row
+    let column = left
+    for c in cells {
+        check_written(out.len())?
+        if c.row != row {
+            let gap = false
+            let between = row + 1
+            while between < c.row && !gap {
+                gap = !hidden.has(between, 0)
+                between += 1
+            }
+            out.push_str(if gap { "\n\n" } else { "\n" })
+            row = c.row
+            column = left
+        }
+        if sparse {
+            push_columns_name(mut out, c.column.to_u32())
+            out.push_str("${c.row}: ")
+        } else {
+            while column < c.column {
+                out.push_byte('\t')
+                column += 1
+            }
+        }
+        for b in text_of_cell(sheet, strings, c) { if b != '\r' { out.push_byte(if b == '\n' || b == '\t' { ' ' } else { b }) } }
+        if sparse { out.push_byte('\t') }
+    }
+    out.push_byte('\n')
+}

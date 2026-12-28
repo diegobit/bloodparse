@@ -160,6 +160,15 @@ export interface LiteParseConfig {
    * SVG files you trust. LiteParse always shows them. Default false.
    */
   svgLinkedPictures: boolean;
+  /**
+   * What reads Excel files. `auto` reads them directly for Markdown and text,
+   * with a page for each sheet and no places on it, and has LibreOffice make a
+   * PDF for JSON and whatever needs pages. `direct` never uses LibreOffice, and
+   * `libreoffice` always does, as LiteParse. Default `auto`.
+   */
+  officeReader: "auto" | "direct" | "libreoffice";
+  /** Also read hidden sheets, rows and columns of Excel files. Default false. */
+  includeHiddenCells: boolean;
 }
 
 /**

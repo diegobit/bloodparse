@@ -1,0 +1,52 @@
+namespace bloodparse;
+
+/// All events, as `<name`, `>name` and the text itself.
+priv fn events(s: str) -> str {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let x = XmlScan {}
+    while true {
+        let e = x.next(s)
+        if e == .Done { break }
+        let t = std.text.from_utf8_lossy(bytes[x.from..x.to])
+        out.push(match e { .Start => "<$t", .End => ">$t", _ => t })
+    }
+    if x.broken { out.push("broken") }
+    std.text.join(out, " ")
+}
+
+test "elements and text" {
+    assert events("<?xml version='1.0'?><a:b x='>'><c/>hi</a:b >") == "<b <c >c hi >b"
+    assert events("<a><!-- <b> --><![CDATA[<c>]]></a>") == "<a <c> >a"
+    assert events("<a/ >") == "<a" || events("<a / >").starts_with("<a")
+}
+
+test "a document type can't grow anything" {
+    let s = "<!DOCTYPE a [<!ENTITY x \"yyyy>\"><!ENTITY z \"&x;&x;\">]><a>&z;</a>"
+    assert events(s) == "<a &z; >a"
+    let out = std.bytes.Bytes.new()
+    push_xml_text(mut out, "&z;&lt;&#65;&#x42;&amp;amp;&", false)
+    assert std.text.from_utf8_lossy(out) == "&z;<AB&amp;&"
+}
+
+test "broken XML ends" {
+    for s in ["<", "<a", "<a x='", "<!--", "<![CDATA[", "<!DOCTYPE [", "<?"] { assert events(s) == "broken" }
+    assert events("") == "" && events("<a>") == "<a"
+}
+
+test "attributes" {
+    let s: str = "<c r:id = \"x&amp;y\" n='12' hidden=\"1\" bad/>"
+    let x = XmlScan {}
+    let _ = x.next(s)
+    assert x.text_of(s, "id") == "x&y" && x.number_of(s, "n") == .Some(12) && x.is_on(s, "hidden")
+    assert x.attribute(s, "none").is_none() && x.text_of(s, "none") == ""
+}
+
+test "skipping" {
+    let s = "<a><b><b/><c>x</c></b><d/></a>"
+    let x = XmlScan {}
+    let _ = x.next(s)
+    let _ = x.next(s)
+    x.skip(s)
+    assert x.next(s) == .Start && x.is(s, "d")
+}

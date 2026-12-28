@@ -52,7 +52,9 @@ CONFIGS = [
 ]  # LiteParse without Tesseract has OCR off, so they all say whether it is on
 
 
-OWN_OPTIONS = {"svg_linked_pictures": "False", "svgLinkedPictures": False}  # with the default LiteParse can't say
+# with the default LiteParse can't say
+OWN_OPTIONS = {"svg_linked_pictures": "False", "svgLinkedPictures": False, "office_reader": "'auto'", "officeReader": "auto",
+               "include_hidden_cells": "False", "includeHiddenCells": False}
 
 
 def camel(name):

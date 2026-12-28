@@ -9,7 +9,26 @@ The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password
 `-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
 
 ## Office files
-LibreOffice makes a PDF of a Word, Excel, PowerPoint, OpenDocument, RTF or CSV file first, as in LiteParse. Install it with
+
+### Excel
+`.xlsx` and `.xlsm` files are read straight from the file for Markdown and text, without LibreOffice and in milliseconds. Each
+sheet is a page. In Markdown its name is a heading, tables come apart where a row is empty, and lines of text above and below them
+are paragraphs. In plain text there is a tab between columns. Numbers and dates look as Excel shows them, but for dates
+in the system's own short format, which come out as 2026-03-04. Links, comments, text boxes, and the titles or descriptions of charts and pictures are there too.
+
+Hidden sheets, rows and columns are left out, with a note that says so; `--include-hidden` reads them. Headers and footers for
+printing are left out.
+
+Files written by a program other than a spreadsheet, such as a script, often have formulas without results. If LibreOffice is
+installed, it reads them, as it works the results out. If not, the formulas themselves are shown, with a message that says so.
+A file whose text would take more than 256 MB is not read.
+
+JSON has a place for each word, so there LibreOffice makes a PDF first, as for the files below. So it does with an option about
+pages, such as `--target-pages` or `--extract-images`, and for a file with a password or one that is damaged.
+`--office-reader libreoffice` always goes that way, as LiteParse does, and `--office-reader direct` never does.
+
+### All others
+LibreOffice makes a PDF of a Word, PowerPoint, OpenDocument, RTF, CSV or older Excel file first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
 one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
 other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.

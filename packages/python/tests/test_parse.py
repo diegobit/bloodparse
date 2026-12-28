@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -228,6 +229,22 @@ def test_picture_files(pdfs, name):
     assert parser.parse(picture).num_pages == 1
     assert parser.parse(picture.read_bytes()).num_pages == 1
     assert len(parser.screenshot(picture)) == 1
+
+
+def test_excel_files_without_libreoffice(tmp_path):
+    relation = "<Relationships><Relationship Id='1' Type='x/{}' Target='{}'/></Relationships>"
+    cell = "<worksheet><sheetData><row><c><v>1.50</v></c><c t='str'><v>a|b</v></c></row></sheetData></worksheet>"
+    file = tmp_path / "small.xlsx"
+    with zipfile.ZipFile(file, "w") as z:
+        z.writestr("_rels/.rels", relation.format("officeDocument", "xl/workbook.xml"))
+        z.writestr("xl/workbook.xml", "<workbook xmlns:r='r'><sheets><sheet name='Costs' r:id='1'/></sheets></workbook>")
+        z.writestr("xl/_rels/workbook.xml.rels", relation.format("worksheet", "s.xml"))
+        z.writestr("xl/s.xml", cell)
+    result = LiteParse(output_format="markdown", quiet=True, office_reader="direct").parse(file)
+    assert result.text == "## Costs\n\n| 1.5 | a\\|b |\n|---|---|\n"
+    assert result.pages[0].page_label == "Costs" and result.num_pages == 1
+    with pytest.raises(ValueError):
+        LiteParse(office_reader="excel")
 
 
 def test_svg_files_show_other_files_only_when_allowed(pdfs, tmp_path):

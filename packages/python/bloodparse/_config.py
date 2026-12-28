@@ -61,6 +61,8 @@ _DEFAULTS: Dict[str, Any] = {
     "include_complexity": False,
     "extract_vector_graphics": False,
     "svg_linked_pictures": False,
+    "office_reader": "auto",
+    "include_hidden_cells": False,
 }
 
 
@@ -132,6 +134,14 @@ def _image_mode(value: Any) -> str:
     return "embed" if value == "embed" else "placeholder"
 
 
+def _office_reader(value: Any) -> str:
+    if value not in ("auto", "direct", "libreoffice"):
+        raise ValueError(
+            f"invalid office_reader: {value} (expected 'auto', 'direct', or 'libreoffice')"
+        )
+    return str(value)
+
+
 def _crop_box(value: Any) -> Dict[str, float]:
     top, right, bottom, left = map(_float, value)
     return {"top": top, "right": right, "bottom": bottom, "left": left}
@@ -158,6 +168,7 @@ _CHECKS: Dict[str, Callable[[Any], Any]] = {
     "table_model": _path,
     "ocr_hedge_delays_ms": lambda value: [_int(_U64)(delay) for delay in value],
     "crop_box": _crop_box,
+    "office_reader": _office_reader,
     "page_orientation_corrections": _corrections,
 }
 

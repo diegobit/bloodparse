@@ -25,6 +25,20 @@ others fetch, such as calling functions by their address.
    each page into blocks (`page_markdown.blood`, `page_blocks.blood`, `region_blocks.blood`) and then writes them
    (`markdown_writer.blood`). `--extract-blocks` lists those same blocks with the page, in JSON too (`layout_blocks.blood`).
 
+## Excel files without a PDF
+For Markdown and text, an Excel file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
+PDF if the file can't be read. A sheet has no pages and no places in points, so everything that needs those goes the long way.
+
+1. `zip_package.blood` finds the parts in the ZIP file, checks them and limits what they may unpack to. `xml_scan.blood` walks
+   through their XML without a tree. `office_document.blood` has what Office formats share: relations between parts, and escaping.
+2. `workbook.blood` reads the list of sheets, then each sheet. `sheet_cells.blood` turns its XML into cells of 16 bytes that
+   point into one long text; a large sheet is unpacked and read a megabyte at a time. `number_format.blood` writes numbers
+   and dates as Excel shows them.
+3. `sheet_layout.blood` drops what doesn't show and finds the tables: cells between empty rows, and the tables that
+   Excel itself knows. `sheet_text.blood` writes them. `drawing_text.blood` reads text boxes, pictures and charts.
+
+None of this needs PDFium, files or other services: it goes from bytes to text.
+
 ## Where to look
 
 | For | Files |

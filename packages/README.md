@@ -73,6 +73,9 @@ link-arg=dynamic_lookup`. If Node can't load the other one ("mis-aligned LINKEDI
   by default, where LiteParse's own command has installed them.
 - `svgLinkedPictures` / `svg_linked_pictures` is new. Without it, an SVG file shows no pictures out of other files, which
   LiteParse's packages always do.
+- `officeReader` / `office_reader` and `includeHiddenCells` / `include_hidden_cells` are new. For Markdown and text an Excel
+  file is read without LibreOffice, unless `libreoffice` is asked for: each sheet is a page with `pageLabel`, without a size
+  or text items.
 - The command that comes with them is the program itself, so it has no `--config` in Node.
 - An option of the wrong type is refused in other words, and so is a number that isn't finite, such as `dpi` infinity,
   which LiteParse takes. JSON has no such numbers. `parsePages` in Node refuses them too.

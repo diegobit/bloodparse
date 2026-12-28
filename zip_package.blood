@@ -1,0 +1,258 @@
+/// The ZIP file that a Word, Excel or PowerPoint file is, read from memory. Files may come from anyone, so nothing here
+/// trusts a size that the file claims: what is unpacked has limits, each part on its own and all together.
+///
+/// Not ported from LiteParse, which has LibreOffice read such files.
+namespace bloodparse;
+
+/// Why a file couldn't be read without LibreOffice.
+@derive(Eq, Show)
+pub enum OfficeError {
+    /// It is damaged, protected by a password or of an older kind. LibreOffice may still open it.
+    Unreadable(str)
+    /// It would take more memory than such a file may.
+    TooLarge(str)
+}
+
+pub fn OfficeError.message(e: OfficeError) -> str {
+    match e { .Unreadable(m) | .TooLarge(m) => m.clone() }
+}
+
+/// The most bytes that all parts of a file together may unpack to, and how many parts there may be.
+priv const MOST_UNPACKED: u64 = 4 * 1024 * 1024 * 1024
+priv const MOST_PARTS: u64 = 100_000
+/// The most for a part that is unpacked as a whole. Only the cells of a sheet are read piece by piece.
+priv const MOST_PART: u64 = 1024 * 1024 * 1024
+/// The same for a part that isn't a sheet or the text of a document.
+priv const MOST_SMALL_PART: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+pub struct ZipPart {
+    name_from: u64
+    name_len: u64
+    method: u64
+    crc: u32
+    packed: u64
+    size: u64
+    /// Where the header in front of its data starts.
+    at: u64
+}
+
+pub struct ZipPackage {
+    parts: Vec<ZipPart>
+    /// Where each is in `parts`, by its name as `known_name` writes it.
+    places: Map<str, u64>
+    /// How many bytes may still be unpacked.
+    left: u64 = MOST_UNPACKED
+}
+
+priv fn bad_package() -> OfficeError { .Unreadable("the file is damaged, or no Word, Excel or PowerPoint file") }
+
+fn le16(d: [u8], i: u64) -> u64 { d[i].to_u64() + (d[i + 1].to_u64() << 8) }
+fn le32(d: [u8], i: u64) -> u64 { le16(d, i) + (le16(d, i + 2) << 16) }
+
+/// Whether `len` bytes from `at` on are within `d`, also where `at + len` would overflow.
+priv fn holds(d: [u8], at: u64, len: u64) -> bool { at <= d.len() && len <= d.len() - at }
+
+/// Reads the list of parts at the end of the file.
+pub fn ZipPackage.open(d: [u8]) -> ZipPackage fails { OfficeError } {
+    if d.len() < 22 { fail bad_package() }
+    // the end record is followed by a comment of at most 65535 bytes
+    let end = d.len() - 22
+    let lowest = end - std.num.min(end, 65535)
+    while d[end..end + 4] != b"PK\x05\x06" {
+        if end == lowest { fail bad_package() }
+        end -= 1
+    }
+    let (count, size, from) = (le16(d, end + 10), le32(d, end + 12), le32(d, end + 16))
+    if end >= 20 && d[end - 20..end - 16] == b"PK\x06\x07" {
+        // the larger numbers of ZIP64
+        if le32(d, end - 8) != 0 { fail bad_package() }
+        let big = le32(d, end - 12)
+        if !holds(d, big, 56) || d[big..big + 4] != b"PK\x06\x06" || le32(d, big + 36) != 0 || le32(d, big + 44) != 0 || le32(d, big + 52) != 0 { fail bad_package() }
+        count = le32(d, big + 32)
+        size = le32(d, big + 40)
+        from = le32(d, big + 48)
+    }
+    if !holds(d, from, size) { fail bad_package() }
+    if count > MOST_PARTS { fail .TooLarge("the file has more than $MOST_PARTS parts") }
+    let parts: Vec<ZipPart> = []
+    let places: Map<str, u64> = Map.new()
+    let i = from
+    for _ in 0..count {
+        if !holds(d, i, 46) || d[i..i + 4] != b"PK\x01\x02" { fail bad_package() }
+        let name_len = le16(d, i + 28)
+        let extra_len = le16(d, i + 30)
+        let next = i + 46 + name_len + extra_len + le16(d, i + 32)
+        if next > d.len() { fail bad_package() }
+        if le16(d, i + 8) & 1 != 0 { fail .Unreadable("a part of the file is encrypted") }
+        let part = ZipPart { name_from: i + 46, name_len, method: le16(d, i + 10), crc: le32(d, i + 16).to_u32(), packed: le32(d, i + 20), size: le32(d, i + 24), at: le32(d, i + 42) }
+        read_large_numbers(d, i + 46 + name_len, extra_len, mut part)?
+        let name = known_name(d[i + 46..i + 46 + name_len])
+        if !places.contains(name) { places.insert(name, parts.len()) }
+        parts.push(part)
+        i = next
+    }
+    ZipPackage { parts, places }
+}
+
+/// Sizes and places of 4 GB and more stand in an extra field, and only those.
+priv fn read_large_numbers(d: [u8], from: u64, len: u64, mut part: ZipPart) fails { OfficeError } {
+    let i = from
+    while i + 4 <= from + len {
+        let n = le16(d, i + 2)
+        if le16(d, i) == 1 {
+            let at = i + 4
+            for slot in 0u64..3 {
+                let now = if slot == 0 { part.size } else if slot == 1 { part.packed } else { part.at }
+                if now != 0xFFFFFFFF { continue }
+                if at + 8 > i + 4 + n || at + 8 > from + len || le32(d, at + 4) > 0xFFFF { fail bad_package() }
+                let v = le32(d, at) + (le32(d, at + 4) << 32)
+                if slot == 0 { part.size = v } else if slot == 1 { part.packed = v } else { part.at = v }
+                at += 8
+            }
+            return
+        }
+        i += 4 + n
+    }
+}
+
+/// A part's name in the one way it is looked up: Office takes names for the same whatever their case, and some programs
+/// write \ for /.
+priv fn known_name(name: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name { out.push_byte(if c == '\\' { '/' } else { std.text.ascii_lower(c) }) }
+    out.into_str_lossy()
+}
+
+/// The part called `name`, such as "xl/workbook.xml".
+pub fn ZipPackage.find(z: ZipPackage, name: str) -> Option<ZipPart> {
+    let i = z.places.lookup(known_name(name))?
+    .Some(z.parts[i])
+}
+
+/// The bytes of a part as they are in the file.
+priv fn packed_bytes(d: [u8], p: ZipPart) -> [u8] fails { OfficeError } {
+    if !holds(d, p.at, 30) || d[p.at..p.at + 4] != b"PK\x03\x04" { fail bad_package() }
+    let from = p.at + 30 + le16(d, p.at + 26) + le16(d, p.at + 28)
+    if !holds(d, from, p.packed) { fail bad_package() }
+    d[from..from + p.packed]
+}
+
+/// Takes `n` bytes off what may still be unpacked.
+fn ZipPackage.spend(mut z: ZipPackage, n: u64) fails { OfficeError } {
+    if n > z.left { fail .TooLarge("the file unpacks to more than ${MOST_UNPACKED >> 30} GB") }
+    z.left -= n
+}
+
+/// A whole part, unpacked and checked.
+pub fn ZipPackage.read(mut z: ZipPackage, d: [u8], p: ZipPart) -> Vec<u8> fails { OfficeError } {
+    let raw = packed_bytes(d, p)?
+    if p.size > MOST_PART { fail .TooLarge("a part of the file unpacks to more than ${MOST_PART >> 30} GB") }
+    z.spend(p.size)?
+    let out: Vec<u8> = []
+    if p.method == 0 { out = raw.to_vec() }
+    else if p.method == 8 {
+        // deflate makes at most 1032 bytes of one, so a small file that claims more gets no memory for it
+        let hint = std.num.min(p.size, raw.len() * 1032 + 64)
+        let options = std.compress.deflate.Options { max_out: p.size, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: hint }
+        out = std.compress.deflate.inflate(raw, options) catch { _ => fail bad_package() }
+    } else { fail .Unreadable("the file is packed in a way that isn't supported") }
+    if out.len() != p.size || std.hash.crc32(out) != p.crc { fail bad_package() }
+    out
+}
+
+/// A part that is XML, as UTF-8, or `.None` if there is no part of this name. Those that may be large, as they hold the text
+/// of the file, take `read_large_xml`: what is read from the others takes many times their size.
+pub fn ZipPackage.read_xml(mut z: ZipPackage, d: [u8], name: str) -> Option<Vec<u8>> fails { OfficeError } {
+    if z.find(name) is .Some(p) && p.size > MOST_SMALL_PART { fail .TooLarge("a part of the file unpacks to more than ${MOST_SMALL_PART >> 20} MB") }
+    z.read_large_xml(d, name)?
+}
+
+pub fn ZipPackage.read_large_xml(mut z: ZipPackage, d: [u8], name: str) -> Option<Vec<u8>> fails { OfficeError } {
+    let .Some(p) = z.find(name) else { return .None }
+    let out = z.read(d, p)?
+    if !is_known_encoding(out) { fail other_encoding() }
+    .Some(if out.len() >= 2 && (out[0] == 0xFF && out[1] == 0xFE || out[0] == 0xFE && out[1] == 0xFF) { utf16_as_utf8(out) } else { move out })
+}
+
+fn other_encoding() -> OfficeError { .Unreadable("a part of the file is in an encoding that isn't supported") }
+
+/// Whether XML that starts like this is in UTF-8 or UTF-16.
+fn is_known_encoding(s: [u8]) -> bool {
+    if !s.starts_with(b"<?xml") { return true }
+    let x = XmlScan { to: 5, attributes_to: std.num.min(find_byte(s, 5, '>'), 300) }
+    if x.attributes_to >= s.len() { return true }
+    let name = x.text_of(s, "encoding").lower()
+    name.is_empty() || name.starts_with("utf") || name.contains("ascii")
+}
+
+priv fn utf16_as_utf8(d: [u8]) -> Vec<u8> {
+    let high = if d[0] == 0xFE { 0u64 } else { 1u64 }
+    let out = ""
+    let i: u64 = 2
+    while i + 1 < d.len() {
+        let c = (d[i + high].to_u32() << 8) + d[i + 1 - high].to_u32()
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < d.len() {
+            let low = (d[i + high].to_u32() << 8) + d[i + 1 - high].to_u32()
+            if low >= 0xDC00 && low < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        out.push_char(as_char(if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c }))
+    }
+    std.bytes.of_str(out)
+}
+
+/// Unpacks a large part piece by piece, so that it is never in memory as a whole.
+struct PartStream {
+    decoder: std.compress.gzip.Decoder
+    raw_from: u64
+    raw_to: u64
+    /// The part's checksum and size, which the decoder compares once it is through.
+    trailer: Vec<u8>
+    done: bool = false
+}
+
+/// How much is unpacked in one go.
+priv const STREAM_STEP: u64 = 1024 * 1024
+priv const PACKED_STEP: u64 = 64 * 1024
+
+/// Starts to unpack a part, or gives nothing if it isn't worth it.
+fn ZipPackage.stream(mut z: ZipPackage, d: [u8], p: ZipPart) -> Option<PartStream> fails { OfficeError } {
+    if p.method != 8 || p.size < 2 * STREAM_STEP { return .None }
+    let raw = packed_bytes(d, p)?
+    z.spend(p.size)?
+    let raw_from = p.at + 30 + le16(d, p.at + 26) + le16(d, p.at + 28)
+    // the same data with another header around it is a gzip file
+    let options = std.compress.gzip.Options.standard()
+    options.max_out = p.size
+    let decoder = std.compress.gzip.Decoder.with_options(options)
+    let nothing: Vec<u8> = []
+    let _ = decoder.push_bounded(b"\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\xFF", 0, mut nothing) catch { _ => fail bad_package() }
+    let trailer: Vec<u8> = []
+    for v in [p.crc.to_u64(), p.size & 0xFFFF_FFFF] { for i in 0..4u64 { trailer.push(((v >> (8 * i)) & 0xFF).to_u8()) } }
+    .Some(PartStream { decoder, raw_from, raw_to: raw_from + raw.len(), trailer })
+}
+
+/// Adds the next piece to `out`.
+fn PartStream.next(mut s: PartStream, d: [u8], mut out: Vec<u8>) fails { OfficeError } {
+    let goal = out.len() + STREAM_STEP
+    while out.len() < goal {
+        if s.raw_from < s.raw_to {
+            let to = std.num.min(s.raw_from + PACKED_STEP, s.raw_to)
+            let _ = s.decoder.push_bounded(d[s.raw_from..to], STREAM_STEP, mut out) catch { _ => fail bad_package() }
+            s.raw_from = to
+            if to == s.raw_to { let _ = s.decoder.push_bounded(s.trailer, STREAM_STEP, mut out) catch { _ => fail bad_package() } }
+            continue
+        }
+        let before = out.len()
+        let _ = s.decoder.push_bounded(b"", STREAM_STEP, mut out) catch { _ => fail bad_package() }
+        if out.len() == before {
+            let _ = s.decoder.finish(mut out) catch { _ => fail bad_package() }
+            s.done = true
+            return
+        }
+    }
+}

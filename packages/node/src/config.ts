@@ -58,6 +58,11 @@ function imageMode(v: unknown): string {
   return v === "embed" ? "embed" : "placeholder";
 }
 
+function officeReader(v: unknown): string {
+  if (v === "auto" || v === "direct" || v === "libreoffice") return v;
+  throw new Error(`invalid officeReader: ${v} (expected 'auto', 'direct', or 'libreoffice')`);
+}
+
 function pageRequestFields(v: unknown): Record<string, Record<string, string>> {
   const out: Record<string, Record<string, string>> = {};
   for (const [page, value] of Object.entries(object(v))) {
@@ -131,6 +136,8 @@ const OPTIONS: { [K in keyof Required<LiteParseConfig>]: [unknown, Check] } = {
   includeComplexity: [false, bool],
   extractVectorGraphics: [false, bool],
   svgLinkedPictures: [false, bool],
+  officeReader: ["auto", officeReader],
+  includeHiddenCells: [false, bool],
 };
 
 /** `cropBox` as `crop_box`. */

@@ -1,0 +1,91 @@
+/// The expected texts are Excel's own answers, mostly from the workbooks `*FormatTests.xlsx` of Apache POI's test data.
+namespace bloodparse;
+
+priv fn shown(code: str, value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    NumberFormat.parse(code).push_number(mut out, value, false)
+    std.text.from_utf8_lossy(out)
+}
+
+test "digits and decimals" {
+    assert shown("0.00", "12.344") == "12.34" && shown("000.00", "12.3") == "012.30"
+    assert shown("###.##", "12.3") == "12.3" && shown("#.##", "-12.3") == "-12.3"
+    // half away from zero, by the decimal digits
+    assert shown("0.00", "1.005") == "1.01" && shown("0", "-0.5") == "-1" && shown("0", "2.5") == "3"
+    assert shown("0", "999.6") == "1000" && shown("#,##0", "999999.5") == "1,000,000"
+    assert shown("0", "-0.2") == "0"
+    assert shown("0.0", "1E21") == "1000000000000000000000.0"
+}
+
+test "thousands, percent and signs" {
+    assert shown("#,##0", "1234567") == "1,234,567" && shown("#,##0.0,", "1234567") == "1,234.6"
+    assert shown("0.0,,\"M\"", "12345678") == "12.3M"
+    assert shown("0%", "0.256") == "26%" && shown("0.0%", "-0.03") == "-3.0%"
+    assert shown("\"$$\"#,##0.00;(\"$$\"#,##0.00)", "-99.9") == "($$99.90)"
+    assert shown("[$$€-407] #,##0", "1234") == "€ 1,234"
+    assert shown("[Red]-0.0;[Blue]0.0", "3") == "-3.0"
+    assert shown("0;-0;\"none\"", "0") == "none"
+}
+
+test "conditions choose a section" {
+    let code = "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"K\";0"
+    assert shown(code, "2500000") == "2.5M" && shown(code, "2500") == "2.5K" && shown(code, "25") == "25"
+}
+
+test "exponents and fractions" {
+    assert shown("0.00E+00", "12345") == "1.23E+04" && shown("0.00E+00", "0.00012") == "1.20E-04"
+    assert shown("##0.0E+0", "12345") == "12.3E+3"
+    assert shown("# ?/?", "0.75").trim() == "3/4" && shown("# ?/?", "2.5") == "2 1/2"
+    assert shown("# ??/100", "1.25") == "1 25/100"
+}
+
+test "dates" {
+    assert shown("dd-mm-yyyy", "45658") == "01-01-2025" && shown("d-m-y h:m:s", "37653.1702084375") == "1-2-03 4:5:6"
+    assert shown("dddd, mmmm d, yyyy", "19278") == "Saturday, October 11, 1952"
+    assert shown("mmm-yy", "36585") == "Feb-00" && shown("h:mm AM/PM", "0.5") == "12:00 PM" && shown("h:mm AM/PM", "0") == "12:00 AM"
+    // Excel takes 1900 for a leap year
+    assert shown("yyyy-mm-dd", "59") == "1900-02-28" && shown("yyyy-mm-dd", "60") == "1900-02-29" && shown("yyyy-mm-dd", "61") == "1900-03-01"
+    assert shown(built_in_format(14), "45658") == "2025-01-01"
+    assert shown("yyyy-mm-dd", "2958465") == "9999-12-31"
+    // no dates
+    assert shown("yyyy-mm-dd", "-1") == "-1" && shown("yyyy-mm-dd", "2958466") == "2958466"
+}
+
+test "dates counted from 1904" {
+    let out = std.bytes.Bytes.new()
+    NumberFormat.parse("yyyy-mm-dd").push_number(mut out, "0", true)
+    out.push_byte(' ')
+    NumberFormat.parse("[h]:mm").push_number(mut out, "1.5", true)
+    assert std.text.from_utf8_lossy(out) == "1904-01-01 36:00"
+}
+
+test "times and minutes" {
+    assert shown("[h]:mm:ss", "3.14159") == "75:23:53" && shown("[mm]:ss.0", "0.08546296296296296") == "123:04.0"
+    assert shown("[h]:m:s.000", "-0.08546296296296296") == "-2:3:4.000"
+    assert shown("mm:ss", "0.5") == "00:00" && shown("h:mm", "0.99999") == "23:59"
+    assert shown("mm/dd hh:mm", "45658.5") == "01/01 12:00"
+}
+
+test "general" {
+    assert shown("General", "0.1") == "0.1" && shown("General", "0.30000000000000004") == "0.3"
+    assert shown("General", "1E+25") == "1E+25" && shown("General", "-12") == "-12" && shown("General", "10.0") == "10" && shown("General", "0.00") == "0" && shown("General", ".5") == "0.5"
+    assert shown("General", "oops") == "oops"
+}
+
+test "text" {
+    let out = std.bytes.Bytes.new()
+    let f = NumberFormat.parse("0;-0;0;\"<\"@\">\"")
+    f.push_text(mut out, "a")
+    assert std.text.from_utf8_lossy(out) == "<a>" && !f.keeps_text() && NumberFormat.parse("@").keeps_text() && NumberFormat.parse("0").keeps_text()
+}
+
+test "fractions of large numbers" {
+    assert shown("# ?/?", "1E+20") == "100000000000000000000" && shown("# ?/?", "2.5") == "2 1/2"
+    assert shown("# ?/99999999999999999999999", "1.5").len() < 100
+}
+
+test "odd formats end" {
+    for code in ["", ";", ";;;", "[", "\"", "\\", "[$$", "_", "*", "0E", "/", "?/", "[>]0", "0.0.0", "yyyyyyyyyyyyyyyyyyyyyyyyy", "ssssss.0000000000000000000", "[ssssssssssssssssssssssssssssssss]", "AM/P", "#,,,,,,,,,,,,,,,,,", "%%%%%%%%%%%%%%%%%"] {
+        for value in ["0", "1", "-1.5", "1E300", "1E-300", "123456789012345678901234567890"] { assert shown(code, value).len() < 10_000 }
+    }
+}

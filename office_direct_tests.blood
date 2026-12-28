@@ -1,0 +1,31 @@
+namespace bloodparse;
+
+priv fn choice(name: str, c: LiteParseConfig) -> str {
+    match (try reads_directly(name, c)) { .Ok(true) => "direct", .Ok(false) => "LibreOffice", .Err(e) => e.message() }
+}
+
+test "which reader takes a file" {
+    let text = LiteParseConfig { output_format: .Text }
+    assert choice("a.xlsx", text) == "direct" && choice("b.XLSM", LiteParseConfig { output_format: .Markdown, table_model: .Some("m") }) == "direct"
+    assert choice("a.xls", text) == "LibreOffice" && choice("a.xlsx", LiteParseConfig {}) == "LibreOffice"
+    assert choice("a.xlsx", LiteParseConfig { output_format: .Text, target_pages: .Some("1") }) == "LibreOffice"
+    assert choice("a.xlsx", LiteParseConfig { output_format: .Markdown, image_mode: .Embed }) == "LibreOffice"
+    assert choice("a.xlsx", LiteParseConfig { output_format: .Text, office_reader: .Libreoffice }) == "LibreOffice"
+    assert choice("a.xlsx", LiteParseConfig { office_reader: .Direct }) == "invalid config: JSON output needs LibreOffice, so office_reader can't be direct"
+}
+
+test "sheets become pages" {
+    let d = OfficeDocument { total_pages: 3, pages: [OfficePage { label: .Some("A"), content: "a\n" }, OfficePage { content: "b\n" }] }
+    let r = office_result(d, true)
+    assert r.total_pages == 3 && r.markdown == "a\n\nb\n" && r.pages[0].page_label == .Some("A") && r.pages[1].page_number == 2 && r.pages[1].text == "b\n"
+}
+
+test "formulas without results go to LibreOffice if there is one" {
+    let d = made_workbook("<sheetData><row><c><f>1+1</f></c></row></sheetData>", [])
+    provide { std.sys.Host } {
+        let auto: Result<Option<ParseResult>, ParseError> = try parse_office(d, LiteParseConfig { output_format: .Text, quiet: true })
+        let direct: Result<Option<ParseResult>, ParseError> = try parse_office(d, LiteParseConfig { output_format: .Text, office_reader: .Direct, quiet: true })
+        assert auto is .Ok(a) && a.is_none() == find_libre_office().is_some()
+        assert direct is .Ok(.Some(r)) && r.pages[0].text.ends_with("=1+1\n")
+    }
+}

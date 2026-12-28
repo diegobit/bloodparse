@@ -1,0 +1,240 @@
+/// Finds the tables and the lines of text of an Excel sheet: which cells show, and which of them belong together.
+namespace bloodparse;
+
+/// Cells that belong together.
+struct SheetBlock {
+    /// Indexes of its cells, row after row.
+    cells: Vec<u32>
+    /// Its columns that have any, in order.
+    columns: Vec<u32>
+    rows: u64
+    top: u32
+    left: u32
+}
+
+/// Which rows and columns don't show.
+struct HiddenPlaces {
+    rows: Set<u32> = Set.new()
+    columns: Vec<bool> = []
+}
+
+fn HiddenPlaces.has(h: HiddenPlaces, row: u32, column: u32) -> bool {
+    let c = column.to_u64()
+    c < h.columns.len() && h.columns[c] || !h.rows.is_empty() && h.rows.contains(row)
+}
+
+fn hidden_places(sheet: SheetData) -> HiddenPlaces {
+    let out = HiddenPlaces {}
+    for r in sheet.hidden_rows { out.rows.insert(r) }
+    for (a, b) in sheet.hidden_columns {
+        while out.columns.len() <= b.to_u64() { out.columns.push(false) }
+        for c in a.to_u64()..=b.to_u64() { out.columns[c] = true }
+    }
+    out
+}
+
+/// Puts the cells in order if the file has them out of it, which no spreadsheet program does.
+fn sort_cells(mut cells: Vec<SheetCell>) {
+    for i in 1..cells.len() {
+        let (a, b) = (cells[i - 1], cells[i])
+        if b.row < a.row || b.row == a.row && b.column <= a.column {
+            let sorted = std.mem.take(mut cells)
+            sorted.sort_by_key({ c => (c.row.to_u64() << 16) + c.column.to_u64() })
+            for c in sorted {
+                // of two cells at one place the last counts
+                if !cells.is_empty() && cells[cells.len() - 1].row == c.row && cells[cells.len() - 1].column == c.column { let _ = try cells.pop() }
+                cells.push(c)
+            }
+            return
+        }
+    }
+}
+
+/// The index of the first cell at `row` and `column` or after.
+priv fn first_cell_from(cells: [SheetCell], row: u32, column: u32) -> u64 {
+    let (a, b) = (0u64, cells.len())
+    while a < b {
+        let m = (a + b) / 2
+        if cells[m].row < row || cells[m].row == row && cells[m].column.to_u32() < column { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+/// How many steps to take over cells in merged ones. A file whose merged cells lie over each other, which Excel
+/// refuses, could ask for any number.
+priv const MOST_MERGE_STEPS: u64 = 20_000_000
+
+/// Takes out what doesn't show: hidden rows and columns, and what merged cells cover. Gives how many cells with text
+/// were hidden.
+fn drop_unseen(mut cells: Vec<SheetCell>, merges: [CellRange], hidden: HiddenPlaces) -> u64 {
+    let gone: Vec<bool> = []
+    if !merges.is_empty() {
+        gone = Vec.filled(cells.len(), false)
+        let steps: u64 = 0
+        for m in merges {
+            let i = first_cell_from(cells, m.top, m.left)
+            while i < cells.len() && cells[i].row <= m.bottom && steps < MOST_MERGE_STEPS {
+                steps += 1
+                let c = cells[i]
+                if c.column.to_u32() > m.right {
+                    // on to the next row
+                    i = if c.row == m.bottom { cells.len() } else { first_cell_from(cells, c.row + 1, m.left) }
+                    continue
+                }
+                if c.column.to_u32() >= m.left && !(c.row == m.top && c.column.to_u32() == m.left) { gone[i] = true }
+                i += 1
+            }
+        }
+    }
+    let none_hidden = hidden.rows.is_empty() && hidden.columns.is_empty()
+    if none_hidden && gone.is_empty() { return 0 }
+    let count: u64 = 0
+    let kept: u64 = 0
+    for i in 0..cells.len() {
+        if !gone.is_empty() && gone[i] { continue }
+        let c = cells[i]
+        if hidden.has(c.row, c.column.to_u32()) {
+            count += 1
+            continue
+        }
+        cells[kept] = c
+        kept += 1
+    }
+    cells.truncate(kept)
+    count
+}
+
+/// Splits the cells at rows without any. The tables that Excel knows stand alone, also next to each other.
+fn sheet_blocks(sheet: SheetData, cells: [SheetCell], tables: [CellRange], hidden: HiddenPlaces) -> Vec<SheetBlock> {
+    let out: Vec<SheetBlock> = []
+    let wide = wide_tables(cells, tables)
+    let of_table: Vec<Vec<u32>> = wide.map { _ => [] }
+    let bottoms: Map<u64, u32> = Map.new()
+    for m in sheet.merges { if m.bottom > m.top { bottoms.insert((m.top.to_u64() << 16) + m.left.to_u64(), m.bottom) } }
+    let hidden_rows = hidden.rows.items()
+    hidden_rows.sort()
+    let current: Vec<u32> = []
+    // the last row that the block reaches, also with a merged cell
+    let reach: u32 = 0
+    // the first table that doesn't end above the current row
+    let near: u64 = 0
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let place = c.column.to_u32()
+        while near < wide.len() && wide[near].bottom < c.row { near += 1 }
+        let t = near
+        let taken = false
+        while t < wide.len() && wide[t].top <= c.row {
+            let w = wide[t]
+            if c.row <= w.bottom && place >= w.left && place <= w.right {
+                of_table[t].push(i.to_u32())
+                taken = true
+                break
+            }
+            t += 1
+        }
+        if taken { continue }
+        if !current.is_empty() && c.row > reach + 1 && any_shown(hidden_rows, reach + 1, c.row) && !(c.row == reach + 2 && continues_table(sheet, cells, current, i)) {
+            out.push(block_of(cells, current))
+            current = []
+        }
+        if current.is_empty() { reach = 0 }
+        current.push(i.to_u32())
+        reach = std.num.max(reach, c.row)
+        if !bottoms.is_empty() && bottoms.lookup((c.row.to_u64() << 16) + c.column.to_u64()) is .Some(b) { reach = std.num.max(reach, b) }
+    }
+    if !current.is_empty() { out.push(block_of(cells, current)) }
+    for t in of_table { if !t.is_empty() { out.push(block_of(cells, t.clone())) } }
+    if !tables.is_empty() { out.sort_by_key({ b => (b.top.to_u64() << 16) + b.left.to_u64() }) }
+    out
+}
+
+/// Whether the row that starts with cell `from`, after one empty row, goes on with the table in `current`: it has numbers
+/// where the last row has some, and nothing beside the table. A row of years starts a table of its own.
+priv fn continues_table(sheet: SheetData, cells: [SheetCell], current: [u32], from: u64) -> bool {
+    let row = cells[from].row
+    let last = cells[current[current.len() - 1].to_u64()].row
+    let to = from
+    let (numbers, years, shared) = (0u64, 0u64, 0u64)
+    while to < cells.len() && cells[to].row == row {
+        let c = cells[to]
+        to += 1
+        if !c.number { continue }
+        numbers += 1
+        let t = sheet.text.view_of()[c.from.to_u64()..c.from.to_u64() + c.len.to_u64()]
+        if t.len() == 4 && (t.starts_with(b"19") || t.starts_with(b"20")) { years += 1 }
+    }
+    if to - from < 2 || years == numbers { return false }
+    let left = cells[current[0].to_u64()].column
+    let right: u16 = 0
+    let i = current.len()
+    // the last rows tell enough
+    while i > 0 && current.len() - i < 200 {
+        i -= 1
+        let c = cells[current[i].to_u64()]
+        left = std.num.min(left, c.column)
+        right = std.num.max(right, c.column)
+        if c.row == last && c.number { for k in from..to { if cells[k].number && cells[k].column == c.column { shared += 1 } } }
+    }
+    shared > 0 && cells[from].column >= left && cells[to - 1].column <= right
+}
+
+/// Whether any of the rows from `a` up to `b` shows.
+priv fn any_shown(hidden: [u32], a: u32, b: u32) -> bool {
+    let (lo, hi) = (0u64, hidden.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if hidden[m] < a { lo = m + 1 } else { hi = m }
+    }
+    let count = (b - a).to_u64()
+    // hidden rows have no gap between them if as many as there are rows lie in a row
+    !(lo + count <= hidden.len() && hidden[lo + count - 1] == b - 1)
+}
+
+/// How many cells to look at for the columns next to tables. Tables that lie over each other could ask for any number.
+priv const MOST_TABLE_STEPS: u64 = 100_000_000
+
+/// The tables with the columns right next to them, such as notes that someone wrote there, from top to bottom.
+priv fn wide_tables(cells: [SheetCell], tables: [CellRange]) -> Vec<CellRange> {
+    let out: Vec<CellRange> = []
+    let steps: u64 = 0
+    for t in tables {
+        let used: Vec<bool> = Vec.filled(most_columns() + 2, false)
+        let i = first_cell_from(cells, t.top, 0)
+        while i < cells.len() && cells[i].row <= t.bottom && steps < MOST_TABLE_STEPS {
+            used[cells[i].column.to_u64()] = true
+            i += 1
+            steps += 1
+        }
+        // up to the tables beside it
+        let (left, right) = (0u32, most_columns().to_u32() + 1)
+        for o in tables {
+            if o == t || o.top > t.bottom || t.top > o.bottom { continue }
+            if o.left < t.left { left = std.num.max(left, std.num.min(o.right, t.left - 1)) }
+            if o.right > t.right { right = std.num.min(right, std.num.max(o.left, t.right + 1)) }
+        }
+        let w = t
+        while w.left > left + 1 && used[w.left.to_u64() - 1] { w.left -= 1 }
+        while w.right + 1 < right && used[w.right.to_u64() + 1] { w.right += 1 }
+        out.push(w)
+    }
+    out.sort_by_key({ t => (t.top.to_u64() << 16) + t.left.to_u64() })
+    out
+}
+
+priv fn block_of(cells: [SheetCell], move at: Vec<u32>) -> SheetBlock {
+    let used: Vec<bool> = Vec.filled(most_columns() + 1, false)
+    let rows: u64 = 0
+    let last: u32 = 0
+    for i in at {
+        let c = cells[i.to_u64()]
+        used[c.column.to_u64()] = true
+        if c.row != last { rows += 1 }
+        last = c.row
+    }
+    let columns: Vec<u32> = []
+    for i in 0..used.len() { if used[i] { columns.push(i.to_u32()) } }
+    let top = cells[at[0].to_u64()].row
+    let left = columns[0]
+    SheetBlock { cells: at, columns, rows, top, left }
+}

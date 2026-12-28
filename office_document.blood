@@ -1,0 +1,162 @@
+/// What the readers of Word, Excel and PowerPoint files have in common: what they are asked for, what they give, and how
+/// the parts of such a file refer to each other.
+namespace bloodparse;
+
+/// What to read, from the configuration.
+@derive(Copy)
+pub struct OfficeOptions {
+    /// Markdown, or else plain text.
+    markdown: bool = true
+    links: bool = true
+    /// Show where pictures are.
+    images: bool = true
+    /// Read hidden sheets, rows and columns too.
+    hidden: bool = false
+    max_pages: u64 = 1000
+}
+
+/// A sheet, a slide, or the whole of a text document.
+pub struct OfficePage {
+    /// The name of the sheet, if it is one.
+    label: Option<str> = .None
+    content: str
+}
+
+pub struct OfficeDocument {
+    pages: Vec<OfficePage> = []
+    /// How many there are, also past `max_pages`.
+    total_pages: u64 = 0
+    /// What was left out, for the user.
+    notes: Vec<str> = []
+    /// How many cells have a formula without a result, as in files that no spreadsheet program has saved.
+    unsaved: u64 = 0
+}
+
+/// The most text that a document may give, as Markdown or not. A small file can ask for any amount, with one long string in
+/// each of its cells.
+const MOST_WRITTEN: u64 = 256 * 1024 * 1024
+
+/// Fails if there are more bytes of text than that.
+@inline
+fn check_written(n: u64) fails { OfficeError } { if n > MOST_WRITTEN { fail .TooLarge("the text of the file would take more than ${MOST_WRITTEN >> 20} MB") } }
+
+/// Links to longer addresses are left out, and their text stays.
+priv const MOST_ADDRESS: u64 = 8192
+
+/// From one part of the file to another, or to somewhere else.
+priv struct Relation {
+    id: str
+    /// The last part of its type, such as "worksheet".
+    kind: str
+    /// The name of the other part, or an address if it is `external`.
+    target: str
+    external: bool
+}
+
+/// The relations of a part, such as "xl/workbook.xml", or of the file itself with "".
+fn read_relations(mut z: ZipPackage, d: [u8], name: str) -> Vec<Relation> fails { OfficeError } {
+    let slash: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' { slash = i + 1 } }
+    let folder = name[0..slash].clone()
+    let out: Vec<Relation> = []
+    let .Some(s) = z.read_xml(d, "${folder}_rels/${name[slash..]}.rels")? else { return out }
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if !x.is(s, "Relationship") { continue }
+                let external = x.text_of(s, "TargetMode") == "External"
+                let target = x.text_of(s, "Target")
+                // a link may be used in any number of places
+                if external && target.len() > MOST_ADDRESS { target = "" }
+                let kind = x.text_of(s, "Type")
+                out.push(Relation {
+                    id: x.text_of(s, "Id")
+                    kind: kind.split("/")[kind.split("/").len() - 1].clone()
+                    target: if external { move target } else { part_path(folder, target) }
+                    external
+                })
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    out
+}
+
+fn damaged_part() -> OfficeError { .Unreadable("the XML of a part of the file is damaged") }
+
+/// The name of the part at `target`, seen from `folder`.
+priv fn part_path(folder: str, target: str) -> str {
+    let whole = if target.starts_with("/") { target.clone() } else { "$folder$target" }
+    let kept: Vec<str> = []
+    for step in whole.split("/") {
+        if step == ".." { let _ = try kept.pop() } else if !step.is_empty() && step != "." { kept.push(step.clone()) }
+    }
+    std.text.join(kept, "/")
+}
+
+fn relations_by_id(all: [Relation]) -> Map<str, Relation> {
+    let out: Map<str, Relation> = Map.new()
+    for r in all { if !out.contains(r.id) { out.insert(r.id.clone(), r.clone()) } }
+    out
+}
+
+fn related(all: [Relation], id: str) -> Option<Relation> {
+    for r in all { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+fn first_of_kind(all: [Relation], kind: str) -> Option<str> {
+    for r in all { if r.kind == kind && !r.external { return .Some(r.target.clone()) } }
+    .None
+}
+
+/// Text of a file as a paragraph of Markdown, in which nothing at the start of a line makes it a heading, a list, a quote
+/// or a table.
+fn escape_paragraph(text: str) -> str {
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if !first { out.push("  \n") }
+        first = false
+        let t = escape_tags(escape_inline(line.trim()))
+        let digits: u64 = 0
+        while digits < t.len() && t.byte(digits) >= '0' && t.byte(digits) <= '9' { digits += 1 }
+        if digits > 0 && digits < 10 && digits + 1 < t.len() && (t.byte(digits) == '.' || t.byte(digits) == ')') && t.byte(digits + 1) == ' ' {
+            out.push(t[0..digits])
+            out.push("\\")
+            out.push(t[digits..])
+            continue
+        }
+        if !t.is_empty() && "#>|+-=~".contains(t[0..t.floor_char_boundary(1)]) && t.byte(0) < 0x80 { out.push("\\") }
+        out.push(t)
+    }
+    out
+}
+
+/// Keeps text such as `<b>` from being taken for HTML. "a < b" stays as it is.
+priv fn escape_tags(s: str) -> str {
+    if !s.contains("<") { return s.clone() }
+    let out = ""
+    for i in 0..s.len() {
+        if s.byte(i) == '<' && i + 1 < s.len() && opens_tag(s.byte(i + 1)) { out.push("\\") }
+        if s.is_char_boundary(i) { out.push(s[i..s.floor_char_boundary(std.num.min(i + 4, s.len()))][0..character_len(s.byte(i))]) }
+    }
+    out
+}
+
+@inline
+fn opens_tag(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '/' || c == '!' || c == '?' }
+
+/// A link to `url`, which comes from the file, so that nothing in it ends the link early.
+fn office_link(text: str, url: str) -> str { apply_link(text, url.replace("<", "%3C").replace(">", "%3E").replace("\n", "").replace("\r", "")) }
+
+/// Reads a Word, Excel or PowerPoint file from memory without LibreOffice. `Unreadable` means that LibreOffice may still
+/// open it.
+pub fn read_office(d: [u8], options: OfficeOptions) -> OfficeDocument fails { OfficeError } {
+    let z = ZipPackage.open(d)?
+    let main = first_of_kind(read_relations(mut z, d, "")?, "officeDocument") ?? "xl/workbook.xml"
+    read_workbook(mut z, d, main, options)?
+}
