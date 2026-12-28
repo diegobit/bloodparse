@@ -109,6 +109,8 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       LiteParse for five made-up inputs, which are checked against results of our own in `fixtures/fixed`
 
 ## Later
+- [x] Comparison with LiteParse: speed, memory, size and build times, in [BENCHMARKS.md](BENCHMARKS.md), measured by
+      `scripts/benchmark.py` on Linux x86-64 only
 - [x] LiteParse's table models (`table_model/`, about 8,500 lines, with `resegment.rs` and their parts of `stages.rs` and
       `classify.rs`): `--table-model FILE` has a small neural network find tables, columns, the reading order, headings
       and running lines. Weights in a `.bin` file run in Blood, and `.onnx` files in ONNX Runtime, which is loaded only
@@ -120,7 +122,6 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       caller brings, and ONNX Runtime on macOS. A model that can't be read is ignored in
       both, with a warning here, and so is one whose parts don't fit together, where LiteParse mostly crashes
 - [ ] Node and Python packages, WebAssembly
-- [ ] Speed comparison with LiteParse (none has been run)
 
 ## Open decisions
 - Name: `bloodparse` is a placeholder

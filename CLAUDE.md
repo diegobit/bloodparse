@@ -27,6 +27,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   with a LiteParse build that has Tesseract
 - `scripts/compare_office.py` compares how files other than PDFs are read, with a stand-in for LibreOffice
   (`scripts/office_stand_in.sh`); with `--with LITEPARSE FILE...` those of any file with a LiteParse build and the real one
+- `scripts/benchmark.py` measures speed, memory, size and build times against LiteParse and writes the table in
+  `BENCHMARKS.md` (about 45 minutes, on an otherwise idle machine). Don't write numbers there by hand
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`

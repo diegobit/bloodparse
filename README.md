@@ -84,4 +84,6 @@ name a model in a folder you trust. If the model can't be used, a warning says s
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.
 
+[BENCHMARKS.md](BENCHMARKS.md) compares speed, memory, size and build times with LiteParse's.
+
 Apache-2.0. See [NOTICE](NOTICE).
