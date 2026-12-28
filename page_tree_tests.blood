@@ -1,0 +1,34 @@
+/// Not from LiteParse's tests.
+namespace bloodparse;
+
+/// Three pages in a tree with these two nodes, each of them after its object number.
+priv fn tree(root: str, node: str) -> bool {
+    let page = "<< /Type /Page /MediaBox [0 0 100 100] >>"
+    has_sound_page_tree(pdf_of(["<< /Type /Catalog /Pages 2 0 R >>", root.clone(), node.clone(), page.clone(), page.clone(), page.clone()]), 3)
+}
+
+const ROOT: str = "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 3 >>"
+const NODE: str = "<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>"
+
+test "a page tree with right counts is sound" {
+    assert tree(ROOT, NODE)
+    assert !has_sound_page_tree(b"%PDF-1.7", 3)
+}
+
+test "a page tree that PDFium reads in two ways isn't sound" {
+    // PDFium's count is the root's
+    assert !tree("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 4 >>", NODE)
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 1 >>")
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 5 0 R] >>")
+    // a page that is missing, there twice, or written into the list
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 9 0 R] /Count 2 >>")
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 4 0 R] /Count 2 >>")
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R << /Type /Page >>] /Count 2 >>")
+    // a node under itself
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 2 0 R] /Count 2 >>")
+    assert !tree(ROOT, "<< /Kids [4 0 R 5 0 R] /Count 2 >>")
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 /Count 1 >>")
+    assert !tree(ROOT, "<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 /C#6funt 1 >>")
+    // as many pages as kids, though one is a node
+    assert !tree("<< /Type /Pages /Kids [3 0 R 5 0 R 6 0 R] /Count 3 >>", "<< /Type /Pages /Kids [4 0 R] /Count 1 >>")
+}

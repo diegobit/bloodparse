@@ -1,0 +1,70 @@
+/// Whether a PDF's page tree is as it should be. Not from LiteParse.
+///
+/// PDFium counts the pages before a page by `/Count`, but reads page after page without it. In a file where those
+/// disagree, which page a bookmark goes to depends on what was asked before, and a bookmark can even change which page
+/// is read as page 5. So `document_bookmarks` asks in another order only where this finds nothing wrong.
+namespace bloodparse;
+
+/// Whether the tree has `pages` pages, each there once, with a right `/Count` at every node. False for a file that
+/// pkg/pdf can't read, such as an encrypted one.
+pub fn has_sound_page_tree(data: [u8], pages: u32) -> bool {
+    let count: Option<u64> = try count_page_tree(data)
+    count is .Some(n) && n == pages.to_u64()
+}
+
+priv fn count_page_tree(data: [u8]) -> u64 fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let .Some(root) = doc.root_ref else { fail .InvalidTrailer }
+    let catalog = pdf.get_obj(data, mut doc, root.0)?
+    let .Some(top) = sole_entry(data, doc, catalog, "Pages")? else { fail unsound() }
+    let .Ref { num, .. } = pdf.arena_get(doc.arena, top) else { fail unsound() }
+    let seen: Set<u32> = Set.new()
+    let (pages, is_page) = count_pages_under(data, mut doc, num, 0, mut seen)?
+    if is_page { fail unsound() }
+    pages
+}
+
+/// The pages under node `num`, and whether it is a page itself.
+priv fn count_pages_under(data: [u8], mut doc: pdf.Doc, num: u32, depth: u64, mut seen: Set<u32>) -> (u64, bool) fails { pdf.Error } {
+    if depth > pdf.MAX_DEPTH || !seen.insert(num) { fail unsound() }
+    let node = pdf.get_obj(data, mut doc, num)?
+    if !(pdf.arena_get(doc.arena, node) is .Dict { .. }) { fail unsound() }
+    let .Some(kind) = sole_entry(data, doc, node, "Type")? else { fail unsound() }
+    let kids_entry = sole_entry(data, doc, node, "Kids")?
+    let is_page = kids_entry.is_none()
+    if !pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), kind, std.bytes.of_str(if is_page { "Page" } else { "Pages" })) { fail unsound() }
+    let .Some(k) = kids_entry else { return (1, true) }
+    let kids = pdf.resolve_obj(data, mut doc, k)?
+    let .Array { start, len } = pdf.arena_get(doc.arena, kids) else { fail unsound() }
+    let count: u64 = 0
+    let has_nodes = false
+    for i in start.to_u64()..(start + len).to_u64() {
+        let .Ref { num: kid, .. } = pdf.arena_get(doc.arena, doc.arena.items()[i]) else { fail unsound() }
+        let (pages, is_leaf) = count_pages_under(data, mut doc, kid, depth + 1, mut seen)?
+        count += pages
+        if !is_leaf { has_nodes = true }
+    }
+    let .Some(c) = sole_entry(data, doc, node, "Count")? else { fail unsound() }
+    let .Int(said) = pdf.arena_get(doc.arena, pdf.resolve_obj(data, mut doc, c)?) else { fail unsound() }
+    if said < 0 || said.to_u64() != count { fail unsound() }
+    // PDFium takes all kids of such a node for pages, also one that is a node, which a bookmark may name
+    if has_nodes && count == len.to_u64() { fail unsound() }
+    (count, false)
+}
+
+priv fn unsound() -> pdf.Error { .InvalidPageTree { msg: "not as it should be" } }
+
+/// The value of `key`. Of two with that key PDFium takes the other one, and it reads `/K#69ds` as `/Kids`, so
+/// dictionaries with either are refused.
+priv fn sole_entry(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(doc.arena, dict) else { fail unsound() }
+    let (pool, streams) = (doc.arena.pool(), doc.objstm_pool.view_of())
+    let found: Option<pdf.ObjId> = .None
+    for e in doc.arena.entries()[start.to_u64()..(start + len).to_u64()] {
+        if pdf.span_eq(data, pool, streams, e.key, std.bytes.of_str(key)) {
+            if found.is_some() { fail unsound() }
+            found = .Some(e.val)
+        } else if pdf.span_to_str_lossy(data, pool, streams, e.key).contains("#") { fail unsound() }
+    }
+    found
+}

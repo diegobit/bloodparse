@@ -1,0 +1,73 @@
+/// Not from LiteParse's tests.
+namespace bloodparse;
+
+/// 1010 pages, 10 to a node, with a bookmark to each, in order, and one to `odd`. The nodes say that
+/// they have `count` pages.
+priv fn long_pdf(count: u64, odd: str) -> Vec<u8> {
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>", "", "<< /First 1115 0 R >>"]
+    let nodes = ""
+    for n in 0..101u64 {
+        nodes.push("${n + 4} 0 R ")
+        let kids = ""
+        for i in 0..10u64 { kids.push("${105 + n * 10 + i} 0 R ") }
+        objects.push("<< /Type /Pages /Parent 2 0 R /Kids [$kids] /Count $count >>")
+    }
+    objects[1] = "<< /Type /Pages /Kids [$nodes] /Count 1010 >>"
+    for i in 0..1010u64 { objects.push("<< /Type /Page /Parent ${4 + i / 10} 0 R /MediaBox [0 0 ${100 + i} 100] >>") }
+    for i in 0..1010u64 { objects.push("<< /Title (To $i) /Next ${1116 + i} 0 R /Dest [${105 + i} 0 R /Fit] >>") }
+    objects.push("<< /Title (Odd) /Dest [$odd /Fit] >>")
+    pdf_of(objects)
+}
+
+priv fn targets(bookmarks: Vec<Bookmark>) -> Vec<str> { bookmarks.map { b => "${b.target.title}: ${b.target.page_index}" } }
+
+/// What `document_bookmarks` gives, `read_bookmarks`, and the width of the page that is read as the 16th after each.
+priv fn both_ways(data: [u8], unused: bool, blocks: bool) -> (Vec<str>, Vec<str>, f32, f32) needs { Pdfium, std.sys.Fs } fails { ParseError } {
+    defer keep(data)
+    Pdfium.init()
+    let c = LiteParseConfig { outline_unused: unused, extract_blocks: blocks }
+    let fast = open_document(.Bytes(data), c)?
+    defer Pdfium.close(fast)
+    let slow = open_document(.Bytes(data), c)?
+    defer Pdfium.close(slow)
+    let (a, b) = (targets(document_bookmarks(fast, .Bytes(data), c)), targets(read_bookmarks(slow)))
+    (a, b, width_of_16th(fast), width_of_16th(slow))
+}
+
+priv fn width_of_16th(doc: Doc) -> f32 needs { Pdfium } {
+    let .Some(page) = Pdfium.load_page(doc, 15) else { return 0.0 }
+    defer Pdfium.close_page(page)
+    Pdfium.width(page)
+}
+
+test "many bookmarks are read the fast way with the same result" {
+    provide { std.sys.Host, Pdfium } {
+        // the last is a page of the document, one of its own, a page's number, or nothing
+        for odd in ["110 0 R", "<< /Type /Page >>", "7", "9999 0 R"] {
+            let (fast, slow, width, slow_width) = both_ways(long_pdf(10, odd), false, false)?
+            assert fast == slow && fast[1009] == "To 1009: 1009"
+            assert width == 115.0 && slow_width == 115.0
+        }
+    }
+}
+
+test "many bookmarks that nobody reads are left out" {
+    provide { std.sys.Host, Pdfium } {
+        let (fast, _, width, slow_width) = both_ways(long_pdf(10, "110 0 R"), true, false)?
+        assert fast.is_empty() && width == slow_width
+        // layout blocks find headings by them, whatever the output
+        let (kept, all, _, _) = both_ways(long_pdf(10, "110 0 R"), true, true)?
+        assert kept == all && kept.len() == 1011
+    }
+}
+
+test "bookmarks are read as before where the page tree is wrong" {
+    provide { std.sys.Host, Pdfium } {
+        for unused in [false, true] {
+            let (fast, slow, width, slow_width) = both_ways(long_pdf(9, "110 0 R"), unused, false)?
+            assert fast == slow && width == slow_width
+            // else this would show nothing: PDFium counts wrong here
+            assert width != 115.0
+        }
+    }
+}

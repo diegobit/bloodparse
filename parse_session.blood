@@ -62,7 +62,7 @@ priv fn without_metadata(config: LiteParseConfig) -> LiteParseConfig {
     c
 }
 
-priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium } fails { ParseError } {
+priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium, std.sys.Fs } fails { ParseError } {
     check_ported(config)?
     let (total_pages, bookmarks) = read_overview(if data is .Some(d) { .Bytes(d) } else { .File(path.clone()) }, config)?
     ParseSession {
@@ -78,13 +78,13 @@ priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseCo
 }
 
 /// How many pages the PDF has, and its bookmarks.
-fn read_overview(input: PdfInput, config: LiteParseConfig) -> (u32, Vec<Bookmark>) needs { Pdfium } fails { ParseError } {
+fn read_overview(input: PdfInput, config: LiteParseConfig) -> (u32, Vec<Bookmark>) needs { Pdfium, std.sys.Fs } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     Pdfium.init()
     let doc = open_document(input, config)?
     defer Pdfium.close(doc)
-    (std.num.max(Pdfium.page_count(doc), 0).to_u32(), read_bookmarks(doc))
+    (std.num.max(Pdfium.page_count(doc), 0).to_u32(), document_bookmarks(doc, input, config))
 }
 
 /// The next batch, or `.None` after the last one. `net` is the table model.

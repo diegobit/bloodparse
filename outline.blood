@@ -16,9 +16,79 @@ priv enum BookmarkStep { Read { bookmark: BookmarkH, level: u8 }, Done { bookmar
 @derive(std.Json)
 pub struct Bookmark { target: OutlineTarget, x: Option<f32> }
 
+/// For how many bookmarks times pages it pays to look for a faster way than `read_bookmarks`.
+priv const SLOW_LOOKUPS: u64 = 1_000_000
+
+/// With fewer pages than this each bookmark is found soon enough.
+priv const LONG_DOCUMENT: u32 = 100
+
+/// The largest file whose page tree is checked, as that takes the whole file in memory.
+priv const MOST_CHECKED_BYTES: u64 = 32 * 1024 * 1024
+
+/// What `read_bookmarks` gives for `doc`, just opened from `input`, but none if `config` says that nobody reads them
+/// and it would take long.
+///
+/// PDFium goes through the page tree for each bookmark, unless it knows its page already.
+pub fn document_bookmarks(doc: Doc, input: PdfInput, config: LiteParseConfig) -> Vec<Bookmark> needs { Pdfium, std.sys.Fs } {
+    let pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
+    if pages < LONG_DOCUMENT || !has_bookmarks(doc, SLOW_LOOKUPS / pages.to_u64() + 1) || !is_sound(input, pages) { return read_bookmarks(doc) }
+    // finding a bookmark's page can also change which page PDFium reads next, but not in a sound tree
+    if config.outline_unused && !config.extract_blocks { return [] }
+    let (out, unsure) = read_with_pages(doc, .Some(PageList { last: pages.to_i32() - 1 }))
+    if !unsure { return out }
+    let fresh: Option<Doc> = try open_document(input, config)
+    let .Some(d) = fresh else { return out }
+    defer Pdfium.close(d)
+    read_bookmarks(d)
+}
+
+/// Whether there are at least `n` steps to go through the bookmarks, which may lead back to themselves.
+priv fn has_bookmarks(doc: Doc, n: u64) -> bool needs { Pdfium } {
+    let count: u64 = 0
+    let todo: Vec<BookmarkH> = []
+    if Pdfium.first_bookmark(doc, .None) is .Some(b) { todo.push(b) }
+    while !todo.is_empty() {
+        count += 1
+        if count >= n { return true }
+        let b = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if Pdfium.next_bookmark(doc, b) is .Some(next) { todo.push(next) }
+        if Pdfium.first_bookmark(doc, .Some(b)) is .Some(child) { todo.push(child) }
+    }
+    false
+}
+
+priv fn is_sound(input: PdfInput, pages: u32) -> bool needs { std.sys.Fs } {
+    if input.len() > MOST_CHECKED_BYTES { return false }
+    match input {
+        .Bytes(data) => has_sound_page_tree(data, pages)
+        .File(_) => if input.read() is .Some(data) { has_sound_page_tree(data, pages) } else { false }
+    }
+}
+
+/// The pages that PDFium knows, which it then finds at once: all, or all but the last.
+///
+/// A bookmark may hold a page of its own in place of naming one of the document. PDFium then gives the first page it
+/// doesn't know, or none if it knows all. With the last page left out, such a bookmark can be told from others.
+@derive(Copy)
+priv struct PageList { last: i32, is_full: bool = false }
+
+/// PDFium notes every page it passes on the way to page `index`.
+priv fn know_pages_to(doc: Doc, index: i32) needs { Pdfium } {
+    let (width, height) = (0f64, 0f64)
+    let _ = Pdfium.page_size(doc, index, mut width, mut height)
+}
+
 /// The bookmarks that point at a page of this document, parents before children. One that two
 /// others lead to is there twice, as in LiteParse.
-pub fn read_bookmarks(doc: Doc) -> Vec<Bookmark> needs { Pdfium } {
+pub fn read_bookmarks(doc: Doc) -> Vec<Bookmark> needs { Pdfium } { read_with_pages(doc, .None).0 }
+
+/// The same, with `known` after PDFium was told to look at the pages first. Then the second result is whether one of
+/// them may be wrong.
+priv fn read_with_pages(doc: Doc, known: Option<PageList>) -> (Vec<Bookmark>, bool) needs { Pdfium } {
+    let list = known
+    let unsure = false
+    if list is .Some(l) { know_pages_to(doc, l.last - 1) }
     let out: Vec<Bookmark> = []
     // those that led to the one being read: the ones before it on its level, their parent and so on
     let above: Set<BookmarkH> = Set.new()
@@ -33,7 +103,7 @@ pub fn read_bookmarks(doc: Doc) -> Vec<Bookmark> needs { Pdfium } {
             .Read { bookmark, level } => {
                 if !above.insert(bookmark) { continue }
                 count += 1
-                let (page, x, y) = bookmark_target(doc, bookmark)
+                let (page, x, y) = bookmark_target(doc, bookmark, mut list, mut unsure)
                 if page is .Some(page_index) {
                     out.push(Bookmark { target: OutlineTarget { level, title: bookmark_title(bookmark), page_index, y_pdf: y }, x })
                 }
@@ -46,7 +116,7 @@ pub fn read_bookmarks(doc: Doc) -> Vec<Bookmark> needs { Pdfium } {
             }
         }
     }
-    out
+    (out, unsure)
 }
 
 /// How near the edge of a page a bookmark goes to the edge itself.
@@ -84,11 +154,19 @@ priv fn bookmark_title(b: BookmarkH) -> str needs { Pdfium } {
 }
 
 /// The page a bookmark goes to, counted from 0, and the point on it.
-priv fn bookmark_target(doc: Doc, b: BookmarkH) -> (Option<i32>, Option<f32>, Option<f32>) needs { Pdfium } {
+priv fn bookmark_target(doc: Doc, b: BookmarkH, mut list: Option<PageList>, mut unsure: bool) -> (Option<i32>, Option<f32>, Option<f32>) needs { Pdfium } {
     let dest = Pdfium.bookmark_dest(doc, b)
     if dest.is_none() && Pdfium.bookmark_action(b) is .Some(a) { dest = Pdfium.action_dest(doc, a) }
     let .Some(d) = dest else { return (.None, .None, .None) }
     let index = Pdfium.dest_page(doc, d)
+    if list is .Some(l) {
+        if index == l.last && !l.is_full {
+            know_pages_to(doc, l.last)
+            list = .Some(PageList { last: l.last, is_full: true })
+            index = Pdfium.dest_page(doc, d)
+            if index != l.last { unsure = true }
+        } else if index < 0 && l.is_full { unsure = true }
+    }
     let page: Option<i32> = if index >= 0 { .Some(index) } else { .None }
     let (has_x, has_y, has_zoom) = (0i32, 0i32, 0i32)
     let (x, y, zoom) = (0f32, 0f32, 0f32)

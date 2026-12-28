@@ -127,6 +127,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] Reading a few pages of a long manual no longer waits for its bookmarks. The first page of Intel's manual (5,364 pages,
+      4,106 bookmarks) as text takes 0.12 s in place of 1.85 s, as text doesn't show them, and as JSON or Markdown 0.48 s.
+      It needs a million bookmarks times pages, a file of at most 32 MB that isn't encrypted, and a page tree without
+      mistakes; others are read as before
 - [x] The tags of a PDF are read only for Markdown and `--extract-blocks`, which use them (`--extract-structure-tree` reads its own).
       PDFium goes through most of the document's tags again on each page. Text of the first 1,000 pages of Microsoft's MS-XLSB
       took 10.1 s of processor time and takes 4.3 s; 2,000 made-up pages with all tags in one list took 24.6 s and take
