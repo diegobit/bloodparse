@@ -3,9 +3,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { pdf } from "./support/shared.mjs";
+import { pdf, readProcess } from "./support/shared.mjs";
 
 /** Parses with an OCR server that never answers. Told so on stdin, it ends itself in the way that it was given. */
 const CALLER = `
@@ -22,9 +22,8 @@ const CALLER = `
   }`;
 
 function stat(pid) {
-  const file = `/proc/${pid}/stat`;
-  if (!existsSync(file)) return undefined;
-  const text = readFileSync(file, "utf8");
+  const text = readProcess(`/proc/${pid}/stat`);
+  if (text === undefined) return undefined;
   return { name: /\((.*)\)/.exec(text)[1], state: text.slice(text.lastIndexOf(")") + 2)[0] };
 }
 

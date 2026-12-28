@@ -130,7 +130,7 @@ priv fn convert_office_file(path: str, dir: str, password: Option<str>, mut guar
     }
     let command = std.sys.command(program)
     // Runs that share a profile fail or make nothing, so each has its own.
-    command.args = office_args(path, "$dir/out", "$dir/profile", password)
+    command.args = office_args(path, "$dir/out", "$dir/profile")
     // What LibreOffice leaves when it is stopped goes with the directory
     command.env = .Some(env_with_temp_dir("$dir/tmp"))
     let made: Result<Vec<u8>, ParseError> = try {
@@ -151,7 +151,8 @@ priv fn convert_office_file(path: str, dir: str, password: Option<str>, mut guar
 
 /// `path` as a PDF, opened with a password. LiteParse passes the password as `--infilter=:PASSWORD`, which LibreOffice
 /// takes for a setting of a filter, so no protected file opens. No option of its command line is for passwords, but a
-/// macro can give one. It is in a profile of its own, and never runs what the file brings along.
+/// macro can give one. It is in a profile of its own that only this user can read, and never runs what the file brings
+/// along.
 priv fn open_with_password(program: str, path: str, dir: str, password: str, mut guard: std.sys.IoChild) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ParseError } {
     let profile = "$dir/profile2"
     try {
@@ -245,9 +246,9 @@ priv fn file_url(path: str) -> str {
     url
 }
 
-priv fn office_args(path: str, out_dir: str, profile: str, password: Option<str>) -> Vec<str> {
+/// LiteParse also gives LibreOffice the password here, where every user of the computer can read it, and it opens nothing.
+priv fn office_args(path: str, out_dir: str, profile: str) -> Vec<str> {
     let args: Vec<str> = ["-env:UserInstallation=${file_url(profile)}", "--headless", "--invisible", "--convert-to", "pdf", "--outdir", out_dir.clone()]
-    if password is .Some(p) { args.push("--infilter=:$p") }
     // LiteParse passes the path as it is, so LibreOffice can take one like -x.doc for an option, or http://x/y.doc
     // for an address.
     args.push(if path.starts_with("/") { path.clone() } else { "./$path" })

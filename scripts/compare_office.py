@@ -5,7 +5,8 @@ A stand-in for LibreOffice (scripts/office_stand_in.sh) gives both the same PDF,
 version and the fonts of the system. Compared are what it is asked, the output, the messages, the exit code, what
 is left in the directory for temporary files, and which type each of about 900 made-up files on stdin is taken for.
 Then bp gets signals while the stand-in works, after which nothing may run on or be left, and passwords for protected
-files, which LiteParse can't open.
+files, which LiteParse can't open. LiteParse puts the password in LibreOffice's arguments, where others can read it, so
+that one argument of its is left out here, and bp may give no program the password that way.
 To save them again from a LiteParse build: compare_office.py --save LITEPARSE.
 To compare files with a LiteParse build and the LibreOffice of this system: compare_office.py --with LITEPARSE FILE..."""
 import concurrent.futures, difflib, gzip, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
@@ -201,7 +202,16 @@ def protected(password):
             why = "LibreOffice can't open the file with this password, or not with this kind of protection" if password else "LibreOffice conversion succeeded but output PDF not found"
             want = (1, b"", f"Error: conversion error: {why}\n".encode())
         got = (p.returncode, p.stdout, p.stderr)
-        return [] if got == want else [f"{got} not {want}"[:600]]
+        wrong = [] if got == want else [f"{got} not {want}"[:600]]
+        if password and password in (d / "log.seen").read_text():
+            wrong.append("a program got the password as an argument or in its environment")
+        return wrong
+
+
+def without_password(want):
+    """What LiteParse asks of LibreOffice, but for the password, which bp must not show (DIFFERENCES.md)."""
+    asked = want["asked"] and [a for a in want["asked"] if not a.startswith("--infilter=:")]
+    return want | {"asked": asked}
 
 
 def differences(want, got):
@@ -247,7 +257,7 @@ def main():
     saved = json.loads(gzip.decompress(SAVED.read_bytes()))
     assert len(saved["cases"]) == len(CASES)
     bad = words = 0
-    for case, want, got in zip(CASES, saved["cases"], pool.map(lambda c: run(ROOT / "bp", *c), CASES)):
+    for case, want, got in zip(CASES, map(without_password, saved["cases"]), pool.map(lambda c: run(ROOT / "bp", *c), CASES)):
         if want != got:
             bad += 1
             print("DIFFERS:", *case)
@@ -264,7 +274,7 @@ def main():
         if wrong:
             bad += 1
             print(f"WRONG after a signal {stop}: {', '.join(wrong)}")
-    for password in ("open sesame", "wrong", None):
+    for password in ("open sesame", "wrong password", None):
         if wrong := protected(password):
             bad += 1
             print(f"WRONG with the password {password}: {', '.join(wrong)}")

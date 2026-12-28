@@ -145,7 +145,7 @@ def test_batches_stay_with_the_process_that_opened_them(pdfs):
 def runs(pid):
     try:
         return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # the second when it goes while the file is read
         return False
 
 

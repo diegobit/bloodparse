@@ -1,6 +1,8 @@
 #!/bin/sh
 # Stands in for LibreOffice in compare_office.py: writes down its arguments, then does as $STAND_IN says.
 printf '%s\0' "$@" > "$STAND_IN_LOG"
+# all that others could see of any run
+case "$STAND_IN" in protected*) { printf '%s\n' "$@"; env; } >> "$STAND_IN_LOG.seen" ;; esac
 while [ $# -gt 1 ]; do
     case "$1" in
         -env:UserInstallation=file://*) profile=${1#*=file://}; [ -d "${1#*=file://}" ] || { echo "no directory for the profile" >&2; exit 1; } ;;
