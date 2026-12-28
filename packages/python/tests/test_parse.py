@@ -1,0 +1,229 @@
+"""What the class LiteParse gives for documents of which fixtures has LiteParse's output."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+import bloodparse
+from bloodparse import LiteParse, ParseError, ParseResult, TextItem
+from bloodparse._f32 import f32
+from conftest import FIXTURES
+
+QUIET = dict(ocr_enabled=False, quiet=True)
+PDFS = sorted((FIXTURES / "pdf").glob("*.pdf"))
+NAMES = [pdf.stem for pdf in PDFS]
+
+
+def children():
+    """The programs that still run, or that nobody waited for."""
+    lines = subprocess.run(["ps", "-o", "comm=", "--ppid", str(os.getpid())], capture_output=True, text=True).stdout
+    return [line for line in lines.splitlines() if "bloodparse" in line]
+
+
+@pytest.mark.parametrize("pdf", PDFS, ids=NAMES)
+def test_pages_are_those_of_liteparse(pdf):
+    expected = json.loads(pdf.parents[1].joinpath("expected", f"{pdf.stem}.json").read_text())
+    result = LiteParse(**QUIET).parse(pdf)
+    assert isinstance(result, ParseResult)
+    assert result.total_pages == expected["total_pages"]
+    assert result.num_pages == len(expected["pages"])
+    for page, theirs in zip(result.pages, expected["pages"]):
+        assert (page.page_num, page.width, page.height, page.text) == (
+            theirs["page"], f32(theirs["width"]), f32(theirs["height"]), theirs["text"])
+        for item, there in zip(page.text_items, theirs["text_items"], strict=True):
+            assert isinstance(item, TextItem)
+            for name, value in there.items():
+                if name != "confidence":
+                    assert getattr(item, name) == (f32(value) if isinstance(value, float) else value)
+        assert result.get_page(page.page_num) is page
+    assert result.get_page(999) is None
+
+
+@pytest.mark.parametrize("pdf", PDFS, ids=NAMES)
+@pytest.mark.parametrize("output_format, extension", [("text", "txt"), ("markdown", "md"), ("md", "md")])
+def test_text_is_that_of_liteparse(pdf, output_format, extension):
+    expected = pdf.parents[1] / "expected" / f"{pdf.stem}.{extension}"
+    text = LiteParse(**QUIET, output_format=output_format).parse(str(pdf)).text
+    # the command line of LiteParse adds the end of the line, and a line for each page to its text
+    if extension == "md":
+        assert text.rstrip("\n") == expected.read_text().rstrip("\n")
+    else:
+        assert all(line in expected.read_text() for line in text.split("\n"))
+
+
+def test_bytes_and_async_give_the_same(sample_pdf):
+    parser = LiteParse(**QUIET)
+    expected = parser.parse(sample_pdf)
+    assert parser.parse(sample_pdf.read_bytes()) == expected
+    assert asyncio.run(parser.aparse(sample_pdf)) == expected
+
+
+def test_page_options(pdfs):
+    outline = pdfs / "outline.pdf"
+    assert [page.page_num for page in LiteParse(**QUIET, target_pages="2").parse(outline).pages] == [2]
+    assert LiteParse(**QUIET, max_pages=1).parse(outline).num_pages == 1
+
+
+def test_images_and_screenshots():
+    pdf = FIXTURES / "extras" / "mixed_1.pdf"
+    options = dict(extract_images=True, extract_screenshots=True, dpi=50)
+    result = LiteParse(**QUIET, **options).parse(pdf)
+    assert [image.duplicate_of for image in result.images] == [None, "p1_1"]
+    # a duplicate has the bytes of the original
+    assert result.images[0].bytes == result.images[1].bytes
+    pictures = [image.bytes for image in result.images] + [shot.image_bytes for shot in result.screenshots]
+    assert len(result.screenshots) == result.num_pages
+    assert all(picture.startswith(b"\x89PNG") and picture.endswith(b"IEND\xaeB`\x82") for picture in pictures)
+
+
+def test_screenshot(pdfs):
+    parser = LiteParse(quiet=True, dpi=72)
+    outline = pdfs / "outline.pdf"
+    shots = parser.screenshot(outline)
+    assert [shot.page_num for shot in shots] == [1, 2]
+    assert all(shot.image_bytes.startswith(b"\x89PNG") for shot in shots)
+    assert parser.screenshot(str(outline), page_numbers=[2]) == shots[1:]
+
+
+@pytest.mark.parametrize("pdf", PDFS, ids=NAMES)
+def test_complexity_is_that_of_liteparse(pdf):
+    expected = json.loads((FIXTURES / "complexity" / f"{pdf.stem}.json").read_text())
+    for page, theirs in zip(LiteParse(quiet=True).is_complex(pdf), expected, strict=True):
+        assert (page.page_number, page.needs_ocr, page.reasons, page.text_coverage) == (
+            theirs["page_number"], theirs["needs_ocr"], theirs["reasons"], f32(theirs["text_coverage"]))
+        assert page.layout.column_count == theirs["layout"]["column_count"]
+
+
+def test_batches(pdfs):
+    parser = LiteParse(**QUIET)
+    batches = list(parser.parse_batches(pdfs / "outline.pdf", batch_size=1))
+    assert [(batch.start_page, batch.end_page, batch.total_pages) for batch in batches] == [(1, 1, 2), (2, 2, 2)]
+    pages = [page for batch in batches for page in batch.result.pages]
+    assert [page.text for page in pages] == [page.text for page in parser.parse(pdfs / "outline.pdf").pages]
+    assert len(list(parser.parse_batches(pdfs / "outline.pdf"))) == 1
+
+
+def test_batches_report_errors_when_called(sample_pdf):
+    with pytest.raises(ParseError, match="cannot be combined with target_pages"):
+        LiteParse(**QUIET, target_pages="1").parse_batches(sample_pdf)
+    with pytest.raises(ParseError, match="batch size must be at least 1"):
+        LiteParse(**QUIET).parse_batches(sample_pdf, batch_size=0)
+    with pytest.raises(FileNotFoundError):
+        LiteParse(**QUIET).parse_batches("/nonexistent/file.pdf")
+
+
+@pytest.mark.parametrize("steps", [0, 1])
+def test_dropped_batches_leave_no_program(pdfs, steps):
+    batches = LiteParse(**QUIET).parse_batches(pdfs / "outline.pdf", batch_size=1)
+    for _ in range(steps):
+        next(batches)
+    assert len(children()) == 1
+    del batches
+    assert children() == []
+
+
+def test_errors(tmp_path):
+    broken = tmp_path / "broken.pdf"
+    broken.write_bytes(b"%PDF-1.4 not actually a pdf")
+    parser = LiteParse(**QUIET)
+    for call in (parser.parse, parser.is_complex, parser.screenshot):
+        with pytest.raises(FileNotFoundError, match="File not found: /nonexistent/file.pdf"):
+            call("/nonexistent/file.pdf")
+        with pytest.raises(ParseError):
+            call(broken)
+    assert children() == []
+
+
+def test_blocks_are_refused(sample_pdf):
+    with pytest.raises(ParseError, match="block"):
+        LiteParse(**QUIET, extract_blocks=True).parse(sample_pdf)
+
+
+def test_the_server_gets_the_options(never_answers):
+    """That OCR options arrive is checked in full by scripts/compare_packages.py."""
+    options, scan = never_answers
+    result = LiteParse(**options, target_pages="1", ocr_enabled=False).parse(scan)
+    assert result.num_pages == 1
+
+
+@pytest.mark.parametrize(
+    "options, error, message",
+    [
+        ({"output_format": "yaml"}, ValueError, "invalid output_format: yaml"),
+        ({"ocr_backend": "x"}, ValueError, 'unknown OCR backend "x"'),
+        ({"max_pages": "3"}, TypeError, "max_pages"),
+        ({"max_pages": -1}, OverflowError, "max_pages"),
+        ({"quiet": 1}, TypeError, "quiet"),
+        ({"dpi": float("inf")}, ValueError, "dpi.*inf is not a finite number"),
+        ({"crop_box": (0, float("nan"), 0, 0)}, ValueError, "crop_box.*nan is not a finite number"),
+        ({"password": 1}, TypeError, "password"),
+        ({"unknown": 1}, TypeError, "unknown"),
+    ],
+)
+def test_wrong_options(options, error, message):
+    with pytest.raises(error, match=message):
+        LiteParse(**options)
+
+
+def test_config():
+    config = LiteParse().get_config()
+    assert (config.ocr_language, config.ocr_backend, config.dpi, config.max_pages) == ("eng", "tesseract", 150, 1000)
+    assert config.num_workers >= 1
+    given = dict(
+        output_format="md", dpi=100.1, crop_box=(0.1, 0, 0, 0.5), page_orientation_corrections=[(1, 90)],
+        ocr_server_headers={"A": "b"}, ocr_page_request_fields={2: {"c": "d"}}, image_mode="none")
+    config = LiteParse(**given).get_config()
+    assert config.output_format == "markdown"
+    assert config.image_mode == "off"
+    assert config.dpi == f32(100.1)
+    assert config.crop_box == (f32(0.1), 0, 0, 0.5)
+    assert config.page_orientation_corrections == [(1, 90)]
+    assert config.ocr_server_headers == {"A": "b"}
+    assert config.ocr_page_request_fields == {2: {"c": "d"}}
+
+
+def test_command_line(sample_pdf):
+    run = [sys.executable, "-m", "bloodparse"]
+    done = subprocess.run([*run, "parse", sample_pdf, "--no-ocr", "-q", "--format", "markdown"], capture_output=True)
+    assert (done.returncode, done.stdout) == (0, (FIXTURES / "expected" / "sample.md").read_bytes())
+    assert subprocess.run([*run, "parse", "missing.pdf"], capture_output=True).returncode == 1
+
+
+def test_every_name_can_be_imported():
+    for name in bloodparse.__all__:
+        assert getattr(bloodparse, name) is not None
+    assert bloodparse.__version__
+    with pytest.raises(AttributeError):
+        bloodparse.wrong
+
+
+@pytest.mark.parametrize("name", ["jpeg_color.jpg", "gif_plain.gif", "svg_shapes.svg"])
+def test_picture_files(pdfs, name):
+    picture = pdfs.parent / "pictures" / name
+    parser = LiteParse(ocr_enabled=False, quiet=True)
+    assert parser.parse(picture).num_pages == 1
+    assert parser.parse(picture.read_bytes()).num_pages == 1
+    assert len(parser.screenshot(picture)) == 1
+
+
+def test_installed_ocria_nano_is_the_default(tmp_path, monkeypatch, sample_pdf):
+    monkeypatch.setenv("LITEPARSE_MODEL_DIR", str(tmp_path))
+    monkeypatch.setenv("ORT_DYLIB_PATH", str(tmp_path / "missing.so"))
+    height = LiteParse(quiet=True).screenshot(sample_pdf)[0].height
+    (tmp_path / "ocria-nano").mkdir()
+    (tmp_path / "ocria-nano" / "det.onnx").touch()
+    config = LiteParse().get_config()
+    assert (config.ocr_backend, config.dpi) == ("ocria-nano", 250)
+    # the program goes by the same
+    assert LiteParse(quiet=True).screenshot(sample_pdf)[0].height == pytest.approx(height * 250 / 150, abs=1)
+    assert LiteParse(ocr_backend="tesseract").get_config().dpi == 150
+
+
+def test_ocria_nano_without_models(tmp_path, monkeypatch, sample_pdf):
+    monkeypatch.setenv("LITEPARSE_MODEL_DIR", str(tmp_path))
+    with pytest.raises(ParseError, match="ocria-nano models not found"):
+        LiteParse(ocr_backend="ocria-nano", ocr_enabled=True, quiet=True).parse(sample_pdf)

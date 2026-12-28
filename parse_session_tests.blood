@@ -1,0 +1,77 @@
+/// Ported from the tests of batches in LiteParse crates/liteparse/tests/integration_test.rs, and more of our own. That a
+/// file other than a PDF is converted once is part of `ParseSession`: it holds the PDF.
+namespace bloodparse;
+
+priv fn quiet() -> LiteParseConfig { LiteParseConfig { quiet: true, ocr_enabled: false } }
+
+priv fn session_refusal(c: LiteParseConfig, batch_size: u64) -> str needs { Pdfium, Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match (try open_session("fixtures/pdf/filled_acroform.pdf", c, batch_size)) {
+        .Ok(_) => "no error"
+        .Err(e) => e.message()
+    }
+}
+
+test "batches have the pages of a whole parse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let path = "fixtures/pdf/filled_acroform.pdf"
+        let whole = parse_file(path, quiet())?
+        let data = std.sys.Fs.read(path)?
+        for from_data in [false, true] {
+            let session = if from_data { open_data_session(data, quiet(), 2)? } else { open_session(path, quiet(), 2)? }
+            assert session.total_pages == whole.total_pages
+            let ranges: Vec<(u32, u32)> = []
+            let pages: Vec<str> = []
+            while session.next_batch(.None)? is .Some(batch) {
+                ranges.push((batch.start_page, batch.end_page))
+                assert batch.result.total_pages == whole.total_pages
+                for p in batch.result.pages { pages.push(std.json.encode(p)) }
+            }
+            assert ranges == [(1, 2), (3, 3)]
+            assert pages == (whole.pages.map { p => std.json.encode(p) })
+        }
+    }
+}
+
+test "batches end at the most pages to parse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let c = quiet()
+        c.max_pages = 2
+        let session = open_session("fixtures/pdf/filled_acroform.pdf", c, 100)?
+        let first = session.next_batch(.None)?.get()?
+        assert session.total_pages == 3
+        assert first.start_page == 1 && first.end_page == 2 && first.result.pages.len() == 2
+        assert session.next_batch(.None)?.is_none()
+        assert session.next_batch(.None)?.is_none()
+    }
+}
+
+test "batches of all the pages there can be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let session = open_session("fixtures/pdf/filled_acroform.pdf", quiet(), 18446744073709551615)?
+        assert session.next_batch(.None)?.get()?.result.pages.len() == 3
+        assert session.next_batch(.None)?.is_none()
+    }
+}
+
+test "batches of chosen pages are refused, and empty ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let c = quiet()
+        c.target_pages = .Some("1-2")
+        assert session_refusal(c, 25) == "invalid config: batch parsing cannot be combined with target_pages"
+        assert session_refusal(quiet(), 0) == "invalid config: batch size must be at least 1"
+        assert session_refusal(quiet(), 1) == "no error"
+    }
+}
+
+test "pages of the caller are laid out" {
+    let c = quiet()
+    c.output_format = .Markdown
+    let title = TextItem { text: "Title", x: 72.0, y: 72.0, width: 60.0, height: 24.0, font_size: .Some(24.0) }
+    let text = TextItem { text: "Some text.", x: 72.0, y: 120.0, width: 60.0, height: 12.0, font_size: .Some(12.0) }
+    let page = Page { page_number: 4, page_width: 612.0, page_height: 792.0, text_items: [title, text] }
+    let result = parse_from_pages([move page], c)?
+    assert result.total_pages == 1 && result.pages[0].page_number == 4
+    assert result.pages[0].text.contains("Title") && result.pages[0].text.contains("Some text.")
+    assert result.markdown.contains("Title") && result.markdown.contains("Some text.")
+    assert parse_from_pages([], quiet())?.pages.is_empty()
+}

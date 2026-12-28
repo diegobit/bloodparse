@@ -17,6 +17,8 @@ enum Command {
     IsComplex(IsComplexCommand)
     /// Print each page as a line of JSON, as it is read or after layout [dev tool]
     @cli.Command(hidden: true) Dump(DumpCommand)
+    /// Answer requests on stdin, for the Node and Python packages
+    @cli.Command(hidden: true) Serve(ServeCommand)
 }
 
 @derive(cli.Command)
@@ -217,6 +219,9 @@ struct DumpCommand {
     native_text: bool
 }
 
+@derive(cli.Command)
+struct ServeCommand {}
+
 /// What `dump --screenshots` says of a screenshot, and of a page rendered for OCR.
 @derive(std.Json)
 struct ScreenshotFacts { page: u32, width: u32, height: u32, png: str, is_solid_fill: bool, rects: Vec<ScreenshotRect> }
@@ -345,7 +350,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
 }
 
 /// Runs the command in `args` and answers the exit code.
-pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { CallerWatch, Pdfium, Resvg, Tesseract, OnnxRuntime, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let command = try { parse_arguments(args)? } catch { u => { return cli.report(move u) } }
     try {
         provide { GlyphShapes.Folder(font_db_dir()) } {
@@ -355,6 +360,7 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, 
                 .Screenshot(c) => run_screenshot(c)?
                 .IsComplex(c) => run_is_complex(c)?
                 .Dump(c) => run_dump(c)?
+                .Serve(_) => try { serve()? } catch { e => fail io_failed(e) }
             }
         }
     } catch {
@@ -530,18 +536,9 @@ fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes,
     let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
     let pages = if c.file == "-" {
         let data = read_stdin()?
-        let name = name_of_data(data)
-        try {
-            if is_pdf(name) { document_complexity(.Bytes(data), config)? } else {
-                document_complexity(.Bytes(convert_data(data, name, c.password)?), config)?
-            }
-        } catch { e => fail failed(e) }
+        try { data_complexity(data, config)? } catch { e => fail failed(e) }
     } else {
-        try {
-            if is_pdf(c.file) { document_complexity(.File(c.file.clone()), config)? } else {
-                document_complexity(.Bytes(convert_file(c.file, c.password)?), config)?
-            }
-        } catch { e => fail failed(e) }
+        try { file_complexity(c.file, config)? } catch { e => fail failed(e) }
     }
     let out = format_complexity(pages, c.compact)
     out.push("\n")

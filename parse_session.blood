@@ -1,0 +1,111 @@
+/// Parsing a document a few pages at a time, and laying out pages that the caller read. Ported from `ParseSession` and
+/// `parse_from_pages` in LiteParse crates/liteparse/src/parser.rs.
+namespace bloodparse;
+
+/// A document that is parsed in batches of pages. What one batch gives is let go of before the next, so a long
+/// document takes little memory. Rules that look across pages, such as those for running headers, see one batch.
+pub struct ParseSession {
+    /// An ordinary PDF, unless `data` holds one.
+    path: str
+    /// The caller's PDF, or one made from another file, which happens once for all batches.
+    data: Option<Vec<u8>>
+    config: LiteParseConfig
+    /// The pages of the document, also those past the limit.
+    total_pages: u32
+    /// The last page to parse, by the configuration's `max_pages`.
+    page_limit: u32
+    next_page: u32
+    batch_size: u64
+    bookmarks: Vec<Bookmark>
+}
+
+pub struct ParseBatch {
+    /// Counted from 1, both included.
+    start_page: u32
+    end_page: u32
+    result: ParseResult
+}
+
+pub fn ParseSession.input(s: ParseSession) -> PdfInput {
+    if s.data is .Some(d) { .Bytes(d) } else { .File(s.path.clone()) }
+}
+
+/// Opens the file at `path` for batches of `batch_size` pages.
+pub fn open_session(path: str, config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium, Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+    check_session(config, batch_size)?
+    if is_pdf(path) { return start_session(path, .None, config, batch_size)? }
+    check_input(path)?
+    check_ported(config)?
+    start_session("", .Some(convert_file(path, config.password)?), without_metadata(config), batch_size)?
+}
+
+/// The same for a file held in memory, whose type shows in its bytes.
+pub fn open_data_session(data: [u8], config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium, Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+    check_session(config, batch_size)?
+    let name = name_of_data(data)
+    if is_pdf(name) { return start_session("", .Some(data.to_vec()), config, batch_size)? }
+    check_input(name)?
+    check_ported(config)?
+    start_session("", .Some(convert_data(data, name, config.password)?), without_metadata(config), batch_size)?
+}
+
+priv fn check_session(config: LiteParseConfig, batch_size: u64) fails { ParseError } {
+    check_output_config(config)?
+    if config.target_pages.is_some() { fail .Config("batch parsing cannot be combined with target_pages") }
+    if batch_size == 0 { fail .Config("batch size must be at least 1") }
+}
+
+/// The facts about the document would be about the PDF that was made from it.
+priv fn without_metadata(config: LiteParseConfig) -> LiteParseConfig {
+    let c = config.clone()
+    c.extract_document_metadata = false
+    c
+}
+
+priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium } fails { ParseError } {
+    check_ported(config)?
+    let (total_pages, bookmarks) = read_overview(if data is .Some(d) { .Bytes(d) } else { .File(path.clone()) }, config)?
+    ParseSession {
+        path: path.clone()
+        data
+        config: config.clone()
+        total_pages
+        page_limit: std.num.min(total_pages.to_u64(), config.max_pages).to_u32()
+        next_page: 1
+        batch_size
+        bookmarks
+    }
+}
+
+/// How many pages the PDF has, and its bookmarks.
+priv fn read_overview(input: PdfInput, config: LiteParseConfig) -> (u32, Vec<Bookmark>) needs { Pdfium } fails { ParseError } {
+    // PDFium keeps pointing at the bytes until the document is closed
+    defer keep(input)
+    Pdfium.init()
+    let doc = open_document(input, config)?
+    defer Pdfium.close(doc)
+    (std.num.max(Pdfium.page_count(doc), 0).to_u32(), read_bookmarks(doc))
+}
+
+/// The next batch, or `.None` after the last one. `net` is the table model.
+pub fn ParseSession.next_batch(mut s: ParseSession, net: Option<TableNet>) -> Option<ParseBatch> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    if s.next_page > s.page_limit { return .None }
+    let first = s.next_page
+    let left = (s.page_limit - first).to_u64()
+    let last = first + std.num.min(s.batch_size - 1, left).to_u32()
+    let result = parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone() }))?
+    // a batch that failed is tried again by the next call, as in LiteParse
+    s.next_page = last + 1
+    .Some(ParseBatch { start_page: first, end_page: last, result })
+}
+
+/// Lays out pages whose text the caller read, and writes their Markdown if that is the output format.
+pub fn parse_from_pages(move pages: Vec<Page>, config: LiteParseConfig) -> ParseResult fails { ParseError } {
+    if config.extract_blocks { check_ported(config)? }
+    let wants_markdown = config.output_format == .Markdown
+    let total_pages = pages.len().to_u32()
+    let parsed: Vec<ParsedPage> = []
+    for p in move pages { parsed.push(project_page(move p, wants_markdown)) }
+    let markdown = if wants_markdown { write_markdown(mut parsed, [], config) } else { "" }
+    ParseResult { total_pages, pages: parsed, markdown }
+}

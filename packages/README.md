@@ -1,0 +1,84 @@
+# Node and Python packages
+
+Both have the interface of LiteParse's own packages, and run the program `bloodparse`, which comes inside them, instead of
+Rust bindings. They are for Linux on x86-64 with glibc. Neither is published anywhere.
+
+```sh
+blood build -o ./bp
+scripts/build_packages.sh    # a wheel and an npm tarball in packages/dist
+scripts/test_packages.sh     # installs both in new folders and runs their tests there
+```
+
+To test while you change them, run `scripts/build_packages.sh engine` once for each new `./bp`, then:
+
+```sh
+(cd packages/python && PYTHONPATH=$PWD ../../vendor/.packaging/bin/pytest)
+(cd packages/node && npm ci && npm run build && npm test)
+```
+
+## How they work
+`bloodparse serve` reads requests from stdin and answers on stdout; `serve.blood` describes them and `library_json.blood`
+what an answer holds. A call starts one, which takes about 10 ms, and ends it. A pool keeps some running, and kills one
+whose parse takes too long.
+
+The program ends when nobody can read its answers any more, however its caller ended and also in the middle of a parse
+(`caller_watch.blood`). A LibreOffice that it had started for an Office file is stopped a few seconds later.
+
+After a `fork`, a Python process leaves the programs of its parent alone, and its pools start others. What was opened
+before with `parse_batches` can't be read on in the child. A program that can't be started, such as when no file
+descriptors are left, is tried again at the next parse.
+
+A C library was tried too. Blood can build one, but calls from a second thread of the host came back empty, with no
+error, and a crash or a parse that never ends would be the host's own.
+
+LiteParse counts in 32-bit numbers and hands them on as they are, so both packages round what they read back to those.
+
+`node/src/types.ts`, `config.ts`, `convert.ts` and `search.ts` need nothing of Node but its type `Buffer`.
+
+## Checked against LiteParse's packages
+`scripts/compare_packages.py --with LITEPARSE` makes about 7,400 calls of LiteParse's packages and of these, and compares
+every field. All give the same but for two made-up PDFs, `made_up_1` and `made_up_2`, for which bugs of LiteParse are fixed
+here ([DIFFERENCES.md](../DIFFERENCES.md)).
+
+It takes other files too. Of 11,920 calls for the pictures in `fixtures/pictures`, 11,153 give the same. The others are
+errors for damaged, unsupported or too large files, which both refuse in different words, and pages of four TIFF files with
+JPEG data, whose pixels differ slightly.
+
+It needs a checkout of LiteParse with both packages built in place:
+
+```sh
+export PDFIUM_LIB_PATH=.../vendor/lib PDFIUM_INCLUDE_PATH=.../vendor/include    # full paths
+cargo build --release -p liteparse-napi -p liteparse-python --no-default-features
+cp target/release/libliteparse_napi.so packages/node/liteparse.linux-x64-gnu.node
+cp target/release/lib_liteparse.so packages/python/liteparse/_liteparse.abi3.so
+cd packages/node && npm install && npm run build:ts
+rm -r node_modules/@llamaindex/liteparse-*    # an older release, which it would load instead
+```
+
+## What differs from LiteParse's packages
+- `extractBlocks` / `extract_blocks` is refused when a parse starts.
+- `models`, which downloads LlamaIndex's models for the OCR engine `ocria-nano`, is left out. The engine is there, and used
+  by default, where LiteParse's own command has installed them.
+- The command that comes with them is the program itself, so it has no `--config` in Node.
+- An option of the wrong type is refused in other words, and so is a number that isn't finite, such as `dpi` infinity,
+  which LiteParse takes. JSON has no such numbers. `parsePages` in Node refuses them too.
+- In Python, `get_config()` works. In LiteParse at the pinned commit it always fails, as `keep_clipped_text` is missing
+  from its native class.
+- In Python, a parse that waits for a worker when the pool is closed raises `ParseError`.
+- In Node, text items without `words` are accepted by `parsePages` and `searchItems`.
+- `num_workers` counts the cores the process may use, but not a container's limit on processor time, by default.
+
+## The name
+`bloodparse` is a working name. For another, change:
+
+- `python/pyproject.toml`: `name`, the command under `project.scripts`, and the folder `bloodparse`, which stands there three
+  more times;
+- the folder `python/bloodparse`, `_DISTRIBUTION` in its `__init__.py`, and the path in `python/hatch_build.py`;
+- `node/package.json` and its lock file: `name` and `bin`;
+- the imports in `python/tests` and `node/tests`, and the paths in `scripts/build_packages.sh`, `scripts/test_packages.sh`,
+  `scripts/compare_packages.py` and `.gitignore`;
+- both READMEs.
+
+The version is in `python/pyproject.toml`, `node/package.json` and `commands.blood`; `scripts/test_packages.sh` checks that they
+agree. `"private": true` in `package.json` and the classifier `Private :: Do Not Upload` keep npm and PyPI from
+accepting an upload by mistake.

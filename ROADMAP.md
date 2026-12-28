@@ -156,7 +156,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       other way. Left out: settings for experiments (environment variables), a model or page pictures that a library
       caller brings, and ONNX Runtime on macOS. A model that can't be read is ignored in
       both, with a warning here, and so is one whose parts don't fit together, where LiteParse mostly crashes
-- [ ] Node and Python packages, WebAssembly
+- [x] Node and Python packages for Linux on x86-64, with the interface of LiteParse's own (`packages/`). They run the program,
+      through its hidden command `serve`. About 7,400 calls gave what LiteParse's packages give, field by field
+      (`scripts/compare_packages.py`), but for two made-up PDFs whose results differ on purpose. Left out: `models` and the
+      layout blocks; [packages/README.md](packages/README.md) has the smaller differences. Not published
+- [ ] WebAssembly
 
 ## Open decisions
 - Name: `bloodparse` is a placeholder

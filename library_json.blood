@@ -1,0 +1,176 @@
+/// The JSON of a parse for the callers of a library, which has all that a caller can ask for. Ported from LiteParse
+/// crates/liteparse-napi/src/types.rs and the matching part of crates/liteparse-python/src/lib.rs, with the names of the
+/// Python package. The bytes of pictures go beside it, one file after the other.
+///
+/// Numbers are the shortest text that gives the same f32. LiteParse's packages give an f32 widened to f64, so a caller
+/// has to round what it reads to an f32.
+namespace bloodparse;
+
+@derive(std.Json)
+priv struct LibraryTextItem {
+    text: str
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    rotation: f32
+    @std.Json(omit_empty) font_name: Option<str>
+    @std.Json(omit_empty) font_size: Option<f32>
+    @std.Json(omit_empty) font_height: Option<f32>
+    @std.Json(omit_empty) font_ascent: Option<f32>
+    @std.Json(omit_empty) font_descent: Option<f32>
+    @std.Json(omit_empty) font_weight: Option<i32>
+    @std.Json(omit_empty) text_width: Option<f32>
+    @std.Json(omit_empty) font_is_buggy: Option<bool>
+    @std.Json(omit_empty) mcid: Option<i32>
+    @std.Json(omit_empty) fill_color: Option<str>
+    @std.Json(omit_empty) stroke_color: Option<str>
+    @std.Json(omit_empty) char_codes: Option<Vec<u32>>
+    @std.Json(omit_empty) trailing_space_generated: Option<bool>
+    @std.Json(omit_empty) confidence: Option<f32>
+    @std.Json(omit_empty) words: Vec<WordBox>
+}
+
+@derive(std.Json)
+priv struct LibraryPage {
+    page_num: u64
+    @std.Json(omit_empty) page_label: Option<str>
+    width: f32
+    height: f32
+    @std.Json(omit_empty) content_bounds: Option<Rect>
+    text: str
+    markdown: str
+    text_items: Vec<LibraryTextItem>
+    @std.Json(omit_empty) complexity: Option<PageComplexity>
+    @std.Json(omit_empty) vector_graphics: Option<VectorGraphics>
+    @std.Json(omit_empty) annotations: Option<Vec<DocumentAnnotation>>
+    @std.Json(omit_empty) form_fields: Option<Vec<FormField>>
+    @std.Json(omit_empty) structure_tree: Option<StructureTree>
+}
+
+@derive(std.Json)
+priv struct LibraryPageError { page_num: u32, message: str }
+
+@derive(std.Json)
+priv struct LibraryImage {
+    id: str
+    name: str
+    @std.Json(omit_empty) path: Option<str>
+    page: u32
+    bbox: Rect
+    width: u32
+    height: u32
+    rotation: f32
+    format: str
+    @std.Json(omit_empty) duplicate_of: Option<str>
+    /// Of its file.
+    size: u64
+}
+
+@derive(std.Json)
+struct LibraryScreenshot { page_num: u32, width: u32, height: u32, is_solid_fill: bool, rects: Vec<ScreenshotRect>, size: u64 }
+
+@derive(std.Json)
+struct LibraryResult {
+    total_pages: u32
+    pages: Vec<LibraryPage>
+    text: str
+    outline: Vec<OutlineTarget>
+    page_errors: Vec<LibraryPageError>
+    images: Vec<LibraryImage>
+    screenshots: Vec<LibraryScreenshot>
+    image_error_count: u32
+    @std.Json(omit_empty) form_type: Option<i32>
+    @std.Json(omit_empty) creator: Option<str>
+    @std.Json(omit_empty) producer: Option<str>
+    @std.Json(omit_empty) doc_meta: Option<DocumentMetadata>
+    @std.Json(omit_empty) xfa_packets: Option<Vec<XfaPacket>>
+}
+
+priv fn library_item(item: TextItem, c: LiteParseConfig) -> LibraryTextItem {
+    let meta = item.text_metadata(c.extract_text_metadata)
+    LibraryTextItem {
+        text: item.text.clone()
+        x: item.x
+        y: item.y
+        width: item.width
+        height: item.height
+        rotation: item.rotation
+        font_name: item.font_name.clone()
+        font_size: item.font_size
+        font_height: meta.font_height
+        font_ascent: meta.font_ascent
+        font_descent: meta.font_descent
+        font_weight: meta.font_weight
+        text_width: meta.text_width
+        font_is_buggy: meta.font_is_buggy
+        mcid: meta.mcid
+        fill_color: meta.fill_color.clone()
+        stroke_color: meta.stroke_color.clone()
+        char_codes: meta.char_codes.clone()
+        trailing_space_generated: meta.trailing_space_generated
+        confidence: item.confidence
+        words: if c.output_word_boxes() { item.words.clone() } else { [] }
+    }
+}
+
+priv fn library_page(page: ParsedPage, c: LiteParseConfig) -> LibraryPage {
+    LibraryPage {
+        page_num: page.page_number
+        page_label: page.page_label.clone()
+        width: page.page_width
+        height: page.page_height
+        content_bounds: page.content_bounds
+        text: page.text.clone()
+        markdown: page.markdown.clone()
+        text_items: page.text_items.map { it => library_item(it, c) }
+        complexity: page.complexity.clone()
+        vector_graphics: page.vector_graphics.clone()
+        annotations: page.annotations.clone()
+        form_fields: page.form_fields.clone()
+        structure_tree: page.structure_tree.clone()
+    }
+}
+
+fn library_screenshot(s: Screenshot, mut files: Vec<u8>) -> LibraryScreenshot {
+    files.push_bytes(s.image_bytes)
+    LibraryScreenshot { page_num: s.page_num, width: s.width, height: s.height, is_solid_fill: s.is_solid_fill, rects: s.rects.clone(), size: s.image_bytes.len() }
+}
+
+/// The result as a caller gets it. The bytes of its pictures go to `files`.
+fn library_result(r: ParseResult, c: LiteParseConfig, mut files: Vec<u8>) -> LibraryResult {
+    let images: Vec<LibraryImage> = []
+    for i in r.images {
+        files.push_bytes(i.bytes)
+        images.push(LibraryImage {
+            id: i.id.clone()
+            name: i.name.clone()
+            path: i.path.clone()
+            page: i.page
+            bbox: i.bbox
+            width: i.width
+            height: i.height
+            rotation: i.rotation
+            format: i.format.clone()
+            duplicate_of: i.duplicate_of.clone()
+            size: i.bytes.len()
+        })
+    }
+    let screenshots: Vec<LibraryScreenshot> = []
+    for s in r.screenshots { screenshots.push(library_screenshot(s, mut files)) }
+    LibraryResult {
+        total_pages: r.total_pages
+        pages: r.pages.map { p => library_page(p, c) }
+        text: if c.output_format == .Markdown { r.markdown.clone() } else { std.text.join(r.pages.map { p => p.text.clone() }, "\n\n") }
+        outline: r.outline.clone()
+        page_errors: r.page_errors.map { e => LibraryPageError { page_num: e.page_number, message: e.message.clone() } }
+        images
+        screenshots
+        image_error_count: r.image_error_count
+        form_type: r.form_type
+        creator: r.creator.clone()
+        producer: r.producer.clone()
+        doc_meta: r.doc_meta.clone()
+        xfa_packets: r.xfa_packets.clone()
+    }
+}

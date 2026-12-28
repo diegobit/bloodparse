@@ -78,9 +78,19 @@ pub fn parse_data(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pd
     let name = name_of_data(data)
     if is_pdf(name) { return parse_bytes(data, config)? }
     check_input(name)?
+    check_ported(config)?
+    parse_data_with(data, config, configured_table_model(config))?
+}
+
+/// The same with `net` as its table model, whatever the configuration names.
+pub fn parse_data_with(data: [u8], config: LiteParseConfig, net: Option<TableNet>) -> ParseResult needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    check_output_config(config)?
+    let name = name_of_data(data)
+    if is_pdf(name) { return parse_input(.Bytes(data), config, net)? }
+    check_input(name)?
     // making a PDF takes seconds, so this comes before
     check_ported(config)?
-    parse_converted(convert_data(data, name, config.password)?, config, configured_table_model(config))?
+    parse_converted(convert_data(data, name, config.password)?, config, net)?
 }
 
 /// Parses a PDF that was made from another file. The facts about the document would be about this PDF, so it has none.
@@ -98,6 +108,19 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
 }
 
 pub fn parse_input(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    parse_part(input, config, net, .None)?
+}
+
+/// A run of pages to parse in place of those the configuration chooses, for `parse_session.blood`.
+struct PageRange {
+    /// Counted from 1, both included.
+    first: u32
+    last: u32
+    /// The document's, read once for all its ranges.
+    bookmarks: Vec<Bookmark>
+}
+
+fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
@@ -107,8 +130,8 @@ pub fn parse_input(input: PdfInput, config: LiteParseConfig, net: Option<TableNe
     let repaired: Option<Vec<u8>> = .None
     if config.extract_form_fields { repaired = repaired_input(input, config.password) }
     let result = if repaired is .Some(data) {
-        parse_pages(.Bytes(data), input, true, config, net, start)?
-    } else { parse_pages(input, input, false, config, net, start)? }
+        parse_pages(.Bytes(data), input, true, config, net, range, start)?
+    } else { parse_pages(input, input, false, config, net, range, start)? }
     if config.effective_extract_images() && config.image_output_dir is .Some(dir) {
         try { write_images(dir, mut result.images)? } catch { e => fail ParseError.from_io(e) }
     }
@@ -123,10 +146,17 @@ priv fn repaired_input(input: PdfInput, password: Option<str>) -> Option<Vec<u8>
 }
 
 /// Parses `input`. `original` is the PDF as it came, which differs where `input` is a `repaired` one.
-priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, start: u64) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, start: u64) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     let targets = target_pages(config)?
+    let max_pages = config.max_pages
+    if range is .Some(r) {
+        let set: Set<u32> = Set.new()
+        for n in r.first..r.last + 1 { let _ = set.insert(n) }
+        targets = .Some(move set)
+        max_pages = std.u64.MAX
+    }
     // missing models are an error also if no page needs them
     let nano_dir: Option<str> = .None
     if config.ocr_enabled && config.ocr_server_url.is_none() && config.effective_ocr_backend() == .OcriaNano { nano_dir = .Some(try { checked_nano_dir()? } catch { e => fail .Ocr(e.message) }) }
@@ -138,8 +168,8 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     if config.extract_document_metadata { doc_meta = .Some(document_metadata(original, doc, repaired, config)) }
     let xfa_packets: Option<Vec<XfaPacket>> = if config.extract_xfa_packets { .Some(read_xfa_packets(doc)) } else { .None }
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
-    let bookmarks = read_bookmarks(doc)
-    let groups = page_groups(input.len(), total_pages, targets, config.max_pages, net.is_some())
+    let bookmarks = if range is .Some(r) { r.bookmarks.clone() } else { read_bookmarks(doc) }
+    let groups = page_groups(input.len(), total_pages, targets, max_pages, net.is_some())
     // this closes the document, and nothing between opening it and here can fail
     let read = read_page_groups(doc, input, groups, config, net.is_some(), config.ocr_enabled)?
     log_time(config, "extract", read.extract_time, " (${read.pages.len()} pages)")
@@ -249,6 +279,18 @@ pub fn document_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<Page
     }
     log_time(c, "layout", std.sys.Clock.now() - start, "")
     out
+}
+
+/// The same for any file that a parse reads.
+pub fn file_complexity(path: str, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    if is_pdf(path) { return document_complexity(.File(path.clone()), config)? }
+    document_complexity(.Bytes(convert_file(path, config.password)?), config)?
+}
+
+pub fn data_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let name = name_of_data(data)
+    if is_pdf(name) { return document_complexity(.Bytes(data), config)? }
+    document_complexity(.Bytes(convert_data(data, name, config.password)?), config)?
 }
 
 /// Takes away what the configuration leaves out. Text from OCR counts too, so this comes after it.

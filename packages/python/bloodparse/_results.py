@@ -1,0 +1,209 @@
+"""Turns answers of the program, which library_json.blood writes, into the types of this package."""
+
+from typing import Any, Dict, List, Optional
+
+from .types import (
+    AnnotationRect,
+    DocumentAnnotation,
+    DocumentMetadata,
+    ExtractedImage,
+    FormField,
+    ImageRect,
+    LayoutComplexityStats,
+    OutlineTarget,
+    PageComplexityStats,
+    PageError,
+    ParsedPage,
+    ParseResult,
+    ScreenshotRect,
+    ScreenshotResult,
+    StructureTree,
+    StructureTreeElement,
+    TextItem,
+    VectorGraphics,
+    VectorLine,
+    VectorShape,
+    WordBox,
+    XfaPacket,
+)
+
+Json = Dict[str, Any]
+
+
+class Files:
+    """The pictures of an answer, which follow each other without a gap."""
+
+    def __init__(self, data: memoryview):
+        self._data = data
+        self._start = 0
+
+    def take(self, size: int) -> bytes:
+        end = self._start + size
+        data = bytes(self._data[self._start : end])
+        self._start = end
+        return data
+
+
+def _tuple(rect: Json) -> Any:
+    return (rect["x"], rect["y"], rect["width"], rect["height"])
+
+
+def _rect(rect: Optional[Json]) -> Optional[AnnotationRect]:
+    return None if rect is None else AnnotationRect(**rect)
+
+
+def _text_item(item: Json) -> TextItem:
+    words = item.pop("words", None)
+    result = TextItem(**item)
+    if words:
+        result.words = [WordBox(**word) for word in words]
+    return result
+
+
+def _annotation(annotation: Json) -> DocumentAnnotation:
+    rect = _rect(annotation.pop("rect", None))
+    quadpoints = [AnnotationRect(**r) for r in annotation.pop("quadpoint_rects", [])]
+    return DocumentAnnotation(**annotation, rect=rect, quadpoint_rects=quadpoints)
+
+
+def _form_field(field: Json) -> FormField:
+    return FormField(rect=_rect(field.pop("rect", None)), **field)
+
+
+def _structure_element(element: Json) -> StructureTreeElement:
+    children = [_structure_element(child) for child in element.pop("children")]
+    annotations = [_annotation(a) for a in element.pop("annotations")]
+    return StructureTreeElement(**element, children=children, annotations=annotations)
+
+
+def _vector_graphics(graphics: Json) -> VectorGraphics:
+    return VectorGraphics(
+        shapes=[
+            VectorShape(
+                bbox=_tuple(shape["bbox"]),
+                stroke=shape["stroke"],
+                stroke_color=shape.get("stroke_color"),
+                fill=shape["fill"],
+                fill_color=shape.get("fill_color"),
+                has_curve=shape["has_curve"],
+            )
+            for shape in graphics["shapes"]
+        ],
+        lines=[
+            VectorLine(
+                x1=line["x1"],
+                y1=line["y1"],
+                x2=line["x2"],
+                y2=line["y2"],
+                stroke=line["stroke"],
+                stroke_width=line.get("stroke_width"),
+                stroke_color=line.get("stroke_color"),
+                fill=line["fill"],
+                fill_color=line.get("fill_color"),
+            )
+            for line in graphics["lines"]
+        ],
+        figures=[_tuple(figure) for figure in graphics.get("figures", [])],
+    )
+
+
+def page_complexity(stats: Json) -> PageComplexityStats:
+    layout = stats.pop("layout", None)
+    return PageComplexityStats(
+        **stats, layout=None if layout is None else LayoutComplexityStats(**layout)
+    )
+
+
+def _page(page: Json) -> ParsedPage:
+    result = ParsedPage(
+        page_num=page["page_num"],
+        width=page["width"],
+        height=page["height"],
+        text=page["text"],
+        markdown=page["markdown"],
+        page_label=page.get("page_label"),
+        text_items=[_text_item(item) for item in page["text_items"]],
+    )
+    if "complexity" in page:
+        result.complexity = page_complexity(page["complexity"])
+    if "vector_graphics" in page:
+        result.vector_graphics = _vector_graphics(page["vector_graphics"])
+    if "annotations" in page:
+        result.annotations = [_annotation(a) for a in page["annotations"]]
+    if "form_fields" in page:
+        result.form_fields = [_form_field(f) for f in page["form_fields"]]
+    if "structure_tree" in page:
+        roots = page["structure_tree"]["roots"]
+        result.structure_tree = StructureTree([_structure_element(e) for e in roots])
+    if "content_bounds" in page:
+        result.content_bounds = _tuple(page["content_bounds"])
+    return result
+
+
+def screenshots(shots: List[Json], files: Files) -> List[ScreenshotResult]:
+    return [
+        ScreenshotResult(
+            page_num=shot["page_num"],
+            width=shot["width"],
+            height=shot["height"],
+            image_bytes=files.take(shot["size"]),
+            is_solid_fill=shot["is_solid_fill"],
+            rects=[ScreenshotRect(**rect) for rect in shot["rects"]],
+        )
+        for shot in shots
+    ]
+
+
+def parse_result(result: Json, data: memoryview) -> ParseResult:
+    files = Files(data)
+    images: List[ExtractedImage] = []
+    by_id: Dict[str, bytes] = {}
+    for image in result["images"]:
+        # the bytes of a duplicate are only sent once
+        original = by_id.get(image.get("duplicate_of", ""))
+        picture = files.take(image["size"]) if original is None else original
+        by_id[image["id"]] = picture
+        images.append(
+            ExtractedImage(
+                id=image["id"],
+                name=image["name"],
+                path=image.get("path"),
+                page=image["page"],
+                bbox=ImageRect(**image["bbox"]),
+                width=image["width"],
+                height=image["height"],
+                rotation=image["rotation"],
+                format=image["format"],
+                bytes=picture,
+                duplicate_of=image.get("duplicate_of"),
+            )
+        )
+    doc_meta = result.get("doc_meta")
+    xfa_packets = result.get("xfa_packets")
+    return ParseResult(
+        pages=[_page(page) for page in result["pages"]],
+        text=result["text"],
+        total_pages=result["total_pages"],
+        images=images,
+        screenshots=screenshots(result["screenshots"], files),
+        image_error_count=result["image_error_count"],
+        page_errors=[PageError(**error) for error in result["page_errors"]],
+        form_type=result.get("form_type"),
+        creator=result.get("creator"),
+        producer=result.get("producer"),
+        doc_meta=None if doc_meta is None else DocumentMetadata(**doc_meta),
+        xfa_packets=(
+            None
+            if xfa_packets is None
+            else [
+                XfaPacket(
+                    index=packet["index"],
+                    name=packet.get("name"),
+                    content_length=packet["content_length"],
+                    content=packet.get("content"),
+                )
+                for packet in xfa_packets
+            ]
+        ),
+        outline=[OutlineTarget(**entry) for entry in result["outline"]],
+    )

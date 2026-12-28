@@ -1,0 +1,170 @@
+// What the class LiteParse gives for documents of which fixtures has LiteParse's output. The tests of the outline and of
+// punctuation are ported from LiteParse packages/node/tests/outline.test.mjs and punctuation.test.mjs.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { LiteParse } from "bloodparse";
+import { expected, FIXTURES, noProgramLeft, pdf, programs, PUNCTUATION, QUIET } from "./support/shared.mjs";
+
+const NAMES = readdirSync(join(FIXTURES, "pdf")).filter((f) => f.endsWith(".pdf")).map((f) => f.slice(0, -4));
+const f32 = (value) => (typeof value === "number" ? Math.fround(value) : value);
+const PNG = Buffer.from("\x89PNG\r\n\x1a\n", "latin1");
+
+for (const name of NAMES) {
+  test(`${name}: pages are those of LiteParse`, async () => {
+    const theirs = JSON.parse(expected("expected", `${name}.json`));
+    const result = await new LiteParse(QUIET).parse(pdf(name));
+    assert.equal(result.totalPages, theirs.total_pages);
+    assert.deepEqual(
+      result.pages.map(({ pageNum, width, height, text }) => [pageNum, width, height, text]),
+      theirs.pages.map(({ page, width, height, text }) => [page, f32(width), f32(height), text]),
+    );
+    for (const [i, page] of result.pages.entries()) {
+      assert.deepEqual(
+        page.textItems.map((t) => [t.text, t.x, t.y, t.width, t.height, t.fontName, t.fontSize]),
+        theirs.pages[i].text_items.map((t) =>
+          [t.text, t.x, t.y, t.width, t.height, t.font_name, t.font_size].map((v) => f32(v ?? undefined))),
+      );
+    }
+  });
+
+  test(`${name}: Markdown is that of LiteParse`, async () => {
+    for (const outputFormat of ["markdown", "md"]) {
+      const { text } = await new LiteParse({ ...QUIET, outputFormat }).parse(pdf(name));
+      assert.equal(text.trimEnd(), expected("expected", `${name}.md`).trimEnd());
+    }
+  });
+
+  test(`${name}: complexity is that of LiteParse`, async () => {
+    const pages = await new LiteParse({ quiet: true }).isComplex(pdf(name));
+    assert.deepEqual(
+      pages.map((p) => [p.pageNumber, p.needsOcr, p.reasons, p.textCoverage, p.layout.columnCount]),
+      JSON.parse(expected("complexity", `${name}.json`)).map((p) =>
+        [p.page_number, p.needs_ocr, p.reasons, f32(p.text_coverage), p.layout.column_count]),
+    );
+  });
+}
+
+test("returns the document outline for paths, bytes and selected pages", async () => {
+  const fixture = pdf("outline");
+  const parser = new LiteParse(QUIET);
+  const result = await parser.parse(fixture);
+  assert.deepEqual(result.outline.map(({ level, title, pageIndex }) => [level, title, pageIndex]), [
+    [1, "Chapter 1", 0],
+    [2, "Section 1.1", 0],
+    [1, "Chapter 2", 1],
+  ]);
+  for (const item of result.outline) assert.ok(item.yPdf == null || typeof item.yPdf === "number");
+  const data = readFileSync(fixture);
+  assert.deepEqual(await parser.parse(data), result);
+  assert.deepEqual(await parser.parse(new Uint8Array(data)), result);
+  const selected = await new LiteParse({ ...QUIET, targetPages: "1" }).parse(fixture);
+  assert.equal(selected.pages.length, 1);
+  assert.deepEqual(selected.outline, result.outline);
+  assert.deepEqual((await parser.parse(pdf("no_outline"))).outline, []);
+});
+
+for (const [normalizePunctuation, text] of [
+  [undefined, "quote 'word' and \"word\"; range 1-2 - done"],
+  [false, "quote ‘word’ and “word”; range 1–2 — done"],
+]) {
+  test(`native punctuation: normalizePunctuation=${normalizePunctuation}`, async () => {
+    const parser = new LiteParse({ ...QUIET, normalizePunctuation });
+    assert.equal(parser.getConfig().normalizePunctuation, normalizePunctuation ?? true);
+    assert.equal((await parser.parse(PUNCTUATION)).pages[0].text.trim(), text);
+  });
+}
+
+test("batches have the pages and the outline of the whole", async () => {
+  const parser = new LiteParse(QUIET);
+  const whole = await parser.parse(pdf("outline"));
+  const batches = [];
+  for await (const batch of parser.parseBatches(readFileSync(pdf("outline")), { batchSize: 1 })) batches.push(batch);
+  assert.deepEqual(batches.map((b) => [b.startPage, b.endPage, b.totalPages]), [[1, 1, 2], [2, 2, 2]]);
+  assert.deepEqual(batches.flatMap((b) => b.result.pages), whole.pages);
+  for (const batch of batches) assert.deepEqual(batch.result.outline, whole.outline);
+  await noProgramLeft();
+});
+
+test("batches that are left early leave no program", async () => {
+  const parser = new LiteParse(QUIET);
+  for await (const batch of parser.parseBatches(pdf("outline"), { batchSize: 1 })) {
+    assert.equal(batch.startPage, 1);
+    assert.equal(programs().length, 1);
+    break;
+  }
+  await noProgramLeft();
+});
+
+test("wrong batches are refused", async () => {
+  const first = (options, batches) => new LiteParse({ ...QUIET, ...options }).parseBatches(pdf("outline"), batches).next();
+  await assert.rejects(first({ targetPages: "1" }), /cannot be combined with target_pages/);
+  await assert.rejects(first({}, { batchSize: 0 }), /batch size must be at least 1/);
+  await noProgramLeft();
+});
+
+test("images and screenshots come as bytes", async () => {
+  const options = { ...QUIET, extractImages: true, extractScreenshots: true, dpi: 50 };
+  const result = await new LiteParse(options).parse(join(FIXTURES, "extras", "mixed_1.pdf"));
+  assert.deepEqual(result.images.map((image) => image.duplicateOf), [undefined, "p1_1"]);
+  assert.deepEqual(result.images[0].bytes, result.images[1].bytes); // of a duplicate too
+  assert.equal(result.screenshots.length, result.pages.length);
+  for (const file of [...result.images.map((i) => i.bytes), ...result.screenshots.map((s) => s.imageBuffer)]) {
+    assert.ok(Buffer.isBuffer(file));
+    assert.deepEqual(file.subarray(0, 8), PNG);
+    assert.equal(file.toString("latin1", file.length - 8, file.length - 4), "IEND");
+  }
+});
+
+test("screenshots of all pages or some", async () => {
+  const parser = new LiteParse({ quiet: true, dpi: 72 });
+  const all = await parser.screenshot(pdf("outline"));
+  assert.deepEqual(all.map((shot) => shot.pageNum), [1, 2]);
+  assert.deepEqual(await parser.screenshot(readFileSync(pdf("outline")), [2]), all.slice(1));
+});
+
+test("pages of the caller are laid out", () => {
+  const item = { x: 72, y: 72, width: 60, height: 24.1, fontSize: 24, rotation: 0, words: [], text: "Title" };
+  const page = { pageNumber: 3, pageWidth: 612, pageHeight: 792, textItems: [item, { ...item, y: 120, text: "Text" }] };
+  const graphics = [{ kind: "rect", x: 0, y: 0, width: 5, height: 5, hasFill: true }, { kind: "unknown" }];
+  const result = new LiteParse({ quiet: true, outputFormat: "markdown" }).parsePages([{ ...page, graphics }]);
+  assert.equal(result.pages[0].pageNum, 3);
+  assert.equal(result.pages[0].textItems[0].height, Math.fround(24.1));
+  assert.match(result.text, /Title[^]*Text/);
+  assert.deepEqual(new LiteParse({ quiet: true }).parsePages([]).pages, []);
+});
+
+test("bytes are taken as they are when the call is made", async () => {
+  const data = readFileSync(pdf("sample"));
+  const parser = new LiteParse(QUIET);
+  const parse = parser.parse(data);
+  const batches = parser.parseBatches(data);
+  const first = batches.next();
+  data.fill(0);
+  assert.equal((await parse).text, (await parser.parse(pdf("sample"))).text);
+  assert.equal((await first).value.totalPages, 1);
+  await batches.return();
+});
+
+test("what goes wrong with a document rejects", async () => {
+  const parser = new LiteParse(QUIET);
+  for (const call of ["parse", "isComplex", "screenshot"]) {
+    await assert.rejects(parser[call]("missing.pdf"), /file not found/);
+    await assert.rejects(parser[call](Buffer.from("%PDF-1.4 not actually a pdf")), /invalid PDF format/);
+    await assert.rejects(parser[call](5), TypeError);
+  }
+  await assert.rejects(new LiteParse({ ...QUIET, extractBlocks: true }).parse(pdf("sample")), /block/);
+  await noProgramLeft();
+});
+
+for (const name of ["jpeg_color.jpg", "gif_plain.gif", "svg_shapes.svg"]) {
+  test(`a picture file, ${name}`, async () => {
+    const picture = join(dirname(pdf("sample")), "../pictures", name);
+    const parser = new LiteParse(QUIET);
+    for (const document of [picture, readFileSync(picture)]) {
+      assert.equal((await parser.parse(document)).pages.length, 1);
+      assert.equal((await parser.screenshot(document)).length, 1);
+    }
+  });
+}

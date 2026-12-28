@@ -1,0 +1,134 @@
+/// The hidden command `serve`, through which the Node and Python packages use this program. They start it, write
+/// requests to its stdin and read an answer to each from its stdout. It ends when stdin does, and at once, whatever it is
+/// doing, when nobody can read its stdout any more.
+///
+/// Requests and answers are framed alike: two numbers of 8 bytes, big-endian, then as many bytes of JSON as the first
+/// says and as many other bytes as the second says. The JSON of a request is a `Request`; its other bytes are the
+/// document, unless `path` names one. An answer is `{"result": ...}` or `{"error": "..."}`, and its other bytes are the
+/// files of its images, then those of its screenshots, one after the other.
+///
+/// library_json.blood says what an answer holds.
+namespace bloodparse;
+
+@derive(std.Json)
+struct Request {
+    /// What to do: see `answer`.
+    op: str
+    /// For `configure`; it holds for all requests after it.
+    config: Option<LiteParseConfig> = .None
+    path: Option<str> = .None
+    /// For `open`.
+    batch_size: Option<u64> = .None
+    /// For `screenshot`. All pages when it is missing.
+    page_numbers: Option<Vec<u32>> = .None
+    /// For `parse_pages`.
+    pages: Vec<Page> = []
+}
+
+@derive(std.Json)
+priv struct LibraryBatch { start_page: u32, end_page: u32, result: LibraryResult }
+
+@derive(std.Json, Copy)
+priv struct OpenedSession { total_pages: u32 }
+
+/// What is kept from one request to the next.
+struct Service {
+    config: LiteParseConfig = LiteParseConfig {}
+    /// Read by the first request that needs it.
+    table_model: Option<TableNet> = .None
+    table_model_read: bool = false
+    session: Option<ParseSession> = .None
+}
+
+/// Carries out one request. Gives the JSON of what it asked for, and puts the bytes of pictures in `files`.
+///
+/// `configure` takes a configuration and answers `true`; `parse`, `is_complex` and `screenshot` read a document;
+/// `open` begins to parse one in batches and `next` gives each batch, then `null`; and `parse_pages` lays out pages.
+fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let op = request.op.clone()
+    if op == "configure" {
+        s = Service { config: (request.config.clone() ?? LiteParseConfig {}).with_installed_engine() }
+        return "true"
+    }
+    let c = s.config.clone()
+    if (op == "parse" || op == "next") && !s.table_model_read {
+        s.table_model = configured_table_model(c)
+        s.table_model_read = true
+    }
+    if op == "parse" {
+        let r = if request.path is .Some(p) { parse_file_with(p, c, s.table_model)? } else { parse_data_with(data, c, s.table_model)? }
+        return std.json.encode(library_result(r, c, mut files))
+    }
+    if op == "open" {
+        let size = request.batch_size ?? DEFAULT_PAGE_BATCH_SIZE
+        let session = if request.path is .Some(p) { open_session(p, c, size)? } else { open_data_session(data, c, size)? }
+        let total_pages = session.total_pages
+        s.session = .Some(move session)
+        return std.json.encode(OpenedSession { total_pages })
+    }
+    if op == "next" {
+        let .Some(session) = s.session.take() else { fail .Other("session is closed") }
+        let batch = try session.next_batch(s.table_model)
+        s.session = .Some(move session)
+        let .Some(b) = (match move batch { .Ok(b) => move b, .Err(e) => fail e }) else { return "null" }
+        return std.json.encode(LibraryBatch { start_page: b.start_page, end_page: b.end_page, result: library_result(b.result, c, mut files) })
+    }
+    if op == "is_complex" { return std.json.encode(if request.path is .Some(p) { file_complexity(p, c)? } else { data_complexity(data, c)? }) }
+    if op == "screenshot" {
+        let shots = if request.path is .Some(p) { screenshot_file(p, request.page_numbers, c)? } else { screenshot_data(data, request.page_numbers, c)? }
+        let out: Vec<LibraryScreenshot> = []
+        for shot in shots { out.push(library_screenshot(shot, mut files)) }
+        return std.json.encode(out)
+    }
+    if op == "parse_pages" { return std.json.encode(library_result(parse_from_pages(request.pages.clone(), c)?, c, mut files)) }
+    fail .Other("unknown request: $op")
+}
+
+@derive(std.Json)
+priv struct Failure { error: str }
+
+/// Answers requests until stdin ends.
+fn serve() -> u8 needs { CallerWatch, Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    start_caller_watch()
+    let service = Service {}
+    loop {
+        let .Some(head) = read_exactly(16)? else { return 0 }
+        let .Some(json) = read_exactly(std.bytes.load_u64_be(head, 0))? else { return 1 }
+        let .Some(data) = read_exactly(std.bytes.load_u64_be(head, 8))? else { return 1 }
+        let files: Vec<u8> = []
+        let out = match (try read_request(json)) {
+            .Err(e) => std.json.encode(Failure { error: e.why })
+            .Ok(request) => match (try service.answer(move request, data, mut files)) {
+                .Ok(result) => "{\"result\":$result}"
+                .Err(e) => std.json.encode(Failure { error: e.message() })
+            }
+        }
+        let head: Vec<u8> = []
+        head.push_u64_be(out.len())
+        head.push_u64_be(files.len())
+        std.sys.Stdio.write_out(head)?
+        std.sys.Stdio.write_out(std.bytes.of_str(out))?
+        if !files.is_empty() { std.sys.Stdio.write_out(files)? }
+    }
+}
+
+struct BadRequest { why: str }
+
+fn read_request(json: Vec<u8>) -> Request fails { BadRequest } {
+    let text = try { std.text.from_utf8(json)? } catch { _ => fail BadRequest { why: "the request isn't UTF-8" } }
+    try { std.json.decode<Request>(text)? } catch {
+        e => {
+            let field = if e.field is .Some(f) { " in $f" } else { "" }
+            fail BadRequest { why: "the request is not as expected: wanted ${e.expected}$field at byte ${e.at}" }
+        }
+    }
+}
+
+/// `.None` where stdin ends before that many bytes.
+priv fn read_exactly(count: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < count {
+        if std.sys.Stdio.read_in_max(mut out, count - out.len())? == 0 { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

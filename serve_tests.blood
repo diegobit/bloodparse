@@ -1,0 +1,78 @@
+namespace bloodparse;
+
+priv fn request_of(json: str) -> Request {
+    match (try read_request(std.bytes.of_str(json))) {
+        .Ok(r) => r
+        .Err(e) => Request { op: e.why }
+    }
+}
+
+/// What the service answers, or the text of the error.
+priv fn answered(mut s: Service, json: str, data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    match (try s.answer(request_of(json), data, mut files)) {
+        .Ok(out) => out
+        .Err(e) => e.message()
+    }
+}
+
+test "requests that can't be read are named" {
+    assert request_of("{\"op\":\"parse\",\"path\":\"a.pdf\"}").path == .Some("a.pdf")
+    assert request_of("nonsense").op.contains("the request is not as expected")
+    assert request_of("{\"op\":\"open\",\"batch_size\":-1}").op.contains("batch_size")
+}
+
+test "a configuration holds until the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let service = Service {}
+        let files: Vec<u8> = []
+        let parse = "{\"op\":\"parse\",\"path\":\"fixtures/pdf/outline.pdf\"}"
+        assert answered(mut service, "{\"op\":\"configure\",\"config\":{\"quiet\":true,\"ocr_enabled\":false,\"target_pages\":\"2\"}}", [], mut files) == "true"
+        let one = answered(mut service, parse, [], mut files)
+        assert one == answered(mut service, parse, [], mut files)
+        assert !one.contains("\"page_num\":1,") && one.contains("\"page_num\":2,")
+        assert answered(mut service, "{\"op\":\"configure\",\"config\":{\"quiet\":true,\"ocr_enabled\":false}}", [], mut files) == "true"
+        assert answered(mut service, parse, [], mut files).contains("\"page_num\":1,")
+        assert files.is_empty()
+    }
+}
+
+test "a document comes by its path or its bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let service = Service {}
+        let files: Vec<u8> = []
+        let _ = answered(mut service, "{\"op\":\"configure\",\"config\":{\"quiet\":true,\"ocr_enabled\":false}}", [], mut files)
+        let data = std.sys.Fs.read("fixtures/pdf/outline.pdf")?
+        for op in ["parse", "is_complex", "screenshot"] {
+            let by_path = answered(mut service, "{\"op\":\"$op\",\"path\":\"fixtures/pdf/outline.pdf\"}", [], mut files)
+            let size = files.len()
+            assert by_path == answered(mut service, "{\"op\":\"$op\"}", data, mut files)
+            assert files.len() == 2 * size && (size > 0) == (op == "screenshot")
+        }
+    }
+}
+
+test "batches end with null" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let service = Service {}
+        let files: Vec<u8> = []
+        let _ = answered(mut service, "{\"op\":\"configure\",\"config\":{\"quiet\":true,\"ocr_enabled\":false}}", [], mut files)
+        assert answered(mut service, "{\"op\":\"next\"}", [], mut files) == "session is closed"
+        let data = std.sys.Fs.read("fixtures/pdf/outline.pdf")?
+        assert answered(mut service, "{\"op\":\"open\",\"batch_size\":1}", data, mut files) == "{\"total_pages\":2}"
+        assert answered(mut service, "{\"op\":\"next\"}", [], mut files).starts_with("{\"start_page\":1,\"end_page\":1,")
+        assert answered(mut service, "{\"op\":\"next\"}", [], mut files).starts_with("{\"start_page\":2,\"end_page\":2,")
+        assert answered(mut service, "{\"op\":\"next\"}", [], mut files) == "null"
+    }
+}
+
+test "what goes wrong is told, and the service goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let service = Service {}
+        let files: Vec<u8> = []
+        assert answered(mut service, "{\"op\":\"parse\",\"path\":\"missing.pdf\"}", [], mut files) == "PDF error: file not found"
+        assert answered(mut service, "{\"op\":\"parse\"}", std.bytes.of_str("%PDF-1.4 broken"), mut files) == "PDF error: invalid PDF format"
+        assert answered(mut service, "{\"op\":\"screenshot\"}", std.bytes.of_str("plain text"), mut files) == "conversion error: Cannot screenshot text-based format (.txt). Convert to PDF first."
+        assert answered(mut service, "{\"op\":\"wrong\"}", [], mut files) == "unknown request: wrong"
+        assert answered(mut service, "{\"op\":\"parse_pages\"}", [], mut files).starts_with("{")
+    }
+}

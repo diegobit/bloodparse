@@ -31,6 +31,10 @@ The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password
 It aims to give the output LiteParse gives, but for some bugs of LiteParse that are fixed here: see
 [DIFFERENCES.md](DIFFERENCES.md).
 
+## From Python and Node
+There are packages for both, with the interface of LiteParse's own: see [packages/README.md](packages/README.md). They aren't
+published, so build them with `scripts/build_packages.sh`. For now they are for Linux on x86-64.
+
 ## Office files
 LibreOffice makes a PDF of a Word, Excel, PowerPoint, OpenDocument, RTF or CSV file first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and

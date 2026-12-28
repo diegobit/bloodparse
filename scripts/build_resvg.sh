@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD/vendor/resvg"
 work="$PWD/vendor/resvg-build"
-# a change to this script calls for another build
-key=$(cksum <scripts/build_resvg.sh)
+# a change to these scripts calls for another build
+key=$(cat scripts/build_resvg.sh scripts/resvg_licenses.py | cksum)
 [ "$(cat "$root/done" 2>/dev/null)" = "$key" ] && exit 0
 command -v cargo >/dev/null || { echo "Rust is needed to build resvg: https://rustup.rs" >&2; exit 1; }
 rm -rf "$root" "$work"
@@ -25,5 +25,6 @@ newer roxmltree 0.21.1 f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9
     0.21.2 9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907
 cargo rustc -q --release --locked --manifest-path "$work/crates/c-api/Cargo.toml" --target-dir "$work/out" --crate-type staticlib
 cp "$work/out/release/libresvg.a" "$root/lib"
+python3 scripts/resvg_licenses.py "$work" >"$root/licenses.txt"
 rm -rf "$work"
 echo "$key" >"$root/done"

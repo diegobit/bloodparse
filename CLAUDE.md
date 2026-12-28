@@ -29,6 +29,10 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   (`bp dump PICTURE --ocria`); with `--with LITEPARSE DUMP_OCRIA FILE...` on any PDF or picture
 - `scripts/compare_office.py` compares how files other than PDFs are read, with a stand-in for LibreOffice
   (`scripts/office_stand_in.sh`); with `--with LITEPARSE FILE...` those of any file with a LiteParse build and the real one
+- `scripts/build_packages.sh` puts `./bp` into the Node and Python packages (`packages/README.md`) and builds them, and
+  `scripts/test_packages.sh` installs and tests them. `scripts/compare_packages.py --with LITEPARSE` compares them with
+  LiteParse's packages, field by field; run it after a change to `packages`, `library_json.blood`, `serve.blood` or
+  `parse_session.blood`. Publish nothing and reserve no name without Doug's word.
 - `scripts/compare_pictures.py` compares the PDFs made of picture files (`bp dump FILE --picture-pdf`); with
   `--with LITEPARSE DUMP_PICTURE_PDF PICTURE...` those of any picture with a LiteParse build
 - `scripts/benchmark.py` measures speed, memory, size and build times against LiteParse and writes the table in
@@ -65,6 +69,10 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `scripts/make_ocria_models.py` make those for the checks.
 - `onnx_runtime.blood` finds the functions of ONNX Runtime by their place in its table (API version 8). Check a new
   one against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
+
+## Packages
+- An option or field that is new in `config.blood` or the results also needs its place in `library_json.blood` and both
+  packages (`_config.py`, `parser.py`, `types.py`, `_results.py`; `types.ts`, `config.ts`, `convert.ts`).
 
 ## Pictures
 - They may come from anyone. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
