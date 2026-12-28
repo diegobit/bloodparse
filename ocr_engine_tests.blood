@@ -160,12 +160,15 @@ priv fn extracted_pages(data: [u8]) -> Vec<Page> needs { Pdfium } fails { ParseE
     out
 }
 
-priv fn why_no_server(c: LiteParseConfig) -> str { if (try ocr_server(c)) is .Err(e) { e.message() } else { "" } }
+priv fn why_not_ported(c: LiteParseConfig) -> str { if (try check_ported(c)) is .Err(e) { e.message() } else { "" } }
 
-test "OCR without a server is refused, and says what to do" {
-    let c = LiteParseConfig { ocr_enabled: true }
-    assert why_no_server(c).contains("--ocr-server-url") && why_no_server(c).contains("--no-ocr")
+test "a server takes the place of the built-in engine, and ocria-nano is refused" {
+    assert ocr_server(LiteParseConfig {}).is_none()
+    assert ocr_server(LiteParseConfig { ocr_server_url: .Some("http://ocr.test") }) is .Some(s) && s.url == "http://ocr.test"
+    let c = LiteParseConfig { ocr_backend: .Some(.OcriaNano) }
+    assert why_not_ported(c).contains("ocria-nano")
     c.ocr_server_url = .Some("http://ocr.test")
-    assert why_no_server(c).is_empty()
-    assert ocr_server(LiteParseConfig {})?.is_none()
+    assert why_not_ported(c).is_empty()
+    assert why_not_ported(LiteParseConfig { ocr_enabled: false, ocr_backend: .Some(.OcriaNano) }).is_empty()
+    assert why_not_ported(LiteParseConfig {}).is_empty()
 }

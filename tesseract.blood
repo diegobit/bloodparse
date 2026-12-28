@@ -1,0 +1,41 @@
+/// The C entry points of Tesseract that `OcrEngine.Tesseract` calls, and nothing else. scripts/build_tesseract.sh
+/// builds the library, in the version that LiteParse uses.
+///
+/// Tesseract may run on several threads at once, each with a handle of its own.
+namespace bloodparse;
+
+/// The caller closes it.
+@repr(transparent) @derive(Copy) pub struct TessH { priv raw: u64 }
+/// Goes through the words that were read. The caller closes it, before the handle it came from.
+@repr(transparent) @derive(Copy) pub struct TessWordsH { priv raw: u64 }
+
+/// `PSM_AUTO`: find the blocks of text on the page, but not which way up it is.
+const PSM_AUTO: i32 = 3
+/// `RIL_WORD`.
+const RIL_WORD: i32 = 3
+
+pub shareable extern service Tesseract {
+    fn create() -> TessH = "TessBaseAPICreate";
+    fn close(t: TessH) = "TessBaseAPIDelete";
+    /// 0 if the data of every language could be read. Copies its arguments.
+    fn init(t: TessH, data_dir: std.ffi.CStr, languages: std.ffi.CStr) -> i32 = "TessBaseAPIInit3";
+    fn set_page_mode(t: TessH, mode: i32) = "TessBaseAPISetPageSegMode";
+    /// Copies the picture. `stride` is the bytes in a row.
+    fn set_image(t: TessH, @ptr pixels: [u8], width: i32, height: i32, channels: i32, stride: i32) = "TessBaseAPISetImage";
+    /// Comes after `set_image`, which forgets it.
+    fn set_resolution(t: TessH, dpi: i32) = "TessBaseAPISetSourceResolution";
+    /// 0 if it worked. `monitor` is 0 for none.
+    fn recognize(t: TessH, monitor: u64) -> i32 = "TessBaseAPIRecognize";
+    /// Stands at the first word.
+    fn words(t: TessH) -> Option<TessWordsH> = "TessBaseAPIGetIterator";
+    fn close_words(w: TessWordsH) = "TessResultIteratorDelete";
+    /// 0 after the last word.
+    fn next(w: TessWordsH, level: i32) -> i32 = "TessResultIteratorNext";
+    /// The caller gives the text back with `free_text`. `.None` where there is no word.
+    fn text(w: TessWordsH, level: i32) -> Option<std.ffi.CStr> = "TessResultIteratorGetUTF8Text";
+    fn free_text(text: std.ffi.CStr) = "TessDeleteText";
+    /// 0 to 100.
+    fn confidence(w: TessWordsH, level: i32) -> f32 = "TessResultIteratorConfidence";
+    /// In pixels. 0 where there is no word. A `TessResultIterator` is a `TessPageIterator` too.
+    fn bounds(w: TessWordsH, level: i32, mut left: i32, mut top: i32, mut right: i32, mut bottom: i32) -> i32 = "TessPageIteratorBoundingBox";
+}

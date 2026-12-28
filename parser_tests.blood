@@ -3,11 +3,11 @@
 /// and tests/page_stream_memory.rs, as far as they concern parts ported so far.
 namespace bloodparse;
 
-priv fn plain() -> LiteParseConfig { LiteParseConfig { quiet: true } }
+priv fn plain() -> LiteParseConfig { LiteParseConfig { quiet: true, ocr_enabled: false } }
 
 priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/pdf/$name.pdf")? }
 
-priv fn error_of(data: [u8], c: LiteParseConfig) -> str needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn error_of(data: [u8], c: LiteParseConfig) -> str needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     match (try parse_bytes(data, c)) {
         .Ok(_) => "no error"
         .Err(e) => e.message()
@@ -40,7 +40,7 @@ priv fn pdf_with_missing_page() -> Vec<u8> {
 }
 
 test "a parse goes on after a page that fails, when asked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let data = pdf_with_missing_page()
         assert error_of(data, plain()) == "PDF error: page not found"
         let c = plain()
@@ -57,7 +57,7 @@ test "a parse goes on after a page that fails, when asked" {
 }
 
 test "the total counts pages before any are chosen" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let c = plain()
         c.target_pages = .Some("2")
         let result = parse_bytes(fixture("filled_acroform")?, c)?
@@ -66,7 +66,7 @@ test "the total counts pages before any are chosen" {
 }
 
 test "page numbers that can't be read are refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let c = plain()
         c.target_pages = .Some("5-1")
         assert error_of(fixture("sample")?, c) == "invalid --target-pages: invalid range: 5-1"
@@ -74,7 +74,7 @@ test "page numbers that can't be read are refused" {
 }
 
 test "why a file can't be opened" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         assert error_of(std.bytes.of_str("not a PDF"), plain()) == "PDF error: invalid PDF format"
         match (try parse_file("no/such/file.pdf", plain())) {
             .Ok(_) => assert false
@@ -84,7 +84,7 @@ test "why a file can't be opened" {
 }
 
 test "a file and its bytes parse the same" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let c = plain()
         c.extract_form_fields = true
         c.extract_document_metadata = true
@@ -129,14 +129,14 @@ test "what is not ported yet is refused" {
     }
 }
 
-priv fn corrected(name: str, move corrections: Vec<PageOrientationCorrection>) -> ParsedPage needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError, std.sys.IoError } {
+priv fn corrected(name: str, move corrections: Vec<PageOrientationCorrection>) -> ParsedPage needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError, std.sys.IoError } {
     let c = plain()
     c.page_orientation_corrections = move corrections
     parse_bytes(fixture(name)?, c)?.pages[0].clone()
 }
 
 test "a page upside down reads upright, with its boxes where they are shown" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let upright = corrected("sample", [])?
         let turned = corrected("sample_rotated_180", [])?
         assert turned.text == upright.text
@@ -145,7 +145,7 @@ test "a page upside down reads upright, with its boxes where they are shown" {
 }
 
 test "a correction gives back the upright page" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let upright = corrected("sample", [])?
         for (name, angle) in [("sample_rotated_180", 180u16), ("sample_rotated_90cw", 90u16)] {
             let page = corrected(name, [PageOrientationCorrection { page: 1, angle }])?
@@ -156,14 +156,14 @@ test "a correction gives back the upright page" {
 }
 
 test "corrections for pages that aren't there are skipped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let page = corrected("sample", [PageOrientationCorrection { page: 7, angle: 180 }, PageOrientationCorrection { page: 1, angle: 0 }])?
         assert page.text == corrected("sample", [])?.text
     }
 }
 
 test "a correction needs a right angle" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let c = plain()
         c.page_orientation_corrections = [PageOrientationCorrection { page: 1, angle: 45 }]
         let message = error_of(fixture("sample")?, c)
@@ -185,7 +185,7 @@ test "the pages of a file full of images are read in groups" {
 /// Five pages of about 3 MB each, the third missing, the others with a form field. Opening the
 /// document again would lose a field here, as earlier pages have taken the form away.
 test "once a form field was made part of its page, the document stays open" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let filler = Vec.filled(3_000_000, 32u8)
         let pad = std.text.from_utf8(filler)?
         let objects: Vec<str> = [
@@ -215,7 +215,7 @@ test "once a form field was made part of its page, the document stays open" {
 
 /// Five pages of about 3 MB each, so that the document is opened again on the way.
 test "opening the document again changes no page" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let filler = Vec.filled(3_000_000, 32u8)
         let pad = std.text.from_utf8(filler)?
         let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R 12 0 R] /Count 5 >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
@@ -236,7 +236,7 @@ test "opening the document again changes no page" {
 }
 
 test "a bookmark under two parents is there twice" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -253,7 +253,7 @@ test "a bookmark under two parents is there twice" {
 
 /// The Markdown of a page with this /MediaBox and more, of which `content` draws three lines of 10 point type, with a
 /// bookmark to the second of them.
-priv fn bookmarked_markdown(page: str, content: str, place: str) -> str needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn bookmarked_markdown(page: str, content: str, place: str) -> str needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let c = plain()
     c.output_format = .Markdown
     parse_bytes(pdf_of([
@@ -269,7 +269,7 @@ priv fn bookmarked_markdown(page: str, content: str, place: str) -> str needs { 
 
 /// Not from LiteParse's tests, which finds the heading on the first page only.
 test "a bookmark finds its heading on pages of every kind" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let above = "The committee met in the spring and agreed on it."
         let below = "It will cost less than the plan of the year before."
         let plain_page = "BT /F1 10 Tf 72 600 Td ($above) Tj 0 -100 Td (Aims of the plan) Tj 0 -100 Td ($below) Tj ET"
@@ -288,7 +288,7 @@ test "a bookmark finds its heading on pages of every kind" {
 
 /// Not from LiteParse's tests. It finds these, as the bookmark's height in the file is outside the page as shown.
 test "a bookmark to the edge of a turned or shifted page finds its heading" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let above = "The committee met in the spring and agreed on it."
         let below = "It will cost less than the plan of the year before."
         let quarter = "BT /F1 10 Tf 0 1 -1 0 200 72 Tm ($above) Tj 0 1 -1 0 300 72 Tm (Aims of the plan) Tj 0 1 -1 0 400 72 Tm ($below) Tj ET"
@@ -306,7 +306,7 @@ test "a bookmark to the edge of a turned or shifted page finds its heading" {
 
 /// Not from LiteParse's tests: its stack overflows.
 test "a bookmark that is its own child is read once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -320,7 +320,7 @@ test "a bookmark that is its own child is read once" {
 
 /// Not from LiteParse's tests: it asks for 12 GB of memory for the drawn line, and aborts when it doesn't get them.
 test "a line on a page 500 metres wide needs no memory to speak of" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -333,7 +333,7 @@ test "a line on a page 500 metres wide needs no memory to speak of" {
 }
 
 test "bookmarks that go round in a circle are read once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -352,7 +352,7 @@ test "bookmarks that go round in a circle are read once" {
 
 /// Values from LiteParse, down to the last digit.
 test "upside-down text has LiteParse's rotation and font metrics" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, GlyphShapes.Unknown } {
         let c = plain()
         c.extract_text_metadata = true
         for (size, ascent, descent) in [("7.3", 8.064339f32, -1.9115468f32), ("8.7", 9.610922f32, -2.2781446f32), ("9.1", 10.052794f32, -2.3828847f32), ("10.3", 11.378443f32, -2.6971123f32), ("13.3", 14.692575f32, -3.4826846f32)] {

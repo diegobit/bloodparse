@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the pinned Blood compiler and the checksum-verified PDFium build LiteParse uses.
+# Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, and Tesseract.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BLOOD=0.0.25
@@ -23,6 +23,16 @@ if [ ! -f "vendor/lib/$lib" ]; then
   if command -v sha256sum >/dev/null; then got=$(sha256sum vendor/pdfium.tgz); else got=$(shasum -a 256 vendor/pdfium.tgz); fi
   [ "${got%% *}" = "$sum" ] || { echo "PDFium checksum mismatch" >&2; exit 1; }
   tar -xzf vendor/pdfium.tgz -C vendor
+fi
+scripts/build_tesseract.sh # takes a few minutes the first time
+# For the tests and scripts/compare_tesseract.py. bp itself downloads what it needs; see README.md.
+eng=vendor/tessdata/eng.traineddata
+if [ ! -f "$eng" ]; then
+  mkdir -p vendor/tessdata
+  curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/eng.traineddata -o "$eng.part"
+  if command -v sha256sum >/dev/null; then got=$(sha256sum "$eng.part"); else got=$(shasum -a 256 "$eng.part"); fi
+  [ "${got%% *}" = 8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba ] || { echo "eng.traineddata checksum mismatch" >&2; exit 1; }
+  mv "$eng.part" "$eng"
 fi
 blood pkg fetch # the packages in package.lock
 echo 'Ready. Add Blood to your PATH: export PATH="$HOME/.blood/bin:$PATH"'

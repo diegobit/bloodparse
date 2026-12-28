@@ -4,12 +4,13 @@ A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's loca
 to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
 
 **Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text,
-JSON or Markdown. Word, Excel, PowerPoint and similar files are read too, if LibreOffice is installed. Scans and other pages without usable text can be read by an OCR server of yours.
+JSON or Markdown. Word, Excel, PowerPoint and similar files are read too, if LibreOffice is installed. Scans and
+other pages without usable text are read with OCR, by the built-in Tesseract or a server of yours.
 See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
 Blood is pre-alpha, so don't use this in production.
 
 ```sh
-scripts/setup.sh                      # Blood 0.0.25 and PDFium; needs Clang 16+
+scripts/setup.sh                      # Blood 0.0.25, PDFium and Tesseract; needs Clang 16+ and CMake
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
 export LD_LIBRARY_PATH=vendor/lib
@@ -20,7 +21,7 @@ export LD_LIBRARY_PATH=vendor/lib
 ./bp batch-parse fixtures/pdf out --no-ocr                   # every document in a directory
 ./bp screenshot fixtures/pdf/sample.pdf -o screenshots       # each page as a PNG file
 ./bp is-complex fixtures/pdf/receipt_scan.pdf                # which pages need OCR, and why
-./bp parse fixtures/pdf/receipt_scan.pdf --ocr-server-url http://localhost:8080/ocr  # with OCR
+./bp parse fixtures/pdf/receipt_scan.pdf                     # a scan, read with OCR
 ```
 
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
@@ -37,10 +38,23 @@ Files with a password can't be read, in
 LiteParse either. Pictures such as PNG and JPEG are not ported yet.
 
 ## OCR
-OCR is on unless `--no-ocr` is given, as in LiteParse. LiteParse has an OCR engine built in; this has none, so a parse
-needs `--no-ocr` or `--ocr-server-url URL`, and stops with an error without either. The server is one that works with
-LiteParse: it gets a POST with a form that has the page's picture (`file`, a PNG) and `language`, and answers with JSON.
-Only the pages that need OCR are sent. `--ocr-server-header "Name: Value"`, `--ocr-language`, `--num-workers` and
+OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract
+5.5.2, built by `scripts/setup.sh` with the settings LiteParse uses, so both read the same text.
+
+Tesseract needs a file for each language, which is downloaded the first time it is used: 15 MB for English, 2 to 101 MB
+for others. The files are kept in `~/.tesseract-rs/tessdata`, which LiteParse uses too, or in the folder that
+`--tessdata-path` or the variable `TESSDATA_PREFIX` names. They come from
+[tessdata_best](https://github.com/tesseract-ocr/tessdata_best), and one whose hash isn't the expected one is refused.
+Without a direct connection, for example behind a proxy, save the file there yourself. `--ocr-language fra` reads French,
+and `--ocr-language fra+eng` both.
+
+LiteParse's other engine, ocria-nano, is not ported.
+
+### With a server
+
+`--ocr-server-url URL` sends the pages to a server instead, one that works with LiteParse: it gets a POST with a form
+that has the page's picture (`file`, a PNG) and `language`, and answers with JSON.
+`--ocr-server-header "Name: Value"`, `--ocr-language`, `--num-workers` and
 `--dpi` work as in LiteParse. A request that fails is sent up to 10 times, which can take over a minute.
 
 **Don't use an `https` server for documents that matter.** Such requests go through the TLS package that comes with

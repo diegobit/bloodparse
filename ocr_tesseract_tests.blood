@@ -1,0 +1,156 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/ocr/tesseract.rs, with some for the download and for
+/// Tesseract itself, which reads with the data that scripts/setup.sh put in vendor/tessdata.
+namespace bloodparse;
+
+test "known languages get Tesseract's names" {
+    assert normalize_languages("en") == "eng"
+    assert normalize_languages("EN") == "eng"
+    assert normalize_languages(" fr ") == "fra"
+    assert normalize_languages("zh") == "chi_sim"
+    assert normalize_languages("zh-tw") == "chi_tra"
+    assert normalize_languages("ja") == "jpn"
+}
+
+test "other languages stay as they are" {
+    assert normalize_languages("eng") == "eng"
+    assert normalize_languages("xyz") == "xyz"
+    assert normalize_languages(" Xyz ") == "Xyz"
+}
+
+test "each of several languages gets its name" {
+    assert normalize_languages("ita+eng") == "ita+eng"
+    assert normalize_languages("it+en") == "ita+eng"
+    assert normalize_languages(" it + en ") == "ita+eng"
+    assert normalize_languages("eng+xyz") == "eng+xyz"
+    // empty parts go
+    assert normalize_languages("eng+") == "eng"
+    assert normalize_languages("+eng") == "eng"
+    assert normalize_languages("ita++eng") == "ita+eng"
+}
+
+priv fn env_of(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+test "the folder with the language data" {
+    let c = LiteParseConfig { tessdata_path: .Some("/custom/tessdata") }
+    provide { std.sys.Env.Fixed(env_of([("TESSDATA_PREFIX", "/prefix"), ("HOME", "/home/me")])?) } {
+        assert tessdata_dir(c) == "/custom/tessdata"
+        assert tessdata_dir(LiteParseConfig {}) == "/prefix"
+        assert default_tessdata_dir(false) == "/home/me/.tesseract-rs/tessdata"
+        assert default_tessdata_dir(true) == "/home/me/Library/Application Support/tesseract-rs/tessdata"
+    }
+    provide { std.sys.Env.Fixed(env_of([("TESSERACT_RS_CACHE_DIR", "/cache"), ("HOME", "/home/me")])?) } {
+        assert default_tessdata_dir(false) == "/cache/tessdata"
+    }
+    provide { std.sys.Env.Fixed(env_of([("HOME", ""), ("USER", "me")])?) } {
+        assert default_tessdata_dir(false) == "/home/me/.tesseract-rs/tessdata"
+        assert default_tessdata_dir(true) == "/Users/me/Library/Application Support/tesseract-rs/tessdata"
+    }
+    provide { std.sys.Env.Empty } { assert default_tessdata_dir(false) == "tessdata" }
+}
+
+/// Why there is no data for the language, or nothing if there is.
+priv fn why_missing(dir: str, language: str) -> str needs { http.Client, std.sys.Fs } {
+    if (try ensure_language(dir, language)) is .Err(e) { e.message } else { "" }
+}
+
+test "data that is there is not downloaded" {
+    provide { std.sys.MemFs, http.Client.Stub(no_server()) } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/xyz.traineddata", std.bytes.of_str("stub"))?
+        assert why_missing("/data", "xyz") == ""
+        assert std.sys.Fs.read_text("/data/xyz.traineddata")? == "stub"
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "only data that exists is asked for" {
+    provide { std.sys.MemFs, http.Client.Stub(no_server()) } {
+        assert why_missing("/data", "../xyz").contains("there is no Tesseract data for language \"../xyz\"")
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a download that isn't the file expected is not kept" {
+    provide { std.sys.MemFs, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_get("/tesseract-ocr/tessdata_best/$TESSDATA_COMMIT/eng.traineddata", 200, "not it")
+        let why = why_missing("/data", "eng")
+        assert why.contains("the file isn't the one expected") && why.contains("save that file as /data/eng.traineddata")
+        assert !std.sys.Fs.exists("/data/eng.traineddata")?
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "a download that fails says how" {
+    provide { std.sys.MemFs, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_get("/tesseract-ocr/tessdata_best/$TESSDATA_COMMIT/eng.traineddata", 503, "")
+        assert why_missing("/data", "eng").contains("HTTP 503")
+    }
+}
+
+test "a download that is too large is given up" {
+    provide { http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.set_chunk_size(3)
+        http.ClientStubCtrl.on_get("/data", 200, "0123456789")
+        let url = "https://files.test/data"
+        assert (try download(url, 10)) is .Ok(all) && all == std.bytes.of_str("0123456789")
+        assert (try download(url, 9)) is .Err(e) && e.message == "the file is too large"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a link that leads nowhere is not taken for data" {
+    provide { std.sys.Host, http.Client.Stub(no_server()) } {
+        let dir = std.r#test.TempDir.with_prefix("tessdata")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.symlink("nowhere", dir.join("eng.traineddata"))?
+        assert !why_missing(dir.path(), "eng").is_empty()
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "a file's hash is Git's" {
+    // echo hello | git hash-object --stdin
+    assert git_hash(std.bytes.of_str("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a"
+}
+
+/// The first page of a fixture as Tesseract gets it.
+priv fn picture_of(name: str) -> OcrPixels needs { Pdfium, std.sys.Fs } fails { ParseError, std.sys.IoError } {
+    let data = std.sys.Fs.read("fixtures/pdf/$name")?
+    defer keep(data)
+    Pdfium.init()
+    let doc = open_document(.Bytes(data), LiteParseConfig {})?
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(page)
+    ocr_pixels(page, .None, OcrPixelOptions { dpi: 150.0, grayscale: true, clean_scans: true })?
+}
+
+test "Tesseract reads a scan" {
+    provide { std.sys.Host, Pdfium, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata") } {
+        assert OcrEngine.prefers_grayscale()
+        let image = picture_of("receipt_scan.pdf")?
+        let words = OcrEngine.recognize(image, OcrOptions { language: "en", dpi: 150.0 })?
+        assert words.any { w => w.text == "SHOP" } && words.any { w => w.text == "T-Shirt" }
+        for w in words {
+            assert w.confidence > 0.3 && w.confidence <= 1.0
+            assert w.bbox[0] < w.bbox[2] && w.bbox[1] < w.bbox[3] && w.bbox[2] <= image.width.to_f32()
+        }
+    }
+}
+
+test "Tesseract's failures are errors" {
+    provide { std.sys.Host, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata") } {
+        let options = OcrOptions { language: "eng", dpi: 150.0 }
+        let empty = try OcrEngine.recognize(OcrPixels { data: [], width: 0, height: 0, grayscale: true, dpi: 150.0 }, options)
+        assert empty is .Err(e) && e.message == "Invalid dimensions"
+        let short = try OcrEngine.recognize(OcrPixels { data: [0, 0], width: 2, height: 2, grayscale: true, dpi: 150.0 }, options)
+        assert short is .Err(s) && s.message == "Invalid image data"
+    }
+    provide { std.sys.Host, Tesseract } {
+        let dir = std.r#test.TempDir.with_prefix("tessdata")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.write(dir.join("eng.traineddata"), std.bytes.of_str("no data"))?
+        let image = OcrPixels { data: Vec.filled(100, 255u8), width: 10, height: 10, grayscale: true, dpi: 150.0 }
+        assert (try read_words(dir.path(), "eng", image, 150.0)) is .Err(f) && f.message == "Failed to initialize Tesseract"
+    }
+}

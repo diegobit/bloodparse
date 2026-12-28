@@ -74,13 +74,18 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       text, and several requests at once (`ocr/http_simple.rs`, `render_pages_for_ocr`, `parser.rs`). The requests, with
       the picture in each, the output, the messages and the exit code equal LiteParse's on every fixture with a page for
       OCR (`scripts/compare_ocr.py`, against a stand-in server), and did on about 220 generated PDFs. No real OCR
-      server was tried. LiteParse's built-in engines are left out, so without `--no-ocr` or `--ocr-server-url` there is
-      an error. Also left out: OCR of page pictures that a library caller brings (refused with a message), proxies, debug
+      server was tried. Left out: OCR of page pictures that a library caller brings (refused with a message), proxies, debug
       output, and `image_rects` for library callers. `https` relies on Blood's TLS package, which is unaudited and speaks
       only TLS 1.3. Some error messages differ: a status is named by its usual name, not the server's own, and broken
       JSON is described in other words, or accepted where the broken part isn't used. The headers `Host`,
       `Content-Length` and `Transfer-Encoding` can't be set, an address with characters such as `|` or `[` in its path is
       refused, and a redirect is followed without a `Referer`
+- [x] Built-in OCR with Tesseract, so scans work without a server (`ocr/tesseract.rs`). It is the same version, built with
+      the same settings. Checked by `scripts/compare_tesseract.py`: the output, the messages and the exit code equal
+      LiteParse's on every fixture with a page for OCR, and did on 120 generated PDFs and 18 made-up scans of papers.
+      Differences: language data is checked against a known hash, downloaded once for all pages, and downloaded for
+      scripts too (`script/Latin`), and the messages about a failed download are in other words. Proxies are ignored for
+      it. The engine ocria-nano is left out (refused with a message)
 
 ## 4. Other files
 - [x] Office files: Word, Excel, PowerPoint, OpenDocument, RTF, CSV and more, which LibreOffice makes a PDF of first, as in

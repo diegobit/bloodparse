@@ -18,6 +18,8 @@ pub struct OcrFailure { message: str }
 
 /// Reads the text in pictures of pages. Several pages may be read at once.
 pub shareable service OcrEngine {
+    /// Whether it wants pictures in shades of grey, with one byte a pixel, and not in color.
+    fn prefers_grayscale() -> bool { false }
     fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure };
 }
 
@@ -34,12 +36,14 @@ pub struct OcrRunOptions {
     /// Go on without OCR for a page that can't be rendered, instead of stopping.
     continue_on_page_error: bool
     clean_scans: bool
+    /// Give the engine pictures in shades of grey.
+    grayscale: bool
     request_fields: Map<str, str>
     /// Page number to fields that go over `request_fields`.
     page_request_fields: Map<str, Map<str, str>>
 }
 
-pub fn OcrRunOptions.from_config(c: LiteParseConfig) -> OcrRunOptions {
+pub fn OcrRunOptions.from_config(c: LiteParseConfig, grayscale: bool) -> OcrRunOptions {
     OcrRunOptions {
         dpi: c.effective_dpi()
         language: c.ocr_language.clone()
@@ -47,6 +51,7 @@ pub fn OcrRunOptions.from_config(c: LiteParseConfig) -> OcrRunOptions {
         render_form_fields: c.render_form_fields
         continue_on_page_error: c.continue_on_page_error
         clean_scans: c.ocr_despeckle_scans
+        grayscale
         request_fields: c.ocr_request_fields.clone()
         page_request_fields: c.ocr_page_request_fields.clone()
     }
@@ -134,7 +139,7 @@ priv fn read_jobs(jobs: std.sync.Channel<OcrJob>, finished: std.sync.Channel<Ocr
 /// Reads the pages of the PDF that need OCR. `pages` are the same pages as they were extracted, and
 /// `flattened` the numbers of those whose form fields that made part of them.
 pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
-    let options = OcrRunOptions.from_config(config)
+    let options = OcrRunOptions.from_config(config, OcrEngine.prefers_grayscale())
     // every request and its duplicates hold a thread while they wait
     let most = std.tasks.Tasks.carrier_limit() / (2 + config.ocr_hedge_delays_ms.len())
     let workers = std.num.max(std.num.min(options.workers, most), 1u64)
@@ -191,7 +196,7 @@ priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvir
     if !stats.needs_ocr { return .None }
     let replace_native = stats.reasons.contains(.InvisibleTextLayer)
     let has_native_text = !(stats.reasons.any { r => r == .Scanned || r == .NoText || r == .Garbled || r == .AnnotationText || r == .InvisibleTextLayer })
-    let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: false, clean_scans: options.clean_scans })?
+    let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: options.grayscale, clean_scans: options.clean_scans })?
     // The merge drops what the engine reads where it keeps the page's own text, so the engine needn't see that text.
     if has_native_text && !replace_native && garbled_scope(page) is .None { mask_native_text(mut image, page) }
     let request_fields = options.request_fields.clone()

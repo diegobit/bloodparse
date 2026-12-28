@@ -136,15 +136,24 @@ priv fn send_one(first: http.ClientRequest) -> str needs { http.Client } fails {
                 continue
             }
         }
-        let body: Vec<u8> = []
-        while true {
-            let chunk = try { http.Client.read_body(mut handle, 65536)? } catch { e => fail body_failure(url, e) }
-            body.push_bytes(chunk.data)
-            if chunk.done { break }
-        }
-        return std.sys.decode_utf8_lossy(body)
+        let body = try { read_body(mut handle, MAX_ANSWER_BYTES)? } catch { e => fail body_failure(url, e) }
+        let .Some(answer) = body else { fail RequestFailure { message: "the answer is too large for url ($url)", wait: .Never } }
+        return std.sys.decode_utf8_lossy(answer)
     }
     fail RequestFailure { message: "error following redirect for url ($last)", wait: .Never }
+}
+
+/// The rest of an answer, or `.None` if it has more than `most` bytes. The client's own limit, `max_response_bytes`,
+/// doesn't count what is read in pieces.
+priv fn read_body(mut handle: http.BodyHandle, most: u64) -> Option<Vec<u8>> needs { http.Client } fails { http.ClientError } {
+    let body: Vec<u8> = []
+    while true {
+        let chunk = http.Client.read_body(mut handle, 65536)?
+        if body.len() + chunk.data.len() > most { return .None }
+        body.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    .Some(body)
 }
 
 /// The GET that a redirect asks for. Another host doesn't get to see who is asking.
