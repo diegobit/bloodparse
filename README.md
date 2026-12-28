@@ -4,13 +4,14 @@ A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's loca
 to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
 
 **Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text,
-JSON or Markdown. Word, Excel, PowerPoint and similar files are read too, if LibreOffice is installed. Scans and
-other pages without usable text are read with OCR, by the built-in Tesseract or a server of yours.
+JSON or Markdown. Word, Excel, PowerPoint and similar files are read too, if LibreOffice is installed, and
+pictures such as PNG, JPEG, TIFF and SVG. Scans and other pages without usable text are read with OCR, by the built-in
+Tesseract or a server of yours.
 See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
 Blood is pre-alpha, so don't use this in production.
 
 ```sh
-scripts/setup.sh                      # Blood 0.0.25, PDFium and Tesseract; needs Clang 16+ and CMake
+scripts/setup.sh                      # Blood 0.0.25, PDFium, Tesseract and resvg; needs Clang 16+, CMake and Rust
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
 export LD_LIBRARY_PATH=vendor/lib
@@ -35,7 +36,16 @@ LibreOffice makes a PDF of a Word, Excel, PowerPoint, OpenDocument, RTF or CSV f
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
 one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
 other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.
-Pictures such as PNG and JPEG are not ported yet.
+
+## Pictures
+PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files are read too, as a PDF of one page: the text comes from OCR, so
+`--no-ocr` finds none. Of a file with several pages or frames, only the first is read, as in LiteParse. A picture counts
+as 150 dpi if a PNG or JPEG file doesn't say otherwise. One whose pixels would take more than 512 MB is refused.
+
+An SVG file can name a picture elsewhere on this computer, which is then drawn into it, as in LiteParse. So don't show
+strangers what became of their SVG files if this computer has pictures they mustn't see. Some made-up SVG files also
+fill the memory, never finish or end the program, and a `batch-parse` with it, again as in LiteParse. Read those of
+strangers only one at a time, with a limit on memory and time that you set around `bp`.
 
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract

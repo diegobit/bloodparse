@@ -1,0 +1,225 @@
+/// The compression of faxes, Group 4 (T.6), which scanners use too. Ported from the Rust crate `fax` 0.2.7
+/// (src/decoder.rs, src/lib.rs, src/maps.rs), which LiteParse reads TIFF files with.
+///
+/// A row is written as the places where its colour changes, from white at its left edge, mostly by how far they are from
+/// those of the row above.
+namespace bloodparse;
+
+/// The codes for runs of black: their length in bits, the bits, and how many pixels.
+priv const BLACK_RUNS: [(u32, u32, u32); 104] = [
+    (10, 0x37, 0), (3, 0x02, 1), (2, 0x03, 2), (2, 0x02, 3), (3, 0x03, 4), (4, 0x03, 5), (4, 0x02, 6), (5, 0x03, 7)
+    (6, 0x05, 8), (6, 0x04, 9), (7, 0x04, 10), (7, 0x05, 11), (7, 0x07, 12), (8, 0x04, 13), (8, 0x07, 14), (9, 0x18, 15)
+    (10, 0x17, 16), (10, 0x18, 17), (10, 0x08, 18), (11, 0x67, 19), (11, 0x68, 20), (11, 0x6C, 21), (11, 0x37, 22), (11, 0x28, 23)
+    (11, 0x17, 24), (11, 0x18, 25), (12, 0xCA, 26), (12, 0xCB, 27), (12, 0xCC, 28), (12, 0xCD, 29), (12, 0x68, 30), (12, 0x69, 31)
+    (12, 0x6A, 32), (12, 0x6B, 33), (12, 0xD2, 34), (12, 0xD3, 35), (12, 0xD4, 36), (12, 0xD5, 37), (12, 0xD6, 38), (12, 0xD7, 39)
+    (12, 0x6C, 40), (12, 0x6D, 41), (12, 0xDA, 42), (12, 0xDB, 43), (12, 0x54, 44), (12, 0x55, 45), (12, 0x56, 46), (12, 0x57, 47)
+    (12, 0x64, 48), (12, 0x65, 49), (12, 0x52, 50), (12, 0x53, 51), (12, 0x24, 52), (12, 0x37, 53), (12, 0x38, 54), (12, 0x27, 55)
+    (12, 0x28, 56), (12, 0x58, 57), (12, 0x59, 58), (12, 0x2B, 59), (12, 0x2C, 60), (12, 0x5A, 61), (12, 0x66, 62), (12, 0x67, 63)
+    (10, 0x0F, 64), (12, 0xC8, 128), (12, 0xC9, 192), (12, 0x5B, 256), (12, 0x33, 320), (12, 0x34, 384), (12, 0x35, 448), (13, 0x6C, 512)
+    (13, 0x6D, 576), (13, 0x4A, 640), (13, 0x4B, 704), (13, 0x4C, 768), (13, 0x4D, 832), (13, 0x72, 896), (13, 0x73, 960), (13, 0x74, 1024)
+    (13, 0x75, 1088), (13, 0x76, 1152), (13, 0x77, 1216), (13, 0x52, 1280), (13, 0x53, 1344), (13, 0x54, 1408), (13, 0x55, 1472), (13, 0x5A, 1536)
+    (13, 0x5B, 1600), (13, 0x64, 1664), (13, 0x65, 1728), (11, 0x08, 1792), (11, 0x0C, 1856), (11, 0x0D, 1920), (12, 0x12, 1984), (12, 0x13, 2048)
+    (12, 0x14, 2112), (12, 0x15, 2176), (12, 0x16, 2240), (12, 0x17, 2304), (12, 0x1C, 2368), (12, 0x1D, 2432), (12, 0x1E, 2496), (12, 0x1F, 2560)
+]
+
+/// The same for white.
+priv const WHITE_RUNS: [(u32, u32, u32); 104] = [
+    (8, 0x35, 0), (6, 0x07, 1), (4, 0x07, 2), (4, 0x08, 3), (4, 0x0B, 4), (4, 0x0C, 5), (4, 0x0E, 6), (4, 0x0F, 7)
+    (5, 0x13, 8), (5, 0x14, 9), (5, 0x07, 10), (5, 0x08, 11), (6, 0x08, 12), (6, 0x03, 13), (6, 0x34, 14), (6, 0x35, 15)
+    (6, 0x2A, 16), (6, 0x2B, 17), (7, 0x27, 18), (7, 0x0C, 19), (7, 0x08, 20), (7, 0x17, 21), (7, 0x03, 22), (7, 0x04, 23)
+    (7, 0x28, 24), (7, 0x2B, 25), (7, 0x13, 26), (7, 0x24, 27), (7, 0x18, 28), (8, 0x02, 29), (8, 0x03, 30), (8, 0x1A, 31)
+    (8, 0x1B, 32), (8, 0x12, 33), (8, 0x13, 34), (8, 0x14, 35), (8, 0x15, 36), (8, 0x16, 37), (8, 0x17, 38), (8, 0x28, 39)
+    (8, 0x29, 40), (8, 0x2A, 41), (8, 0x2B, 42), (8, 0x2C, 43), (8, 0x2D, 44), (8, 0x04, 45), (8, 0x05, 46), (8, 0x0A, 47)
+    (8, 0x0B, 48), (8, 0x52, 49), (8, 0x53, 50), (8, 0x54, 51), (8, 0x55, 52), (8, 0x24, 53), (8, 0x25, 54), (8, 0x58, 55)
+    (8, 0x59, 56), (8, 0x5A, 57), (8, 0x5B, 58), (8, 0x4A, 59), (8, 0x4B, 60), (8, 0x32, 61), (8, 0x33, 62), (8, 0x34, 63)
+    (5, 0x1B, 64), (5, 0x12, 128), (6, 0x17, 192), (7, 0x37, 256), (8, 0x36, 320), (8, 0x37, 384), (8, 0x64, 448), (8, 0x65, 512)
+    (8, 0x68, 576), (8, 0x67, 640), (9, 0xCC, 704), (9, 0xCD, 768), (9, 0xD2, 832), (9, 0xD3, 896), (9, 0xD4, 960), (9, 0xD5, 1024)
+    (9, 0xD6, 1088), (9, 0xD7, 1152), (9, 0xD8, 1216), (9, 0xD9, 1280), (9, 0xDA, 1344), (9, 0xDB, 1408), (9, 0x98, 1472), (9, 0x99, 1536)
+    (9, 0x9A, 1600), (6, 0x18, 1664), (9, 0x9B, 1728), (11, 0x08, 1792), (11, 0x0C, 1856), (11, 0x0D, 1920), (12, 0x12, 1984), (12, 0x13, 2048)
+    (12, 0x14, 2112), (12, 0x15, 2176), (12, 0x16, 2240), (12, 0x17, 2304), (12, 0x1C, 2368), (12, 0x1D, 2432), (12, 0x1E, 2496), (12, 0x1F, 2560)
+]
+
+/// The longest code.
+priv const RUN_BITS: u32 = 13
+
+priv struct FaxReader {
+    data: [u8]
+    /// The next bit.
+    at: u64
+    /// As in `FaxRuns`.
+    white: [u32]
+    black: [u32]
+}
+
+/// What each `RUN_BITS` bits start with: the run times 16, plus the code's length, or 0 for no code.
+struct FaxRuns { white: Vec<u32>, black: Vec<u32> }
+
+fn FaxRuns.new() -> FaxRuns { FaxRuns { white: run_table(WHITE_RUNS), black: run_table(BLACK_RUNS) } }
+
+priv fn run_table(codes: [(u32, u32, u32)]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(1u64 << RUN_BITS, 0)
+    for (len, bits, run) in codes {
+        let free = RUN_BITS - len
+        for rest in 0..1u32 << free { out[((bits << free) | rest).to_u64()] = (run << 4) | len }
+    }
+    out
+}
+
+/// The next `count` bits, up to 16, with zeros after the end.
+@inline
+priv fn FaxReader.peek(r: FaxReader, count: u32) -> u32 {
+    let byte = r.at / 8
+    let v: u32 = 0
+    for i in byte..byte + 3 { v = (v << 8) | (if i < r.data.len() { r.data[i].to_u32() } else { 0 }) }
+    (v >> (24 - (r.at % 8).to_u32() - count)) & ((1u32 << count) - 1)
+}
+
+/// False if there are fewer bits.
+@inline
+priv fn FaxReader.skip(mut r: FaxReader, count: u32) -> bool {
+    r.at += count.to_u64()
+    r.at <= 8 * r.data.len()
+}
+
+@derive(Copy)
+priv enum FaxMode { Pass, Horizontal, Vertical(i32), End }
+
+/// `.None` where no code is, or one that isn't supported.
+priv fn FaxReader.mode(mut r: FaxReader) -> Option<FaxMode> {
+    let bits = r.peek(12)
+    let (mode, len) = if bits >= 0x800 { (FaxMode.Vertical(0), 1u32) }
+        else if bits >> 9 == 3 { (FaxMode.Vertical(1), 3u32) }
+        else if bits >> 9 == 2 { (FaxMode.Vertical(-1), 3u32) }
+        else if bits >> 9 == 1 { (FaxMode.Horizontal, 3u32) }
+        else if bits >> 8 == 1 { (FaxMode.Pass, 4u32) }
+        else if bits >> 6 == 3 { (FaxMode.Vertical(2), 6u32) }
+        else if bits >> 6 == 2 { (FaxMode.Vertical(-2), 6u32) }
+        else if bits >> 5 == 3 { (FaxMode.Vertical(3), 7u32) }
+        else if bits >> 5 == 2 { (FaxMode.Vertical(-3), 7u32) }
+        else if bits == 1 { (FaxMode.End, 12u32) }
+        else { return .None }
+    if !r.skip(len) { return .None }
+    .Some(mode)
+}
+
+/// How long a run is: any number of codes for multiples of 64, and one for less.
+priv fn FaxReader.run(mut r: FaxReader, black: bool) -> Option<u32> {
+    let sum: u32 = 0
+    while true {
+        let bits = r.peek(RUN_BITS).to_u64()
+        let found = if black { r.black[bits] } else { r.white[bits] }
+        if found == 0 || !r.skip(found & 15) { return .None }
+        sum += found >> 4
+        if sum > 65535 { return .None }
+        if found >> 4 < 64 { return .Some(sum) }
+    }
+    .None
+}
+
+/// Goes through the places where the row above changes its colour. Those with an even index turn black.
+/// `steps` counts how many it went past in all rows so far.
+priv struct RowAbove { edges: Vec<u32>, at: u64, steps: u64 }
+
+priv fn RowAbove.next(mut a: RowAbove) -> Option<u32> {
+    if a.at >= a.edges.len() { return .None }
+    a.at += 1
+    .Some(a.edges[a.at - 1])
+}
+
+/// The next place after `start` that turns to `black`, or not.
+priv fn RowAbove.next_turn(mut a: RowAbove, start: u32, black: bool, start_of_row: bool) -> Option<u32> {
+    if start_of_row {
+        a.at = if black { 0 } else { 1 }
+        let found = a.next()
+        a.at = if black { 1 } else { 2 }
+        return found
+    }
+    while a.at < a.edges.len() && a.edges[a.at] <= start {
+        a.at += 1
+        a.steps += 1
+    }
+    if a.at < a.edges.len() && (a.at % 2 == 0) != black { a.at += 1 }
+    a.next()
+}
+
+priv fn RowAbove.seek_back(mut a: RowAbove, start: u32) {
+    a.at = std.num.min(a.at, std.num.max(a.edges.len(), 1) - 1)
+    while a.at > 0 && start < a.edges[a.at - 1] {
+        a.at -= 1
+        a.steps += 1
+    }
+}
+
+/// Goes at most this many steps for each bit. Rows that make sense take up to 3, as every edge takes a bit or more, and
+/// going back over 3 pixels takes 3. Made-up ones could go back and forth over all edges with every code.
+priv const MOST_STEPS_PER_BIT: u64 = 8
+
+/// Up to `most_rows` rows of `width` pixels, 8 in a byte, where 1 is black. Fewer if the data ends or is damaged.
+/// `read` grows by how many bytes were read.
+fn unpack_fax(data: [u8], runs: FaxRuns, width: u64, most_rows: u64, mut read: u64) -> Vec<u8> {
+    let r = FaxReader { data, at: 0, white: runs.white, black: runs.black }
+    let out: Vec<u8> = []
+    let above = RowAbove { edges: [], at: 0, steps: 0 }
+    for _ in 0..most_rows {
+        let Some(edges) = read_fax_row(mut r, mut above, width.to_u32()) else { break }
+        put_fax_row(edges, width, mut out)
+        above = RowAbove { edges, at: 0, steps: above.steps }
+    }
+    read += std.num.min((r.at + 7) / 8, data.len())
+    out
+}
+
+/// Where the next row changes its colour, or `.None` at the end.
+priv fn read_fax_row(mut r: FaxReader, mut above: RowAbove, width: u32) -> Option<Vec<u32>> {
+    let edges: Vec<u32> = []
+    let at: u32 = 0
+    let black = false
+    let start_of_row = true
+    while true {
+        match r.mode()? {
+            .Pass => {
+                if start_of_row { above.at += 1 } else { let _ = above.next_turn(at, !black, false)? }
+                if above.next() is .Some(edge) { at = edge }
+            }
+            .Vertical(delta) => {
+                let edge = (above.next_turn(at, !black, start_of_row) ?? width).to_i32() + delta
+                if edge < 0 || edge > width.to_i32() { break }
+                at = edge.to_u32()
+                if at < width { edges.push(at) }
+                black = !black
+                if delta < 0 { above.seek_back(at) }
+            }
+            .Horizontal => {
+                let first = at + r.run(black)?
+                let second = first + r.run(!black)?
+                if second > 65535 { return .None }
+                if first < width { edges.push(first) }
+                if second >= width { break }
+                edges.push(second)
+                at = second
+            }
+            .End => return .None
+        }
+        start_of_row = false
+        if above.steps > MOST_STEPS_PER_BIT * r.at { return .None }
+        if at >= width { break }
+    }
+    .Some(edges)
+}
+
+/// The edges of a damaged row may go backwards. Such a run has no pixels.
+priv fn put_fax_row(edges: [u32], width: u64, mut out: Vec<u8>) {
+    let row = out.len()
+    out.resize_u8(row + (width + 7) / 8, 0)
+    let last: u64 = 0
+    let at: u64 = 0
+    for i in 0..edges.len() + 1 {
+        let edge = if i < edges.len() { edges[i].to_u64() } else { width }
+        // each run is as long as the edge is past the last one
+        let end = std.num.min(at + (if edge > last { edge - last } else { 0 }), width)
+        if i == edges.len() { end = width }
+        if i % 2 == 1 { for x in at..end { out[row + x / 8] = out[row + x / 8] | (0x80u8 >> (x % 8).to_u8()) } }
+        last = edge
+        at = end
+    }
+}

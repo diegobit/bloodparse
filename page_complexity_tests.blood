@@ -60,7 +60,7 @@ const STAMP: str = "BT /F1 8 Tf 20 20 Td (Stamp 01) Tj ET"
 const HIDDEN_LINE: str = "BT 3 Tr /F1 8 Tf 20 20 Td (An invisible text layer under the form) Tj ET"
 
 test "a scan inside a form is an image of the whole page" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, Pdfium, Resvg, GlyphShapes.Unknown } {
         let scan = signals_of(image_pdf("q /Fx1 Do Q $STAMP", "600 0 0 800 0 0"), plain())?
         assert scan.full_page_image && scan.reasons == [ComplexityReason.Scanned]
         let small = signals_of(image_pdf("q /Fx1 Do Q $STAMP", "200 0 0 100 50 50"), plain())?
@@ -69,7 +69,7 @@ test "a scan inside a form is an image of the whole page" {
 }
 
 test "only a scan on the page itself makes hidden text a layer to replace" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, Pdfium, Resvg, GlyphShapes.Unknown } {
         let form = signals_of(image_pdf("q /Fx1 Do Q $HIDDEN_LINE", "600 0 0 800 0 0"), plain())?
         assert form.full_page_image && !form.reasons.contains(ComplexityReason.InvisibleTextLayer)
         let scan = "q 600 0 0 800 0 0 cm /Im1 Do Q"
@@ -84,7 +84,7 @@ test "only a scan on the page itself makes hidden text a layer to replace" {
 }
 
 test "text drawn by an annotation is told from a blank page" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, Pdfium, Resvg, GlyphShapes.Unknown } {
         let pages = document_complexity(.Bytes(fixture("annotation_text")?), plain())?
         assert pages.len() == 1 && pages[0].text_length == 0 && pages[0].needs_ocr
         assert pages[0].reasons == [ComplexityReason.NoText, ComplexityReason.AnnotationText]
@@ -158,7 +158,7 @@ priv fn seventies(count: u64) -> Vec<(u64, u64, str)> {
 
 /// Not from LiteParse's tests, which misses this on pages turned on their side.
 test "text under a scan is hidden on a turned page too" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, Pdfium, Resvg, GlyphShapes.Unknown } {
         for turn in [0u64, 90, 180, 270] {
             let text = text_on_turned_page(turn, seventies(20))
             let stats = signals_of(letter_pdf("${text}q 612 0 0 792 0 0 cm /Im1 Do Q", "/MediaBox [0 0 612 792] /Rotate $turn"), plain())?
@@ -169,7 +169,7 @@ test "text under a scan is hidden on a turned page too" {
 
 /// Not from LiteParse's tests, which measures the band's area without the text on it, but on the first page only.
 test "text on a dark band covers it on pages of every kind" {
-    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+    provide { std.sys.Host, Pdfium, Resvg, GlyphShapes.Unknown } {
         // behind the third line, as wide as it
         let band = "0.2 0.2 0.5 rg"
         let pages: Vec<(str, str)> = [
@@ -189,7 +189,7 @@ test "text on a dark band covers it on pages of every kind" {
 }
 
 test "the signals come with a parse when asked for" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
         let c = plain()
         assert parse_bytes(fixture("sample")?, c)?.pages[0].complexity.is_none()
         c.include_complexity = true

@@ -21,6 +21,8 @@ which the checks compare with instead.
 | Fails to convert an Office file whose name starts with `-` | The path is relative, such as `-- -x.docx`: LibreOffice takes it for an option | The path gets `./` in front |
 | Doesn't open an Office file that is protected by a password | `--password` is given: it is passed on in a way LibreOffice doesn't take for a password | If the file doesn't open as in LiteParse, LibreOffice gets the password from a macro. It can't open every kind of protection, such as that of `.ppt` files |
 | Says "LibreOffice conversion succeeded but output PDF not found" | The Office file isn't there | "file not found" |
+| Spoils the colours, or shows columns of the picture at the wrong end | A TIFF file with more samples than its colours and alpha need, which is stored as differences or in tiles | They are left out |
+| Refuses the file ("no lzw end code found") | Some TIFF files with LZW data in tiles that reach past the edge of the picture | It is read |
 | Shows another host the whole address of the OCR server, with a key in its query, and sends that host the login and cookies too once it redirects again | The OCR server redirects to another host | The other host gets only the server's origin as `Referer`, and never the login or cookies |
 | Garbles or drops the prefix of page labels, such as "i" for "AÿIi" | An encrypted file whose form fields had to be repaired (`--extract-form-fields`), and a prefix with letters outside ASCII | The label is as it is without that option |
 | Misplaces all text, and squeezes or stretches it, also in the picture sent to OCR | A page with a filled in form field that takes its `/MediaBox` or `/CropBox` from `/Pages` and isn't US Letter (A4, say), or whose `/CropBox` reaches past its `/MediaBox` | The page keeps its boxes when its form fields are drawn into it |
@@ -32,9 +34,15 @@ LiteParse stops with a crash, which also ends a whole `batch-parse`, where blood
 - a bookmark that leads to itself (its stack overflows, or it never ends);
 - a very large page with a drawn line on it, such as 14,400 by 14,400 units with a `/UserUnit` of 100 (it asks for
   12 GB of memory, and for 585 GB on some others);
+- a TIFF file with colours in planes of their own and in tiles;
+- a PNG file whose palette ends in the middle of a colour. The colours before are used;
+- an SVG file that says it is huge, such as 60,000 by 60,000 pixels (it asks for 14 GB of memory). It is refused here;
 - a table model whose parts don't fit together, or that reads pages at a size it can't: a `.bin` file at another than 1024
   pixels, an `.onnx` file at more than 4096 here. Some such models LiteParse runs, but it reads numbers past the ends of
   its lists. They are ignored here, with a warning.
+
+LiteParse can be kept busy for minutes or hours by a small TIFF file whose strips all share the same data. Here the file is
+refused if more than 16 MB are read again that way, or if unpacking it all would take more than 2 GB.
 
 ## Odd, but kept
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.

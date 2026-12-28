@@ -1,5 +1,5 @@
-/// Files other than PDFs: which can be read, and making PDFs of them with LibreOffice. Ported from LiteParse
-/// crates/liteparse/src/conversion.rs, but for pictures, which are not ported yet, and what is only for Windows.
+/// Files other than PDFs: which can be read, and making PDFs of them, with LibreOffice but for pictures. Ported from LiteParse
+/// crates/liteparse/src/conversion.rs, but for what is only for Windows.
 namespace bloodparse;
 
 /// What LibreOffice turns into a PDF first: text, presentations and tables.
@@ -38,29 +38,38 @@ pub fn is_supported_extension(path: str) -> bool {
     ext == "pdf" || (OFFICE_EXTENSIONS.any { e => e == ext }) || (IMAGE_EXTENSIONS.any { e => e == ext })
 }
 
+priv fn is_picture(path: str) -> bool {
+    let ext = file_extension(path)
+    IMAGE_EXTENSIONS.any { e => e == ext }
+}
+
 /// Refuses a file that can't be read, by its extension.
 pub fn check_input(path: str) fails { ParseError } {
     let ext = file_extension(path)
-    if ext == "pdf" || (OFFICE_EXTENSIONS.any { e => e == ext }) { return }
-    if (IMAGE_EXTENSIONS.any { e => e == ext }) { fail .Conversion("reading .$ext files is not ported yet; convert the file to PDF first") }
-    fail .Conversion("unsupported file format: .$ext")
+    if !is_supported_extension(path) { fail .Conversion("unsupported file format: .$ext") }
 }
 
 /// A PDF made from the file at `path`, which is none.
-pub fn convert_file(path: str, password: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+pub fn convert_file(path: str, password: Option<str>) -> Vec<u8> needs { Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
     check_input(path)?
     // LiteParse only finds that LibreOffice made nothing
     let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
     if found.is_none() { fail .Conversion("file not found") }
+    if is_picture(path) { return image_to_pdf(read_picture_file(path)?, file_extension(path) == "svg")? }
     convert(path, .None, password)?
+}
+
+priv fn read_picture_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ParseError } {
+    std.sys.Fs.read(path) catch { e => fail ParseError.from_io(e) }
 }
 
 /// A made-up name for a file that came without one, with the extension its bytes speak for.
 pub fn name_of_data(data: [u8]) -> str { "input.${guess_extension(data) ?? "bin"}" }
 
 /// A PDF made from the bytes of another file, which `name_of_data` gave `name`.
-pub fn convert_data(data: [u8], name: str, password: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+pub fn convert_data(data: [u8], name: str, password: Option<str>) -> Vec<u8> needs { Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
     check_input(name)?
+    if is_picture(name) { return image_to_pdf(data, file_extension(name) == "svg")? }
     convert(name, .Some(data), password)?
 }
 

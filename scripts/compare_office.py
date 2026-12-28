@@ -17,7 +17,6 @@ env = os.environ | {"LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 PDF = ROOT / "fixtures/pdf/outline.pdf"
 
 OFFICE = "doc docx docm dot dotm dotx odt ott rtf pages ppt pptx pptm pot potm potx odp otp key xls xlsx xlsm xlsb ods ots csv tsv numbers".split()
-IMAGES = "jpg jpeg png gif bmp tiff tif webp svg".split()
 # what the stand-in does, a file, and the arguments, where @ is that file
 CASES = [("", f"a.{ext}", "parse @ --no-ocr -q") for ext in OFFICE]
 CASES += [("", name, "parse @ --no-ocr -q") for name in ("A b (1).DOCX", "Ünï✓.xlsx", "a.pdf.docx", "a.b/c.csv", "a;b|c&d'$x.odt")]
@@ -214,10 +213,10 @@ def differences(want, got):
     return out
 
 
-def is_gap(want, got):
-    """Pictures are not ported yet. LiteParse makes PDFs of them itself, and most here are cut off, so it has other complaints."""
-    return re.fullmatch(rf"Error: conversion error: reading \.({'|'.join(IMAGES)}) files is not ported yet; convert the file to PDF first", got) \
-        and "unsupported file format" not in want and not want.startswith("input.")
+def other_words(want, got):
+    """Most pictures here are cut off, and what LiteParse says of that comes from its libraries. bp uses words of its own."""
+    return want.startswith("Error: Image(") and got.startswith("Error: image error: ") \
+        or got == "Error: conversion error: SVG data parsing failed" and want.startswith(got)
 
 
 def main():
@@ -247,7 +246,7 @@ def main():
         sys.exit(__doc__)
     saved = json.loads(gzip.decompress(SAVED.read_bytes()))
     assert len(saved["cases"]) == len(CASES)
-    bad = gaps = 0
+    bad = words = 0
     for case, want, got in zip(CASES, saved["cases"], pool.map(lambda c: run(ROOT / "bp", *c), CASES)):
         if want != got:
             bad += 1
@@ -255,12 +254,12 @@ def main():
             print("\n".join(differences(want, got)))
     types = saved["types"]
     for (data, want), got in zip(types, pool.map(lambda t: taken_for(ROOT / "bp", bytes.fromhex(t[0])), types)):
-        if is_gap(want, got):
-            gaps += 1
+        if want != got and other_words(want, got):
+            words += 1
         elif want != got:
             bad += 1
             print(f"DIFFERS: {bytes.fromhex(data)[:80]}\n  LiteParse: {want[:200]}\n  bp: {got[:200]}")
-    print(f"{len(CASES) + len(types) - bad - gaps} of {len(CASES) + len(types)} equal, {gaps} pictures refused as not ported")
+    print(f"{len(CASES) + len(types) - bad - words} of {len(CASES) + len(types)} equal, {words} damaged pictures refused in other words")
     for stop, wrong in zip(STOPS, pool.map(lambda s: stopped(*s), STOPS)):
         if wrong:
             bad += 1

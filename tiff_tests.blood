@@ -1,0 +1,196 @@
+/// Ported from the test of PackBits in the Rust crate `tiff` 0.11.3 (src/decoder/stream.rs), with this port's own.
+/// scripts/compare_pictures.py compares whole files.
+namespace bloodparse;
+
+priv fn bits_of(data: [u8], most: u64) -> Vec<u8> {
+    let read: u64 = 0
+    unpack_bits(data, most, mut read)
+}
+
+priv fn lzw_of(data: [u8], most: u64) -> Vec<u8> {
+    let read: u64 = 0
+    unpack_lzw(data, most, mut read)
+}
+
+test "packbits" {
+    let packed: Vec<u8> = [0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A, 0xFD, 0xAA, 0x03, 0x80, 0x00, 0x2A, 0x22, 0xF7, 0xAA]
+    let plain: Vec<u8> = [
+        0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0x22
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA
+    ]
+    assert bits_of(packed, 1000) == plain
+    assert bits_of(packed, 5) == plain[..5].to_vec()
+    // 128 stands for nothing, and data can end anywhere
+    assert bits_of([0x80, 0x00, 0x07, 0x80], 10) == [7]
+    assert bits_of([0x05, 0x01, 0x02], 10) == [1, 2]
+    assert bits_of([0xFE], 10).is_empty()
+}
+
+/// Codes of 9 bits each.
+priv fn nine_bits(codes: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (bits, have) = (0u32, 0u32)
+    for c in codes {
+        bits = ((bits & 0xFF) << 9) | c
+        have += 9
+        while have >= 8 {
+            have -= 8
+            out.push(((bits >> have) & 0xFF).to_u8())
+        }
+    }
+    if have > 0 { out.push(((bits << (8 - have)) & 0xFF).to_u8()) }
+    out
+}
+
+test "LZW" {
+    // the example of the TIFF 6.0 specification
+    let packed = nine_bits([256, 7, 258, 8, 8, 258, 6, 6, 257])
+    assert lzw_of(packed, 100) == [7, 7, 7, 8, 8, 7, 7, 6, 6]
+    assert lzw_of(packed, 4) == [7, 7, 7, 8]
+    // a string that isn't there yet, no string at all, and an early end
+    assert lzw_of(nine_bits([256, 7, 300, 8]), 100) == [7]
+    assert lzw_of(nine_bits([256, 258]), 100).is_empty()
+    assert lzw_of(nine_bits([256, 7]), 100) == [7]
+    assert lzw_of([], 100).is_empty()
+}
+
+/// A TIFF file of these tags, each a number and a value of up to 65535, with `data` at 1000.
+priv fn small_tiff(tags: [(u32, u32)], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"II*\0\x08\0\0\0".to_vec()
+    out.push_u16_le(tags.len().to_u16())
+    for (tag, value) in tags {
+        out.push_u16_le(tag.to_u16())
+        out.push_u16_le(3)
+        out.push_u32_le(1)
+        out.push_u32_le(value)
+    }
+    while out.len() < 1000 { out.push(0) }
+    out.push_bytes(data)
+    out
+}
+
+priv fn grey_tags(width: u32, height: u32, size: u32) -> Vec<(u32, u32)> {
+    [(256, width), (257, height), (258, 8), (262, 1), (273, 1000), (279, size)]
+}
+
+priv fn tiff_error(file: [u8]) -> str {
+    match (try read_picture(file)) {
+        .Ok(_) => "none"
+        .Err(e) => e.message()
+    }
+}
+
+test "a small TIFF file, and damaged ones" {
+    let file = small_tiff(grey_tags(2, 2, 4), [1, 2, 3, 4])
+    assert read_picture(file)?.rgb[..].eq([1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4])
+    for len in 8..file.len() { assert tiff_error(file[..len]) == "image error: the TIFF file is damaged" }
+    assert tiff_error(small_tiff(grey_tags(0, 2, 4), [1])) == "image error: the TIFF file is damaged"
+    assert tiff_error(small_tiff(grey_tags(60000, 60000, 4), [1])) == "image error: a picture of 60000 x 60000 pixels is too large"
+    let numbers = grey_tags(2, 2, 4)
+    numbers[3] = (262, 3)
+    assert tiff_error(small_tiff(numbers, [1, 2, 3, 4])) == "image error: TIFF files with a palette can't be read"
+}
+
+test "tiles far larger than the picture don't take the memory for them" {
+    let tags: Vec<(u32, u32)> = [(256, 1), (257, 1), (258, 8), (259, 8), (262, 1), (322, 65535), (323, 65535), (324, 1000), (325, 11)]
+    assert tiff_error(small_tiff(tags, [0x78, 0x01, 0x01, 0, 0, 0xFF, 0xFF, 0, 0, 0, 1])) == "image error: the TIFF file is damaged"
+}
+
+test "one sample in a plane of its own" {
+    let tags: Vec<(u32, u32)> = [(256, 10), (257, 2), (258, 1), (262, 1), (273, 1000), (279, 4), (284, 2)]
+    let p = read_picture(small_tiff(tags, [0xA0, 0x40, 0x00, 0x80]))?
+    let grey: Vec<u8> = []
+    for i in 0..20 { grey.push(p.rgb[3 * i]) }
+    assert grey[..].eq([255, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0])
+}
+
+/// A grey picture of one column, where the strip of every row is the same `data`.
+priv fn shared_strips(rows: u32, compression: u32, data: [u8]) -> Vec<u8> {
+    let places = 1000 + data.len().to_u32()
+    let tags: Vec<(u32, u32)> = [(256, 1), (257, rows), (258, 8), (259, compression), (262, 1), (273, places), (278, 1), (279, places + 4 * rows)]
+    let file = small_tiff(tags, data)
+    for _ in 0..rows { file.push_u32_le(1000) }
+    for _ in 0..rows { file.push_u32_le(data.len().to_u32()) }
+    // both have a value of 4 bytes for each row
+    for i in [5u64, 7] {
+        file[8 + 2 + 12 * i + 2] = 4
+        file[8 + 2 + 12 * i + 4] = (rows & 0xFF).to_u8()
+        file[8 + 2 + 12 * i + 5] = (rows >> 8).to_u8()
+    }
+    file
+}
+
+test "strips that share much data, and give little" {
+    let refused = "image error: TIFF files with strips or tiles that share so much data can't be read"
+    let bits: Vec<u8> = Vec.filled(100_000, 0x80)
+    bits.push_bytes([0, 65])
+    assert read_picture(shared_strips(100, 32773, bits))?.rgb == Vec.filled(300, 65)
+    assert tiff_error(shared_strips(400, 32773, bits)) == refused
+
+    // codes that empty the table
+    let codes: Vec<u32> = Vec.filled(80_000, 256)
+    codes.push(65)
+    codes.push(257)
+    let lzw = nine_bits(codes)
+    assert read_picture(shared_strips(100, 5, lzw))?.rgb == Vec.filled(300, 65)
+    assert tiff_error(shared_strips(400, 5, lzw)) == refused
+
+    // blocks without data
+    let blocks: Vec<u8> = [0x78, 0x01]
+    for _ in 0..20_000 { blocks.push_bytes([0, 0, 0, 0xFF, 0xFF]) }
+    blocks.push_bytes([1, 1, 0, 0xFE, 0xFF, 65, 0, 66, 0, 66])
+    assert read_picture(shared_strips(100, 8, blocks))?.rgb == Vec.filled(300, 65)
+    assert tiff_error(shared_strips(400, 8, blocks)) == refused
+}
+
+test "a JPEG frame far larger than its strip" {
+    provide { std.sys.Host } {
+        let jpeg = std.sys.Fs.read("fixtures/pictures/jpeg_grey.jpg")?
+        assert read_picture(shared_strips(2, 7, jpeg))?.height == 2
+        // the height and width are after the length and the depth; the size is checked before anything is decoded
+        let at: u64 = 2
+        while jpeg[at + 1] < 0xC0 || jpeg[at + 1] > 0xC2 { at += 2 + std.bytes.load_u16_be(jpeg, at + 2).to_u64() }
+        for i in at + 5..at + 9 { jpeg[i] = 0xF0 }
+        assert tiff_error(shared_strips(2, 7, jpeg)) == "image error: a picture of 61680 x 61680 pixels is too large"
+    }
+}
+
+/// LiteParse spoils the first two and stops with a crash at the last; see DIFFERENCES.md.
+test "a sample that isn't said to be alpha is left out" {
+    // two pixels as differences: 10 20 30 (99) and 11 22 33 (100)
+    let tags: Vec<(u32, u32)> = [(256, 2), (257, 1), (258, 8), (262, 2), (273, 1000), (277, 4), (279, 8), (317, 2), (338, 0)]
+    let p = read_picture(small_tiff(tags, [10, 20, 30, 99, 1, 2, 3, 1]))?
+    assert p.rgb[..].eq([10, 20, 30, 11, 22, 33]) && p.alpha.is_none()
+
+    // a tile of 4 by 2 for a picture of 3 by 2, where the last column fills it up
+    let tiled: Vec<(u32, u32)> = [(256, 3), (257, 2), (258, 8), (262, 2), (277, 4), (322, 4), (323, 2), (324, 1000), (325, 32), (338, 0)]
+    let data: Vec<u8> = []
+    for i in 0..8u8 { data.push_bytes([i, i + 10, i + 20, 99]) }
+    assert read_picture(small_tiff(tiled, data))?.rgb[..].eq([0, 10, 20, 1, 11, 21, 2, 12, 22, 4, 14, 24, 5, 15, 25, 6, 16, 26])
+
+    // tiles of their own for each colour. Their places are two bytes each, at 1048
+    let file = small_tiff([(256, 1), (257, 1), (258, 8), (262, 2), (277, 3), (284, 2), (322, 16), (323, 1), (324, 1048), (325, 1054)], [])
+    for i in 0..3u8 { for k in 0..16u8 { file.push(i * 50 + k) } }
+    for i in 0..3u16 { file.push_u16_le(1000 + 16 * i) }
+    for _ in 0..3 { file.push_u16_le(16) }
+    // both have three values
+    file[8 + 2 + 12 * 8 + 4] = 3
+    file[8 + 2 + 12 * 9 + 4] = 3
+    assert read_picture(file)?.rgb[..].eq([0, 50, 100])
+}
+
+/// The colours of JPEG data in a TIFF file can differ a little from LiteParse's, which decodes it with another library.
+test "JPEG data in a TIFF file" {
+    provide { std.sys.Host } {
+        for (name, grey) in [("tiff_jpeg", false), ("tiff_jpeg_as_rgb", false), ("tiff_jpeg_grey", true), ("tiff_jpeg_grey_whole", true)] {
+            let p = read_picture(std.sys.Fs.read("fixtures/pictures/$name.tif")?)?
+            assert p.width == 61 && p.height == 47 && p.alpha.is_none()
+            if grey { for i in 0..61 * 47 { assert p.rgb[3 * i] == p.rgb[3 * i + 1] && p.rgb[3 * i] == p.rgb[3 * i + 2] } }
+        }
+        // the ground, 250 240 230, as it was stored: as YCbCr in the one that doesn't say so
+        let plain = read_picture(std.sys.Fs.read("fixtures/pictures/tiff_jpeg.tif")?)?
+        assert plain.rgb[3 * (45 * 61 + 2)] > 240 && plain.rgb[3 * (45 * 61 + 2) + 2] < 240
+        let stored = read_picture(std.sys.Fs.read("fixtures/pictures/tiff_jpeg_as_rgb.tif")?)?
+        assert stored.rgb[3 * (45 * 61 + 2) + 1] < 130 && stored.rgb[3 * (45 * 61 + 2) + 2] > 128
+    }
+}

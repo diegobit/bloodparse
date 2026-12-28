@@ -1,0 +1,286 @@
+/// Pictures as PDFs of one page, which are then parsed like a scanned page. Ported from LiteParse
+/// crates/liteparse/src/image_pdf.rs. picture_pixels.blood reads the pixels of those that a PDF can't hold as they are.
+namespace bloodparse;
+
+/// Pictures that don't tell how large they are have 150 pixels per inch.
+priv const DEFAULT_IMAGE_DPI: f32 = 150.0
+
+/// The types of pictures, by how their data starts. LiteParse knows more, which none of its file extensions stand for.
+@derive(Copy, Eq, Show)
+enum PictureType { Png, Jpeg, Gif, Webp, Tiff, Bmp }
+
+fn picture_type(data: [u8]) -> Option<PictureType> {
+    if data.starts_with(PNG_SIGNATURE) { return .Some(.Png) }
+    if data.starts_with(b"\xFF\xD8\xFF") { return .Some(.Jpeg) }
+    if data.starts_with(b"GIF89a") || data.starts_with(b"GIF87a") { return .Some(.Gif) }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && data[8..].starts_with(b"WEBP") { return .Some(.Webp) }
+    if data.starts_with(b"MM\0*") || data.starts_with(b"II*\0") { return .Some(.Tiff) }
+    if data.starts_with(b"BM") { return .Some(.Bmp) }
+    .None
+}
+
+/// Pixels per inch, across and down.
+@derive(Copy, Eq, Show)
+struct Density { x: f32, y: f32 }
+
+/// How large the picture says it is. Only PNG and JPEG files are asked.
+fn read_image_dpi(data: [u8]) -> Option<Density> {
+    match picture_type(data)? {
+        .Png => png_dpi(data)
+        .Jpeg => jpeg_dpi(data)
+        _ => .None
+    }
+}
+
+/// From the first `pHYs` chunk, which has to come before the pixels.
+priv fn png_dpi(data: [u8]) -> Option<Density> {
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        let body = at + 8
+        if body + len + 4 > data.len() { return .None }
+        let name = data[at + 4..body]
+        if name.eq(b"pHYs") && len == 9 {
+            // 0 says only how wide a pixel is for its height; 1 is pixels per metre
+            if data[body + 8] != 1 { return .None }
+            let x = std.bytes.load_u32_be(data, body).to_f32() * 0.0254
+            let y = std.bytes.load_u32_be(data, body + 4).to_f32() * 0.0254
+            return if x > 1.0 && y > 1.0 { .Some(Density { x, y }) } else { .None }
+        }
+        if name.eq(b"IDAT") || name.eq(b"IEND") { return .None }
+        at = body + len + 4
+    }
+    .None
+}
+
+/// A part of a JPEG file. `at` is where its length stands, which counts itself.
+@derive(Copy)
+struct JpegSegment { marker: u8, at: u64, len: u64 }
+
+/// The segment at or after `at`, or `.None` where the file isn't made of segments.
+fn next_jpeg_segment(data: [u8], at: u64) -> Option<JpegSegment> {
+    let i = at
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF { return .None }
+        let marker = data[i + 1]
+        i += 2
+        // these stand alone
+        if marker >= 0xD0 && marker <= 0xD9 { continue }
+        let len = std.bytes.load_u16_be(data, i).to_u64()
+        if len < 2 || i + len > data.len() { return .None }
+        return .Some(JpegSegment { marker, at: i, len })
+    }
+    .None
+}
+
+/// From the first JFIF header.
+priv fn jpeg_dpi(data: [u8]) -> Option<Density> {
+    let at: u64 = 2
+    while true {
+        let s = next_jpeg_segment(data, at)?
+        if s.marker == 0xE0 && s.len >= 16 && data[s.at + 2..].starts_with(b"JFIF\0") {
+            let x = std.bytes.load_u16_be(data, s.at + 10).to_f32()
+            let y = std.bytes.load_u16_be(data, s.at + 12).to_f32()
+            if x <= 1.0 || y <= 1.0 { return .None }
+            return match data[s.at + 9] {
+                1 => .Some(Density { x, y })
+                // per centimetre
+                2 => .Some(Density { x: x * 2.54, y: y * 2.54 })
+                _ => .None
+            }
+        }
+        at = s.at + s.len
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+struct JpegFrame { width: u32, height: u32, components: u8 }
+
+/// From the first frame header, without reading the pixels.
+fn read_jpeg_frame(data: [u8]) -> Option<JpegFrame> {
+    let at: u64 = 2
+    while true {
+        let s = next_jpeg_segment(data, at)?
+        // the others in this range are tables
+        let is_frame = s.marker >= 0xC0 && s.marker <= 0xCF && s.marker != 0xC4 && s.marker != 0xC8 && s.marker != 0xCC
+        if is_frame && s.len >= 8 {
+            let height = std.bytes.load_u16_be(data, s.at + 3).to_u32()
+            let width = std.bytes.load_u16_be(data, s.at + 5).to_u32()
+            return .Some(JpegFrame { width, height, components: data[s.at + 7] })
+        }
+        at = s.at + s.len
+    }
+    .None
+}
+
+/// A picture ready to go into a PDF.
+struct EmbeddedImage {
+    width: u32
+    height: u32
+    dpi: Density
+    payload: ImagePayload
+}
+
+enum ImagePayload {
+    /// The file itself, which a PDF can hold.
+    Jpeg { components: u8 }
+    /// The compressed data of a PNG file, which a PDF can hold too.
+    Png(PngStream)
+    /// 3 bytes for each pixel: red, green, blue.
+    Rgb(Vec<u8>)
+    RgbWithAlpha { rgb: Vec<u8>, alpha: Vec<u8> }
+}
+
+struct PngStream {
+    idat: Vec<u8>
+    /// As it stands in the PDF.
+    color_space: str
+    colors: u8
+}
+
+/// The compressed data of a PNG file whose pixels a PDF reader makes the same of: 8 bits, not interlaced, nothing
+/// transparent. `.None` for any other.
+fn png_stream(data: [u8]) -> Option<EmbeddedImage> {
+    if !data.starts_with(PNG_SIGNATURE) { return .None }
+    let header: [u8] = []
+    let palette: Option<[u8]> = .None
+    let idat: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        let body = at + 8
+        if body + len > data.len() { return .None }
+        let chunk = data[body..body + len]
+        let name = data[at + 4..body]
+        if name.eq(b"IHDR") && len == 13 { header = chunk }
+        else if name.eq(b"PLTE") { palette = .Some(chunk) }
+        else if name.eq(b"tRNS") { return .None }
+        else if name.eq(b"IDAT") { idat.push_bytes(chunk) }
+        else if name.eq(b"IEND") { break }
+        at = body + len + 4
+    }
+    if header.is_empty() || idat.is_empty() { return .None }
+    let width = std.bytes.load_u32_be(header, 0)
+    let height = std.bytes.load_u32_be(header, 4)
+    if header[8] != 8 || header[12] != 0 || width == 0 || height == 0 { return .None }
+    let (color_space, colors) = match header[9] {
+        0 => ("/DeviceGray", 1u8)
+        2 => ("/DeviceRGB", 3u8)
+        3 => {
+            let colors = palette?
+            if colors.is_empty() || colors.len() % 3 != 0 { return .None }
+            let hex = ""
+            for b in colors { hex.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+            ("[/Indexed /DeviceRGB ${colors.len() / 3 - 1} <$hex>]", 1u8)
+        }
+        _ => return .None
+    }
+    .Some(EmbeddedImage { width, height, dpi: dpi_or_default(data), payload: .Png(PngStream { idat, color_space, colors }) })
+}
+
+priv fn dpi_or_default(data: [u8]) -> Density { read_image_dpi(data) ?? Density { x: DEFAULT_IMAGE_DPI, y: DEFAULT_IMAGE_DPI } }
+
+priv fn prepare_image(data: [u8], is_svg: bool) -> EmbeddedImage needs { Resvg } fails { ParseError } {
+    if is_svg {
+        let p = draw_svg(data)?
+        return EmbeddedImage { width: p.width, height: p.height, dpi: Density { x: DEFAULT_IMAGE_DPI, y: DEFAULT_IMAGE_DPI }, payload: .RgbWithAlpha { rgb: p.rgb, alpha: p.alpha ?? [] } }
+    }
+    if picture_type(data) == .Some(.Jpeg) && read_jpeg_frame(data) is .Some(f) && (f.components == 1 || f.components == 3 || f.components == 4) {
+        return EmbeddedImage { width: f.width, height: f.height, dpi: dpi_or_default(data), payload: .Jpeg { components: f.components } }
+    }
+    if png_stream(data) is .Some(found) { return found }
+    let p = read_picture(data)?
+    let payload = match move p.alpha {
+        .Some(alpha) => ImagePayload.RgbWithAlpha { rgb: p.rgb, alpha }
+        .None => ImagePayload.Rgb(p.rgb)
+    }
+    EmbeddedImage { width: p.width, height: p.height, dpi: dpi_or_default(data), payload }
+}
+
+/// A picture as a PDF whose one page is as large as the picture says it is. Whether it is an SVG file is known from its
+/// name.
+pub fn image_to_pdf(data: [u8], is_svg: bool) -> Vec<u8> needs { Resvg } fails { ParseError } {
+    let image = prepare_image(data, is_svg)?
+    let page_width = std.text.fmt_f32_fixed_ties_even(image.width.to_f32() * 72.0 / image.dpi.x, 4)
+    let page_height = std.text.fmt_f32_fixed_ties_even(image.height.to_f32() * 72.0 / image.dpi.y, 4)
+    let out = PdfWriter { data: [], offsets: [] }
+    push_text(mut out.data, "%PDF-1.4\n")
+    let size = "/Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height}"
+    // object 1, the list of pages, comes later
+    match image.payload {
+        .Jpeg { components } => {
+            let color_space = if components == 1 { "/DeviceGray" } else if components == 4 { "/DeviceCMYK" } else { "/DeviceRGB" }
+            write_stream(mut out, "$size /ColorSpace $color_space /BitsPerComponent 8 /Filter /DCTDecode ", data)
+        }
+        .Png(png) => {
+            let filter = "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors ${png.colors} /BitsPerComponent 8 /Columns ${image.width} >>"
+            write_stream(mut out, "$size /ColorSpace ${png.color_space} /BitsPerComponent 8 $filter ", png.idat)
+        }
+        .Rgb(rgb) => write_pixels(mut out, "$size /ColorSpace /DeviceRGB", rgb, "")
+        .RgbWithAlpha { rgb, alpha } => {
+            write_pixels(mut out, "$size /ColorSpace /DeviceRGB", rgb, " /SMask 3 0 R")
+            write_pixels(mut out, "$size /ColorSpace /DeviceGray", alpha, "")
+        }
+    }
+    let page = next_object(out)
+    write_object(mut out, "<< /Type /Page /Parent 1 0 R /MediaBox [0 0 $page_width $page_height] /Contents ${page + 1} 0 R /Resources << /XObject << /Im2 2 0 R >> >> >>")
+    write_stream(mut out, "", std.bytes.of_str("q\n$page_width 0 0 $page_height 0 0 cm\n/Im2 Do\nQ"))
+    let pages_at = out.data.len()
+    push_text(mut out.data, "1 0 obj\n<< /Type /Pages /Kids [ $page 0 R ] /Count 1 >>\nendobj\n")
+    write_object(mut out, "<< /Type /Catalog /Pages 1 0 R >>")
+    let xref_at = out.data.len()
+    push_text(mut out.data, "xref\n0 ${page + 3}\n0000000000 65535 f \n${ten_digits(pages_at)} 00000 n \n")
+    for at in out.offsets { push_text(mut out.data, "${ten_digits(at)} 00000 n \n") }
+    push_text(mut out.data, "trailer\n<< /Size ${page + 3} /Root ${page + 2} 0 R >>\nstartxref\n$xref_at\n%%EOF\n")
+    out.data
+}
+
+/// A PDF being written.
+priv struct PdfWriter {
+    data: Vec<u8>
+    /// Where each object starts, from object 2 on.
+    offsets: Vec<u64>
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) { out.push_bytes(std.bytes.of_str(text)) }
+
+priv fn ten_digits(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..10 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// The number of the object that comes next.
+priv fn next_object(out: PdfWriter) -> u64 { out.offsets.len() + 2 }
+
+priv fn start_object(mut out: PdfWriter) {
+    let id = next_object(out)
+    out.offsets.push(out.data.len())
+    push_text(mut out.data, "$id 0 obj\n")
+}
+
+priv fn write_object(mut out: PdfWriter, body: str) {
+    start_object(mut out)
+    push_text(mut out.data, "$body\nendobj\n")
+}
+
+priv fn write_stream(mut out: PdfWriter, entries: str, data: [u8]) {
+    start_object(mut out)
+    push_text(mut out.data, "<< $entries/Length ${data.len()} >>\nstream\n")
+    out.data.push_bytes(data)
+    push_text(mut out.data, "\nendstream\nendobj\n")
+}
+
+/// Pixels of 8 bits, as a stream that isn't compressed: it is read right away, so that would only take time.
+priv fn write_pixels(mut out: PdfWriter, entries: str, pixels: [u8], more: str) {
+    start_object(mut out)
+    let blocks = std.num.max((pixels.len() + MOST_IN_STORED_BLOCK - 1) / MOST_IN_STORED_BLOCK, 1)
+    let len = 2 + 5 * blocks + pixels.len() + 4
+    out.data.reserve_u8(len + 1024)
+    push_text(mut out.data, "<< $entries /BitsPerComponent 8 /Filter /FlateDecode /Length $len$more >>\nstream\n")
+    push_stored(mut out.data, pixels)
+    push_text(mut out.data, "\nendstream\nendobj\n")
+}

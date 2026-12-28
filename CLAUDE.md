@@ -27,6 +27,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   with a LiteParse build that has Tesseract
 - `scripts/compare_office.py` compares how files other than PDFs are read, with a stand-in for LibreOffice
   (`scripts/office_stand_in.sh`); with `--with LITEPARSE FILE...` those of any file with a LiteParse build and the real one
+- `scripts/compare_pictures.py` compares the PDFs made of picture files (`bp dump FILE --picture-pdf`); with
+  `--with LITEPARSE DUMP_PICTURE_PDF PICTURE...` those of any picture with a LiteParse build
 - `scripts/benchmark.py` measures speed, memory, size and build times against LiteParse and writes the table in
   `BENCHMARKS.md` (about 45 minutes, on an otherwise idle machine). Don't write numbers there by hand
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
@@ -61,6 +63,11 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `onnx_runtime.blood` finds the functions of ONNX Runtime by their place in its table (API version 8). Check a new
   one against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
 
+## Pictures
+- They may come from anyone. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
+  arithmetic that can't overflow, as Blood stops the program then.
+- `scripts/build_resvg.sh` pins resvg and two of its parts to LiteParse's versions. Change them together with the reference.
+
 ## Porting
 - An option that needs a part not ported yet is refused by `check_ported` in `parser.blood`; take it out there
   when the part lands.
@@ -89,6 +96,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `fixtures/tesseract` is its output with built-in OCR (saved with `scripts/compare_tesseract.py --save`).
   `fixtures/office` is what LiteParse asks the stand-in for LibreOffice, what it makes of the answers, and the types it
   takes made-up files for (saved with `scripts/compare_office.py --save`).
+  `fixtures/pictures` is made-up picture files (from `scripts/make_pictures.py`) and what LiteParse makes of them (saved
+  with `scripts/compare_pictures.py --save` and `scripts/dump_picture_pdf.rs`).
   Never edit any of them to make a check pass.
 - `tessdata_files.blood` is written by `scripts/gen_tessdata_files.py`. The settings in `scripts/build_tesseract.sh` are
   those of the crate tesseract-rs; others can change what is read.

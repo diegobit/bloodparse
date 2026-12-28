@@ -1,0 +1,89 @@
+/// The readers of picture files. The Rust crates test theirs with files of their own; here scripts/compare_pictures.py
+/// compares some 170 files, and these are for what files can't show well.
+namespace bloodparse;
+
+test "samples of 16 bits are rounded" {
+    assert to_8_bits(0, 0) == 0 && to_8_bits(0, 127) == 0 && to_8_bits(0, 129) == 1
+    assert to_8_bits(1, 1) == 1 && to_8_bits(0xFF, 0xFF) == 255 && to_8_bits(0x80, 0x80) == 128
+}
+
+test "each PNG filter" {
+    // the same row of two grey pixels with alpha, written in five ways
+    let rows: Vec<u8> = [0, 10, 20, 30, 40, 1, 10, 20, 20, 20, 2, 0, 0, 0, 0, 3, 5, 10, 10, 10, 4, 0, 0, 0, 0]
+    let p = read_picture(made_png(2, 5, 8, 4, rows, []))?
+    let alpha = p.alpha ?? []
+    for y in 0..5 {
+        assert p.rgb[6 * y..6 * y + 6].eq([10, 10, 10, 30, 30, 30])
+        assert alpha[2 * y] == 20 && alpha[2 * y + 1] == 40
+    }
+}
+
+test "a transparent colour, and the alpha of a palette" {
+    let grey = read_picture(made_png(4, 1, 2, 0, [0, 0b00_01_10_11], png_chunk(b"tRNS", [0, 2])))?
+    assert grey.rgb[..].eq([0, 0, 0, 85, 85, 85, 170, 170, 170, 255, 255, 255])
+    assert (grey.alpha ?? [])[..].eq([255, 255, 0, 255])
+    let chunks = png_chunk(b"PLTE", [1, 2, 3, 4, 5, 6])
+    chunks.push_bytes(png_chunk(b"tRNS", [7]))
+    // the last pixel is a colour the palette lacks
+    let numbers = read_picture(made_png(3, 1, 8, 3, [0, 0, 1, 2], chunks))?
+    assert numbers.rgb[..].eq([1, 2, 3, 4, 5, 6, 0, 0, 0]) && (numbers.alpha ?? [])[..].eq([7, 255, 255])
+}
+
+/// LiteParse stops with a crash there; see DIFFERENCES.md.
+test "a palette that ends in the middle of a colour" {
+    let p = read_picture(made_png(3, 1, 8, 3, [0, 0, 1, 2], png_chunk(b"PLTE", [1, 2, 3, 4, 5, 6, 7])))?
+    assert p.rgb[..].eq([1, 2, 3, 4, 5, 6, 0, 0, 0])
+}
+
+priv fn is_damaged(data: [u8]) -> bool {
+    match (try read_picture(data)) {
+        .Ok(_) => false
+        .Err(e) => e.message().ends_with("file is damaged")
+    }
+}
+
+test "damaged PNG files" {
+    let good = made_png(1, 1, 8, 6, [0, 1, 2, 3, 4], [])
+    assert !is_damaged(good)
+    for len in 8..good.len() - 12 { assert is_damaged(good[..len]) }
+    assert is_damaged(made_png(1, 2, 8, 6, [0, 1, 2, 3, 4], []))
+    assert is_damaged(made_png(1, 1, 8, 6, [5, 1, 2, 3, 4], []))
+    assert is_damaged(made_png(0, 1, 8, 6, [0], []))
+    assert is_damaged(made_png(1, 1, 4, 6, [0, 1, 2, 3, 4], []))
+    let wrong = good.clone()
+    wrong[20] = 9
+    assert is_damaged(wrong)
+}
+
+/// A screen of 3 by 2 with a frame of one red pixel in it.
+priv fn small_gif() -> Vec<u8> { b"GIF89a\x03\x00\x02\x00\x80\x01\x00\xFF\x00\x00\x00\xFF\x00,\x01\x00\x01\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;".to_vec() }
+
+test "a GIF file is transparent around its first frame" {
+    // the last byte marks the end, which some files lack
+    let gif = small_gif()
+    for file in [gif.view_of(), gif[..gif.len() - 1]] {
+        let p = read_picture(file)?
+        assert p.width == 3 && p.height == 2
+        assert (p.alpha ?? [])[..].eq([0, 0, 0, 0, 255, 0])
+        assert p.rgb[12..15].eq([255, 0, 0]) && p.rgb[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    for len in 6..gif.len() - 1 { assert is_damaged(gif[..len]) }
+}
+
+/// One pixel of 16 bits. The masks for the colours follow the header.
+priv fn small_bmp(masks: [u32], pixel: u16) -> Vec<u8> {
+    let out: Vec<u8> = b"BM".to_vec()
+    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 54 + 4 * masks.len().to_u8(), 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 16, 0, if masks.is_empty() { 0 } else { 3 }, 0, 0, 0])
+    for _ in 0..20 { out.push(0) }
+    for m in masks { out.push_u32_le(m) }
+    out.push_u16_le(pixel)
+    out.push_u16_le(0)
+    out
+}
+
+test "samples of 5 and 6 bits in BMP files are rounded to the nearest" {
+    // 3 of 31 is 24.7 of 255, 21 of 31 is 172.7
+    assert read_picture(small_bmp([], (3 << 10) + (21 << 5) + 31))?.rgb[..].eq([25, 173, 255])
+    // 11 of 63 is 44.5
+    assert read_picture(small_bmp([0xF800, 0x7E0, 0x1F], (3 << 11) + (11 << 5)))?.rgb[..].eq([25, 45, 0])
+}

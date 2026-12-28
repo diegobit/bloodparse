@@ -211,7 +211,7 @@ def build_times(work, runs, edits):
     ours.mkdir(parents=True)
     for name in sh(["git", "ls-files", "*.blood", "package.lock"], ROOT).splitlines():
         shutil.copy(ROOT / name, ours / name)
-    for name in ("lib", "include", "tesseract"):
+    for name in ("lib", "include", "tesseract", "resvg"):
         shutil.copytree(ROOT / "vendor" / name, ours / "vendor" / name)
     sh(["blood", "pkg", "fetch"], ours, clean_env(BLOOD_CACHE_DIR=str(stage / "packages")))
     rust_file, blood_file = stage / "liteparse/crates/liteparse/src/projection.rs", ours / "grid.blood"

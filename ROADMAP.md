@@ -93,7 +93,18 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       `--password`, 8 of 11 protected files there open, and none in LiteParse. On stdin,
       sound, video and programs can go by another type in the message that refuses them. What is better on purpose is in
       [DIFFERENCES.md](DIFFERENCES.md)
-- [ ] Pictures (`image_pdf.rs`, about 700 lines): PNG, JPEG, GIF, BMP, TIFF, WebP and SVG. Refused with a message for now
+- [x] Pictures: PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files become a PDF of one page, as in LiteParse
+      (`image_pdf.rs`). PNG and TIFF, with fax, LZW, deflate and PackBits data, are read by ports of the Rust crates
+      that LiteParse uses, GIF, BMP, WebP and odd JPEG files by Blood's package `image`, and SVG by the Rust library
+      resvg, as in LiteParse. Its build needs Rust, bp itself doesn't. Checked by `scripts/compare_pictures.py`: of 190
+      made-up files, damaged ones among them, 186 give the same pixels, the same page and the same JSON, or are refused
+      by both. In the other 4, TIFF files with JPEG data, samples differ by 1. In others of that kind, whose colours are
+      stored at a lower resolution, some at the edge of a small strip or tile differ by up to 20, and one with cut-off
+      JPEG data can be refused. What else doesn't match: a damaged lossy WebP file that LiteParse still shows something
+      of is refused, and so are GIF frames, WebP and BMP files, and strips of JPEG data in TIFF files, of more than 67
+      million pixels, where LiteParse goes up to 134 or 178 million. The words for damaged files are other ones. PNM,
+      DDS, ICO, HDR, EXR, QOI and farbfeld files, which LiteParse reads only if they have the extension of another
+      picture, are refused
 
 ## Speed and memory
 - [x] Less memory and faster pictures, with the output unchanged. PDFium reads a file from the disk as it needs it, where

@@ -30,7 +30,7 @@ priv const CODE_LENGTHS: [u8; 286] = [
 priv const END_OF_BLOCK: u64 = 256
 /// The symbol of a match of 258 bytes, the longest.
 priv const LONGEST_MATCH: u64 = 285
-priv const MOST_IN_STORED_BLOCK: u64 = 65535
+const MOST_IN_STORED_BLOCK: u64 = 65535
 
 /// How much of a row is filtered 32 bytes at a time: with more, the sums of `add_sizes` might not fit.
 priv const MOST_IN_LANES: u64 = 1 << 26
@@ -127,7 +127,15 @@ priv fn store_rows(data: [u8], row_len: u64) -> Vec<u8> {
         raw.push(0)
         raw.push_bytes(data[r * row_len..(r + 1) * row_len])
     }
-    let out: Vec<u8> = [0x78, 0x01]
+    let out: Vec<u8> = []
+    push_stored(mut out, raw)
+    out
+}
+
+/// `raw` as a zlib stream that doesn't compress it.
+fn push_stored(mut out: Vec<u8>, raw: [u8]) {
+    out.push(0x78)
+    out.push(0x01)
     let at: u64 = 0
     while true {
         let n = std.num.min(raw.len() - at, MOST_IN_STORED_BLOCK)
@@ -142,7 +150,6 @@ priv fn store_rows(data: [u8], row_len: u64) -> Vec<u8> {
         if last { break }
     }
     push_be(mut out, std.compress.deflate.adler32(raw))
-    out
 }
 
 /// A row as each filter leaves it, after the filter's number, in the order LiteParse tries them: up, left, average,
@@ -250,7 +257,7 @@ priv fn filter_others(row: [u8], above: [u8], channels: u64, mut out: FilteredRo
 }
 
 /// Whichever of left, up and the corner between them is closest to left + up - corner.
-priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
+fn paeth(left: i32, up: i32, corner: i32) -> i32 {
     let (a, b, c) = ((up - corner).abs(), (left - corner).abs(), (left + up - corner - corner).abs())
     if a <= b && a <= c { left } else if b <= c { up } else { corner }
 }

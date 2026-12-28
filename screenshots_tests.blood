@@ -7,7 +7,7 @@ priv fn shot_config() -> LiteParseConfig { LiteParseConfig { quiet: true, ocr_en
 priv const PNG_START: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
 
 test "the pages of a PDF become images" {
-    provide { std.sys.Host, Pdfium } {
+    provide { std.sys.Host, Pdfium, Resvg } {
         let shots = screenshot_file("fixtures/pdf/sample.pdf", .None, LiteParseConfig {})?
         assert shots.len() == 1 && shots[0].page_num == 1 && shots[0].width == 1275 && shots[0].height == 1650
         assert shots[0].image_bytes.view_of().starts_with(PNG_START) && !shots[0].is_solid_fill
@@ -17,7 +17,7 @@ test "the pages of a PDF become images" {
 }
 
 test "a parse can return screenshots" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
         let c = shot_config()
         c.target_pages = .Some("2-3")
         let parsed = parse_file("fixtures/pdf/filled_acroform.pdf", c)?
@@ -27,7 +27,7 @@ test "a parse can return screenshots" {
     }
 }
 
-priv fn screenshot_error(path: str, numbers: Option<Vec<u32>>) -> str needs { Pdfium, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn screenshot_error(path: str, numbers: Option<Vec<u32>>) -> str needs { Pdfium, Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     match (try screenshot_file(path, numbers, LiteParseConfig {})) {
         .Ok(_) => "no error"
         .Err(e) => e.message()
@@ -35,7 +35,7 @@ priv fn screenshot_error(path: str, numbers: Option<Vec<u32>>) -> str needs { Pd
 }
 
 test "why there is no screenshot" {
-    provide { std.sys.Host, Pdfium } {
+    provide { std.sys.Host, Pdfium, Resvg } {
         assert screenshot_error("notes.txt", .None).contains("Cannot screenshot text-based format")
         assert screenshot_error("no/such/file.pdf", .None) == "PDF error: file not found"
         assert screenshot_error("fixtures/pdf/sample.pdf", .Some([1, 2])) == "page 2 out of range (document has 1 pages)"
@@ -43,7 +43,7 @@ test "why there is no screenshot" {
 }
 
 test "a correction of a page's orientation holds for its screenshot" {
-    provide { std.sys.Host, Pdfium } {
+    provide { std.sys.Host, Pdfium, Resvg } {
         let upright = screenshot_file("fixtures/pdf/sample.pdf", .None, shot_config())?
         let c = shot_config()
         let path = "fixtures/pdf/sample_rotated_90cw.pdf"
@@ -58,7 +58,7 @@ test "a correction of a page's orientation holds for its screenshot" {
 
 /// Text along the side of a page, which a parse turns upright.
 test "a page turned upright is shown as it was" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
         for rotate in [90u64, 180, 270] {
             let data = pdf_of([
                 "<< /Type /Catalog /Pages 2 0 R >>"
@@ -78,7 +78,7 @@ test "a page turned upright is shown as it was" {
 }
 
 test "form fields are drawn once, also when a parse made them part of the page" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
         let c = shot_config()
         c.target_pages = .Some("1")
         c.extract_form_fields = true

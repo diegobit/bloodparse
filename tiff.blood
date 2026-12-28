@@ -1,0 +1,517 @@
+/// The pixels of TIFF files. Ported from the Rust crates `tiff` 0.11.3 (src/decoder) and `image` 0.25.10
+/// (src/codecs/tiff.rs), in what LiteParse can do with them: the first page, grey of 1, 8 or 16 bits, RGB with or without
+/// alpha of 8, 16 or 32 bits, and CMYK of 8 or 16. fax.blood has the compression of faxes.
+namespace bloodparse;
+
+priv const WIDTH: u16 = 256
+priv const HEIGHT: u16 = 257
+priv const BITS_PER_SAMPLE: u16 = 258
+priv const COMPRESSION: u16 = 259
+priv const PHOTOMETRIC: u16 = 262
+priv const STRIP_OFFSETS: u16 = 273
+priv const SAMPLES_PER_PIXEL: u16 = 277
+priv const ROWS_PER_STRIP: u16 = 278
+priv const STRIP_SIZES: u16 = 279
+priv const PLANAR: u16 = 284
+priv const PREDICTOR: u16 = 317
+priv const TILE_WIDTH: u16 = 322
+priv const TILE_HEIGHT: u16 = 323
+priv const TILE_OFFSETS: u16 = 324
+priv const TILE_SIZES: u16 = 325
+priv const EXTRA_SAMPLES: u16 = 338
+priv const SAMPLE_FORMAT: u16 = 339
+priv const JPEG_TABLES: u16 = 347
+
+/// Photometric interpretations: what the samples stand for.
+priv const WHITE_IS_ZERO: u64 = 0
+priv const BLACK_IS_ZERO: u64 = 1
+priv const RGB: u64 = 2
+priv const CMYK: u64 = 5
+
+/// Predictors: how rows were changed so that they compress better.
+priv const NO_PREDICTOR: u64 = 1
+priv const DIFFERENCES: u64 = 2
+priv const FLOAT_DIFFERENCES: u64 = 3
+
+/// How much may be unpacked for one picture in all, with what isn't part of it. LiteParse sets no limit to that, so a
+/// small file could keep it busy for hours.
+priv const MOST_UNPACKED_BYTES: u64 = 4 * MOST_PICTURE_BYTES
+
+/// How many bytes may be read more often than once, as strips may share their data. Data can be long and yet give almost
+/// no pixels.
+priv const MOST_READ_AGAIN: u64 = 16 * 1024 * 1024
+
+/// What reading the strips or tiles has taken so far, in bytes.
+priv struct TiffWork { read: u64, unpacked: u64 }
+
+priv fn TiffWork.check(w: TiffWork, t: TiffLayout, data: [u8]) fails { ParseError } {
+    if w.unpacked > MOST_UNPACKED_BYTES { fail too_large(t.width.to_u32(), t.height.to_u32()) }
+    if w.read > data.len() + MOST_READ_AGAIN { fail unsupported_tiff("strips or tiles that share so much data") }
+}
+
+/// `at` is where its values are.
+@derive(Copy)
+priv struct TiffTag { tag: u16, kind: u16, count: u64, at: u64 }
+
+priv struct TiffFile {
+    data: [u8]
+    big_endian: bool
+    tags: Vec<TiffTag>
+}
+
+priv fn unsupported_tiff(why: str) -> ParseError { .Image("TIFF files with $why can't be read") }
+
+priv fn TiffFile.open(data: [u8]) -> TiffFile fails { ParseError } {
+    let f = TiffFile { data, big_endian: data.starts_with(b"MM"), tags: [] }
+    let start = f.number(4, 4)?
+    let count = f.number(start, 2)?
+    // the address of the next page has to follow
+    let _ = f.number(start + 2 + 12 * count, 4)?
+    for i in 0..count {
+        let at = start + 2 + 12 * i
+        let (tag, kind, values) = (f.number(at, 2)?.to_u16(), f.number(at + 2, 2)?.to_u16(), f.number(at + 4, 4)?)
+        let Some(size) = value_size(kind) else { continue }
+        let place = if values * size <= 4 { at + 8 } else { f.number(at + 8, 4)? }
+        f.tags.push(TiffTag { tag, kind, count: values, at: place })
+    }
+    f
+}
+
+/// How many bytes a value takes. `.None` for types that TIFF doesn't have, whose tags are passed over.
+priv fn value_size(kind: u16) -> Option<u64> {
+    match kind {
+        1 | 2 | 6 | 7 => .Some(1)
+        3 | 8 => .Some(2)
+        4 | 9 | 11 | 13 => .Some(4)
+        5 | 10 | 12 | 16 | 17 | 18 => .Some(8)
+        _ => .None
+    }
+}
+
+/// The number that `size` bytes at `at` stand for.
+priv fn TiffFile.number(f: TiffFile, at: u64, size: u64) -> u64 fails { ParseError } {
+    if at > f.data.len() || size > f.data.len() - at { fail damaged("TIFF") }
+    let out: u64 = 0
+    for i in 0..size { out = (out << 8) | f.data[if f.big_endian { at + i } else { at + size - 1 - i }].to_u64() }
+    out
+}
+
+priv fn TiffFile.has(f: TiffFile, tag: u16) -> bool { f.tags.any { t => t.tag == tag } }
+
+/// The values of a tag. Only those that are no fractions and have no sign make sense here.
+priv fn TiffFile.values(f: TiffFile, tag: u16) -> Option<Vec<u64>> fails { ParseError } {
+    // of several, the last one counts
+    let i = f.tags.len()
+    while i > 0 && f.tags[i - 1].tag != tag { i -= 1 }
+    if i == 0 { return .None }
+    let t = f.tags[i - 1]
+    let size: u64 = match t.kind {
+        1 | 7 => 1
+        3 => 2
+        4 | 13 => 4
+        16 | 18 => 8
+        _ => fail damaged("TIFF")
+    }
+    if t.at > f.data.len() || t.count > (f.data.len() - t.at) / size { fail damaged("TIFF") }
+    let out: Vec<u64> = []
+    for k in 0..t.count { out.push(f.number(t.at + k * size, size)?) }
+    .Some(out)
+}
+
+/// The value of a tag that has one, up to `most`, or `otherwise` without the tag.
+priv fn TiffFile.value(f: TiffFile, tag: u16, most: u64, otherwise: Option<u64>) -> u64 fails { ParseError } {
+    let Some(found) = f.values(tag)? else {
+        let Some(v) = otherwise else { fail damaged("TIFF") }
+        return v
+    }
+    if found.len() != 1 || found[0] > most { fail damaged("TIFF") }
+    found[0]
+}
+
+/// Values of a tag that all have to be the same, or `otherwise` without the tag.
+priv fn TiffFile.same_value(f: TiffFile, tag: u16, most: u64, otherwise: u64) -> u64 fails { ParseError } {
+    let Some(found) = f.values(tag)? else { return otherwise }
+    if found.is_empty() || (found.any { v => v > most }) { fail damaged("TIFF") }
+    if (found.any { v => v != found[0] }) { fail unsupported_tiff("samples of several types") }
+    found[0]
+}
+
+/// How the pixels of the first page are stored.
+priv struct TiffLayout {
+    width: u64
+    height: u64
+    photometric: u64
+    bits: u64
+    /// Samples of a pixel in the file.
+    samples: u64
+    /// How many of them are used: 1, 3, or 4 with alpha or for CMYK.
+    used: u64
+    compression: u64
+    predictor: u64
+    /// Each sample has strips or tiles of its own.
+    planar: bool
+    offsets: Vec<u64>
+    sizes: Vec<u64>
+    /// The size of a tile, or of a strip but for the last.
+    chunk_width: u64
+    chunk_height: u64
+    tiled: bool
+    jpeg_tables: Vec<u8>
+}
+
+priv fn read_layout(f: TiffFile) -> TiffLayout fails { ParseError } {
+    let most: u64 = 0xFFFF_FFFF
+    let width = f.value(WIDTH, most, .None)?
+    let height = f.value(HEIGHT, most, .None)?
+    if width == 0 || height == 0 { fail damaged("TIFF") }
+    let photometric = f.value(PHOTOMETRIC, 65535, .None)?
+    let compression = f.value(COMPRESSION, 65535, .Some(1))?
+    let jpeg_tables: Vec<u8> = []
+    if compression == 7 {
+        for v in f.values(JPEG_TABLES)? ?? [] { jpeg_tables.push(v.to_u8()) }
+        if f.has(JPEG_TABLES) && jpeg_tables.len() < 2 { fail damaged("TIFF") }
+    }
+    let samples = f.value(SAMPLES_PER_PIXEL, 65535, .Some(1))?
+    let extra = f.values(EXTRA_SAMPLES)? ?? []
+    if samples == 0 || extra.len() > samples { fail damaged("TIFF") }
+    let format = f.same_value(SAMPLE_FORMAT, 65535, 1)?
+    let bits = f.same_value(BITS_PER_SAMPLE, 255, 1)?
+    if f.values(BITS_PER_SAMPLE)? is .Some(all) && all.len() != 1 && all.len() != samples { fail damaged("TIFF") }
+    let predictor = f.value(PREDICTOR, 65535, .Some(NO_PREDICTOR))?
+    let planar = f.value(PLANAR, 65535, .Some(1))?
+    if predictor < 1 || predictor > 3 || planar < 1 || planar > 2 { fail damaged("TIFF") }
+
+    // 1 and 2 are kinds of alpha
+    let has_alpha = !extra.is_empty() && (extra[0] == 1 || extra[0] == 2)
+    let colors = samples - extra.len()
+    let used: u64 = match photometric {
+        WHITE_IS_ZERO | BLACK_IS_ZERO => {
+            if samples != 1 { fail unsupported_tiff("grey and other samples") }
+            if bits != 1 && bits != 8 && bits != 16 { fail unsupported_tiff("$bits bits of grey") }
+            1
+        }
+        RGB => {
+            if (colors != 3 && colors != 4) || (bits != 8 && bits != 16 && bits != 32) { fail unsupported_tiff("$colors samples of $bits bits") }
+            if colors == 4 || has_alpha { 4 } else { 3 }
+        }
+        CMYK => {
+            if colors != 4 || has_alpha || (bits != 8 && bits != 16) { fail unsupported_tiff("$samples samples of $bits bits for CMYK") }
+            if planar == 2 { fail unsupported_tiff("CMYK in separate planes") }
+            4
+        }
+        3 => fail unsupported_tiff("a palette")
+        6 => fail unsupported_tiff("YCbCr colours")
+        _ => fail unsupported_tiff("colours of type $photometric")
+    }
+    // LiteParse takes whole numbers of 32 bits for fractions, if the file doesn't say which they are
+    if f.has(SAMPLE_FORMAT) && format != (if bits == 32 { 3 } else { 1 }) { fail unsupported_tiff("samples of format $format and $bits bits") }
+    if predictor == DIFFERENCES && bits < 8 { fail unsupported_tiff("differences of $bits bits") }
+    if predictor == FLOAT_DIFFERENCES && format != 3 { fail unsupported_tiff("differences of fractions in whole numbers") }
+
+    let planes = if planar == 2 { samples } else { 1 }
+    let strips = f.has(STRIP_OFFSETS) && f.has(STRIP_SIZES)
+    let tiled = f.has(TILE_OFFSETS) && f.has(TILE_SIZES)
+    if strips == tiled || f.has(STRIP_OFFSETS) != strips || f.has(STRIP_SIZES) != strips || f.has(TILE_OFFSETS) != tiled || f.has(TILE_SIZES) != tiled {
+        fail damaged("TIFF")
+    }
+    let offsets = f.values(if tiled { TILE_OFFSETS } else { STRIP_OFFSETS })? ?? []
+    let sizes = f.values(if tiled { TILE_SIZES } else { STRIP_SIZES })? ?? []
+    let chunk_width = if tiled { f.value(TILE_WIDTH, most, .None)? } else { width }
+    let chunk_height = if tiled { f.value(TILE_HEIGHT, most, .None)? } else { f.value(ROWS_PER_STRIP, most, .Some(height))? }
+    if chunk_width == 0 || chunk_height == 0 || offsets.len() != sizes.len() { fail damaged("TIFF") }
+    // of at most 2^32 each, but their product can be more
+    let across = (width - 1) / chunk_width + 1
+    let down = (height - 1) / chunk_height + 1
+    if offsets.len() % planes != 0 || offsets.len() / planes / across != down || offsets.len() / planes % across != 0 { fail damaged("TIFF") }
+    if across > 1 && bits * chunk_width % 8 != 0 { fail unsupported_tiff("tiles that share bytes") }
+    // a single sample is in a plane of its own anyway
+    TiffLayout { width, height, photometric, bits, samples, used, compression, predictor, planar: planes > 1, offsets, sizes, chunk_width, chunk_height, tiled, jpeg_tables }
+}
+
+fn read_tiff(data: [u8]) -> Picture fails { ParseError } {
+    let t = read_layout(TiffFile.open(data)?)?
+    let (width, height) = (t.width.to_u32(), t.height.to_u32())
+    let bytes = std.num.max(t.used * t.bits / 8, 1)
+    if t.width * t.height > MOST_PICTURE_BYTES / bytes { fail too_large(width, height) }
+    let most_packed = MOST_PICTURE_BYTES - t.width * t.height * bytes
+
+    // how the samples of a pixel lie in a strip or tile, and which of them are used
+    let stored = if t.planar { 1 } else { t.samples }
+    let kept = if t.planar { 1 } else { t.used }
+    let across = (t.width - 1) / t.chunk_width + 1
+    let per_plane = t.offsets.len() / (if t.planar { t.samples } else { 1 })
+    let row_len = (t.chunk_width * t.bits * stored + 7) / 8
+    let count = t.width * t.height
+    let rgb: Vec<u8> = Vec.zeroed_u8(count * 3)
+    let has_alpha = t.photometric == RGB && t.used == 4
+    let alpha: Vec<u8> = Vec.zeroed_u8(if has_alpha { count } else { 0 })
+    let runs = FaxRuns.new()
+    let work = TiffWork { read: 0, unpacked: 0 }
+    for i in 0..per_plane * (if t.planar { t.used } else { 1 }) {
+        let left = i % per_plane % across * t.chunk_width
+        let top = i % per_plane / across * t.chunk_height
+        let columns = std.num.min(t.chunk_width, t.width - left)
+        let rows = std.num.min(t.chunk_height, t.height - top)
+        if t.sizes[i] > most_packed || row_len > MOST_PICTURE_BYTES / rows { fail too_large(width, height) }
+        work.unpacked += row_len * rows
+        work.check(t, data)?
+        let kept_len = (columns * t.bits * kept + 7) / 8
+        // what fills up the last row may be missing
+        let whole_rows = kept < stored || t.predictor == FLOAT_DIFFERENCES
+        let needed = if whole_rows { row_len * rows } else { row_len * (rows - 1) + kept_len }
+        let plain = unpack(data, t, i, runs, row_len * rows, mut work)?
+        if plain.len() < needed { fail damaged("TIFF") }
+        for y in 0..rows {
+            let start = y * row_len
+            let row = plain[start..std.num.min(start + row_len, plain.len())].to_vec()
+            if t.predictor == FLOAT_DIFFERENCES { row = undo_float_differences(mut row, stored) } else {
+                if kept == stored { row.truncate(kept_len) }
+                if data[0] == 'M' { swap_bytes(mut row, t.bits / 8) }
+                if t.predictor == DIFFERENCES { undo_differences(mut row, t.bits / 8, stored) }
+            }
+            if kept < stored {
+                // LiteParse takes the others away before it undoes the differences, which spoils the colours
+                let (pixel, keep) = (stored * t.bits / 8, kept * t.bits / 8)
+                for x in 1..columns {
+                    for k in 0..keep { row[x * keep + k] = row[x * pixel + k] }
+                }
+            }
+            if t.photometric == WHITE_IS_ZERO { for b in mut row { b = 255 - b } }
+            put_tiff_row(t, row, columns, (top + y) * t.width + left, if t.planar { .Some(i / per_plane) } else { .None }, mut rgb, mut alpha)
+        }
+    }
+    Picture { width, height, rgb, alpha: if has_alpha { .Some(alpha) } else { .None } }
+}
+
+/// The data of strip or tile `i`, up to `most` bytes. It is shorter if the file is, or is damaged.
+priv fn unpack(data: [u8], t: TiffLayout, i: u64, runs: FaxRuns, most: u64, mut work: TiffWork) -> Vec<u8> fails { ParseError } {
+    let at = std.num.min(t.offsets[i], data.len())
+    let packed = data[at..at + std.num.min(t.sizes[i], data.len() - at)]
+    match t.compression {
+        // these know where they end, so a wrong size does no harm
+        1 => data[at..at + std.num.min(most, data.len() - at)].to_vec()
+        8 | 32946 => inflate_start(data[at..], most, true, mut work.read) ?? []
+        4 => {
+            if t.chunk_width > 65535 || t.chunk_height > 65535 { fail unsupported_tiff("faxes of that size") }
+            unpack_fax(packed, runs, t.chunk_width, most / ((t.chunk_width + 7) / 8), mut work.read)
+        }
+        5 => unpack_lzw(packed, most, mut work.read)
+        7 => {
+            let file = whole_jpeg(packed, t.jpeg_tables)?
+            let Some(frame) = read_jpeg_frame(file) else { fail damaged("TIFF") }
+            let pixels = frame.width.to_u64() * frame.height.to_u64()
+            if pixels > image.MAX_RASTER_PIXELS { fail too_large(frame.width, frame.height) }
+            // the frame can be far larger than the strip, which counts 4 times more, and be gone through in many scans
+            // that say little
+            let samples = pixels * frame.components.to_u64()
+            let scans: u64 = 0
+            for k in 1..file.len() { if file[k] == 0xDA && file[k - 1] == 0xFF { scans += 1 } }
+            work.unpacked += samples + samples / 16 * scans + 4 * (samples - std.num.min(samples, most))
+            work.read += file.len()
+            work.check(t, data)?
+            unpack_jpeg(file, frame.components.to_u64())?
+        }
+        32773 => unpack_bits(packed, most, mut work.read)
+        n => fail unsupported_tiff("compression of type $n")
+    }
+}
+
+/// LZW as TIFF has it: codes from the highest bit on, which get longer one code before they have to.
+/// `read` grows by how many bytes were read, here and below.
+fn unpack_lzw(data: [u8], most: u64, mut read: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // every string but the single bytes has been written before; these say where, and how long it is
+    let starts: Vec<u64> = Vec.filled(4096, 0)
+    let lens: Vec<u64> = Vec.filled(4096, 0)
+    let next: u64 = 258
+    let width: u32 = 9
+    let last: Option<(u64, u64)> = .None
+    let bits: u64 = 0
+    let have: u32 = 0
+    let at: u64 = 0
+    while out.len() < most {
+        while have < width && at < data.len() {
+            bits = ((bits & 0xFF_FFFF) << 8) | data[at].to_u64()
+            have += 8
+            at += 1
+        }
+        if have < width { break }
+        have -= width
+        let code = (bits >> have) & ((1u64 << width) - 1)
+        if code == 257 { break }
+        if code == 256 {
+            next = 258
+            width = 9
+            last = .None
+            continue
+        }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) } else {
+            let (from, len) = if code < next { (starts[code], lens[code]) } else {
+                // the string that is being added now: the last one and its own first byte
+                let Some((s, n)) = last else { break }
+                if code > next || next > 4095 { break }
+                (s, n + 1)
+            }
+            for k in 0..len { out.push(out[from + k]) }
+        }
+        if last is .Some((s, n)) && next < 4096 {
+            starts[next] = s
+            lens[next] = n + 1
+            next += 1
+            if next + 1 >= 1u64 << width && width < 12 { width += 1 }
+        }
+        last = .Some((start, out.len() - start))
+    }
+    read += at
+    out.truncate(std.num.min(out.len(), most))
+    out
+}
+
+/// PackBits: runs of one byte, and bytes as they are.
+fn unpack_bits(data: [u8], most: u64, mut read: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() && out.len() < most {
+        let head = data[at].to_u64()
+        at += 1
+        if head < 128 {
+            let n = std.num.min(head + 1, data.len() - at)
+            out.push_bytes(data[at..at + n])
+            at += n
+        } else if head > 128 && at < data.len() {
+            for _ in 0..257 - head { out.push(data[at]) }
+            at += 1
+        }
+    }
+    read += at
+    out.truncate(std.num.min(out.len(), most))
+    out
+}
+
+/// The JPEG file of a strip or tile. `tables` may hold what they have in common, as a JPEG file of its own.
+priv fn whole_jpeg(data: [u8], tables: [u8]) -> Vec<u8> fails { ParseError } {
+    let file: Vec<u8> = []
+    if !tables.is_empty() {
+        if data.len() < 2 { fail damaged("TIFF") }
+        // without the mark of its end, and the other's start
+        file.push_bytes(tables[..tables.len() - 2])
+        file.push_bytes(data[2..])
+    } else { file.push_bytes(data) }
+    file
+}
+
+/// The samples of a JPEG file as they are stored in it, whatever colours they stand for.
+priv fn unpack_jpeg(file: [u8], components: u64) -> Vec<u8> fails { ParseError } {
+    if components != 1 && components != 3 { fail unsupported_tiff("JPEG data of $components samples") }
+    // this mark says that the colours are no YCbCr, so that they stay as they are, if no other says otherwise
+    let plain: Vec<u8> = b"\xFF\xD8\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00\x00".to_vec()
+    let at: u64 = 2
+    while next_jpeg_segment(file, at) is .Some(s) {
+        if s.marker == 0xDA { break }
+        if s.marker < 0xE0 || s.marker > 0xEF { plain.push_bytes(file[s.at - 2..s.at + s.len]) }
+        at = s.at + s.len
+    }
+    plain.push_bytes(file[at..])
+    let p = try { read_picture(plain)? } catch { _ => fail damaged("TIFF") }
+    if components == 3 { return p.rgb }
+    let out: Vec<u8> = []
+    for i in 0..p.rgb.len() / 3 { out.push(p.rgb[3 * i]) }
+    out
+}
+
+/// Puts the low byte of every number of `size` bytes first.
+priv fn swap_bytes(mut row: [u8], size: u64) {
+    if size < 2 { return }
+    for i in 0..row.len() / size {
+        for k in 0..size / 2 {
+            let (a, b) = (i * size + k, (i + 1) * size - 1 - k)
+            let first = row[a]
+            row[a] = row[b]
+            row[b] = first
+        }
+    }
+}
+
+/// Adds to every number of `size` bytes the one of the pixel to the left, `samples` numbers before.
+@overflow(wrap)
+priv fn undo_differences(mut row: [u8], size: u64, samples: u64) {
+    let back = size * samples
+    if size == 1 {
+        for i in back..row.len() { row[i] = row[i] + row[i - back] }
+        return
+    }
+    let i = back
+    while i + size <= row.len() {
+        let carry: u32 = 0
+        for k in i..i + size {
+            let sum = row[k].to_u32() + row[k - back].to_u32() + carry
+            row[k] = (sum & 0xFF).to_u8()
+            carry = sum >> 8
+        }
+        i += size
+    }
+}
+
+/// Fractions of 32 bits whose first bytes come first, then all second ones, and so on, as differences.
+@overflow(wrap)
+priv fn undo_float_differences(mut row: [u8], samples: u64) -> Vec<u8> {
+    for i in samples..row.len() { row[i] = row[i] + row[i - samples] }
+    let count = row.len() / 4
+    let out: Vec<u8> = []
+    for i in 0..count {
+        for k in [3u64, 2, 1, 0] { out.push(row[k * count + i]) }
+    }
+    out
+}
+
+/// A sample as one of 8 bits. The low byte of a number comes first.
+@inline
+priv fn sample_8(row: [u8], i: u64, bits: u64) -> u8 {
+    match bits {
+        8 => row[i]
+        16 => to_8_bits(row[2 * i + 1], row[2 * i])
+        _ => {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(row, 4 * i))
+            // no number counts as 1
+            let within = if !(v < 1.0) { 1.0 } else if v > 0.0 { v } else { 0.0 }
+            (within * 255.0).round().to_u8()
+        }
+    }
+}
+
+/// Puts the pixels of a row into `rgb` and, if they have it, `alpha`, from pixel `first` on. With a `plane` the row has only that sample of each.
+priv fn put_tiff_row(t: TiffLayout, row: [u8], columns: u64, first: u64, plane: Option<u64>, mut rgb: [u8], mut alpha: [u8]) {
+    if plane is .Some(p) {
+        for x in 0..columns {
+            let v = sample_8(row, x, t.bits)
+            if t.used == 1 { for k in 0..3 { rgb[3 * (first + x) + k] = v } }
+            else if p < 3 { rgb[3 * (first + x) + p] = v }
+            else { alpha[first + x] = v }
+        }
+        return
+    }
+    for x in 0..columns {
+        let at = first + x
+        if t.used == 1 {
+            let v = if t.bits == 1 { if row[x / 8] & (0x80u8 >> (x % 8).to_u8()) != 0 { 255u8 } else { 0 } } else { sample_8(row, x, t.bits) }
+            for k in 0..3 { rgb[3 * at + k] = v }
+        } else if t.photometric == CMYK {
+            for k in 0..3 { rgb[3 * at + k] = without_ink(row, 4 * x + k, 4 * x + 3, t.bits) }
+        } else {
+            for k in 0..3 { rgb[3 * at + k] = sample_8(row, t.used * x + k, t.bits) }
+            if t.used == 4 { alpha[at] = sample_8(row, t.used * x + 3, t.bits) }
+        }
+    }
+}
+
+/// What is left of a colour's light under an ink of its own, sample `ink`, and under black.
+priv fn without_ink(row: [u8], ink: u64, black: u64, bits: u64) -> u8 {
+    if bits == 8 {
+        let light: f32 = 1.0 - row[black].to_f32() / 255.0
+        return ((255.0 - row[ink].to_f32()) * light).to_u8()
+    }
+    let light: f32 = 1.0 - std.bytes.load_u16_le(row, 2 * black).to_f32() / 65535.0
+    let v = ((65535.0 - std.bytes.load_u16_le(row, 2 * ink).to_f32()) * light).to_u16()
+    to_8_bits((v >> 8).to_u8(), (v & 0xFF).to_u8())
+}

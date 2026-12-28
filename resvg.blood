@@ -1,0 +1,68 @@
+/// Draws SVG files with the Rust library resvg, through its C interface and nothing else. scripts/build_resvg.sh builds
+/// it, in the version that LiteParse uses. Ported from `rasterize_svg` in LiteParse crates/liteparse/src/image_pdf.rs.
+namespace bloodparse;
+
+/// Settings, with the fonts that are known.
+@repr(transparent) @derive(Copy) pub struct SvgOptionsH { priv raw: u64 }
+/// A file that was read, with nothing left in it of the bytes or the settings.
+@repr(transparent) @derive(Copy) pub struct SvgH { priv raw: u64 }
+
+@repr(C) @derive(Copy) struct SvgSize { width: f32, height: f32 }
+@repr(C) @derive(Copy) struct SvgTransform { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+
+pub shareable extern service Resvg {
+    /// The caller closes them.
+    fn options() -> SvgOptionsH = "resvg_options_create";
+    fn close_options(o: SvgOptionsH) = "resvg_options_destroy";
+    fn load_system_fonts(o: SvgOptionsH) = "resvg_options_load_system_fonts";
+    /// 0 if it worked, and only then is there a `tree`, which the caller closes.
+    fn parse(data: [u8], o: SvgOptionsH, mut tree: u64) -> i32 = "resvg_parse_tree_from_data";
+    fn close(tree: SvgH) = "resvg_tree_destroy";
+    fn size(tree: SvgH) -> SvgSize = "resvg_get_image_size";
+    /// Draws on `pixels`, 4 bytes for each: red, green and blue, which alpha has been applied to, and alpha.
+    fn draw(tree: SvgH, move how: SvgTransform, width: u32, height: u32, @ptr mut pixels: [u8]) = "resvg_render";
+}
+
+/// What went wrong, as resvg's own errors say it. The C interface doesn't tell where a file is damaged.
+priv fn svg_error(code: i32) -> ParseError {
+    .Conversion(match code {
+        1 => "provided data has not an UTF-8 encoding"
+        4 => "provided data has a malformed GZip content"
+        5 => "the maximum number of SVG elements has been reached"
+        6 => "SVG has an invalid size"
+        _ => "SVG data parsing failed"
+    })
+}
+
+/// An SVG file as pixels. Text is drawn with the fonts of this system.
+fn draw_svg(data: [u8]) -> Picture needs { Resvg } fails { ParseError } {
+    if data.is_empty() { fail svg_error(7) }
+    let options = Resvg.options()
+    defer Resvg.close_options(options)
+    Resvg.load_system_fonts(options)
+    let raw: u64 = 0
+    let code = Resvg.parse(data, options, mut raw)
+    if code != 0 { fail svg_error(code) }
+    let tree = SvgH { raw }
+    defer Resvg.close(tree)
+    let size = Resvg.size(tree)
+    // no picture is wider than this; larger numbers stop here
+    let (width, height) = (std.num.max(size.width.ceil().to_u32(), 1), std.num.max(size.height.ceil().to_u32(), 1))
+    let count = width.to_u64() * height.to_u64()
+    // LiteParse would take the memory for it, or fail for lack of it
+    if count > MOST_PICTURE_BYTES / 4 { fail too_large(width, height) }
+    let pixels: Vec<u8> = Vec.zeroed_u8(count * 4)
+    Resvg.draw(tree, SvgTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }, width, height, mut pixels)
+    let picture = Picture { width, height, rgb: Vec.zeroed_u8(count * 3), alpha: .None }
+    let alphas: Vec<u8> = Vec.zeroed_u8(count)
+    for i in 0..count {
+        let alpha = pixels[4 * i + 3].to_u32()
+        alphas[i] = pixels[4 * i + 3]
+        for k in 0..3 {
+            let v = pixels[4 * i + k].to_u32()
+            picture.rgb[3 * i + k] = if alpha == 0 { v.to_u8() } else { (v * 255 / alpha).to_u8() }
+        }
+    }
+    picture.alpha = .Some(alphas)
+    picture
+}

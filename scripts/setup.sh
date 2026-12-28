@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, and Tesseract.
+# Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, Tesseract and resvg.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BLOOD=0.0.25
@@ -25,6 +25,7 @@ if [ ! -f "vendor/lib/$lib" ]; then
   tar -xzf vendor/pdfium.tgz -C vendor
 fi
 scripts/build_tesseract.sh # takes a few minutes the first time
+scripts/build_resvg.sh
 # For the tests and scripts/compare_tesseract.py. bp itself downloads what it needs; see README.md.
 eng=vendor/tessdata/eng.traineddata
 if [ ! -f "$eng" ]; then

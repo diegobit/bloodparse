@@ -203,6 +203,8 @@ struct DumpCommand {
     ruled_tables: bool
     /// What merging makes of the pages and OCR results in the file, a case in JSON on each line
     ocr_merge: bool
+    /// The PDF that is made of a picture
+    picture_pdf: bool
     /// The screenshots of a parse with form fields, then each page as OCR reads it
     screenshots: bool
     /// What the table model in this file reads of each page, and what it finds
@@ -337,7 +339,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
 }
 
 /// Runs the command in `args` and answers the exit code.
-pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let command = try { parse_arguments(args)? } catch { u => { return cli.report(move u) } }
     try {
         provide { GlyphShapes.Folder(font_db_dir()) } {
@@ -361,7 +363,7 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, http.Cl
     }
 }
 
-fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     let result = if c.file == "-" {
         let data = read_stdin()?
@@ -416,7 +418,7 @@ priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CommandE
     } catch { e => fail io_failed(e) }
 }
 
-fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     // this would fail for every file in the same way
     try { check_ported(config)? } catch { e => fail failed(e) }
@@ -466,7 +468,7 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime,
 }
 
 /// Nothing is written unless every page could be rendered.
-fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CommandError } {
+fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CommandError } {
     let numbers: Option<Vec<u32>> = .None
     if c.target_pages is .Some(s) {
         numbers = .Some(try { parse_target_pages(s)? } catch { e => fail .Failed("invalid --target-pages: ${e.message}") })
@@ -492,7 +494,7 @@ priv fn screenshot_path(dir: str, page: u32) -> str { if dir.is_empty() { "page_
 /// The resolution at which `dump --screenshots` reads pages for OCR: one that specks need.
 priv const DUMP_OCR_DPI: f32 = 300.0
 
-priv fn dump_screenshots(path: str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+priv fn dump_screenshots(path: str) needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { quiet: true, ocr_enabled: false, extract_form_fields: true, extract_screenshots: true, detect_screenshot_rects: true, render_form_fields: true }
     let result = try { parse_file(path, config)? } catch { e => fail failed(e) }
     for s in result.screenshots {
@@ -518,7 +520,7 @@ priv fn hex_digest(data: [u8]) -> str {
     out
 }
 
-fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
     let pages = if c.file == "-" {
         let data = read_stdin()?
@@ -581,7 +583,7 @@ fn dump_table_model(net: TableNet, doc: Doc, options: PageOptions) needs { Pdfiu
     }
 }
 
-fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     if c.metadata {
         let config = LiteParseConfig { quiet: true, ocr_enabled: false, extract_document_metadata: true, extract_form_fields: true }
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }
@@ -598,6 +600,11 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphS
             let out = try { ocr_merge_line(line)? } catch { e => fail .Failed("a case is not as expected: $e") }
             try { std.sys.Stdio.write_out("$out\n")? } catch { e => fail io_failed(e) }
         }
+        return 0
+    }
+    if c.picture_pdf {
+        let pdf = try { convert_file(c.file, .None)? } catch { e => fail failed(e) }
+        let _ = try { std.sys.Stdio.write_out_or_broken_pipe(pdf)? } catch { e => fail io_failed(e) }
         return 0
     }
     if c.screenshots {

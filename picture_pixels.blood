@@ -1,0 +1,406 @@
+/// The pixels of picture files, as the Rust crate `image` 0.25.10 gives them to LiteParse. Blood's package `image`
+/// reads GIF, WebP and BMP. The reader for PNG here is ported from the crate `png` 0.18.1 (src/decoder), and tiff.blood
+/// has the one for TIFF.
+///
+/// These files may come from anyone, so nothing they say about sizes is taken for granted.
+namespace bloodparse;
+
+struct Picture {
+    width: u32
+    height: u32
+    /// 3 bytes for each pixel.
+    rgb: Vec<u8>
+    /// A byte for each pixel, 0 where nothing is to be seen. `.None` if the type of picture has none.
+    alpha: Option<Vec<u8>>
+}
+
+/// How many bytes the pixels of a picture may take, which is what `image` allows.
+const MOST_PICTURE_BYTES: u64 = 512 * 1024 * 1024
+
+/// How many pixels a GIF, WebP or BMP file may have, which is what Blood's package allows.
+priv const PACKAGE_CAPS: image.Caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 1 << 20 }
+
+fn damaged(kind: str) -> ParseError { .Image("the $kind file is damaged") }
+
+fn too_large(width: u32, height: u32) -> ParseError { .Image("a picture of $width x $height pixels is too large") }
+
+fn read_picture(data: [u8]) -> Picture fails { ParseError } {
+    let .Some(kind) = picture_type(data) else { fail .Image("The image format could not be determined") }
+    match kind {
+        .Png => read_png(data)?
+        .Tiff => read_tiff(data)?
+        .Gif => read_gif(data)?
+        .Webp => read_with_package(whole_webp_chunks(data), "WebP")?
+        .Bmp => read_with_package(data, "BMP")?
+        .Jpeg => read_with_package(data, "JPEG")?
+    }
+}
+
+priv fn read_with_package(data: [u8], kind: str) -> Picture fails { ParseError } {
+    let (header, pixels) = try {
+        let header = image.inspect(data, PACKAGE_CAPS)?
+        (header, image.decode(data, PACKAGE_CAPS)?)
+    } catch {
+        image.Error.PixelLimit { w, h } => fail too_large(w, h)
+        image.Error.Unsupported => fail .Image("this kind of $kind file can't be read")
+        image.Error.Malformed => fail damaged(kind)
+    }
+    if kind == "BMP" && std.num.max(pixels.w, pixels.h) > 65535 { fail too_large(pixels.w, pixels.h) }
+    let count = pixels.w.to_u64() * pixels.h.to_u64()
+    let rgb: Vec<u8> = Vec.zeroed_u8(count * 3)
+    let has_alpha = header.has_alpha || header.format == .Gif
+    let alpha: Vec<u8> = Vec.zeroed_u8(if has_alpha { count } else { 0 })
+    for i in 0..count {
+        rgb[i * 3] = pixels.pixels[i * 4]
+        rgb[i * 3 + 1] = pixels.pixels[i * 4 + 1]
+        rgb[i * 3 + 2] = pixels.pixels[i * 4 + 2]
+        if has_alpha { alpha[i] = pixels.pixels[i * 4 + 3] }
+    }
+    if kind == "BMP" {
+        let bits = bmp_sample_bits(data)
+        if bits != [8, 8, 8, 8] {
+            for i in 0..rgb.len() { rgb[i] = round_sample(rgb[i], bits[i % 3]) }
+            for a in mut alpha { a = round_sample(a, bits[3]) }
+        }
+    }
+    Picture { width: pixels.w, height: pixels.h, rgb, alpha: if has_alpha { .Some(alpha) } else { .None } }
+}
+
+/// The first frame of a GIF file, on a transparent ground as large as the file says. The package gets that frame alone,
+/// as it reads no file without an end, and fills what the frame leaves free with a colour of the file.
+priv fn read_gif(data: [u8]) -> Picture fails { ParseError } {
+    let start: u64 = 13 + (if data.len() > 10 && data[10] & 0x80 != 0 { 3 * (2u64 << (data[10] & 7).to_u64()) } else { 0 })
+    if start > data.len() { fail damaged("GIF") }
+    let at = start
+    let control: Option<u64> = .None
+    while at + 2 < data.len() && data[at] == 0x21 {
+        if data[at + 1] == 0xF9 { control = .Some(at) }
+        at = after_gif_blocks(data, at + 2)?
+    }
+    if at + 11 > data.len() || data[at] != 0x2C { fail damaged("GIF") }
+    let (width, height) = (std.bytes.load_u16_le(data, 6).to_u64(), std.bytes.load_u16_le(data, 8).to_u64())
+    if width * height > MOST_PICTURE_BYTES / 4 { fail too_large(width.to_u32(), height.to_u32()) }
+    let (left, top) = (std.bytes.load_u16_le(data, at + 1).to_u64(), std.bytes.load_u16_le(data, at + 3).to_u64())
+    let packed = data[at + 9]
+    let end = after_gif_blocks(data, at + 11 + (if packed & 0x80 != 0 { 3 * (2u64 << (packed & 7).to_u64()) } else { 0 }))?
+
+    let file: Vec<u8> = b"GIF89a".to_vec()
+    file.push_bytes(data[at + 5..at + 9])
+    file.push_bytes(data[10..start])
+    if control is .Some(c) { file.push_bytes(data[c..after_gif_blocks(data, c + 2)?]) }
+    file.push_bytes([0x2C, 0, 0, 0, 0])
+    file.push_bytes(data[at + 5..end])
+    file.push(0x3B)
+    let frame = read_with_package(file, "GIF")?
+    let (frame_width, frame_height) = (frame.width.to_u64(), frame.height.to_u64())
+    if left == 0 && top == 0 && frame_width == width && frame_height == height { return frame }
+
+    let from = frame.alpha ?? []
+    let rgb: Vec<u8> = Vec.zeroed_u8(width * height * 3)
+    let alpha: Vec<u8> = Vec.zeroed_u8(width * height)
+    for y in 0..frame_height {
+        if top + y >= height { break }
+        for x in 0..frame_width {
+            if left + x >= width { break }
+            let (i, k) = ((top + y) * width + left + x, y * frame_width + x)
+            alpha[i] = from[k]
+            for c in 0..3 { rgb[3 * i + c] = frame.rgb[3 * k + c] }
+        }
+    }
+    Picture { width: width.to_u32(), height: height.to_u32(), rgb, alpha: .Some(alpha) }
+}
+
+/// Where the blocks that start at `start` end, each with its length in front, and one without any last.
+priv fn after_gif_blocks(data: [u8], start: u64) -> u64 fails { ParseError } {
+    let at = start
+    while at < data.len() {
+        let len = data[at].to_u64()
+        at += 1 + len
+        if len == 0 { return at }
+    }
+    fail damaged("GIF")
+}
+
+/// A WebP file without the part it lacks, or has too much of, at its end. The package takes no other.
+priv fn whole_webp_chunks(data: [u8]) -> Vec<u8> {
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        if len > data.len() - at - 8 { break }
+        at += 8 + len + len % 2
+    }
+    // without a whole one there is nothing to read
+    if at == 12 { return data.to_vec() }
+    let out = data[..std.num.min(at, data.len())].to_vec()
+    // the byte that makes the length even
+    if out.len() < at { out.push(0) }
+    out.put_u32_le(4, (at - 8).to_u32())
+    out
+}
+
+/// How many bits red, green, blue and alpha have in a BMP file that was read. More than 8 count as 8.
+priv fn bmp_sample_bits(data: [u8]) -> [u32; 4] {
+    if std.bytes.load_u32_le(data, 14) < 40 { return [8, 8, 8, 8] }
+    if std.bytes.load_u32_le(data, 30) != 3 { return if std.bytes.load_u16_le(data, 28) == 16 { [5, 5, 5, 8] } else { [8, 8, 8, 8] } }
+    let out: [u32; 4] = [8, 8, 8, 8]
+    for i in 0..(if std.bytes.load_u32_le(data, 14) >= 56 { 4u64 } else { 3 }) {
+        let bits = std.bytes.load_u32_le(data, 54 + 4 * i).popcount()
+        if bits > 0 { out[i] = std.num.min(bits, 8) }
+    }
+    out
+}
+
+/// A sample of a few bits is spread over 0 to 255. The package rounds down, `image` to the nearest.
+priv fn round_sample(v: u8, bits: u32) -> u8 {
+    let most = (1u32 << bits) - 1
+    let sample = (v.to_u32() * most + 254) / 255
+    ((sample * 510 + most) / (2 * most)).to_u8()
+}
+
+/// What a PNG file says about its pixels.
+priv struct PngInfo {
+    width: u32
+    height: u32
+    /// Bits in a sample.
+    depth: u64
+    /// 0 grey, 2 colours, 3 numbers of colours, 4 grey with alpha, 6 colours with alpha.
+    color: u8
+    interlaced: bool
+    /// Samples in a pixel.
+    samples: u64
+    palette: Vec<u8> = []
+    /// The colour that is transparent, or the alpha of each colour of the palette.
+    transparent: Option<Vec<u8>> = .None
+}
+
+priv fn read_png(data: [u8]) -> Picture fails { ParseError } {
+    let (info, idat) = read_png_chunks(data)?
+    let has_alpha = info.color == 4 || info.color == 6 || info.transparent.is_some()
+    let count = info.width.to_u64() * info.height.to_u64()
+    let out_samples: u64 = (if info.color == 0 || info.color == 4 { 1 } else { 3 }) + (if has_alpha { 1 } else { 0 })
+    if count > MOST_PICTURE_BYTES / out_samples / (if info.depth == 16 { 2 } else { 1 }) { fail too_large(info.width, info.height) }
+    let passes: Vec<PngPass> = if info.interlaced { interlaced_passes(info) } else {
+        [PngPass { left: 0, top: 0, across: 1, down: 1, width: info.width.to_u64(), height: info.height.to_u64() }]
+    }
+    let expected: u64 = 0
+    for p in passes { expected += p.height * (1 + png_row_len(info, p.width)) }
+    let read: u64 = 0
+    let raw = inflate_start(idat, expected, false, mut read)
+    if raw.is_none() || idat.len() < 2 { fail damaged("PNG") }
+    let rows = move raw ?? []
+    if rows.len() < expected { fail damaged("PNG") }
+    let rgb: Vec<u8> = Vec.zeroed_u8(count * 3)
+    let alpha: Vec<u8> = Vec.zeroed_u8(if has_alpha { count } else { 0 })
+    let colors = palette_colors(info)
+    let at: u64 = 0
+    let step = std.num.max(info.samples * info.depth / 8, 1)
+    for p in passes {
+        let len = png_row_len(info, p.width)
+        for y in 0..p.height {
+            if !unfilter_row(mut rows.slice_mut(if y == 0 { at } else { at - len }, at + 1 + len), y > 0, len, step) { fail damaged("PNG") }
+            let first = (p.top + y * p.down) * info.width.to_u64() + p.left
+            put_png_row(info, colors, rows[at + 1..at + 1 + len], p.width, first, p.across, mut rgb, mut alpha)
+            at += 1 + len
+        }
+    }
+    Picture { width: info.width, height: info.height, rgb, alpha: if has_alpha { .Some(alpha) } else { .None } }
+}
+
+/// The compressed pixels, and what is needed to make sense of them. What is wrong after them, or in what isn't needed,
+/// doesn't matter.
+priv fn read_png_chunks(data: [u8]) -> (PngInfo, Vec<u8>) fails { ParseError } {
+    // without pixels until its header was read
+    let info = PngInfo { width: 0, height: 0, depth: 0, color: 0, interlaced: false, samples: 0 }
+    let idat: Vec<u8> = []
+    let has_palette = false
+    let in_idat = false
+    let at: u64 = 8
+    while true {
+        // the last chunk of pixels has to be followed by another
+        if at + 8 > data.len() { fail damaged("PNG") }
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        let name = data[at + 4..at + 8]
+        let body = at + 8
+        if in_idat && !name.eq(b"IDAT") { break }
+        if body + len + 4 > data.len() { fail damaged("PNG") }
+        let chunk = data[body..body + len]
+        let intact = std.hash.crc32(data[at + 4..body + len]) == std.bytes.load_u32_be(data, body + len)
+        let needed = name[0] & 0x20 == 0
+        if needed && !intact { fail damaged("PNG") }
+        if name.eq(b"IHDR") {
+            if info.width > 0 || len != 13 { fail damaged("PNG") }
+            info = read_png_header(chunk)?
+        } else if info.width == 0 { fail damaged("PNG") } else if name.eq(b"IDAT") {
+            in_idat = true
+            idat.push_bytes(chunk)
+        } else if name.eq(b"PLTE") {
+            if has_palette || len < 3 || len > 768 { fail damaged("PNG") }
+            has_palette = true
+            info.palette = chunk.to_vec()
+        } else if name.eq(b"tRNS") && intact && info.transparent.is_none() && len > 0 && len <= 256 {
+            info.transparent = transparent_color(info, chunk)
+        } else if needed { fail damaged("PNG") }
+        at = body + len + 4
+    }
+    if info.color == 3 && !has_palette { fail damaged("PNG") }
+    (info, idat)
+}
+
+priv fn read_png_header(h: [u8]) -> PngInfo fails { ParseError } {
+    let width = std.bytes.load_u32_be(h, 0)
+    let height = std.bytes.load_u32_be(h, 4)
+    let (depth, color) = (h[8], h[9])
+    let samples: u64 = match color {
+        0 | 3 => 1
+        2 => 3
+        4 => 2
+        6 => 4
+        _ => fail damaged("PNG")
+    }
+    let depth_fits = match depth {
+        1 | 2 | 4 => color == 0 || color == 3
+        8 => true
+        16 => color != 3
+        _ => false
+    }
+    if width == 0 || height == 0 || !depth_fits || h[10] != 0 || h[11] != 0 || h[12] > 1 { fail damaged("PNG") }
+    PngInfo { width, height, depth: depth.to_u64(), color, interlaced: h[12] == 1, samples }
+}
+
+/// The samples of the transparent colour as they stand in the pixels, or the chunk as it is for a palette. `.None` where
+/// it is of no use.
+priv fn transparent_color(info: PngInfo, chunk: [u8]) -> Option<Vec<u8>> {
+    if info.color == 3 { return if info.palette.is_empty() { .None } else { .Some(chunk.to_vec()) } }
+    if info.color > 3 || chunk.len() < 2 * info.samples { return .None }
+    if info.depth == 16 { return .Some(chunk.to_vec()) }
+    let out: Vec<u8> = []
+    for i in 0..info.samples { out.push(chunk[2 * i + 1]) }
+    .Some(out)
+}
+
+/// The colours that numbers stand for, with alpha. Those that the palette lacks are black.
+priv fn palette_colors(info: PngInfo) -> Vec<[u8; 4]> {
+    let colors: Vec<[u8; 4]> = Vec.filled(256, [0, 0, 0, 255])
+    let given = info.palette.len() / 3
+    for i in 0..given { colors[i] = [info.palette[3 * i], info.palette[3 * i + 1], info.palette[3 * i + 2], 255] }
+    if info.color == 3 && info.transparent is .Some(alphas) && alphas.len() <= given {
+        for i in 0..alphas.len() { colors[i][3] = alphas[i] }
+    }
+    colors
+}
+
+/// One of the smaller pictures that an interlaced one is sent as.
+@derive(Copy)
+priv struct PngPass { left: u64, top: u64, across: u64, down: u64, width: u64, height: u64 }
+
+priv fn interlaced_passes(info: PngInfo) -> Vec<PngPass> {
+    let out: Vec<PngPass> = []
+    let grid: [(u64, u64, u64, u64); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    for (left, top, across, down) in grid {
+        let width = (info.width.to_u64() + across - 1 - left) / across
+        let height = (info.height.to_u64() + down - 1 - top) / down
+        // one without pixels has no rows either
+        if width > 0 && height > 0 { out.push(PngPass { left, top, across, down, width, height }) }
+    }
+    out
+}
+
+/// Without the number of its filter.
+priv fn png_row_len(info: PngInfo, width: u64) -> u64 { (width * info.samples * info.depth + 7) / 8 }
+
+/// Up to `most` bytes from the start of a zlib stream, whatever comes after them. `.None` if it is damaged before, or,
+/// with `checked`, if it ends there and its checksum is wrong. `read` grows by how many bytes were read.
+fn inflate_start(data: [u8], most: u64, checked: bool, mut read: u64) -> Option<Vec<u8>> {
+    if data.len() < 2 || data[0] & 0x0F != 8 || data[0] >> 4 > 7 || data[1] & 0x20 != 0 { return .None }
+    if std.bytes.load_u16_be(data, 0) % 31 != 0 { return .None }
+    let out: Vec<u8> = []
+    // one more byte would show that the stream goes on
+    let options = std.compress.deflate.Options { max_out: if checked { most + 1 } else { most }, max_blocks: std.u64.MAX }
+    let found: Option<std.compress.deflate.InflatePrefix> = try std.compress.deflate.inflate_prefix_into(data[2..], options, 32768, mut out)
+    let .Some(done) = found else { return .None }
+    read += match done { .Complete { consumed, .. } | .PrefixReached { consumed, .. } | .NeedInput { consumed, .. } => consumed }
+    if checked && done is .Complete { consumed, .. } && data.len() >= consumed + 6 {
+        if std.bytes.load_u32_be(data, consumed + 2) != std.compress.deflate.adler32(out) { return .None }
+    }
+    out.truncate(std.num.min(out.len(), most))
+    .Some(out)
+}
+
+/// Turns the last `len` bytes of `rows` from differences into samples. Before them is the number of the filter, and
+/// before that the row above, unless it is the first. `step` is how far back the pixel to the left is. False if there
+/// is no such filter.
+@overflow(wrap)
+priv fn unfilter_row(mut rows: [u8], has_above: bool, len: u64, step: u64) -> bool {
+    let at = rows.len() - len
+    let filter = rows[at - 1]
+    let up = len + 1
+    match filter {
+        0 => {}
+        1 => { for i in at + step..at + len { rows[i] = rows[i] + rows[i - step] } }
+        2 => { if has_above { for i in at..at + len { rows[i] = rows[i] + rows[i - up] } } }
+        3 => {
+            for i in at..at + len {
+                let left = if i >= at + step { rows[i - step].to_u32() } else { 0 }
+                let above = if has_above { rows[i - up].to_u32() } else { 0 }
+                rows[i] = rows[i] + ((left + above) / 2).to_u8()
+            }
+        }
+        4 => {
+            for i in at..at + len {
+                let has_left = i >= at + step
+                let left = if has_left { rows[i - step].to_i32() } else { 0 }
+                let above = if has_above { rows[i - up].to_i32() } else { 0 }
+                let corner = if has_left && has_above { rows[i - up - step].to_i32() } else { 0 }
+                rows[i] = rows[i] + paeth(left, above, corner).to_u8()
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A sample of 16 bits, with its high byte first, as one of 8.
+@inline
+fn to_8_bits(high: u8, low: u8) -> u8 { (((high.to_u32() << 8) + low.to_u32() + 128) / 257).to_u8() }
+
+/// Puts the `width` pixels of a row where they belong in `rgb` and, if the picture has it, `alpha`: the first at `first`, each `across` after the last.
+priv fn put_png_row(info: PngInfo, colors: [[u8; 4]], row: [u8], width: u64, first: u64, across: u64, mut rgb: [u8], mut alpha: [u8]) {
+    let bytes = info.depth / 8
+    // grey of fewer bits is spread over 0 to 255
+    let scale: u8 = if info.depth < 8 { (255 / ((1u64 << info.depth.to_u32()) - 1)).to_u8() } else { 1 }
+    let mask: u8 = if info.depth < 8 { ((1u32 << info.depth.to_u32()) - 1).to_u8() } else { 255 }
+    let key: [u8] = if info.transparent is .Some(t) { t.view_of() } else { [] }
+    let pixel = info.samples * bytes
+    let at = first
+    for x in 0..width {
+        let color: [u8; 4] = [0, 0, 0, 255]
+        if info.depth < 8 || info.color == 3 {
+            let bit = x * info.depth
+            let value = (row[bit / 8] >> (8 - info.depth - bit % 8).to_u8()) & mask
+            if info.color == 3 { color = colors[value.to_u64()] } else {
+                let grey = value * scale
+                color = [grey, grey, grey, if key.len() > 0 && key[0] == value { 0 } else { 255 }]
+            }
+        } else {
+            let i = x * pixel
+            if bytes == 1 {
+                color = match info.samples {
+                    1 | 2 => [row[i], row[i], row[i], 255]
+                    _ => [row[i], row[i + 1], row[i + 2], 255]
+                }
+            } else {
+                let red = to_8_bits(row[i], row[i + 1])
+                color = if info.samples < 3 { [red, red, red, 255] } else { [red, to_8_bits(row[i + 2], row[i + 3]), to_8_bits(row[i + 4], row[i + 5]), 255] }
+            }
+            if info.color >= 4 {
+                let last = i + pixel - bytes
+                color[3] = if bytes == 1 { row[last] } else { to_8_bits(row[last], row[last + 1]) }
+            } else if key.len() == pixel && row[i..i + pixel].eq(key) { color[3] = 0 }
+        }
+        rgb[3 * at] = color[0]
+        rgb[3 * at + 1] = color[1]
+        rgb[3 * at + 2] = color[2]
+        if !alpha.is_empty() { alpha[at] = color[3] }
+        at += across
+    }
+}
