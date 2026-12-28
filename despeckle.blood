@@ -1,0 +1,126 @@
+/// Takes the specks off scans in black and white. Ported from `despeckle` and `is_bilevel_scan` in
+/// LiteParse crates/liteparse/src/ocr_merge.rs.
+namespace bloodparse;
+
+/// The limits below are for this resolution, and grow with it.
+priv const DESPECKLE_DPI: f32 = 300.0
+/// The dots of a screened background take 1 to 10 pixels and are at most 3 across; full stops,
+/// colons and decimal points start at about 40 pixels and 6 across.
+priv const SPECK_MAX_AREA: f32 = 10.0
+priv const SPECK_MAX_SIDE: f32 = 5.0
+/// Below this resolution PDFium already blends the dots into grey, and punctuation gets as small
+/// as they are.
+const DESPECKLE_MIN_DPI: f32 = 200.0
+/// A dotted page has hundreds of specks per square inch, a clean scan a handful.
+priv const SPECKS_PER_SQUARE_INCH: f32 = 50.0
+
+/// Whether an image of 1 bit a pixel covers the page. Looks at it both ways up, as an object's
+/// box ignores the page's rotation.
+pub fn is_bilevel_scan(page: PageH) -> bool needs { Pdfium } {
+    let (w, h) = (Pdfium.width(page) * IMAGE_MAX_COVERAGE, Pdfium.height(page) * IMAGE_MAX_COVERAGE)
+    for o in page_objects(page) {
+        if Pdfium.object_type(o) != OBJ_IMAGE { continue }
+        let .Some(b) = object_bounds(o) else { continue }
+        let (across, up) = (b.right - b.left, (b.top - b.bottom).abs())
+        if !((across > w && up > h) || (across > h && up > w)) { continue }
+        let info = RawImageInfo {}
+        if Pdfium.image_info(o, page, mut info) != 0 && info.bits_per_pixel == 1 { return true }
+    }
+    false
+}
+
+/// Dark pixels next to each other in row `y`, from `first` to `last`.
+@derive(Copy)
+priv struct DarkRun { y: u64, first: u64, last: u64 }
+
+@derive(Copy)
+priv struct Blob { area: u64, left: u64, right: u64, top: u64, bottom: u64 }
+
+/// Paints the specks white in an image of `channels` bytes a pixel, rendered at `dpi`, and
+/// answers how many there were. A speck is a small group of dark pixels that touch, also at their
+/// corners. A page with few of them is left as it is, so that a clean one keeps its punctuation.
+pub fn despeckle(mut pixels: [u8], width: u64, height: u64, channels: u64, dpi: f32) -> u64 {
+    if width == 0 || height == 0 || dpi < DESPECKLE_MIN_DPI { return 0 }
+    let scale = dpi / DESPECKLE_DPI
+    let max_area = (SPECK_MAX_AREA * scale * scale).round().to_u64()
+    let max_side = (SPECK_MAX_SIDE * scale).round().to_u64()
+
+    // `row_start[y]` is where the runs of row y begin
+    let runs: Vec<DarkRun> = []
+    let row_start: Vec<u64> = []
+    let at: u64 = 0
+    for y in 0..height {
+        row_start.push(runs.len())
+        let first: Option<u64> = .None
+        for x in 0..width {
+            let sum: u64 = 0
+            for c in 0..channels { sum += pixels[at + c].to_u64() }
+            at += channels
+            if sum < 128 * channels {
+                if first.is_none() { first = .Some(x) }
+            } else if first is .Some(f) {
+                runs.push(DarkRun { y, first: f, last: x - 1 })
+                first = .None
+            }
+        }
+        if first is .Some(f) { runs.push(DarkRun { y, first: f, last: width - 1 }) }
+    }
+    row_start.push(runs.len())
+
+    // join each run with those it touches in the row above
+    let parent: Vec<u64> = []
+    for i in 0..runs.len() { parent.push(i) }
+    for y in 1..height {
+        let from = row_start[y - 1]
+        for i in row_start[y]..row_start[y + 1] {
+            let r = runs[i]
+            while from < row_start[y] && runs[from].last + 1 < r.first { from += 1 }
+            let k = from
+            while k < row_start[y] && runs[k].first <= r.last + 1 {
+                let (a, b) = (root_of(mut parent, i), root_of(mut parent, k))
+                if a != b { parent[a] = b }
+                k += 1
+            }
+        }
+    }
+
+    let blobs = Vec.filled(runs.len(), Blob { area: 0, left: std.u64.MAX, right: 0, top: std.u64.MAX, bottom: 0 })
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let root = root_of(mut parent, i)
+        let b = blobs[root]
+        blobs[root] = Blob {
+            area: b.area + r.last - r.first + 1
+            left: std.num.min(b.left, r.first)
+            right: std.num.max(b.right, r.last)
+            top: std.num.min(b.top, r.y)
+            bottom: std.num.max(b.bottom, r.y)
+        }
+    }
+    let specks: u64 = 0
+    for b in blobs {
+        if is_speck(b, max_area, max_side) { specks += 1 }
+    }
+    let square_inches = (width.to_f32() / dpi) * (height.to_f32() / dpi)
+    if specks.to_f32() < SPECKS_PER_SQUARE_INCH * square_inches { return 0 }
+    for i in 0..runs.len() {
+        if !is_speck(blobs[root_of(mut parent, i)], max_area, max_side) { continue }
+        let r = runs[i]
+        for p in (r.y * width + r.first) * channels..(r.y * width + r.last + 1) * channels { pixels[p] = 255 }
+    }
+    specks
+}
+
+priv fn is_speck(b: Blob, max_area: u64, max_side: u64) -> bool {
+    b.area > 0 && b.area <= max_area && b.right - b.left < max_side && b.bottom - b.top < max_side
+}
+
+/// The run that stands for all those joined with `i`. Shortens the way there.
+priv fn root_of(mut parent: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while parent[at] != at {
+        parent[at] = parent[parent[at]]
+        at = parent[at]
+    }
+    at
+}

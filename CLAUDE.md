@@ -14,6 +14,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `scripts/compare_text_tables.py -v` compares the tables without drawn lines (`bp dump FILE --text-tables`)
 - `scripts/compare_ruled_tables.py -v` compares those with drawn lines (`bp dump FILE --ruled-tables`)
 - `scripts/compare_extras.py` compares the opt-in extras, image files and metadata (`bp dump FILE --metadata`)
+- `scripts/compare_screenshots.py` compares the pictures of pages (`bp screenshot`, `bp dump FILE --screenshots`), and
+  with `--with LITEPARSE DUMP_SCREENSHOTS PDF...` those of any PDF with a LiteParse build
 - `scripts/compare_complexity.py` compares which pages need OCR and why (`is-complex` and `--complexity`)
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
@@ -45,7 +47,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `scripts/dump_text_tables.rs`) and `fixtures/ruled_tables` those with (made with
   `scripts/dump_ruled_tables.rs`), each with a generated PDF of its own. `fixtures/extras` is its extras, image
   digests and metadata for generated PDFs (saved with `scripts/compare_extras.py --save`). `fixtures/markdown` is its
-  Markdown (`--no-ocr`) for `made_up_pages.pdf` there and for the generated PDFs of the other checks. `fixtures/shapes`
+  Markdown (`--no-ocr`) for `made_up_pages.pdf` there and for the generated PDFs of the other checks. `fixtures/screenshots`
+  is digests of its pictures of pages (saved with `scripts/compare_screenshots.py --save`). `fixtures/shapes`
   is its output for fonts it doesn't trust, with a made-up glyph database (from `scripts/dump_shapes.rs`).
   `fixtures/complexity` is its `is-complex` output for every PDF here, with generated PDFs that have every reason for
   OCR (saved with `scripts/compare_complexity.py --save`).

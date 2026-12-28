@@ -17,6 +17,7 @@ export LD_LIBRARY_PATH=vendor/lib
 ./bp parse fixtures/pdf/sample.pdf --no-ocr --format json    # text with boxes, fonts and bookmarks
 ./bp parse fixtures/pdf/sample.pdf --no-ocr --format markdown  # headings, lists, tables and figures
 ./bp batch-parse fixtures/pdf out --no-ocr                   # every PDF in a directory
+./bp screenshot fixtures/pdf/sample.pdf -o screenshots       # each page as a PNG file
 ./bp is-complex fixtures/pdf/receipt_scan.pdf                # which pages need OCR, and why
 ```
 

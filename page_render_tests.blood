@@ -1,0 +1,46 @@
+/// Ported from the test of `capped_dpi` in LiteParse crates/liteparse/src/render.rs; the others
+/// are this port's.
+namespace bloodparse;
+
+test "the resolution is capped by the long edge and by the area" {
+    // ordinary pages keep the resolution asked for
+    assert capped_dpi(250.0, 612.0, 792.0) == 250.0
+    assert capped_dpi(300.0, 2384.0, 3370.0) == 300.0
+    // large both ways: with the long edge alone it would be 30,000 x 22,577 pixels
+    let d = capped_dpi(150.0, 14971.0, 11267.0)
+    assert d < 150.0 && (14971.0 * d / 72.0) * (11267.0 * d / 72.0) <= MAX_RENDER_PIXELS * 1.001
+    // a very tall strip is bounded by its long edge
+    let t = capped_dpi(150.0, 600.0, 400000.0)
+    let (w, h) = (600.0 * t / 72.0, 400000.0 * t / 72.0)
+    assert h <= MAX_RENDER_LONG_EDGE * 1.001 && w * h < MAX_RENDER_PIXELS
+}
+
+priv fn two_pixels() -> PageBitmap { PageBitmap { data: [1, 2, 3, 255, 200, 100, 50, 255], width: 2, height: 1 } }
+
+test "pixels change their order" {
+    assert into_rgba(two_pixels()) == [3, 2, 1, 255, 50, 100, 200, 255]
+    assert into_rgb(two_pixels()) == [3, 2, 1, 50, 100, 200]
+    // (77 * 50 + 150 * 100 + 29 * 200) / 256
+    assert into_luma(two_pixels()) == [2, 96]
+}
+
+test "a page for OCR is at most 4096 pixels long" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 2000] >>"
+        ])
+        defer keep(data)
+        Pdfium.init()
+        let doc = open_document(data, LiteParseConfig {})?
+        defer Pdfium.close(doc)
+        let .Some(page) = Pdfium.load_page(doc, 0) else { assert false; return }
+        defer Pdfium.close_page(page)
+        let options = OcrPixelOptions { dpi: 300.0, grayscale: true, clean_scans: false }
+        let large = ocr_pixels(page, .None, options)?
+        assert large.height == 4096 && large.dpi < 148.0
+        options.dpi = 100.0
+        assert ocr_pixels(page, .None, options)?.dpi == 100.0
+    }
+}

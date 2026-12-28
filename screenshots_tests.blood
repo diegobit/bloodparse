@@ -1,0 +1,116 @@
+/// Ported from the tests of screenshots in LiteParse crates/liteparse/tests/integration_test.rs
+/// and tests/turned_page_boxes.rs, with some of this port's own.
+namespace bloodparse;
+
+priv fn shot_config() -> LiteParseConfig { LiteParseConfig { quiet: true, extract_screenshots: true } }
+
+priv const PNG_START: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+test "the pages of a PDF become images" {
+    provide { std.sys.Host, Pdfium } {
+        let shots = screenshot_file("fixtures/pdf/sample.pdf", .None, LiteParseConfig {})?
+        assert shots.len() == 1 && shots[0].page_num == 1 && shots[0].width == 1275 && shots[0].height == 1650
+        assert shots[0].image_bytes.view_of().starts_with(PNG_START) && !shots[0].is_solid_fill
+        // looking for rectangles has to be asked for
+        assert shots[0].rects.is_empty()
+    }
+}
+
+test "a parse can return screenshots" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let c = shot_config()
+        c.target_pages = .Some("2-3")
+        let parsed = parse_file("fixtures/pdf/filled_acroform.pdf", c)?
+        assert parsed.pages.len() == 2 && parsed.screenshots.len() == 2
+        assert parsed.screenshots[0].page_num == 2 && parsed.screenshots[1].page_num == 3
+        assert parsed.screenshots[0].image_bytes.view_of().starts_with(PNG_START)
+    }
+}
+
+priv fn screenshot_error(path: str, numbers: Option<Vec<u32>>) -> str needs { Pdfium, std.sys.Fs, std.sys.Stdio } {
+    match (try screenshot_file(path, numbers, LiteParseConfig {})) {
+        .Ok(_) => "no error"
+        .Err(e) => e.message()
+    }
+}
+
+test "why there is no screenshot" {
+    provide { std.sys.Host, Pdfium } {
+        assert screenshot_error("notes.txt", .None).contains("Cannot screenshot text-based format")
+        assert screenshot_error("no/such/file.pdf", .None) == "PDF error: file not found"
+        assert screenshot_error("fixtures/pdf/sample.pdf", .Some([1, 2])) == "page 2 out of range (document has 1 pages)"
+    }
+}
+
+test "a correction of a page's orientation holds for its screenshot" {
+    provide { std.sys.Host, Pdfium } {
+        let upright = screenshot_file("fixtures/pdf/sample.pdf", .None, shot_config())?
+        let c = shot_config()
+        let path = "fixtures/pdf/sample_rotated_90cw.pdf"
+        // a sideways page is wider than high
+        let sideways = screenshot_file(path, .None, c)?
+        assert sideways[0].width > sideways[0].height
+        c.page_orientation_corrections = [PageOrientationCorrection { page: 1, angle: 90 }]
+        let corrected = screenshot_file(path, .None, c)?
+        assert corrected[0].width == upright[0].width && corrected[0].height == upright[0].height
+    }
+}
+
+/// Text along the side of a page, which a parse turns upright.
+test "a page turned upright is shown as it was" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        for rotate in [90u64, 180, 270] {
+            let data = pdf_of([
+                "<< /Type /Catalog /Pages 2 0 R >>"
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Rotate $rotate /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                stream_of("BT /F1 12 Tf 14 TL 40 540 Td (First line of the text) Tj T* (Second line) Tj ET 20 90 4 470 re f")
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            ])
+            let c = shot_config()
+            c.dpi = .Some(72.0)
+            let turned = parse_bytes(data, c)?
+            let (page, shot) = (turned.pages[0].clone(), turned.screenshots[0].clone())
+            assert shot.width.to_f32() == page.page_width && shot.height.to_f32() == page.page_height
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("a.pdf", data)?
+                assert screenshot_file("a.pdf", .None, c)?[0].image_bytes == shot.image_bytes
+            }
+        }
+    }
+}
+
+test "form fields are drawn once, also when a parse made them part of the page" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let c = shot_config()
+        c.target_pages = .Some("1")
+        c.extract_form_fields = true
+        c.render_form_fields = true
+        c.include_complexity = true
+        let path = "fixtures/pdf/filled_acroform.pdf"
+        let parsed = parse_file(path, c)?
+        assert screenshot_file(path, .Some([1]), c)?[0].image_bytes == parsed.screenshots[0].image_bytes
+        assert parsed.pages[0].complexity.is_some()
+    }
+}
+
+test "a page that can't be rendered is skipped only when asked" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"
+            // too narrow for a pixel
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0.2 500] >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] >>"
+        ])
+        defer keep(data)
+        Pdfium.init()
+        let doc = open_document(data, LiteParseConfig {})?
+        defer Pdfium.close(doc)
+        let options = ScreenshotOptions.from_config(shot_config())
+        assert (try take_screenshots(doc, .None, options)).is_err()
+        options.continue_on_page_error = true
+        let shots = take_screenshots(doc, .None, options)?
+        assert shots.len() == 1 && shots[0].page_num == 2 && shots[0].is_solid_fill
+    }
+}

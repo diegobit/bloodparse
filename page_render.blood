@@ -1,0 +1,142 @@
+/// Turns pages into pixels. Ported from LiteParse crates/pdfium/src/bitmap.rs, `render_with_form`
+/// in crates/pdfium/src/page.rs, `capped_dpi` in crates/liteparse/src/render.rs, and the part of
+/// `render_pages_for_ocr` in crates/liteparse/src/ocr_merge.rs that renders one page.
+namespace bloodparse;
+
+/// The most pixels a screenshot may have on its longer side, and in all. PDFium refuses bitmaps
+/// of 2 GB.
+priv const MAX_RENDER_LONG_EDGE: f32 = 30000.0
+priv const MAX_RENDER_PIXELS: f32 = 250000000.0
+/// The most pixels a page rendered for OCR may have on its longer side.
+priv const MAX_OCR_LONG_EDGE: f32 = 4096.0
+
+/// `FPDFBitmap_BGRA`, and `FPDF_ANNOT` with `FPDF_PRINTING`.
+priv const FORMAT_BGRA: i32 = 4
+priv const RENDER_FLAGS: i32 = 0x801
+
+/// Rows of 4 bytes a pixel, blue, green, red, alpha, with nothing between them.
+pub struct PageBitmap { data: Vec<u8>, width: u32, height: u32 }
+
+/// A page as an OCR engine reads it: a byte of grey for each pixel, or red, green and blue.
+pub struct OcrPixels {
+    data: Vec<u8>
+    width: u32
+    height: u32
+    grayscale: bool
+    /// The resolution it was rendered at, which can be lower than asked for.
+    dpi: f32
+}
+
+@derive(Copy)
+pub struct OcrPixelOptions {
+    dpi: f32
+    grayscale: bool
+    /// Take the specks off a scan in black and white.
+    clean_scans: bool
+}
+
+/// `dpi`, or as much of it as a screenshot of a `width` x `height` point page may have.
+pub fn capped_dpi(dpi: f32, width: f32, height: f32) -> f32 {
+    let (long_edge, area) = (width.max(height), width * height)
+    let out = dpi
+    if long_edge > 0.0 { out = out.min(MAX_RENDER_LONG_EDGE * 72.0 / long_edge) }
+    if area > 0.0 { out = out.min(72.0 * (MAX_RENDER_PIXELS / area).sqrt()) }
+    out
+}
+
+/// How many points a unit of the page's sizes stands for.
+pub fn page_user_unit(page: PageH) -> f32 needs { Pdfium } {
+    let unit = Pdfium.user_unit(page)
+    if unit >= 1.0 && unit.is_finite() { unit } else { 1.0 }
+}
+
+/// Copies a bitmap of 4 bytes a pixel. `.None` for any other.
+pub fn read_bitmap(b: BitmapH) -> Option<PageBitmap> needs { Pdfium } {
+    let (width, height, stride) = (Pdfium.bitmap_width(b), Pdfium.bitmap_height(b), Pdfium.bitmap_stride(b))
+    if width <= 0 || height <= 0 || stride < width * 4 { return .None }
+    let buffer = Pdfium.bitmap_buffer(b)?
+    // the bitmap has `height` rows of `stride` bytes
+    let (row, size) = (width.to_u64() * 4, height.to_u64() * stride.to_u64())
+    let data = Vec.filled(size, 0u8)
+    let _ = Pdfium.copy_memory(mut data, buffer, size)
+    if stride.to_u64() != row {
+        for y in 1..height.to_u64() {
+            for x in 0..row { data[y * row + x] = data[y * stride.to_u64() + x] }
+        }
+        data.truncate(height.to_u64() * row)
+    }
+    .Some(PageBitmap { data, width: width.to_u32(), height: height.to_u32() })
+}
+
+/// The pixels with red first.
+pub fn into_rgba(move b: PageBitmap) -> Vec<u8> {
+    let data = move b.data
+    for i in 0..data.len() / 4 {
+        let blue = data[i * 4]
+        data[i * 4] = data[i * 4 + 2]
+        data[i * 4 + 2] = blue
+    }
+    data
+}
+
+/// The pixels as red, green and blue only.
+fn into_rgb(move b: PageBitmap) -> Vec<u8> {
+    let data = move b.data
+    let n = data.len() / 4
+    for i in 0..n {
+        // no byte is written over before it is read: 3 * i + 2 < 4 * i + 4
+        let (blue, green, red) = (data[i * 4], data[i * 4 + 1], data[i * 4 + 2])
+        data[i * 3] = red
+        data[i * 3 + 1] = green
+        data[i * 3 + 2] = blue
+    }
+    data.truncate(n * 3)
+    data
+}
+
+/// The pixels' brightness, weighted as in Rec. 601.
+fn into_luma(move b: PageBitmap) -> Vec<u8> {
+    let data = move b.data
+    let n = data.len() / 4
+    for i in 0..n {
+        let (blue, green, red) = (data[i * 4].to_u32(), data[i * 4 + 1].to_u32(), data[i * 4 + 2].to_u32())
+        data[i] = ((77 * red + 150 * green + 29 * blue) >> 8).to_u8()
+    }
+    data.truncate(n)
+    data
+}
+
+/// Draws the page on white, with its annotations, and with its form fields as `form` fills them
+/// in. Without a form PDFium draws only the appearance the file gives each field.
+pub fn render_page(page: PageH, dpi: f32, form: Option<FormEnvironment>) -> PageBitmap needs { Pdfium } fails { ParseError } {
+    if form is .Some(f) { f.open_page(page) }
+    defer { if form is .Some(f) { f.close_page(page) } }
+    let scale = dpi / 72.0 * page_user_unit(page)
+    let width = (Pdfium.width(page) * scale).round().to_i32()
+    let height = (Pdfium.height(page) * scale).round().to_i32()
+    let .Some(bitmap) = Pdfium.create_bitmap(width, height, FORMAT_BGRA, .None, 0) else { fail .Pdf(.OperationFailed) }
+    defer Pdfium.close_bitmap(bitmap)
+    let _ = Pdfium.fill_bitmap(bitmap, 0, 0, width, height, 0xFFFFFFFF)
+    Pdfium.render(bitmap, page, 0, 0, width, height, 0, RENDER_FLAGS)
+    if form is .Some(f) { f.draw(page, bitmap, width, height) }
+    let .Some(pixels) = read_bitmap(bitmap) else { fail .Pdf(.OperationFailed) }
+    pixels
+}
+
+/// Renders the page for OCR, at a lower resolution than asked for where it would get too large.
+pub fn ocr_pixels(page: PageH, form: Option<FormEnvironment>, options: OcrPixelOptions) -> OcrPixels needs { Pdfium } fails { ParseError } {
+    let g = read_geometry(page)
+    let long_edge = g.width.max(g.height)
+    let (used, grayscale) = (options.dpi, options.grayscale)
+    if long_edge > 0.0 {
+        let most = MAX_OCR_LONG_EDGE * 72.0 / long_edge
+        if used > most { used = most }
+    }
+    let pixels = render_page(page, used, form)?
+    let (width, height) = (pixels.width, pixels.height)
+    let data = if grayscale { into_luma(move pixels) } else { into_rgb(move pixels) }
+    if options.clean_scans && used >= DESPECKLE_MIN_DPI && is_bilevel_scan(page) {
+        let _ = despeckle(mut data, width.to_u64(), height.to_u64(), if grayscale { 1 } else { 3 }, used)
+    }
+    OcrPixels { data, width, height, grayscale, dpi: used }
+}

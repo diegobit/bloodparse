@@ -1,0 +1,71 @@
+/// Rectangles and lines of one colour in a rendered page. Ported from `is_solid_fill_rgba` and
+/// `find_solid_rects_rgba` in LiteParse crates/liteparse/src/render.rs.
+namespace bloodparse;
+
+/// A rectangle's sides are at least this part of the page's height, and 2 pixels.
+priv const SMALLEST_SIDE: u64 = 200
+priv const WHITE: u32 = 0xFFFFFF
+
+priv fn rgb_at(rgba: [u8], pixel: u64) -> u32 {
+    (rgba[pixel * 4].to_u32() << 16) | (rgba[pixel * 4 + 1].to_u32() << 8) | rgba[pixel * 4 + 2].to_u32()
+}
+
+/// Whether all pixels have the same colour, whatever their alpha.
+pub fn is_solid_fill(rgba: [u8], width: u64, height: u64) -> bool {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 { return false }
+    let first = rgb_at(rgba, 0)
+    for i in 1..width * height {
+        if rgb_at(rgba, i) != first { return false }
+    }
+    true
+}
+
+/// The blocks of one colour other than white, from the top. `page_width` and `page_height` are
+/// the page's size in points.
+pub fn find_solid_rects(rgba: [u8], width: u64, height: u64, page_width: f32, page_height: f32) -> Vec<ScreenshotRect> {
+    let out: Vec<ScreenshotRect> = []
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 { return out }
+    let seen = Vec.filled(width * height, false)
+    let least = std.num.max(height / SMALLEST_SIDE, 2)
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            if seen[at] { continue }
+            let color = rgb_at(rgba, at)
+            seen[at] = true
+            if color == WHITE { continue }
+            let long_enough: u64 = 0
+            if x + least - 1 < width && rgb_at(rgba, at + least - 1) == color { long_enough += 1 }
+            if y + least - 1 < height && rgb_at(rgba, at + (least - 1) * width) == color { long_enough += 1 }
+            if long_enough == 0 { continue }
+
+            // as many rows down as start with the colour, as wide as the narrowest of them
+            let across = std.u64.MAX
+            let bottom = y
+            while bottom < height {
+                let row = bottom * width
+                if bottom != y && (seen[row + x] || rgb_at(rgba, row + x) != color) { break }
+                let right = x + 1
+                while right < width && !seen[row + right] && rgb_at(rgba, row + right) == color { right += 1 }
+                across = std.num.min(across, right - x)
+                bottom += 1
+            }
+            let down = bottom - y
+            for r in y..bottom {
+                for c in x..x + across { seen[r * width + c] = true }
+            }
+            let is_line = long_enough == 1
+            let found = if is_line { down >= least || across >= least } else { down >= least && across >= least }
+            if !found { continue }
+            out.push(ScreenshotRect {
+                x: x.to_f32() / width.to_f32() * page_width
+                y: y.to_f32() / height.to_f32() * page_height
+                width: across.to_f32() / width.to_f32() * page_width
+                height: down.to_f32() / height.to_f32() * page_height
+                color: argb_hex(color >> 16, (color >> 8) & 0xFF, color & 0xFF, 255)
+                is_line
+            })
+        }
+    }
+    out
+}

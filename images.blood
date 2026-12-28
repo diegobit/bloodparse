@@ -145,28 +145,9 @@ priv fn is_jpeg(b: [u8]) -> bool {
 priv fn image_as_png(doc: Doc, page: PageH, obj: ObjH) -> Option<Vec<u8>> needs { Pdfium } {
     let bitmap = Pdfium.image_bitmap(doc, page, obj)?
     defer Pdfium.close_bitmap(bitmap)
-    let (width, height, stride) = (Pdfium.bitmap_width(bitmap), Pdfium.bitmap_height(bitmap), Pdfium.bitmap_stride(bitmap))
-    if width <= 0 || height <= 0 || stride < width * 4 { return .None }
-    let buffer = Pdfium.bitmap_buffer(bitmap)?
-    // the bitmap has `height` rows of `stride` bytes
-    let size = height.to_u64() * stride.to_u64()
-    let data = Vec.filled(size, 0u8)
-    let _ = Pdfium.copy_memory(mut data, buffer, size)
-    let rgba = Vec.filled(width.to_u64() * height.to_u64() * 4, 0u8)
-    let to: u64 = 0
-    for y in 0..height.to_u64() {
-        let from = y * stride.to_u64()
-        for _ in 0..width {
-            // blue, green, red, alpha
-            rgba[to] = data[from + 2]
-            rgba[to + 1] = data[from + 1]
-            rgba[to + 2] = data[from]
-            rgba[to + 3] = data[from + 3]
-            from += 4
-            to += 4
-        }
-    }
-    .Some(encode_png(rgba, width.to_u32(), height.to_u32()))
+    let pixels = read_bitmap(bitmap)?
+    let (width, height) = (pixels.width, pixels.height)
+    .Some(encode_png(into_rgba(move pixels), width, height))
 }
 
 /// Writes the images to `dir` and notes where. A duplicate gets no file of its own but the path

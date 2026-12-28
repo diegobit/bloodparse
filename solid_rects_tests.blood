@@ -1,0 +1,36 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/render.rs.
+namespace bloodparse;
+
+/// An 8 x 8 page in white, with a block of `color` at (x, y).
+priv fn page_with_block(color: u32, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for row in 0u64..8 {
+        for column in 0u64..8 {
+            let inside = column >= x && column < x + w && row >= y && row < y + h
+            let c = if inside { color } else { 0xFFFFFF }
+            for v in [c >> 16, (c >> 8) & 255, c & 255, 255] { out.push(v.to_u8()) }
+        }
+    }
+    out
+}
+
+test "a page of one colour is told from others" {
+    assert is_solid_fill(page_with_block(0x336699, 0, 0, 8, 8), 8, 8)
+    assert !is_solid_fill(page_with_block(0xFFFFFE, 7, 7, 1, 1), 8, 8)
+    assert !is_solid_fill([], 0, 0)
+}
+
+test "a coloured block is a rectangle, and white is not" {
+    // the page is 80 x 80 points, so a pixel is 10
+    let rects = find_solid_rects(page_with_block(0x112233, 2, 2, 4, 4), 8, 8, 80.0, 80.0)
+    assert rects.len() == 1
+    let r = rects[0].clone()
+    assert r.x == 20.0 && r.y == 20.0 && r.width == 40.0 && r.height == 40.0
+    assert r.color == "ff112233" && !r.is_line
+}
+
+test "a row of pixels is a line" {
+    let rects = find_solid_rects(page_with_block(0, 1, 4, 6, 1), 8, 8, 8.0, 8.0)
+    assert rects.len() == 1
+    assert rects[0].is_line && rects[0].color == "ff000000" && rects[0].width == 6.0 && rects[0].height == 1.0
+}

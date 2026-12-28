@@ -150,6 +150,15 @@ pub extern service Pdfium {
     /// PDFium keeps pointing at `info`, a zeroed `FPDF_FORMFILLINFO`, until `close_form`.
     fn open_form(doc: Doc, @ptr mut info: [u64]) -> Option<FormH> = "FPDFDOC_InitFormFillEnvironment";
     fn close_form(form: FormH) = "FPDFDOC_ExitFormFillEnvironment";
+    /// Between these two calls the form knows the page. Both come while the page is loaded.
+    fn form_page_loaded(page: PageH, form: FormH) = "FORM_OnAfterLoadPage";
+    fn form_page_closing(page: PageH, form: FormH) = "FORM_OnBeforeClosePage";
+    /// Runs what the page does when it is opened (0) or closed (1).
+    fn run_page_action(page: PageH, form: FormH, kind: i32) = "FORM_DoPageAAction";
+    fn run_document_scripts(form: FormH) = "FORM_DoDocumentJSAction";
+    fn run_open_action(form: FormH) = "FORM_DoDocumentOpenAction";
+    /// Draws the page's form fields over what the bitmap holds.
+    fn draw_form(form: FormH, b: BitmapH, page: PageH, start_x: i32, start_y: i32, size_x: i32, size_y: i32, rotate: i32, flags: i32) = "FPDF_FFLDraw";
     fn field_type(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetFormFieldType";
     fn field_flags(form: FormH, annot: AnnotH) -> i32 = "FPDFAnnot_GetFormFieldFlags";
     fn field_name(form: FormH, annot: AnnotH, mut buf: [u8]) -> u64 = "FPDFAnnot_GetFormFieldName";
@@ -225,7 +234,12 @@ pub extern service Pdfium {
     fn bitmap_buffer(b: BitmapH) -> Option<std.ffi.Ptr<u8>> = "FPDFBitmap_GetBuffer";
     /// C's own, to read what a pointer from PDFium points at. `to` has room for `count` bytes.
     fn copy_memory(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, count: u64) -> u64 = "memcpy";
+    /// `.None` for `memory` lets PDFium allocate the pixels itself, and choose the stride for 0.
+    fn create_bitmap(width: i32, height: i32, format: i32, memory: Option<std.ffi.Ptr<u8>>, stride: i32) -> Option<BitmapH> = "FPDFBitmap_CreateEx";
+    /// `color` is alpha, red, green, blue, from the highest byte.
+    fn fill_bitmap(b: BitmapH, left: i32, top: i32, width: i32, height: i32, color: u64) -> i32 = "FPDFBitmap_FillRect";
     fn close_bitmap(b: BitmapH) = "FPDFBitmap_Destroy";
+    fn render(b: BitmapH, page: PageH, start_x: i32, start_y: i32, size_x: i32, size_y: i32, rotate: i32, flags: i32) = "FPDF_RenderPageBitmap";
 
     fn path_mode(obj: ObjH, mut fill: i32, mut stroke: i32) -> i32 = "FPDFPath_GetDrawMode";
     fn path_count(obj: ObjH) -> i32 = "FPDFPath_CountSegments";

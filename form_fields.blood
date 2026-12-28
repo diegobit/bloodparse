@@ -1,5 +1,5 @@
-/// A page's form fields and their values. Ported from `form_fields` in LiteParse
-/// crates/pdfium/src/page.rs and `form_environment` in crates/pdfium/src/document.rs.
+/// A page's form fields and their values. Ported from `form_fields` and `notify_form_page_loaded`
+/// in LiteParse crates/pdfium/src/page.rs, and `FormEnvironment` in crates/pdfium/src/document.rs.
 namespace bloodparse;
 
 /// PDFium's form reader for an open document. Close it before the document.
@@ -23,6 +23,29 @@ pub fn FormEnvironment.open(doc: Doc) -> Option<FormEnvironment> needs { Pdfium 
 pub fn FormEnvironment.close(f: FormEnvironment) needs { Pdfium } {
     Pdfium.close_form(f.handle)
     keep(f.info)
+}
+
+/// Runs what the document does when it is opened. Some forms only work out their fields then.
+pub fn FormEnvironment.run_document_actions(f: FormEnvironment) needs { Pdfium } {
+    Pdfium.run_document_scripts(f.handle)
+    Pdfium.run_open_action(f.handle)
+}
+
+/// Tells the form that `page` is open, and runs what the page does then. `close_page` comes
+/// before the page is closed.
+pub fn FormEnvironment.open_page(f: FormEnvironment, page: PageH) needs { Pdfium } {
+    Pdfium.form_page_loaded(page, f.handle)
+    Pdfium.run_page_action(page, f.handle, 0)
+}
+
+pub fn FormEnvironment.close_page(f: FormEnvironment, page: PageH) needs { Pdfium } {
+    Pdfium.run_page_action(page, f.handle, 1)
+    Pdfium.form_page_closing(page, f.handle)
+}
+
+/// Draws the form fields of an open page over a bitmap the page fills.
+pub fn FormEnvironment.draw(f: FormEnvironment, page: PageH, bitmap: BitmapH, width: i32, height: i32) needs { Pdfium } {
+    Pdfium.draw_form(f.handle, bitmap, page, 0, 0, width, height, 0, 0)
 }
 
 /// What `FPDFAnnot_GetFormFieldType` returns.

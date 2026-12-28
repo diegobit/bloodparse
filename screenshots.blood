@@ -1,0 +1,100 @@
+/// Pictures of whole pages. Ported from `render_document_pages` in LiteParse
+/// crates/liteparse/src/render.rs, the screenshot part of src/stages.rs, and `screenshot` in
+/// src/parser.rs. The hidden command `image-bounds` in render.rs is left out.
+namespace bloodparse;
+
+@derive(Copy)
+pub struct ScreenshotOptions {
+    dpi: f32
+    /// Look for rectangles and lines of one colour.
+    detect_rects: bool
+    /// Draw form fields as filled in, which runs the document's actions.
+    render_form_fields: bool
+    /// Leave out a page that can't be rendered, instead of stopping.
+    continue_on_page_error: bool
+}
+
+pub fn ScreenshotOptions.from_config(c: LiteParseConfig) -> ScreenshotOptions {
+    ScreenshotOptions {
+        dpi: c.effective_dpi()
+        detect_rects: c.detect_screenshot_rects
+        render_form_fields: c.render_form_fields
+        continue_on_page_error: c.continue_on_page_error
+    }
+}
+
+pub struct Screenshot {
+    /// Counted from 1.
+    page_num: u32
+    width: u32
+    height: u32
+    /// A PNG file.
+    image_bytes: Vec<u8>
+    /// Whether the page has only one colour, as an empty one does.
+    is_solid_fill: bool
+    rects: Vec<ScreenshotRect>
+}
+
+/// Renders the pages `numbers` names, or all of them, in that order.
+pub fn take_screenshots(doc: Doc, numbers: Option<Vec<u32>>, options: ScreenshotOptions) -> Vec<Screenshot> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+    let count = std.num.max(Pdfium.page_count(doc), 0).to_u32()
+    let form: Option<FormEnvironment> = .None
+    if options.render_form_fields { form = FormEnvironment.open(doc) }
+    // closed before the document
+    defer { if form is .Some(f) { f.close() } }
+    if form is .Some(f) { f.run_document_actions() }
+    let out: Vec<Screenshot> = []
+    let wanted: Vec<u32> = []
+    if numbers is .Some(n) { wanted = n.clone() } else {
+        for i in 0..count { wanted.push(i + 1) }
+    }
+    for number in wanted {
+        match move (try take_screenshot(doc, number, count, options, form)) {
+            .Ok(shot) => out.push(move shot)
+            .Err(e) => {
+                if !options.continue_on_page_error { fail e }
+                std.sys.Stdio.eprintln("[render] page $number failed: ${e.message()} — skipping its screenshot (continue_on_page_error)")
+            }
+        }
+    }
+    out
+}
+
+priv fn take_screenshot(doc: Doc, number: u32, count: u32, options: ScreenshotOptions, form: Option<FormEnvironment>) -> Screenshot needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+    if number < 1 || number > count { fail .Other("page $number out of range (document has $count pages)") }
+    let .Some(page) = Pdfium.load_page(doc, (number - 1).to_i32()) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(page)
+    let unit = page_user_unit(page)
+    let (page_width, page_height) = (Pdfium.width(page) * unit, Pdfium.height(page) * unit)
+    let dpi = capped_dpi(options.dpi, page_width, page_height)
+    if dpi < options.dpi {
+        std.sys.Stdio.eprintln("[render] page $number is ${whole(page_width)} x ${whole(page_height)} pt: rendered at ${whole(dpi)} dpi instead of ${whole(options.dpi)} to fit the pixel limit")
+    }
+    let pixels = render_page(page, dpi, form)?
+    let (width, height) = (pixels.width, pixels.height)
+    let rgba = into_rgba(move pixels)
+    let is_solid = is_solid_fill(rgba, width.to_u64(), height.to_u64())
+    let rects: Vec<ScreenshotRect> = []
+    if options.detect_rects && !is_solid {
+        rects = find_solid_rects(rgba, width.to_u64(), height.to_u64(), page_width, page_height)
+    }
+    Screenshot { page_num: number, width, height, image_bytes: encode_png(rgba, width, height), is_solid_fill: is_solid, rects }
+}
+
+priv fn whole(v: f32) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f64(), 0) }
+
+/// Renders pages of the PDF at `path`, which doesn't read their text. Any page that fails ends it.
+pub fn screenshot_file(path: str, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { ParseError } {
+    let ext = file_extension(path)
+    if ext == "txt" || ext == "md" || ext == "markdown" || ext == "log" {
+        fail .Conversion("Cannot screenshot text-based format (.$ext). Convert to PDF first.")
+    }
+    check_input(path)?
+    let data = try { std.sys.Fs.read(path)? } catch { _ => fail .Pdf(.FileNotFound) }
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    Pdfium.init()
+    let doc = open_document(data, config)?
+    defer Pdfium.close(doc)
+    take_screenshots(doc, numbers, ScreenshotOptions { continue_on_page_error: false, ..ScreenshotOptions.from_config(config) })?
+}

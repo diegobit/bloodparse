@@ -34,7 +34,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
       Left out until their parts are ported, and refused with a message: OCR (so `--no-ocr` is needed),
-      files other than PDF, layout blocks, and the command `screenshot`. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
+      files other than PDF, and layout blocks. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 
 ## 2. Markdown
@@ -63,7 +63,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Which pages need OCR and why (no text, a scan, hidden or garbled text, text drawn as shapes), and how hard the
       layout is: `--complexity` and the command `is-complex`. Checked by `scripts/compare_complexity.py`, and the output
       equalled LiteParse's on 16 papers from arXiv and about 5,500 generated PDFs
-- [ ] Rendering pages: the command `screenshot`, and what is drawn before OCR reads a page
+- [x] Rendering pages: the command `screenshot`, screenshots for library callers with solid rectangles and form fields
+      drawn in, and pixels for OCR with the specks taken off 1-bit scans (`render.rs`, `despeckle` in `ocr_merge.rs`).
+      Files and pixels equal LiteParse's on every fixture (`scripts/compare_screenshots.py`), and did on 750 generated
+      PDFs. Left out: the hidden command `image-bounds`. The pinned PDFium is built without JavaScript, so a
+      form whose scripts fill it in is drawn as the file has it, in LiteParse too
 - [ ] Merging what OCR read into the text of the page, with the two tests with skewed OCR words that layout and
       Markdown left out
 - [ ] Turning OCR on: the client for an OCR server, and which pages it reads. Needs the three above. LiteParse's

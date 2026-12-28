@@ -1,0 +1,102 @@
+/// Ported from the tests of `despeckle` in LiteParse crates/liteparse/src/ocr_merge.rs, and from
+/// `despeckle_scans_only_touches_one_bit_scans` in crates/liteparse/tests/stages_compose.rs.
+namespace bloodparse;
+
+/// A square inch at 300 dpi in grey: white, with dots of 2 x 2 pixels every 8 pixels.
+priv fn dotted_inch() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..300 * 300 { out.push(if (i % 300) % 8 < 2 && (i / 300) % 8 < 2 { 0 } else { 255 }) }
+    out
+}
+
+priv fn paint(mut pixels: Vec<u8>, x: u64, y: u64, w: u64, h: u64) {
+    for row in y..y + h {
+        for column in x..x + w { pixels[row * 300 + column] = 0 }
+    }
+}
+
+test "dots go, punctuation and rules stay" {
+    let px = dotted_inch()
+    paint(mut px, 100, 100, 7, 7) // a full stop
+    paint(mut px, 20, 200, 260, 2) // a thin rule
+    paint(mut px, 150, 51, 1, 4) // a mark that touches a dot is still a speck
+    assert despeckle(mut px, 300, 300, 1, 300.0) > 1000
+    assert px[103 * 300 + 103] == 0
+    assert px[201 * 300 + 150] == 0
+    assert px[0] == 255 && px[8 * 300 + 8] == 255 && px[52 * 300 + 150] == 255
+}
+
+test "a clean page and a low resolution are left alone" {
+    let clean = Vec.filled(300u64 * 300 * 3, 255u8)
+    for i in 0u64..10 {
+        for c in 0u64..3 { clean[(i * 20 * 300 + i * 20) * 3 + c] = 0 }
+    }
+    let before = clean.clone()
+    assert despeckle(mut clean, 300, 300, 3, 300.0) == 0 && clean == before
+    let low = dotted_inch()
+    assert despeckle(mut low, 300, 300, 1, 150.0) == 0 && low == dotted_inch()
+}
+
+test "a speck is at most 5 pixels long" {
+    let px = dotted_inch()
+    paint(mut px, 100, 52, 5, 1)
+    paint(mut px, 100, 60, 6, 1)
+    paint(mut px, 100, 150, 1, 5)
+    paint(mut px, 108, 150, 1, 6)
+    let _ = despeckle(mut px, 300, 300, 1, 300.0)
+    assert px[52 * 300 + 100] == 255 && px[60 * 300 + 100] == 0
+    assert px[150 * 300 + 100] == 255 && px[150 * 300 + 108] == 0
+}
+
+/// A page of 24 x 24 points filled by an image of 100 x 100 pixels, 300 dpi, with dots of 2 x 2
+/// pixels every 6 pixels.
+priv fn dot_screen_pdf(bits: u64) -> Vec<u8> {
+    let hex = ""
+    for y in 0u64..100 {
+        let row: u64 = 0
+        // rows of 1 bit a pixel are filled up to 13 bytes
+        for x in 0u64..if bits == 1 { 104 } else { 100 } {
+            let ink = x < 100 && x % 6 < 2 && y % 6 < 2
+            if bits == 8 {
+                hex.push(if ink { "00" } else { "FF" })
+                continue
+            }
+            row = row * 2 + if ink { 0 } else { 1 }
+            if x % 8 == 7 {
+                hex.push(std.text.fmt_hex_u64(row, 2))
+                row = 0
+            }
+        }
+    }
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 24 24] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>"
+        stream_of("q 24 0 0 24 0 0 cm /Im1 Do Q")
+        "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent $bits /Filter /ASCIIHexDecode /Length ${hex.len() + 1} >>\nstream\n$hex>\nendstream"
+    ])
+}
+
+/// How many pixels are dark when the dotted page is rendered for OCR.
+priv fn dark_pixels(bits: u64, clean_scans: bool) -> u64 needs { Pdfium } fails { ParseError } {
+    let data = dot_screen_pdf(bits)
+    defer keep(data)
+    Pdfium.init()
+    let doc = open_document(data, LiteParseConfig {})?
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(page)
+    let count: u64 = 0
+    for p in ocr_pixels(page, .None, OcrPixelOptions { dpi: 300.0, grayscale: true, clean_scans })?.data {
+        if p < 128 { count += 1 }
+    }
+    count
+}
+
+test "only scans of 1 bit a pixel lose their specks, and only when asked" {
+    provide { std.sys.Host, Pdfium } {
+        assert dark_pixels(1, false)? > 0
+        assert dark_pixels(8, true)? > 0
+        assert dark_pixels(1, true)? == 0
+    }
+}

@@ -2,7 +2,7 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// OCR, other file types, table models, layout blocks and screenshots are not ported yet;
+/// OCR, other file types, table models and layout blocks are not ported yet;
 /// `check_ported` refuses a configuration that asks for them.
 namespace bloodparse;
 
@@ -16,6 +16,8 @@ pub struct ParseResult {
     page_errors: Vec<PageError> = []
     outline: Vec<OutlineTarget> = []
     images: Vec<ExtractedImage> = []
+    /// Pictures of the pages, when asked for. Not in the JSON output, as in LiteParse.
+    screenshots: Vec<Screenshot> = []
     image_error_count: u32 = 0
     form_type: Option<i32> = .None
     /// The programs that made the document and the PDF, by its own account.
@@ -44,7 +46,6 @@ pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
     let missing: Vec<str> = []
     if c.effective_table_model().is_some() { missing.push("table models") }
     if c.extract_blocks { missing.push("extracting layout blocks") }
-    if c.extract_screenshots { missing.push("screenshots") }
     if !missing.is_empty() { fail .Other("not ported yet: ${std.text.join(missing, ", ")}") }
 }
 
@@ -117,6 +118,7 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
         page_errors: read.page_errors
         outline
         images
+        screenshots: read.screenshots
         image_error_count: read.image_error_count
         form_type
         creator
@@ -191,6 +193,8 @@ priv struct ReadPages {
     complexity: Vec<PageComplexity> = []
     page_errors: Vec<PageError> = []
     images: Vec<ExtractedImage> = []
+    /// Of `pages`, when the configuration asks for them.
+    screenshots: Vec<Screenshot> = []
     image_error_count: u32 = 0
     /// In nanoseconds.
     extract_time: u64 = 0
@@ -205,7 +209,9 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
     let options = PageOptions.from_config(config)
     let out = ReadPages {}
     let cache = ImageCache {}
+    let shot_options = ScreenshotOptions.from_config(config)
     let flattened = false
+    let turned = false
     let first = true
     for group in groups {
         let start = std.sys.Clock.now()
@@ -219,18 +225,22 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
         }
         first = false
         let pages: Vec<Page> = []
+        // the numbers of `pages`
+        let read_numbers: Vec<u32> = []
         {
             let form: Option<FormEnvironment> = .None
             if config.extract_form_fields { form = FormEnvironment.open(doc) }
-            // closed before anything else looks at the document
+            // closed before anything else looks at the document, and before another form is opened on it
             defer { if form is .Some(f) { f.close() } }
             for number in group {
                 let read = try extract_page_with(doc, (number - 1).to_i32(), options, form, mut cache)
                 if page_or_error(number, move read, config.continue_on_page_error, mut out.page_errors)? is .Some(p) {
                     if p.flattened { flattened = true }
+                    if p.page.auto_upright_turns != 0 { turned = true }
                     out.image_error_count += p.image_errors
                     out.images.append_move(move p.images)
                     pages.push(p.page)
+                    read_numbers.push(number)
                 } else { cache.remove_page(number.to_u64()) }
             }
         }
@@ -250,6 +260,15 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
             out.pages.push(move page)
         }
         out.complexity_time += std.sys.Clock.now() - extracted
+        if config.extract_screenshots {
+            // A page turned upright is shown as it was, and a form would draw fields over those
+            // that are part of their page by now.
+            if turned || (flattened && config.render_form_fields) {
+                let fresh = open_document(data, config)?
+                defer Pdfium.close(fresh)
+                out.screenshots.append_move(take_screenshots(fresh, .Some(read_numbers), shot_options)?)
+            } else { out.screenshots.append_move(take_screenshots(doc, .Some(read_numbers), shot_options)?) }
+        }
     }
     out
 }

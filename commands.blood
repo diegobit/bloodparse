@@ -1,5 +1,4 @@
-/// The command line. Ported from LiteParse crates/liteparse/src/main.rs, without the command
-/// `screenshot`, which needs parts not ported yet.
+/// The command line. Ported from LiteParse crates/liteparse/src/main.rs, without the hidden command `image-bounds`.
 namespace bloodparse;
 
 priv const NAME: str = "bloodparse"
@@ -12,6 +11,8 @@ enum Command {
     Parse(ParseCommand)
     /// Parse every document in a directory
     BatchParse(BatchParseCommand)
+    /// Save pages of a PDF file as images
+    Screenshot(ScreenshotCommand)
     /// Say as JSON which pages need OCR or have a difficult layout; exits with 1 if any needs OCR
     IsComplex(IsComplexCommand)
     /// Print each page as a line of JSON, as it is read or after layout [dev tool]
@@ -153,6 +154,22 @@ struct BatchParseCommand {
 }
 
 @derive(cli.Command)
+struct ScreenshotCommand {
+    /// Input file path
+    @cli.Command(positional: true) file: str
+    /// Output directory for screenshots
+    @cli.Command(short: "o", default: "./screenshots") output_dir: str = "./screenshots"
+    /// Target pages (e.g., "1,3,5" or "1-5"). Defaults to all pages
+    target_pages: Option<str>
+    /// DPI for rendering [default: 150]
+    dpi: Option<f32>
+    /// Password for encrypted/protected documents
+    password: Option<str>
+    /// Suppress progress output
+    @cli.Command(short: "q") quiet: bool
+}
+
+@derive(cli.Command)
 struct IsComplexCommand {
     /// Input file path, or - for a PDF on stdin
     @cli.Command(positional: true) file: str
@@ -184,7 +201,15 @@ struct DumpCommand {
     text_tables: bool
     /// The tables with drawn lines on each page
     ruled_tables: bool
+    /// The screenshots of a parse with form fields, then each page as OCR reads it
+    screenshots: bool
 }
+
+/// What `dump --screenshots` says of a screenshot, and of a page rendered for OCR.
+@derive(std.Json)
+struct ScreenshotFacts { page: u32, width: u32, height: u32, png: str, is_solid_fill: bool, rects: Vec<ScreenshotRect> }
+@derive(std.Json)
+struct OcrPixelFacts { page: u32, width: u32, height: u32, dpi: f32, gray: str, rgb: str }
 
 @derive(std.Json)
 struct DocumentFacts { creator: Option<str>, producer: Option<str>, meta: Option<DocumentMetadata> }
@@ -315,6 +340,7 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sy
             match command {
                 .Parse(c) => run_parse(c)?
                 .BatchParse(c) => run_batch(c)?
+                .Screenshot(c) => run_screenshot(c)?
                 .IsComplex(c) => run_is_complex(c)?
                 .Dump(c) => run_dump(c)?
             }
@@ -380,11 +406,13 @@ priv fn warn_page_errors(result: ParseResult, file: str) needs { std.sys.Stdio }
 }
 
 /// Writes in place, so that a device such as /dev/stdout works too.
-priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { CommandError } {
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { CommandError } { write_bytes(path, std.bytes.of_str(text))? }
+
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CommandError } {
     try {
         let fd = std.sys.Fs.open(path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.write_all(fd, data)?
     } catch { e => fail io_failed(e) }
 }
 
@@ -436,6 +464,59 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs
     if failures > 0 { 1 } else { 0 }
 }
 
+/// Nothing is written unless every page could be rendered.
+fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+    let numbers: Option<Vec<u32>> = .None
+    if c.target_pages is .Some(s) {
+        numbers = .Some(try { parse_target_pages(s)? } catch { e => fail .Failed("invalid --target-pages: ${e.message}") })
+    }
+    // an empty name is the current directory
+    if !c.output_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(c.output_dir)? } catch { e => fail io_failed(e) }
+    }
+    let config = LiteParseConfig { dpi: .Some(c.dpi ?? DEFAULT_DPI), password: c.password.clone(), quiet: c.quiet }
+    let shots = try { screenshot_file(c.file, numbers, config)? } catch { e => fail failed(e) }
+    for s in shots {
+        // for an empty name this is the root directory, as in LiteParse
+        let path = "${c.output_dir}/page_${s.page_num}.png"
+        write_bytes(path, s.image_bytes)?
+        if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX screenshot page ${s.page_num} → $path") }
+    }
+    0
+}
+
+/// The resolution at which `dump --screenshots` reads pages for OCR: one that specks need.
+priv const DUMP_OCR_DPI: f32 = 300.0
+
+priv fn dump_screenshots(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let config = LiteParseConfig { quiet: true, extract_form_fields: true, extract_screenshots: true, detect_screenshot_rects: true, render_form_fields: true }
+    let result = try { parse_file(path, config)? } catch { e => fail failed(e) }
+    for s in result.screenshots {
+        let facts = ScreenshotFacts { page: s.page_num, width: s.width, height: s.height, png: hex_digest(s.image_bytes), is_solid_fill: s.is_solid_fill, rects: s.rects.clone() }
+        try { std.sys.Stdio.write_out("${std.json.encode(facts)}\n")? } catch { e => fail io_failed(e) }
+    }
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    let doc = try { open_document(data, config)? } catch { e => fail failed(e) }
+    defer Pdfium.close(doc)
+    for i in 0..Pdfium.page_count(doc) {
+        let .Some(page) = Pdfium.load_page(doc, i) else { fail failed(.Pdf(.PageNotFound)) }
+        defer Pdfium.close_page(page)
+        let gray = try { ocr_pixels(page, .None, OcrPixelOptions { dpi: DUMP_OCR_DPI, grayscale: true, clean_scans: true })? } catch { e => fail failed(e) }
+        let color = try { ocr_pixels(page, .None, OcrPixelOptions { dpi: DUMP_OCR_DPI, grayscale: false, clean_scans: true })? } catch { e => fail failed(e) }
+        let facts = OcrPixelFacts { page: i.to_u32() + 1, width: gray.width, height: gray.height, dpi: gray.dpi, gray: hex_digest(gray.data), rgb: hex_digest(color.data) }
+        try { std.sys.Stdio.write_out("${std.json.encode(facts)}\n")? } catch { e => fail io_failed(e) }
+    }
+}
+
+/// SHA-256, in hexadecimal.
+priv fn hex_digest(data: [u8]) -> str {
+    let out = ""
+    for b in std.crypto.sha256(data) { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+
 fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
     let data = if c.file == "-" { read_stdin()? } else {
@@ -471,6 +552,10 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.s
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }
         let line = std.json.encode(DocumentFacts { creator: r.creator.clone(), producer: r.producer.clone(), meta: r.doc_meta.clone() })
         try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+        return 0
+    }
+    if c.screenshots {
+        dump_screenshots(c.file)?
         return 0
     }
     let config = LiteParseConfig {}
