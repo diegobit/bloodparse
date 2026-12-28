@@ -70,21 +70,117 @@ priv fn is_invisible_ink(argb: str) -> bool {
     (argb.len() == 8 && v >> 24 == 0) || ((v >> 16) & 0xFF >= 0xF5 && (v >> 8) & 0xFF >= 0xF5 && v & 0xFF >= 0xF5)
 }
 
+/// The page is parted into squares this large to find the boxes at a point. They need not match the page.
+const TINT_SQUARE_PT: f32 = 16.0
+/// A box over more squares than this is in none of their lists, so that the lists stay short.
+const TINT_MAX_SQUARES: u64 = 36
+
+/// The boxes of a color that shows, by the squares they touch. A map or a heatmap can have tens of thousands, with as many
+/// white lines to look up. The squares repeat every `side` of them both ways, so far-off boxes take no memory.
+pub struct TintedBoxes {
+    boxes: Vec<Rect>
+    side: u64
+    /// Where each square's boxes start in `lists`, with the end of the last. All lists ascend.
+    starts: Vec<u64>
+    lists: Vec<u64>
+    /// The boxes over too many squares.
+    wide: Vec<u64>
+}
+
+priv fn index_boxes(move boxes: Vec<Rect>) -> TintedBoxes {
+    let side: u64 = 1
+    while side < 256 && side * side < boxes.len() { side *= 2 }
+    let starts: Vec<u64> = Vec.filled(side * side + 1, 0)
+    let wide: Vec<u64> = []
+    for i in 0..boxes.len() {
+        let .Some(s) = squares_of(boxes[i]) else { continue }
+        if !s.fits(side) { wide.push(i); continue }
+        for y in s.top..=s.bottom {
+            for x in s.left..=s.right { starts[square_at(x, y, side) + 1] += 1 }
+        }
+    }
+    for k in 1..starts.len() { starts[k] += starts[k - 1] }
+    let next = starts.clone()
+    let lists: Vec<u64> = Vec.filled(starts[side * side], 0)
+    for i in 0..boxes.len() {
+        let .Some(s) = squares_of(boxes[i]) else { continue }
+        if !s.fits(side) { continue }
+        for y in s.top..=s.bottom {
+            for x in s.left..=s.right {
+                let k = square_at(x, y, side)
+                lists[next[k]] = i
+                next[k] += 1
+            }
+        }
+    }
+    TintedBoxes { boxes, side, starts, lists, wide }
+}
+
+/// The first and last square of a box both ways.
+@derive(Copy)
+priv struct SquareSpan { left: u64, right: u64, top: u64, bottom: u64 }
+
+/// Whether the box goes in the lists. None may hold it twice, as one would where the squares repeat.
+priv fn SquareSpan.fits(s: SquareSpan, side: u64) -> bool {
+    let across = s.right - s.left + 1
+    let down = s.bottom - s.top + 1
+    across <= side && down <= side && across * down <= TINT_MAX_SQUARES
+}
+
+/// None for a box that holds no point: one with a side below -2, or one that is NaN.
+priv fn squares_of(r: Rect) -> Option<SquareSpan> {
+    let (left, right) = (r.x - 1.0, r.x + r.width + 1.0)
+    let (top, bottom) = (r.y - 1.0, r.y + r.height + 1.0)
+    if !(left <= right && top <= bottom) { return .None }
+    .Some(SquareSpan { left: square_along(left), right: square_along(right), top: square_along(top), bottom: square_along(bottom) })
+}
+
+/// The number of the square at `v`. It never falls as `v` grows, so a point between two edges is in a square between
+/// theirs. Anything very far off counts as in the outermost.
+priv fn square_along(v: f32) -> u64 { ((v / TINT_SQUARE_PT).floor().max(-1.0e6).min(1.0e6) + 1.0e6).to_u64() }
+
+priv fn square_at(x: u64, y: u64, side: u64) -> u64 { y % side * side + x % side }
+
+/// Whether (x, y) is in a box or within a point of it. Compares in the order the boxes were painted, so never more of them
+/// than a search through all would.
+priv fn is_over_tint(t: TintedBoxes, x: f32, y: f32) -> bool {
+    let k = square_at(square_along(x), square_along(y), t.side)
+    let (near, end) = (t.starts[k], t.starts[k + 1])
+    // when most boxes lie in one spot or span the page, going through all is faster than through two lists
+    if (end - near + t.wide.len()) * 2 >= t.boxes.len() { return t.boxes.any { r => is_within_a_point(r, x, y) } }
+    let far: u64 = 0
+    while near < end || far < t.wide.len() {
+        let i: u64 = 0
+        if far == t.wide.len() || (near < end && t.lists[near] < t.wide[far]) {
+            i = t.lists[near]
+            near += 1
+        } else {
+            i = t.wide[far]
+            far += 1
+        }
+        if is_within_a_point(t.boxes[i], x, y) { return true }
+    }
+    false
+}
+
+priv fn is_within_a_point(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x - 1.0 && x <= r.x + r.width + 1.0 && y >= r.y - 1.0 && y <= r.y + r.height + 1.0
+}
+
 /// Whether ink of this color shows at a point. White does over a box of another color, as in a
 /// dark header row.
-priv fn is_visible_at(color: Option<str>, tinted: Vec<Rect>, x: f32, y: f32) -> bool {
+priv fn is_visible_at(color: Option<str>, tinted: TintedBoxes, x: f32, y: f32) -> bool {
     let .Some(c) = color else { return true }
-    !is_invisible_ink(c) || (tinted.any { r =>
-        x >= r.x - 1.0 && x <= r.x + r.width + 1.0 && y >= r.y - 1.0 && y <= r.y + r.height + 1.0
-    })
+    !is_invisible_ink(c) || is_over_tint(tinted, x, y)
 }
 
 /// The horizontal and the vertical lines that show, with the edges of boxes that do.
 fn page_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
-    let tinted: Vec<Rect> = []
+    let boxes: Vec<Rect> = []
     for g in graphics {
-        if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) { tinted.push(bbox) }
+        if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) { boxes.push(bbox) }
     }
+    let tinted = index_boxes(boxes)
     let across: Vec<Rule> = []
     let down: Vec<Rule> = []
     for g in graphics {

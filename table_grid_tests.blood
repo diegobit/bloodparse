@@ -1,0 +1,101 @@
+/// The search for the boxes under white lines is not LiteParse's, so neither are these tests.
+namespace bloodparse;
+
+/// What `is_over_tint` must say: LiteParse's search through all boxes.
+priv fn is_in_any(boxes: Vec<Rect>, x: f32, y: f32) -> bool {
+    boxes.any { r => x >= r.x - 1.0 && x <= r.x + r.width + 1.0 && y >= r.y - 1.0 && y <= r.y + r.height + 1.0 }
+}
+
+/// Asks about each box's corners, the points right at the limit and just past it, and `more`. Gives the number inside.
+/// Small boxes are added below, as few boxes aren't searched by squares.
+priv fn check_points(asked: Vec<Rect>, more: Vec<f32>) -> u64 {
+    let boxes = asked.clone()
+    for i in 0..60u64 { boxes.push(Rect { x: i.to_f32() * 40.0, y: 2000.0, width: 10.0, height: 10.0 }) }
+    let tinted = index_boxes(boxes.clone())
+    let inside: u64 = 0
+    for r in asked {
+        let (right, bottom) = (r.x + r.width, r.y + r.height)
+        let xs = [r.x - 1.01, r.x - 1.0, r.x, right, right + 1.0, right + 1.01].to_vec()
+        let ys = [r.y - 1.01, r.y - 1.0, r.y, bottom, bottom + 1.0, bottom + 1.01].to_vec()
+        xs.append_copy(more)
+        ys.append_copy(more)
+        for x in xs {
+            for y in ys {
+                let want = is_in_any(boxes, x, y)
+                assert is_over_tint(tinted, x, y) == want
+                if want { inside += 1 }
+            }
+        }
+    }
+    inside
+}
+
+test "boxes found by squares are those of a search through all" {
+    let g = Lcg { state: 17 }
+    for round in 0..60u64 {
+        // few and many, so that the squares repeat within the page or don't
+        let count = (next_random(mut g) * (if round % 3 == 0 { 120.0 } else { 12.0 })).to_u64()
+        let boxes: Vec<Rect> = []
+        for _ in 0..count {
+            let most: f32 = [20f32, 20.0, 20.0, 100.0, 700.0, 0.0][(next_random(mut g) * 5.99).to_u64()]
+            let r = Rect {
+                x: next_random(mut g) * 3300.0 - 300.0
+                y: next_random(mut g) * 1200.0 - 300.0
+                width: next_random(mut g) * (most + 3.0) - 3.0
+                height: next_random(mut g) * (most + 3.0) - 3.0
+            }
+            // some whose limits are the lines between squares
+            if next_random(mut g) < 0.3 { r.x = (r.x / 16.0).floor() * 16.0 + 1.0; r.y = (r.y / 16.0).floor() * 16.0 - 1.0 }
+            if next_random(mut g) < 0.3 { r.width = 14.0; r.height = 0.0 }
+            boxes.push(r)
+        }
+        let _ = check_points(boxes, [-16.0, 0.0, 16.0, 300.0])
+    }
+}
+
+test "boxes of any size and place, also NaN and endless ones, are found as by a search through all" {
+    let inf = 1.0f32 / 0.0
+    let odd = [0.0f32, -0.0, 16.0, -5.0, 1.0e6, 1.6e7, -1.7e7, 1.0e20, -1.0e20, 3.4e38, -3.4e38, inf, -inf, inf - inf].to_vec()
+    let inside: u64 = 0
+    for x in odd {
+        for width in odd {
+            // alone, and with others
+            let boxes: Vec<Rect> = [Rect { x, y: 5.0, width, height: 20.0 }]
+            inside += check_points(boxes, odd)
+            boxes.push(Rect { x: 5.0, y: x, width: 20.0, height: width })
+            boxes.push(Rect { x, y: x, width, height: width })
+            inside += check_points(boxes, odd)
+        }
+    }
+    assert inside > 1000
+}
+
+test "boxes all over an endless page take little memory" {
+    let boxes = Vec.from_fn(5000) { i =>
+        let far = i.to_f32() * 1.0e33
+        // every other one as large as fits in the lists, or endless
+        Rect { x: if i % 2 == 0 { i.to_f32() * 1000.0 } else { far }, y: -far, width: if i % 2 == 0 { 78.0 } else { far }, height: 78.0 }
+    }
+    let t = index_boxes(boxes)
+    assert t.starts.len() == 128 * 128 + 1
+    assert t.lists.len() + t.wide.len() <= 5000 * TINT_MAX_SQUARES
+}
+
+test "boxes that span the page or lie in one spot are each looked at once" {
+    let page = Rect { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }
+    let dot = Rect { x: 100.0, y: 100.0, width: 3.0, height: 3.0 }
+    let t = index_boxes(Vec.from_fn(300) { i => if i % 2 == 0 { page } else { dot } })
+    assert t.wide.len() == 150 && t.lists.len() == 150
+    // one square has every dot, another none
+    assert is_over_tint(t, 613.0, 793.0) && !is_over_tint(t, 613.5, 100.0) && is_over_tint(t, 101.0, 101.0)
+}
+
+test "a white line shows over a colored box only" {
+    let bar: GraphicPrimitive = .Rect { bbox: Rect { x: 100.0, y: 100.0, width: 50.0, height: 20.0 }, fill: .Some("ff204060"), stroke: .None }
+    let graphics: Vec<GraphicPrimitive> = [bar]
+    for y in [110.0f32, 121.0, 121.5] {
+        graphics.push(.Stroke { x1: 100.0, y1: y, x2: 150.0, y2: y, color: .Some("ffffffff"), width: 0.5 })
+    }
+    let (across, _) = page_rules(graphics)
+    assert across.map { r => r.at } == [100.0, 120.0, 110.0, 121.0]
+}
