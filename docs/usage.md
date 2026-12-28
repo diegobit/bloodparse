@@ -74,6 +74,10 @@ little is listed in [ROADMAP.md](../ROADMAP.md#small-differences-from-liteparse-
 Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,
 `--extract-vector-graphics`, `--extract-xfa-packets` and `--extract-images --image-output-dir DIR`.
 
+`--extract-blocks`, with `--format json`, lists the blocks of each page: headings, paragraphs, list items, tables with a box for
+each cell, code, rules and figures. Each has its box and the places in `text_items` of the text it was read from. They are
+the blocks that the Markdown is written from.
+
 Markdown has options of its own: `--image-mode off|placeholder|embed`, `--no-links` and `--keep-headers-footers`.
 
 `--table-model FILE` has a neural network in LiteParse's format help to find tables and the parts of a page. No weights

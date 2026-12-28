@@ -34,6 +34,6 @@ with LiteParse(pool_size=4, parse_timeout=30) as parser:
 All options are in `help(LiteParse)`. The first parse with OCR downloads Tesseract's data for the language. Office files
 need LibreOffice. The command `bloodparse` comes with the package too.
 
-Not there yet: `extract_blocks`, and LiteParse's `models`, which downloads models for the OCR engine `ocria-nano`.
+Not there yet: LiteParse's `models`, which downloads models for the OCR engine `ocria-nano`.
 
 Apache-2.0. Not affiliated with or endorsed by LlamaIndex.

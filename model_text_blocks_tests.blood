@@ -1,0 +1,74 @@
+/// Ported from the tests of `with_model_blocks` and `item_lines` in LiteParse crates/liteparse/src/layout.rs.
+namespace bloodparse;
+
+priv fn bare_text(text: str, x: f32, y: f32, width: f32, height: f32) -> TextItem { TextItem { text: text.clone(), x, y, width, height } }
+
+test "lines join items that touch, and read right to left where the text does" {
+    // a word in two items, as its style changes, then another one
+    let items = [bare_text("Impor", 50.0, 100.0, 30.0, 10.0), bare_text("tant", 80.0, 100.0, 22.0, 10.0), bare_text("note", 110.0, 100.0, 24.0, 10.0)].to_vec()
+    assert item_lines(items, [2, 0, 1]) == ["Important note"]
+    // a space at the end of an item parts words without a gap
+    items = [bare_text("big ", 50.0, 100.0, 24.0, 10.0), bare_text("cat", 74.0, 100.0, 20.0, 10.0)]
+    assert item_lines(items, [0, 1]) == ["big cat"]
+    // a small gap parts words, and a smaller one doesn't
+    items = [bare_text("big", 50.0, 100.0, 24.0, 10.0), bare_text("cat", 76.0, 100.0, 20.0, 10.0), bare_text("s", 96.5, 100.0, 5.0, 10.0)]
+    assert item_lines(items, [0, 1, 2]) == ["big cats"]
+    items = [bare_text("עולם", 50.0, 100.0, 30.0, 10.0), bare_text("שלום", 90.0, 100.0, 30.0, 10.0)]
+    assert item_lines(items, [0, 1]) == ["שלום עולם"]
+}
+
+priv fn found_by_model(class: u64, bbox: Rect, text: str) -> ModelBlock { ModelBlock { bbox, class, text: text.clone() } }
+
+test "text that the model leaves out keeps its block" {
+    // An address that the model takes for a table, a heading, and a paragraph whose second line is in no block of the model
+    let page = ParsedPage {
+        page_number: 1, page_width: 612.0, page_height: 792.0, text: ""
+        text_items: [
+            bare_text("Jane Doe", 50.0, 100.0, 60.0, 10.0), bare_text("34 Placeholder Street", 50.0, 112.0, 120.0, 10.0)
+            bare_text("INVOICE No. 2024-0815", 50.0, 200.0, 150.0, 14.0)
+            bare_text("We thank you for", 50.0, 300.0, 100.0, 10.0), bare_text("your order.", 50.0, 312.0, 60.0, 10.0)
+        ]
+        model_blocks: [
+            found_by_model(CLASS_TABLE, Rect { x: 48.0, y: 98.0, width: 125.0, height: 26.0 }, "Jane Doe 34 Placeholder Street")
+            found_by_model(CLASS_HEADING, Rect { x: 48.0, y: 198.0, width: 155.0, height: 18.0 }, "INVOICE No. 2024-0815")
+            // the model reads the code of a ligature where the item has "f"
+            found_by_model(CLASS_TEXT, Rect { x: 48.0, y: 298.0, width: 105.0, height: 12.0 }, "We thank you \u{1f}or")
+            // no item is behind it
+            found_by_model(CLASS_TITLE, Rect { x: 300.0, y: 50.0, width: 9.0, height: 12.0 }, "L")
+        ]
+    }
+    let found: Vec<LayoutBlock> = [
+        LayoutBlock { kind: "paragraph", text: .Some("Jane Doe 34 Placeholder Street"), bbox: .Some(Rect { x: 50.0, y: 100.0, width: 120.0, height: 22.0 }), text_item_indices: [0, 1] }
+        LayoutBlock { kind: "heading", level: .Some(1), text: .Some("INVOICE No. 2024-0815"), bbox: .Some(Rect { x: 50.0, y: 200.0, width: 150.0, height: 14.0 }), text_item_indices: [2] }
+        LayoutBlock { kind: "paragraph", text: .Some("We thank you for your order."), bbox: .Some(Rect { x: 50.0, y: 300.0, width: 100.0, height: 22.0 }), text_item_indices: [3, 4] }
+    ]
+    let out = with_model_blocks(page, found)
+    assert out.map { b => b.kind.clone() } == ["paragraph", "heading", "paragraph", "paragraph"]
+    // the text is that of the items
+    assert out.map { b => b.text.clone() ?? "" } == ["Jane Doe 34 Placeholder Street", "INVOICE No. 2024-0815", "We thank you for", "your order."]
+    assert out.map { b => b.text_item_indices.clone() } == [[0, 1], [2], [3], [4]]
+    let h = out[1].bbox.get()?
+    assert h.x <= 48.0 && h.x + h.width >= 203.0
+    let last = out[3].bbox.get()?
+    assert last.y == 312.0 && last.height == 10.0
+}
+
+// Not from LiteParse's tests.
+test "a model's block in a figure stays, but for the words of the picture and in a table" {
+    let around = Rect { x: 40.0, y: 90.0, width: 200.0, height: 100.0 }
+    for (kind, class, texts) in [("figure", CLASS_TEXT, 1u64), ("figure", CLASS_FIGURE_TEXT, 0), ("table", CLASS_TEXT, 0)] {
+        let page = ParsedPage {
+            page_number: 1, page_width: 612.0, page_height: 792.0, text: ""
+            text_items: [bare_text("Label", 50.0, 100.0, 40.0, 10.0)]
+            model_blocks: [found_by_model(class, Rect { x: 48.0, y: 98.0, width: 44.0, height: 14.0 }, "Label")]
+        }
+        let out = with_model_blocks(page, [LayoutBlock { kind: kind.clone(), bbox: .Some(around) }])
+        assert out.len() == texts + 1
+        assert out.filter({ b => b.text == .Some("Label") }).len() == texts
+    }
+}
+
+test "blocks are read column by column, and what covers half the page comes first" {
+    let boxes = [box_at(300.0, 10.0, 100.0, 10.0), box_at(10.0, 200.0, 100.0, 10.0), box_at(10.0, 10.0, 100.0, 10.0), box_at(0.0, 0.0, 600.0, 500.0), box_at(300.0, 200.0, 100.0, 10.0)].to_vec()
+    assert box_order(boxes, 600.0 * 800.0) == [3, 2, 1, 0, 4]
+}

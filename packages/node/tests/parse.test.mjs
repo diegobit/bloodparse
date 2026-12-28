@@ -155,8 +155,23 @@ test("what goes wrong with a document rejects", async () => {
     await assert.rejects(parser[call](Buffer.from("%PDF-1.4 not actually a pdf")), /invalid PDF format/);
     await assert.rejects(parser[call](5), TypeError);
   }
-  await assert.rejects(new LiteParse({ ...QUIET, extractBlocks: true }).parse(pdf("sample")), /block/);
   await noProgramLeft();
+});
+
+test("blocks of the layout only when asked for", async () => {
+  assert.equal("blocks" in (await new LiteParse(QUIET).parse(pdf("sample"))).pages[0], false);
+  const parser = new LiteParse({ ...QUIET, extractBlocks: true });
+  const { blocks, textItems } = (await parser.parse(pdf("sample"))).pages[0];
+  assert.equal(blocks[1].kind, "heading");
+  assert.equal(blocks[1].level, 1);
+  assert.equal(blocks[1].bold, false);
+  for (const block of blocks) {
+    assert.ok(block.bbox.width > 0);
+    assert.ok(block.textItemIndices.every((i) => i < textItems.length));
+  }
+  const { pages } = await parser.parse(join(FIXTURES, "ruled_tables/made_up_tables.pdf"));
+  const tables = pages.flatMap((page) => page.blocks).filter((block) => block.kind === "merged_table");
+  assert.ok(tables.some((table) => table.headerRows > 0 && table.rows.flat().some((cell) => cell.colspan > 1)));
 });
 
 test("SVG files show other files only when allowed", async (t) => {

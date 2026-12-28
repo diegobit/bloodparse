@@ -74,7 +74,7 @@ export interface LiteParseConfig {
   extractFormFields: boolean;
   /** Extract the tagged-PDF logical structure tree (default: false). */
   extractStructureTree: boolean;
-  /** Not possible yet: `true` makes a parse fail with a message (default: false). */
+  /** Attach the classified layout blocks to each parsed page (default: false). */
   extractBlocks: boolean;
   /** Extract raw XFA packets (name + XML content) into `ParseResult.xfaPackets` (default: false). */
   extractXfaPackets: boolean;
@@ -316,8 +316,9 @@ export interface ParsedPage {
   structureTree?: StructureTree;
   /**
    * Classified layout blocks in reading order — the blocks the page's
-   * Markdown is built from. Always absent: bloodparse can't make this
-   * list yet, and refuses `extractBlocks`.
+   * Markdown is built from. With a table model, its headings, paragraphs and
+   * lists take the place of those. Present only when `extractBlocks` is
+   * enabled.
    */
   blocks?: LayoutBlock[];
 }
@@ -356,8 +357,11 @@ export interface LayoutBlock {
     | "merged_table"
     | "grid_fallback"
     | "rule"
-    | "figure";
-  /** Rendered text for `heading`, `paragraph`, and `list_item`. */
+    | "figure"
+    /** These two only with a table model. */
+    | "page_header"
+    | "page_footer";
+  /** Rendered text for `heading`, `paragraph`, `list_item` and page headers and footers. */
   text?: string;
   /** Heading level (1-6), or list nesting depth for `list_item`. */
   level?: number;

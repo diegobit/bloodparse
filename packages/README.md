@@ -38,9 +38,10 @@ LiteParse counts in 32-bit numbers and hands them on as they are, so both packag
 `node/src/types.ts`, `config.ts`, `convert.ts` and `search.ts` need nothing of Node but its type `Buffer`.
 
 ## Checked against LiteParse's packages
-`scripts/compare_packages.py --with LITEPARSE` makes about 7,400 calls of LiteParse's packages and of these, and compares
-every field. All give the same but for two made-up PDFs, `made_up_1` and `made_up_2`, for which bugs of LiteParse are fixed
-here ([DIFFERENCES.md](../DIFFERENCES.md)).
+`scripts/compare_packages.py --with LITEPARSE` makes about 7,500 calls of LiteParse's packages and of these, and compares
+every field. All give the same but for five made-up PDFs, `made_up_1` and `made_up_2`, and in the layout blocks also
+`made_up_pages`, `made_up_tables` and `borderless_tables`, for which bugs of LiteParse are fixed here
+([DIFFERENCES.md](../DIFFERENCES.md)).
 
 It takes other files too. Of 11,920 calls for the pictures in `fixtures/pictures`, 11,153 give the same. The others are
 errors for damaged, unsupported or too large files, which both refuse in different words, and pages of four TIFF files with
@@ -58,7 +59,6 @@ rm -r node_modules/@llamaindex/liteparse-*    # an older release, which it would
 ```
 
 ## What differs from LiteParse's packages
-- `extractBlocks` / `extract_blocks` is refused when a parse starts.
 - `models`, which downloads LlamaIndex's models for the OCR engine `ocria-nano`, is left out. The engine is there, and used
   by default, where LiteParse's own command has installed them.
 - `svgLinkedPictures` / `svg_linked_pictures` is new. Without it, an SVG file shows no pictures out of other files, which

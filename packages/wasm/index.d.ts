@@ -80,7 +80,7 @@ export interface LiteParseConfig {
   extractTextMetadata?: boolean | undefined;
   /** Draw form fields into the pictures as filled in, which runs the document's actions. Default false. */
   renderFormFields?: boolean | undefined;
-  /** Not ported yet: parsing with it fails with a message. */
+  /** List each page's blocks: headings, paragraphs, tables and so on, with their boxes. Default false. */
   extractBlocks?: boolean | undefined;
 }
 
@@ -164,6 +164,52 @@ export interface ParsedPage {
   annotations?: DocumentAnnotation[];
   formFields?: FormField[];
   structureTree?: StructureTree;
+  /** In the order of the page's Markdown. */
+  blocks?: LayoutBlock[];
+}
+
+export interface LayoutCell {
+  text: string;
+  /** Left out for a cell that only fills up a short row, or was cut from a merged one at a guess. */
+  bbox?: Rect;
+  /**
+   * How many columns and rows it spans, when more than one. A cell of a `merged_table` that another one spans over is
+   * left out of its row. In a `table` it stays, empty and without a box.
+   */
+  colspan?: number;
+  rowspan?: number;
+  /** The places in the page's `textItems` of those it was read from, in reading order. */
+  textItemIndices: number[];
+}
+
+/** A block of the page. The fields that its kind doesn't have are left out. */
+export interface LayoutBlock {
+  kind: "heading" | "paragraph" | "list_item" | "code" | "table" | "merged_table" | "grid_fallback" | "rule" | "figure";
+  /** Of a heading, paragraph or list item. */
+  text?: string;
+  /** The level of a heading, 1 to 6, or how deep a list item is nested. */
+  level?: number;
+  /** All text of a paragraph or list item is so. Left out when false. */
+  bold?: boolean;
+  italic?: boolean;
+  /** Of a list item. The marker is as the page shows it. */
+  ordered?: boolean;
+  marker?: string;
+  /** Of `code` and `grid_fallback`, as they are on the page. */
+  lines?: string[];
+  /** A guess, for `code`. */
+  lang?: string;
+  /** The first row of a `table`, when it has headings. */
+  header?: LayoutCell[];
+  /** The other rows of a `table`, or all of a `merged_table`, of which the first `headerRows` have headings. */
+  rows?: LayoutCell[][];
+  headerRows?: number;
+  /** Of a figure. Markdown names it `img_{id}.{format}`. */
+  id?: string;
+  format?: string;
+  bbox?: Rect;
+  /** The places in the page's `textItems` of all it was read from, sorted. */
+  textItemIndices: number[];
 }
 
 export interface VectorGraphics {

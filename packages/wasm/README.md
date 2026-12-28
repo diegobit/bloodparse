@@ -52,7 +52,7 @@ A page the engine fails on keeps its own text. If all fail and one has hardly an
 
 ## Differences from LiteParse's package
 - `OcriaNano` and `LiteParse.withOcriaNano`, the engine inside LiteParse's package, are missing, and with them the table
-  model. So is `extractBlocks`, which bloodparse can't do yet anywhere.
+  model.
 - SVG files are refused with a message, as resvg, which draws them, isn't in the module. PNG, JPEG, GIF, BMP, TIFF and WebP
   files are read. Some pixels of JPEG pictures inside TIFF files differ by 1, as in the program.
 - The bytes of images and screenshots are a `Uint8Array`, not an array of numbers.

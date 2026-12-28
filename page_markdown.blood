@@ -1,13 +1,14 @@
 /// A laid out document as Markdown: what its pages say together, the blocks of each page, and
 /// their text. Ported from LiteParse crates/liteparse/src/stages.rs, with `apply_layout` from
-/// parser.rs. The public list of layout blocks is left out.
+/// parser.rs.
 namespace bloodparse;
 
 /// Between the pages of a document.
 const PAGE_BREAK: str = "\n\n-----\n\n"
 
-/// Writes each page's Markdown into it, and answers that of the document.
-pub fn write_markdown(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, config: LiteParseConfig) -> str {
+/// Finds the blocks of each page once, for its Markdown if `markdown` is on, and for its list of blocks if the
+/// configuration asks for that. Answers the Markdown of the document.
+pub fn apply_layout(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, config: LiteParseConfig, markdown: bool) -> str {
     mark_typed_text(mut pages)
     let body = compute_body_size(pages)
     let sizes = build_heading_map(pages, body)
@@ -21,7 +22,11 @@ pub fn write_markdown(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, c
             outline: outline.filter { o => o.page_index >= 0 && o.page_index.to_u64() + 1 == page.page_number }
             image_mode: config.image_mode
         }
-        let text = page_markdown(page, options)
+        let blocks = page_blocks(page, options)
+        // a page without any gives an empty list, as it was asked for
+        if config.extract_blocks { page.blocks = .Some(layout_blocks(page, blocks ?? [])) }
+        if !markdown { continue }
+        let text = page_markdown(page, blocks)
         texts.push(text.clone())
         page.markdown = text
     }
@@ -39,16 +44,14 @@ priv fn page_chrome(page: ParsedPage, body: f32, keep_running: bool) -> Set<u64>
     out
 }
 
-priv fn page_markdown(page: ParsedPage, options: BlockOptions) -> str {
-    // a page may show only pictures
-    if page.projected_lines.is_empty() && (options.image_mode == .Off || placed_images(page).is_empty()) {
-        return render_plain_lines(page.text.lines())
-    }
-    resolve_soft_hyphens(render_blocks(page_blocks(page, options)))
+priv fn page_markdown(page: ParsedPage, blocks: Option<Vec<PositionedBlock>>) -> str {
+    if blocks is .Some(b) { resolve_soft_hyphens(render_blocks(b)) } else { render_plain_lines(page.text.lines()) }
 }
 
-/// The blocks of a page as they are written.
-pub fn page_blocks(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlock> {
+/// The blocks of a page as they are written, or `.None` for one without lines, whose text is written as it is.
+pub fn page_blocks(page: ParsedPage, options: BlockOptions) -> Option<Vec<PositionedBlock>> {
+    // a page may show only pictures
+    if page.projected_lines.is_empty() && (options.image_mode == .Off || placed_images(page).is_empty()) { return .None }
     let blocks = classify_page(page, options)
     if (blocks.all { b => b.block is .HorizontalRule || b.block is .Figure { .. } }) {
         // rules alone would stay when all text was running headers
@@ -56,7 +59,7 @@ pub fn page_blocks(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlo
     }
     let split = split_repeated_header_tables(dedupe_rules(blocks))
     let merged = merge_spanned_tables(split, page.text_items)
-    splice_soft_hyphens(rejoin_paragraphs_around_figures(unwrap_numbered_list_tables(merged)))
+    .Some(splice_soft_hyphens(rejoin_paragraphs_around_figures(unwrap_numbered_list_tables(merged))))
 }
 
 /// Drops the rules at the top and foot of the page, and all but one of several in a row.
@@ -84,7 +87,7 @@ priv fn dedupe_rules(move blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> 
 
 /// Writes soft hyphens (U+00AD) as they show: one where a word was cut and joined again is gone,
 /// one before another space or line break is a hyphen, and one within a word doesn't show.
-priv fn resolve_soft_hyphens(text: str) -> str {
+pub fn resolve_soft_hyphens(text: str) -> str {
     if !text.contains("\u{AD}") { return text.clone() }
     let cs = to_chars(text)
     let out: Vec<u32> = []

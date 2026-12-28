@@ -23,7 +23,7 @@ others fetch, such as calling functions by their address.
 5. **Table model,** only if there is one: `table_model_stage.blood`.
 6. **Output.** Text and JSON come straight from the layout (`output_text.blood`, `output_json.blood`). Markdown first turns
    each page into blocks (`page_markdown.blood`, `page_blocks.blood`, `region_blocks.blood`) and then writes them
-   (`markdown_writer.blood`).
+   (`markdown_writer.blood`). `--extract-blocks` lists those same blocks with the page, in JSON too (`layout_blocks.blood`).
 
 ## Where to look
 
@@ -42,6 +42,7 @@ others fetch, such as calling functions by their address.
 | Tables without drawn lines | `text_tables.blood`, `table_cells.blood`, `table_tracks.blood`, `table_merge.blood`, `cross_region.blood` |
 | Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `merged_cells.blood` |
 | Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood` |
+| Layout blocks, `--extract-blocks` | `layout_blocks.blood`, and `model_text_blocks.blood` for those a table model finds |
 | The table model | `table_net*.blood`, `table_features.blood`, `table_units.blood`, `model_*.blood` |
 | ONNX Runtime | `onnx_runtime.blood` says what it does, `program/onnx_library.blood` loads and calls it |
 | Python and Node packages | `packages`, `program/serve.blood`, `library_json.blood`, `parse_session.blood` |

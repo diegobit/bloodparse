@@ -2,7 +2,7 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// Layout blocks are not ported yet; `check_ported` refuses a configuration that asks for them. office_files.blood reads files other than PDFs.
+/// office_files.blood reads files other than PDFs.
 namespace bloodparse;
 
 pub struct ParseResult {
@@ -43,7 +43,6 @@ pub fn check_output_config(c: LiteParseConfig) fails { ParseError } {
 pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
     let missing: Vec<str> = []
     if c.ocr_enabled && !c.ocr_page_images.is_empty() { missing.push("OCR of the caller's own page images") }
-    if c.extract_blocks { missing.push("extracting layout blocks") }
     if !missing.is_empty() { fail .Other("not ported yet: ${std.text.join(missing, ", ")}") }
 }
 
@@ -209,7 +208,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let parsed: Vec<ParsedPage> = []
     let signals: Vec<ProjectionSignals> = []
     for p in move pages {
-        let (page, seen) = project_with_signals(move p, wants_markdown, !inputs.is_empty())
+        let (page, seen) = project_with_signals(move p, config.style_runs(), !inputs.is_empty())
         parsed.push(page)
         signals.push(seen)
     }
@@ -224,8 +223,8 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     log_time(config, "project", projected - start_layout, "")
     let markdown = ""
     let images = read.images
-    if wants_markdown {
-        markdown = write_markdown(mut parsed, outline_on_pages(bookmarks, read.geometries), config)
+    if wants_markdown || config.extract_blocks {
+        markdown = apply_layout(mut parsed, outline_on_pages(bookmarks, read.geometries), config, wants_markdown)
         canonicalize_image_refs(mut parsed, mut markdown, images)
         log_time(config, "markdown", std.sys.Clock.now() - projected, "")
     }
@@ -545,6 +544,11 @@ fn turn_page_back(mut page: ParsedPage) {
     for it in mut page.text_items {
         it.set_box(turned_back(turns, size, item_box(it)))
         for w in mut it.words { w.set_box(turned_back(turns, size, w.box())) }
+    }
+    if page.blocks is .Some(found) {
+        let blocks = found.clone()
+        for b in mut blocks { b.map_boxes { r => turned_back(turns, size, r) } }
+        page.blocks = .Some(move blocks)
     }
     if turns != 2 {
         page.page_width = size.1

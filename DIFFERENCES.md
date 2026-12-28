@@ -5,9 +5,12 @@ here.
 What isn't ported is in [ROADMAP.md](ROADMAP.md), not here.
 
 ## Fixed
-Each has a test of its own. The last three change results saved from LiteParse for five made-up inputs, and none in
-`fixtures/expected`. LiteParse's files stay as they are, and `fixtures/fixed` has what bloodparse gives for those five,
+Each has a test of its own. Some change results saved from LiteParse, all for made-up inputs, and none in
+`fixtures/expected`. LiteParse's files stay as they are, and `fixtures/fixed` has what bloodparse gives for those inputs,
 which the checks compare with instead.
+
+The layout blocks (`--extract-blocks`) are those that the Markdown is written from, so every fix of the Markdown below shows
+in them too: their kinds and text, and which items belong to them.
 
 | What LiteParse does | When | Here |
 |---|---|---|
@@ -15,7 +18,7 @@ which the checks compare with instead.
 | Says that a scan with old OCR text under it needs no OCR (`is-complex`, `--complexity`, OCR) | The page is turned on its side: its size is compared with that of the unturned scan | The reason `invisible-text-layer` is given |
 | Takes two columns of ragged lines for a table, and reads across them | A third, sparse column, such as equation numbers or a chart's labels, was dropped: the numbers of the wrong columns are looked at after that | The numbers of the columns that are left are used |
 | Leaves a wide fraction in pieces | Papers and slides set by TeX on pages much wider than US Letter, as every page is taken to be 612 points wide | The page's own width counts if it is wider |
-| Gives a heading the box of a line that isn't part of it, and a long note in larger type the box of only one of its lines | Headings of several lines that reach the limit of 140 characters. Boxes only steer which blocks belong together | The box is the one around its lines |
+| Gives a heading the box of a line that isn't part of it, and a long note in larger type the box of only one of its lines | Headings of several lines that reach the limit of 140 characters. The layout blocks (`--extract-blocks`) show the box, and it steers which blocks belong together | The box is the one around its lines |
 | Writes screenshots to the root directory | `screenshot -o ""` | They go to the current directory, which LiteParse prepares for them too |
 | Can leave LibreOffice running, and leaves temporary files | It is ended while an Office file is converted, by Ctrl-C, a signal or a closed terminal. LibreOffice's own files also stay after the time limit | LibreOffice is stopped and the directories are removed, also after `kill -9`. An empty socket of LibreOffice can stay in `/tmp` |
 | Fails to convert an Office file whose name starts with `-` | The path is relative, such as `-- -x.docx`: LibreOffice takes it for an option | The path gets `./` in front |

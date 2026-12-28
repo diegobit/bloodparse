@@ -33,7 +33,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       (`scripts/compare_layout.py`)
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
-      Left out until its part is ported, and refused with a message: layout blocks. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
+      The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 
 ## 2. Markdown
@@ -53,8 +53,13 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Putting pages together, and turning Markdown on (`classify.rs`, `cross_region.rs`, the Markdown stages of
       `stages.rs`). Checked by `scripts/compare.py`, also on generated PDFs (`fixtures/markdown`). The output equalled
       LiteParse's on 36 papers from arXiv and about 4,700 generated PDFs, but for two on which LiteParse itself aborts, and
-      the blocks of each page, with their boxes and items, on 7,000 altered documents. Left out: what the learned
-      models find, the list of layout blocks (`extract_blocks`), and debug output
+      the blocks of each page, with their boxes and items, on 7,000 altered documents. Left out: debug output
+- [x] The list of layout blocks (`--extract-blocks`, `layout.rs`): headings, paragraphs, list items, tables with a box for each
+      cell, code, rules and figures, with the text items each was read from, also for turned and slanted pages, with OCR
+      and with a table model. All blocks equal LiteParse's on every fixture (`scripts/compare_blocks.py`) and did on 1,137
+      other PDFs, papers and generated ones, but where a bug that is fixed here changes them
+      ([DIFFERENCES.md](DIFFERENCES.md)). In the Node, Python and WebAssembly packages too. Left out: making a result from
+      blocks that the caller brings (`parse_from_blocks`), which only LiteParse's Rust library offers, and debug output
 
 ## 3. OCR
 `ocr_merge.rs`, about 3,300 lines, with parts of `render.rs`, `parser.rs` and the `ocr` folder.
@@ -69,7 +74,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Merging what OCR read into the text of the page, setting slanted scans straight and turning sideways ones, with
       the two tests with skewed OCR words that layout and Markdown left out. The pages after merging and after layout,
       and the Markdown, equal LiteParse's on made-up cases (`scripts/compare_ocr_merge.py`), and did on 12,500 more.
-      Left out: debug output, and turning layout blocks back (`stages.rs`)
+      Left out: debug output
 - [x] Turning OCR on: the client for an OCR server with retries and duplicate requests, painting over the page's own
       text, and several requests at once (`ocr/http_simple.rs`, `render_pages_for_ocr`, `parser.rs`). The requests, with
       the picture in each, the output, the messages and the exit code equal LiteParse's on every fixture with a page for
@@ -159,8 +164,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       both, with a warning here, and so is one whose parts don't fit together, where LiteParse mostly crashes
 - [x] Node and Python packages for Linux on x86-64, with the interface of LiteParse's own (`packages/`). They run the program,
       through its hidden command `serve`. About 7,400 calls gave what LiteParse's packages give, field by field
-      (`scripts/compare_packages.py`), but for two made-up PDFs whose results differ on purpose. Left out: `models` and the
-      layout blocks; [packages/README.md](packages/README.md) has the smaller differences. Not published
+      (`scripts/compare_packages.py`), but for two made-up PDFs whose results differ on purpose. Left out: `models`;
+      [packages/README.md](packages/README.md) has the smaller differences. Not published
 - [x] A test on real documents: the 510 contracts of CUAD (9,348 pages, almost all digital). Text, JSON, Markdown, with and
       without OCR, and the extras equalled LiteParse's on every one. Two faults that both had are fixed here since, see
       [DIFFERENCES.md](DIFFERENCES.md): typed contracts shown as code, and clause numbers stuck to their titles. Real
@@ -176,7 +181,7 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       `fixtures` and 173 made-up pictures, and did on 3 papers from arXiv and 112 generated PDFs, but for bugs that are
       fixed here. For 4 more pictures, JPEG inside TIFF, some pixels differ by 1. It runs in Chromium, on the page and in a
       worker (`scripts/check_wasm_browser.mjs`); other browsers were not tried. Left out: the engine ocria-nano with its
-      table model, SVG files, and layout blocks. Small differences are listed in
+      table model, and SVG files. Small differences are listed in
       [packages/wasm/README.md](packages/wasm/README.md). It isn't published
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)

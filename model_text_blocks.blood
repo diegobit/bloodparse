@@ -1,0 +1,183 @@
+/// The blocks of a page whose text a table model grouped, for the caller. The Markdown doesn't follow them. Ported from
+/// `with_model_blocks` in LiteParse crates/liteparse/src/layout.rs.
+namespace bloodparse;
+
+/// The gaps that part blocks side by side and one above the other, in points.
+const MIN_COLUMN_GAP: f32 = 4.0
+const MIN_ROW_GAP: f32 = 1.0
+
+priv fn box_contains(b: Rect, p: (f32, f32)) -> bool { b.x <= p.0 && p.0 <= b.x + b.width && b.y <= p.1 && p.1 <= b.y + b.height }
+
+priv fn stays_beside_model(b: LayoutBlock) -> bool { b.is_table() || b.kind == "grid_fallback" || b.kind == "figure" }
+
+/// The page's blocks with the model's in place of the text in `found`. Tables and figures stay, and the model's blocks in
+/// a table go. Each item is in one block: text that no block of the model holds goes to the table or figure around it, or
+/// else keeps the block it had.
+pub fn with_model_blocks(page: ParsedPage, found: Vec<LayoutBlock>) -> Vec<LayoutBlock> {
+    let items: view Vec<TextItem> = page.text_items
+    let kept = found.filter { b => stays_beside_model(b) }
+    let claimed: Set<u64> = Set.new()
+    for b in kept { for i in b.text_item_indices { let _ = claimed.insert(i) } }
+    let out = kept.clone()
+    for m in page.model_blocks {
+        let at = middle(m.bbox)
+        if is_blank(m.text) || (kept.any { t => t.kind != "figure" && t.bbox is .Some(b) && box_contains(b, at) }) { continue }
+        // the words in a picture are the figure's
+        if m.class == CLASS_FIGURE_TEXT { continue }
+        let block = match m.class {
+            CLASS_TITLE => LayoutBlock { kind: "heading", level: .Some(1) }
+            CLASS_HEADING => LayoutBlock { kind: "heading", level: .Some(2) }
+            CLASS_PAGE_HEADER => LayoutBlock { kind: "page_header" }
+            CLASS_PAGE_FOOTER => LayoutBlock { kind: "page_footer" }
+            CLASS_LIST => LayoutBlock { kind: "list_item" }
+            CLASS_CODE => LayoutBlock { kind: "code" }
+            // also a table that the rules don't see, which is most often an address or the like
+            _ => LayoutBlock { kind: "paragraph" }
+        }
+        let own: Vec<u64> = []
+        for i in 0..items.len() {
+            if !claimed.contains(i) && !is_blank(items[i].text) && box_contains(m.bbox, middle(item_box(items[i]))) { own.push(i) }
+        }
+        if own.is_empty() { continue }
+        for i in own { let _ = claimed.insert(i) }
+        // an item may reach out of the block that holds its middle
+        block.bbox = .Some(m.bbox)
+        if box_of_items(items, own) is .Some(r) { Rect.extend(mut block.bbox, r) }
+        block.set_text(items, move own, m.class == CLASS_CODE)
+        out.push(block)
+    }
+    for b in found {
+        if stays_beside_model(b) { continue }
+        let own = b.text_item_indices.filter { i => i < items.len() && !is_blank(items[i].text) }
+        let outside: Vec<u64> = []
+        for i in own {
+            if !claimed.insert(i) { continue }
+            let at = middle(item_box(items[i]))
+            // `out` starts with those kept
+            if (kept.find_index { t => t.bbox is .Some(r) && box_contains(r, at) }) is .Some(k) {
+                out[k].text_item_indices = sorted_once(with_one_more(out[k].text_item_indices, i))
+            } else { outside.push(i) }
+        }
+        if outside.is_empty() { continue }
+        let block = b.clone()
+        if outside.len() < own.len() {
+            block.bbox = box_of_items(items, outside)
+            block.set_text(items, move outside, block.lines.is_some())
+        }
+        out.push(block)
+    }
+    clip_to_page(mut out, page.page_width, page.page_height)
+    let boxes = out.map { b => b.bbox ?? Rect {} }
+    box_order(boxes, page.page_width * page.page_height).map { i => out[i].clone() }
+}
+
+priv fn with_one_more(items: Vec<u64>, i: u64) -> Vec<u64> {
+    let out = items.clone()
+    out.push(i)
+    out
+}
+
+/// Gives the block the text of the items `own`.
+priv fn LayoutBlock.set_text(mut b: LayoutBlock, items: Vec<TextItem>, move own: Vec<u64>, as_lines: bool) {
+    let lines = item_lines(items, own)
+    if as_lines { b.lines = .Some(lines) } else { b.text = .Some(std.text.join(lines, " ")) }
+    b.text_item_indices = own
+}
+
+/// The text of `items` at the places `at` as lines from the top, each in reading order. Items that touch are one word.
+priv fn item_lines(items: Vec<TextItem>, at: Vec<u64>) -> Vec<str> {
+    let sorted = at.clone()
+    sorted.sort_by { a, b => total_cmp(middle(item_box(items[a])).1, middle(item_box(items[b])).1) }
+    let lines: Vec<Vec<u64>> = []
+    for i in sorted {
+        let last = lines.len()
+        if last > 0 {
+            let first: view TextItem = items[lines[last - 1][0]]
+            let apart = middle(item_box(items[i])).1 - middle(item_box(first)).1
+            if apart.abs() < 0.5 * first.height.max(items[i].height) {
+                lines[last - 1].push(i)
+                continue
+            }
+        }
+        lines.push([i])
+    }
+    lines.map { l => joined_line(items, l) }
+}
+
+priv fn joined_line(items: Vec<TextItem>, line: Vec<u64>) -> str {
+    let sorted = line.clone()
+    sorted.sort_by { a, b => total_cmp(items[a].x, items[b].x) }
+    let pieces = sorted.map { i => bidi_piece(items[i]) }
+    let out = ""
+    let before: Option<u64> = .None
+    for o in reading_order(pieces, is_rtl_pieces(pieces)) {
+        let it: view TextItem = items[sorted[o.0]]
+        if is_blank(it.text) { continue }
+        if before is .Some(k) {
+            let p: view TextItem = items[k]
+            let gap = if it.x < p.x { p.x - (it.x + it.width) } else { it.x - (p.x + p.width) }
+            if is_whitespace(last_char(p.text)) || is_whitespace(first_char(it.text)) || gap > 0.1 * p.height.max(it.height) { out.push(" ") }
+        }
+        out.push(trim_both(it.text))
+        before = .Some(sorted[o.0])
+    }
+    out
+}
+
+/// The reading order of boxes, as their places: cut at the widest gap between columns, or else at the first between rows,
+/// and so on in each part. Those over half the page or more come first, as they would hide all gaps.
+priv fn box_order(boxes: Vec<Rect>, page_area: f32) -> Vec<u64> {
+    let all = Vec.from_fn(boxes.len()) { i => i }
+    let covers = boxes.map { b => page_area > 0.0 && b.width * b.height >= 0.5 * page_area }
+    let out = all.filter { i => covers[i] }
+    order_boxes(boxes, all.filter { i => !covers[i] }, mut out)
+    out
+}
+
+priv fn order_boxes(boxes: Vec<Rect>, move ids: Vec<u64>, mut out: Vec<u64>) {
+    let rest = ids
+    while rest.len() > 1 {
+        let columns = rest.map { i => (boxes[i].x, boxes[i].x + boxes[i].width) }
+        let rows = rest.map { i => (boxes[i].y, boxes[i].y + boxes[i].height) }
+        let spans = columns
+        let cut = box_gap(columns, MIN_COLUMN_GAP, false)
+        if cut.is_none() {
+            spans = rows
+            cut = box_gap(rows, MIN_ROW_GAP, true)
+        }
+        let .Some(c) = cut else {
+            rest.sort_by { a, b =>
+                let by_y = total_cmp(boxes[a].y, boxes[b].y)
+                if by_y == .Equal { total_cmp(boxes[a].x, boxes[b].x) } else { by_y }
+            }
+            break
+        }
+        let first: Vec<u64> = []
+        let second: Vec<u64> = []
+        for k in 0..rest.len() {
+            if (spans[k].0 + spans[k].1) / 2.0 < c { first.push(rest[k]) } else { second.push(rest[k]) }
+        }
+        order_boxes(boxes, move first, mut out)
+        rest = second
+    }
+    out.append_copy(rest)
+}
+
+/// The middle of the widest gap between `spans` that is at least `least`, or of the first one.
+priv fn box_gap(spans: Vec<(f32, f32)>, least: f32, take_first: bool) -> Option<f32> {
+    let sorted = spans.clone()
+    sorted.sort_by { a, b => total_cmp(a.0, b.0) }
+    let best: Option<f32> = .None
+    let widest: f32 = 0.0
+    let reach = -std.f32.INFINITY
+    for s in sorted {
+        let gap = s.0 - reach
+        if reach > -std.f32.INFINITY && gap >= least && (best.is_none() || gap > widest) {
+            best = .Some((s.0 + reach) / 2.0)
+            widest = gap
+            if take_first { break }
+        }
+        reach = reach.max(s.1)
+    }
+    best
+}

@@ -351,3 +351,54 @@ test "a drawn diagram is one figure, a table of lines is none" {
         assert table.figures.is_empty() && table.lines.len() == 9
     }
 }
+
+/// Reads four lines beside or above `DRAWING`, on a page that was scanned this many quarter turns clockwise.
+layer OcrEngine.TurnedLines(turns: u64): OcrEngine {
+    fn recognize(image: OcrPixels, _options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
+        let scale = image.width.to_f32() / 400.0
+        Vec.from_fn(4) { i =>
+            let across = i.to_f32() * 16.0
+            let b: [f32; 4] = if turns == 2 { [60.0, 30.0 + across, 320.0, 42.0 + across] } else { [320.0 + across, 100.0, 332.0 + across, 360.0] }
+            let (x1, y1, x2, y2) = (b[0] * scale, b[1] * scale, b[2] * scale, b[3] * scale)
+            let corners: [[f32; 2]; 4] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+            OcrResult {
+                text: "Line number $i of the scan", bbox: [x1, y1, x2, y2], confidence: 0.95
+                polygon: .Some([corners[turns % 4], corners[(turns + 1) % 4], corners[(turns + 2) % 4], corners[(turns + 3) % 4]])
+            }
+        }
+    }
+}
+
+test "the pictures of a scan that lies on its side stay in place" {
+    for turns in 1u64..4 {
+        provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OnnxRuntime.Missing, GlyphShapes.Unknown, OcrEngine.TurnedLines(turns) } {
+            let config = every_extra()
+            config.ocr_enabled = true
+            config.dpi = .Some(72.0)
+            config.output_format = .Markdown
+            config.extract_blocks = true
+            let never: Option<OutsideOcr> = .None
+            let result = parse_with_engine(.Bytes(scan_with_drawing()), config, .None, .None, mut never)?
+            let page = result.pages[0]
+            assert page.text.contains("Line number 0 of the scan")
+            // the scan itself covers the page, so only the picture has a place
+            let placed: Vec<str> = []
+            for b in page.blocks.clone().get()? { if b.kind == "figure" { add_box(mut placed, "figure", b.bbox) } }
+            assert placed == ["figure 600 4600 900 400"]
+            assert page.markdown.lines().filter({ l => l.contains("![](") }).len() == 1
+            let drawn: Vec<str> = []
+            for f in page.vector_graphics.clone().get()?.figures { add_box(mut drawn, "figure", .Some(f)) }
+            assert drawn == ["figure 600 2700 2400 1300"]
+        }
+    }
+}
+
+priv fn scan_with_drawing() -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>"
+        stream_of("q 400 0 0 600 0 0 cm /Im1 Do Q $DRAWING")
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nDD>\nendstream"
+    ])
+}

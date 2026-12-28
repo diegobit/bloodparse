@@ -163,8 +163,8 @@ class LiteParse:
                 structured data (default: False).
             extract_form_fields: Include AcroForm widget fields and values as
                 page-scoped structured data (default: False).
-            extract_blocks: Not possible yet; ``True`` makes a parse fail with
-                a message.
+            extract_blocks: Attach the classified layout blocks to each page as
+                ``ParsedPage.blocks`` (default: False).
             extract_structure_tree: Include the tagged-PDF logical structure
                 tree as page-scoped structured data (default: False).
             ocr_failure_fatal: Whether a systemic OCR failure (every OCR task

@@ -110,7 +110,7 @@ checked against them.
 - **510 real contracts, 9,348 pages.** Text, JSON and Markdown equalled LiteParse's on every one.
 - **Then better, on purpose.** Two faults that those contracts showed in both programs are fixed here since, along with other
   bugs of LiteParse. [DIFFERENCES.md](DIFFERENCES.md) lists each one.
-- **Not all there yet.** Layout blocks are missing, and some small differences are left.
+- **Not all there yet.** Some small differences are left.
   [ROADMAP.md](ROADMAP.md#small-differences-from-liteparse-that-are-left) has them.
 
 ## Before you let strangers' files in

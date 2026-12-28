@@ -109,6 +109,8 @@ function cases(data, extractFormFields) {
     markdown: parse({ outputFormat: "markdown" }),
     everything: parse({ ...EVERYTHING, extractFormFields }),
     others: parse(OTHERS),
+    blocks: parse({ extractBlocks: true }),
+    "ocr-blocks": ocr({ extractBlocks: true, imageMode: "off" }, 1),
     complexity: ({ LiteParse }) => new LiteParse().isComplex(data),
     ocr: ocr({}, 1),
     "ocr-markdown": ocr({ outputFormat: "markdown", emitWordBoxes: true, extractFormFields }, 3),

@@ -34,6 +34,7 @@ PARSES = {
         "extract_structure_tree": True, "extract_xfa_packets": True, "extract_document_metadata": True,
         "extract_content_bounds": True, "extract_vector_graphics": True, "extract_text_metadata": True,
         "emit_word_boxes": True, "include_complexity": True, "continue_on_page_error": True},
+    "blocks": {"extract_blocks": True, "output_format": "markdown", "image_mode": "off"},
     "pictures": {
         "extract_screenshots": True, "detect_screenshot_rects": True, "render_form_fields": True, "dpi": 72.5},
     "cut": {

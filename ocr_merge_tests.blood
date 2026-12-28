@@ -316,7 +316,12 @@ test "after layout a page's own stamp on a slanted scan is back in its place" {
         merge_ocr_results(mut pages, [PageOcrOutcome { has_native_text: true, ..outcome_of(1, 144.0, lines) }], false, true)?
         assert pages[0].ocr_deskew.is_some() && (pages[0].text_items[0].y - 75.0).abs() > 5.0
         let page = project_page(pages[0].clone(), false)
+        let around = item_box(page.text_items[0])
+        page.blocks = .Some([LayoutBlock { kind: "paragraph", bbox: .Some(around), text_item_indices: [0] }])
         undo_deskew(mut page)
+        // the box of a block becomes the one around its turned corners, as that of OCR's text
+        let of_block = page.blocks.clone().get()?[0].bbox.get()?
+        assert is_close(of_block, turned_bounds(around, (306.0, 396.0), pages[0].ocr_deskew.get()?)) && !is_close(of_block, around)
         let found = page.text_items.filter { it => it.confidence.is_none() }
         assert found.len() == 1 && is_close(item_box(found[0]), at(495.0, 75.0, 55.0, 12.0))
         assert is_close(found[0].words[1].box(), at(535.0, 75.0, 15.0, 12.0))
@@ -360,7 +365,7 @@ priv fn is_close(a: Rect, b: Rect) -> bool {
 /// The Markdown of a page.
 priv fn markdown_of_page(page: Page) -> str {
     let pages: Vec<ParsedPage> = [project_page(page.clone(), true)]
-    write_markdown(mut pages, [], LiteParseConfig {})
+    apply_layout(mut pages, [], LiteParseConfig {}, true)
 }
 
 test "the amounts of a slanted invoice stay in their tables" {

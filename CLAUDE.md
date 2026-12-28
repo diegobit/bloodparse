@@ -15,6 +15,8 @@ the short version.
   (`bp dump FILE --signals`)
 - `scripts/compare_text_tables.py -v` compares the tables without drawn lines (`bp dump FILE --text-tables`)
 - `scripts/compare_ruled_tables.py -v` compares those with drawn lines (`bp dump FILE --ruled-tables`)
+- `scripts/compare_blocks.py` compares the layout blocks (`--extract-blocks`), also with OCR and made-up table models; with
+  `--with LITEPARSE PDF...` those of any PDF with a LiteParse build
 - `scripts/compare_extras.py` compares the opt-in extras, image files and metadata (`bp dump FILE --metadata`)
 - `scripts/compare_screenshots.py` compares the pictures of pages (`bp screenshot`, `bp dump FILE --screenshots`), and
   with `--with LITEPARSE DUMP_SCREENSHOTS PDF...` those of any PDF with a LiteParse build
@@ -140,6 +142,7 @@ the short version.
   `fixtures/tesseract` is its output with built-in OCR (saved with `scripts/compare_tesseract.py --save`).
   `fixtures/office` is what LiteParse asks the stand-in for LibreOffice, what it makes of the answers, and the types it
   takes made-up files for (saved with `scripts/compare_office.py --save`).
+  `fixtures/blocks` is its layout blocks for every PDF here (saved with `scripts/compare_blocks.py --save`).
   `fixtures/wasm` is digests of what LiteParse's WebAssembly package gives (saved with `scripts/compare_wasm.mjs --save`).
   `fixtures/pictures` is made-up picture files (from `scripts/make_pictures.py`) and what LiteParse makes of them (saved
   with `scripts/compare_pictures.py --save` and `scripts/dump_picture_pdf.rs`).
@@ -149,7 +152,7 @@ the short version.
 - `tessdata_files.blood` is written by `scripts/gen_tessdata_files.py`. The settings in `scripts/build_tesseract.sh` are
   those of the crate tesseract-rs; others can change what is read.
 - `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
-  five checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
+  six checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
   `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`, `file_signatures.blood` by
   `scripts/gen_signatures.py`, and `bidi_tables.blood` by `scripts/gen_bidi_tables.py`. Text rules work on

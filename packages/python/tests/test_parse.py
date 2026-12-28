@@ -9,7 +9,7 @@ import sys
 import pytest
 
 import bloodparse
-from bloodparse import LiteParse, ParseError, ParseResult, TextItem
+from bloodparse import AnnotationRect, LayoutBlock, LayoutCell, LiteParse, ParseError, ParseResult, TextItem
 from bloodparse._f32 import f32
 from conftest import FIXTURES
 
@@ -138,9 +138,26 @@ def test_errors(tmp_path):
     assert children() == []
 
 
-def test_blocks_are_refused(sample_pdf):
-    with pytest.raises(ParseError, match="block"):
-        LiteParse(**QUIET, extract_blocks=True).parse(sample_pdf)
+def test_blocks_only_when_asked_for(sample_pdf):
+    assert LiteParse(**QUIET).parse(sample_pdf).pages[0].blocks is None
+    page = LiteParse(**QUIET, extract_blocks=True).parse(sample_pdf).pages[0]
+    assert page.blocks
+    for block in page.blocks:
+        assert isinstance(block, LayoutBlock) and isinstance(block.bbox, AnnotationRect)
+        assert all(0 <= i < len(page.text_items) for i in block.text_item_indices)
+    title = page.blocks[1]
+    assert title.kind == "heading" and title.level == 1 and title.bold is False
+
+
+def test_blocks_of_a_table():
+    pdf = FIXTURES / "ruled_tables/made_up_tables.pdf"
+    pages = LiteParse(**QUIET, extract_blocks=True).parse(pdf).pages
+    tables = [b for page in pages for b in page.blocks or [] if b.kind in ("table", "merged_table")]
+    assert tables
+    cells = [cell for table in tables for row in table.rows or [] for cell in row]
+    assert cells and all(isinstance(cell, LayoutCell) for cell in cells)
+    assert any(cell.colspan and cell.colspan > 1 for cell in cells)
+    assert any(table.header_rows is not None for table in tables if table.kind == "merged_table")
 
 
 def test_the_server_gets_the_options(never_answers):

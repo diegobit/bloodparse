@@ -6,6 +6,7 @@ import type {
   ExtractedImage,
   FormField,
   Graphic,
+  LayoutBlock,
   PageComplexityStats,
   PageInput,
   ParsedPage,
@@ -24,7 +25,7 @@ const WHOLE = new Set([
   "marked_content_ids", "field_flags", "object_number", "annotation_index", "widget_index", "control_count",
   "control_index", "index", "content_length", "permissions", "raw_file_size", "eof_section_count", "startxref_count",
   "signature_count", "security_handler_revision", "file_version", "form_type", "image_error_count", "size",
-  "font_weight",
+  "font_weight", "text_item_indices",
 ]);
 
 const camelNames = new Map<string, string>();
@@ -85,17 +86,22 @@ function toVectorGraphics(graphics: Json): VectorGraphics {
   return { figures: [], ...camel(graphics) };
 }
 
+function toBlock(block: Json): LayoutBlock {
+  return { bold: false, italic: false, ...camel(block) };
+}
+
 export function toComplexity(stats: Json): PageComplexityStats {
   return camel(stats);
 }
 
 function toPage(page: Json): ParsedPage {
-  const { text_items, vector_graphics, annotations, form_fields, structure_tree, ...rest } = page;
+  const { text_items, vector_graphics, annotations, form_fields, structure_tree, blocks, ...rest } = page;
   const out: ParsedPage = { ...camel(rest), textItems: text_items.map(toTextItem) };
   if (vector_graphics) out.vectorGraphics = toVectorGraphics(vector_graphics);
   if (annotations) out.annotations = annotations.map(toAnnotation);
   if (form_fields) out.formFields = form_fields.map(toFormField);
   if (structure_tree) out.structureTree = { roots: structure_tree.roots.map(toStructureElement) };
+  if (blocks) out.blocks = blocks.map(toBlock);
   return out;
 }
 

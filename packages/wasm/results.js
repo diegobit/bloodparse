@@ -3,7 +3,7 @@
 /** Whole numbers that can have more digits than an f32 keeps. */
 const WHOLE = new Set([
   "char_codes", "content_length", "field_flags", "marked_content_ids", "mcid", "object_number", "permissions",
-  "raw_file_size", "size",
+  "raw_file_size", "size", "text_item_indices",
 ]);
 
 /** What the module leaves out where LiteParse gives an empty list or `undefined`, by the list or object it is in. */

@@ -14,6 +14,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - `screenshot`: pages as PNG files
 - Office files, through LibreOffice, and PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files
 - Extras: annotations, form fields, the structure tree, vector graphics, XFA packets and image files
+- `--extract-blocks`: the headings, paragraphs, lists, tables and figures of each page, with their boxes
 - `--table-model`: tables found by a neural network in LiteParse's format. No weights come with it
 - Packages for Python, Node and the browser, to build yourself, and a library for other Blood projects
 

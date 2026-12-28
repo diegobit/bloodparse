@@ -1,6 +1,6 @@
 /// A scan put on the glass at a slant: finds the slant in what OCR read, and turns boxes back once the page is laid
 /// out. Ported from `ocr_page_skew` in LiteParse crates/liteparse/src/ocr_merge.rs and `rotate_back_ocr_deskew` in
-/// crates/liteparse/src/stages.rs, whose part for layout blocks is left out until those are ported.
+/// crates/liteparse/src/stages.rs.
 namespace bloodparse;
 
 /// With less of a slant, lines group well as they are; with more, the text is rather turned or curved.
@@ -104,6 +104,15 @@ priv fn bounds_of(points: [(f32, f32)]) -> Rect {
     Rect { x: left, y: top, width: right - left, height: bottom - top }
 }
 
+/// The box around `r` turned about `center`.
+priv fn turned_bounds(r: Rect, center: (f32, f32), deg: f32) -> Rect {
+    let (right, bottom) = (r.x + r.width, r.y + r.height)
+    bounds_of([
+        rotate_about(r.x, r.y, center, deg), rotate_about(right, r.y, center, deg)
+        rotate_about(right, bottom, center, deg), rotate_about(r.x, bottom, center, deg)
+    ])
+}
+
 /// Moves the boxes of a page that merging OCR set straight back to where the picture shows them. The box of an item
 /// becomes the one around its turned corners; that of a word is again the one the engine measured.
 fn undo_deskew(mut page: ParsedPage) {
@@ -117,11 +126,12 @@ fn undo_deskew(mut page: ParsedPage) {
             for w in mut it.words { w.set_box(turn_middle(w.box(), center, deg)) }
             continue
         }
-        let (right, bottom) = (it.x + it.width, it.y + it.height)
-        it.set_box(bounds_of([
-            rotate_about(it.x, it.y, center, deg), rotate_about(right, it.y, center, deg)
-            rotate_about(right, bottom, center, deg), rotate_about(it.x, bottom, center, deg)
-        ]))
+        it.set_box(turned_bounds(item_box(it), center, deg))
         for w in mut it.words { w.set_box(turn_middle(w.box(), center, deg)) }
+    }
+    if page.blocks is .Some(found) {
+        let blocks = found.clone()
+        for b in mut blocks { b.map_boxes { r => turned_bounds(r, center, deg) } }
+        page.blocks = .Some(move blocks)
     }
 }

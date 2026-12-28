@@ -1,0 +1,288 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/layout.rs, those of `layout_blocks` in src/stages.rs, and the
+/// tests of blocks in crates/liteparse/tests (integration_test.rs, table_bounds.rs, block_word_boxes.rs,
+/// ruled_colspan.rs).
+namespace bloodparse;
+
+priv fn box_at(x: f32, y: f32, width: f32, height: f32) -> Rect { Rect { x, y, width, height } }
+
+priv fn some_text(bbox: Rect, move items: Vec<u64>) -> LayoutBlock {
+    LayoutBlock { kind: "paragraph", text: .Some("t"), bbox: .Some(bbox), text_item_indices: items }
+}
+
+priv fn bare_item(b: Rect) -> TextItem { TextItem { x: b.x, y: b.y, width: b.width, height: b.height } }
+
+priv fn block_cell(text: str, b: Rect) -> LayoutCell { LayoutCell { text: text.clone(), bbox: .Some(b) } }
+
+priv fn is_close_box(a: Option<Rect>, b: Rect) -> bool {
+    a is .Some(r) && (r.x - b.x).abs() < 0.01 && (r.y - b.y).abs() < 0.01 && (r.width - b.width).abs() < 0.01 && (r.height - b.height).abs() < 0.01
+}
+
+test "a box of text becomes the one around its items" {
+    // text that layout moved down by a page, and a turned label
+    let items = [bare_item(box_at(50.0, 100.0, 100.0, 10.0)), bare_item(box_at(50.0, 112.0, 120.0, 10.0)), bare_item(box_at(14.0, 300.0, 12.0, 200.0))].to_vec()
+    let blocks = [
+        some_text(box_at(50.0, 892.0, 120.0, 22.0), [0, 1])
+        some_text(box_at(20.0, 30.0, 200.0, 12.0), [2])
+        LayoutBlock { kind: "figure", bbox: .Some(box_at(300.0, 300.0, 50.0, 50.0)) }
+        // read from nothing
+        some_text(box_at(200.0, 200.0, 50.0, 10.0), [])
+    ].to_vec()
+    boxes_to_page(mut blocks, items, [])
+    assert blocks[0].bbox == .Some(box_at(50.0, 100.0, 120.0, 22.0))
+    assert blocks[1].bbox == .Some(box_at(14.0, 300.0, 12.0, 200.0))
+    assert blocks[2].bbox == .Some(box_at(300.0, 300.0, 50.0, 50.0))
+    assert blocks[3].bbox == .Some(box_at(200.0, 200.0, 50.0, 10.0))
+}
+
+test "a table that was turned upright goes back as its own items do" {
+    let own = QuarterTurn { quarters: 3, dx: 0.0, dy: 612.0 }
+    let other = QuarterTurn { quarters: 3, dx: 0.0, dy: 1404.0 }
+    let read = [box_at(60.0, 100.0, 23.0, 13.0), box_at(250.0, 100.0, 32.0, 13.0), box_at(60.0, 130.0, 31.0, 13.0)].to_vec()
+    let frames: Vec<ItemFrame> = read.map { r => ItemFrame { projected: r, original: own.apply(r) } }
+    // turned too, but moved elsewhere
+    let far = box_at(60.0, 400.0, 80.0, 13.0)
+    frames.push(ItemFrame { projected: far, original: other.apply(far) })
+    let grid = box_at(50.0, 92.0, 300.0, 60.0)
+    let empty = box_at(240.0, 122.0, 110.0, 30.0)
+    let blocks = [LayoutBlock {
+        kind: "table", bbox: .Some(grid)
+        rows: .Some([[block_cell("Item", read[0]), block_cell("Count", read[1])], [block_cell("Alpha", read[2]), block_cell("", empty)]])
+    }].to_vec()
+    boxes_to_page(mut blocks, [], frames)
+    assert is_close_box(blocks[0].bbox, own.apply(grid))
+    let rows = blocks[0].rows.clone().get()?
+    assert is_close_box(rows[0][0].bbox, frames[0].original)
+    assert is_close_box(rows[1][1].bbox, own.apply(empty))
+}
+
+/// A table with one cell, whose text items layout moved as `frames` say, after its boxes went back to the page.
+priv fn table_on_page(grid: Rect, cell: Rect, frames: Vec<ItemFrame>) -> LayoutBlock {
+    let blocks = [LayoutBlock { kind: "table", bbox: .Some(grid), rows: .Some([[block_cell("a", cell)]]) }].to_vec()
+    boxes_to_page(mut blocks, [], frames)
+    blocks[0].clone()
+}
+
+// Not from LiteParse's tests, like the next one.
+test "a table whose items moved apart gets the boxes around them" {
+    let grid = box_at(50.0, 90.0, 300.0, 60.0)
+    // the last one moved 10 points further than the others, so no turn fits
+    let frames = [
+        ItemFrame { projected: box_at(60.0, 100.0, 20.0, 10.0), original: box_at(60.0, 400.0, 20.0, 10.0) }
+        ItemFrame { projected: box_at(200.0, 100.0, 20.0, 10.0), original: box_at(200.0, 400.0, 20.0, 10.0) }
+        ItemFrame { projected: box_at(60.0, 130.0, 20.0, 10.0), original: box_at(70.0, 430.0, 20.0, 10.0) }
+    ].to_vec()
+    assert quarter_turn(grid, frames).is_none()
+    let table = table_on_page(grid, box_at(55.0, 125.0, 100.0, 20.0), frames)
+    assert table.bbox == .Some(box_at(60.0, 400.0, 160.0, 40.0))
+    assert table.rows.clone().get()?[0][0].bbox == .Some(box_at(70.0, 430.0, 20.0, 10.0))
+}
+
+test "one item is not enough to tell how a table was turned" {
+    let grid = box_at(50.0, 90.0, 300.0, 60.0)
+    let frames = [ItemFrame { projected: box_at(60.0, 100.0, 20.0, 10.0), original: box_at(14.0, 500.0, 10.0, 20.0) }].to_vec()
+    assert quarter_turn(grid, frames).is_none()
+    assert table_on_page(grid, box_at(55.0, 95.0, 100.0, 20.0), frames).bbox == .Some(box_at(14.0, 500.0, 10.0, 20.0))
+}
+
+test "boxes end at the edges of the page" {
+    // the last column was drawn far past the edge
+    let blocks = [
+        LayoutBlock {
+            kind: "table", bbox: .Some(box_at(160.0, 650.0, 5362.0, 14.0))
+            header: .Some([block_cell("h", box_at(-20.0, -5.0, 200.0, 20.0))])
+            rows: .Some([[block_cell("a", box_at(160.0, 650.0, 274.0, 14.0)), block_cell("", box_at(434.0, 650.0, 5088.0, 14.0))]])
+        }
+        some_text(box_at(-10.0, 10.0, 100.0, 10.0), [])
+    ].to_vec()
+    clip_to_page(mut blocks, 595.0, 842.0)
+    assert blocks[0].bbox == .Some(box_at(160.0, 650.0, 435.0, 14.0))
+    assert blocks[0].header.clone().get()?[0].bbox == .Some(box_at(0.0, 0.0, 180.0, 15.0))
+    let row = blocks[0].rows.clone().get()?[0].clone()
+    assert row[0].bbox == .Some(box_at(160.0, 650.0, 274.0, 14.0)) && row[1].bbox == .Some(box_at(434.0, 650.0, 161.0, 14.0))
+    assert blocks[1].bbox == .Some(box_at(0.0, 10.0, 90.0, 10.0))
+}
+
+test "boxes and pages that are not numbers stay" {
+    let nan = box_at(std.f32.NAN, 10.0, 50.0, 10.0)
+    assert cut_to_page(nan, 595.0, 842.0).x.is_nan()
+    let endless = box_at(-std.f32.INFINITY, 10.0, std.f32.INFINITY, 10.0)
+    assert cut_to_page(endless, 595.0, 842.0) == endless
+    let wide = [some_text(box_at(0.0, 0.0, 900.0, 10.0), [])].to_vec()
+    clip_to_page(mut wide, std.f32.NAN, 842.0)
+    assert wide[0].bbox == .Some(box_at(0.0, 0.0, 900.0, 10.0))
+}
+
+test "the items of a block are sorted, each once" {
+    let b = LayoutBlock.of(PositionedBlock { block: .Paragraph { text: "x", bold: false, italic: true }, text_item_indices: [5, 2, 5, 9, 2] })
+    assert b.text_item_indices == [2, 5, 9]
+    assert b.bold.is_none() && b.italic == .Some(true)
+}
+
+priv fn linked_cell(move items: Vec<u64>) -> Cell { Cell { text: "x", text_item_indices: items } }
+
+test "the items of a table are those of its cells" {
+    let b = LayoutBlock.of(PositionedBlock { block: .Table { header: .Some([linked_cell([3])]), rows: [[linked_cell([1]), linked_cell([2, 1])]] }, text_item_indices: [9] })
+    assert b.text_item_indices == [1, 2, 3]
+}
+
+test "the items of a cell keep their reading order" {
+    assert plain_row([Cell { text: "a b", text_item_indices: [9, 3, 9, 7] }])[0].text_item_indices == [9, 3, 7]
+    let wide = spanning_cell(SpanCell { text: "wide", colspan: 2, text_item_indices: [4, 4, 1] })
+    assert wide.text_item_indices == [4, 1] && wide.colspan == .Some(2) && wide.rowspan.is_none()
+}
+
+test "a cell counts those that it covers, which have no box" {
+    let at: Option<Rect> = .Some(box_at(0.0, 0.0, 9.0, 9.0))
+    let row = plain_row([Cell { text: "a", bbox: at }, Cell { text: "", bbox: at, covered: true }, Cell { text: "", bbox: at, covered: true }, Cell { text: "b", bbox: at }])
+    assert row.map { c => c.colspan ?? 1 } == [3, 1, 1, 1]
+    assert row.map { c => c.bbox.is_some() } == [true, false, false, true]
+}
+
+test "items that the page doesn't have are left out" {
+    let page = ParsedPage { page_number: 1, page_width: 612.0, page_height: 792.0, text: "", text_items: [TextItem {}, TextItem {}] }
+    let blocks: Vec<PositionedBlock> = [
+        PositionedBlock { block: .Paragraph { text: "p", bold: false, italic: false }, text_item_indices: [0, 1, 2, 7] }
+        PositionedBlock { block: .Table { header: .None, rows: [[Cell { text: "c", text_item_indices: [1, 2] }]] } }
+    ]
+    let out = layout_blocks(page, blocks)
+    assert out[0].text_item_indices == [0, 1] && out[1].text_item_indices == [1]
+    assert out[1].rows.clone().get()?[0][0].text_item_indices == [1]
+}
+
+test "cells of a merged table keep the items they came with" {
+    let page = ParsedPage { page_number: 1, page_width: 612.0, page_height: 792.0, text: "", text_items: [TextItem {}, TextItem {}] }
+    let rows: Vec<Vec<SpanCell>> = [[SpanCell { text: "wide", colspan: 2 }], [SpanCell { text: "a", text_item_indices: [0] }, SpanCell { text: "b", text_item_indices: [1, 1] }]]
+    let out = layout_blocks(page, [PositionedBlock { block: .MergedTable { rows, header_rows: 1 } }])
+    assert out[0].kind == "merged_table" && out[0].header_rows == .Some(1) && out[0].text_item_indices == [0, 1]
+    let cells = out[0].rows.clone().get()?
+    assert cells[0][0].text_item_indices.is_empty() && cells[1][1].text_item_indices == [1]
+}
+
+test "soft hyphens join words in blocks as in the Markdown" {
+    let texts: Vec<(str, f32)> = [("Most meth\u{AD}", 102.0), ("ods obtain bound\u{AD}", 114.0), ("ing boxes", 126.0)]
+    let page = ParsedPage {
+        page_number: 1, page_width: 612.0, page_height: 792.0, text: ""
+        text_items: texts.map { t => TextItem { text: t.0.clone(), x: 55.0, y: t.1, width: 150.0, height: 10.0 } }
+        model_blocks: [ModelBlock { bbox: box_at(50.0, 100.0, 200.0, 40.0), class: CLASS_TEXT, text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes" }]
+    }
+    let out = layout_blocks(page, [])
+    assert out.len() == 1 && out[0].text == .Some("Most methods obtain bounding boxes")
+    let table = PositionedBlock { block: .MergedTable { rows: [[SpanCell { text: "bound\u{AD} ing box" }]], header_rows: 0 } }
+    assert layout_blocks(ParsedPage { page_number: 1, page_width: 612.0, page_height: 792.0, text: "", text_items: [] }, [table])[0].rows.clone().get()?[0][0].text == "bounding box"
+}
+
+priv fn parsed(data: [u8], format: OutputFormat, blocks: bool) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    parse_bytes(data, LiteParseConfig { quiet: true, ocr_enabled: false, output_format: format, extract_blocks: blocks })?
+}
+
+priv fn block_json(r: ParseResult) -> str { std.json.encode(r.pages.map { p => p.blocks.clone() }) }
+
+test "blocks change no output, and say where they come from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let data = std.sys.Fs.read("fixtures/pdf/sample.pdf")?
+        let without = parsed(data, .Markdown, false)?
+        assert without.pages.all { p => p.blocks.is_none() }
+        let with = parsed(data, .Markdown, true)?
+        assert with.markdown == without.markdown && with.pages[0].text == without.pages[0].text
+        assert parsed(data, .Text, true)?.pages[0].text == parsed(data, .Text, false)?.pages[0].text
+
+        let blocks = with.pages[0].blocks.clone().get()?
+        assert !blocks.is_empty()
+        let count = with.pages[0].text_items.len()
+        let seen: Set<u64> = Set.new()
+        let above: f32 = 0.0
+        for b in blocks {
+            let r = b.bbox.get()?
+            assert r.width > 0.0 && r.height > 0.0 && r.y >= above
+            above = r.y
+            assert b.kind == "rule" || b.kind == "figure" || !b.text_item_indices.is_empty()
+            for i in b.text_item_indices { assert i < count && seen.insert(i) }
+        }
+    }
+}
+
+test "every format gives the same blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        // tables, and a page on its side
+        for path in ["ruled_tables/made_up_tables", "text_tables/borderless_tables", "pdf/sample_rotated_90cw"] {
+            let data = std.sys.Fs.read("fixtures/$path.pdf")?
+            let blocks = block_json(parsed(data, .Markdown, true)?)
+            assert blocks.contains("\"kind\"")
+            assert block_json(parsed(data, .Json, true)?) == blocks
+            assert block_json(parsed(data, .Text, true)?) == blocks
+        }
+    }
+}
+
+/// A drawn table of three by three, whose last column is drawn as one box far past the edge of the page.
+priv fn wide_table_pdf() -> Vec<u8> {
+    let content = "0.5 w\n"
+    for y in [700i32, 680, 660, 640] { content.push("100 $y m 400 $y l S\n") }
+    for x in [100i32, 250, 400] { content.push("$x 640 m $x 700 l S\n") }
+    content.push("400 640 5200 60 re S\n")
+    let rows: [[str; 3]; 3] = [["Item", "Qty", "Notes"], ["Apples", "3", "fresh"], ["Pears", "5", "ripe"]]
+    for r in 0..3 {
+        for c in 0..3 { content.push("BT /F1 10 Tf ${[104u32, 254, 404][c]} ${686 - 20 * r} Td (${rows[r][c]}) Tj ET\n") }
+    }
+    one_page_pdf("Helvetica", content)
+}
+
+priv fn is_on_page(b: Option<Rect>, width: f32, height: f32) -> bool {
+    b is .Some(r) && r.x >= 0.0 && r.y >= 0.0 && r.x + r.width <= width && r.y + r.height <= height
+}
+
+test "the boxes of a table stay on the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let page = parsed(wide_table_pdf(), .Json, true)?.pages[0].clone()
+        let table = page.blocks.clone().get()?.filter({ b => b.is_table() })[0].clone()
+        assert is_on_page(table.bbox, page.page_width, page.page_height)
+        let cells = table.header.clone() ?? []
+        for row in table.rows.clone().get()? { for c in row { cells.push(c.clone()) } }
+        assert cells.len() == 9 && cells.all { c => is_on_page(c.bbox, page.page_width, page.page_height) }
+    }
+}
+
+test "a page without lines has no blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let page = parsed(one_page_pdf("Helvetica", ""), .Json, true)?.pages[0].clone()
+        assert page.blocks.is_some() && page.blocks.get()?.is_empty()
+    }
+}
+
+test "a page that lies on its side has the boxes of its blocks where they are shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        for name in ["sample", "sample_rotated_180", "sample_rotated_90cw"] {
+            let page = parsed(std.sys.Fs.read("fixtures/pdf/$name.pdf")?, .Json, true)?.pages[0].clone()
+            for b in page.blocks.clone().get()? {
+                assert is_on_page(b.bbox, page.page_width, page.page_height)
+                if b.is_table() || b.text_item_indices.is_empty() { continue }
+                // a line's box may be rounded
+                let (r, text) = (b.bbox.get()?, box_of_items(page.text_items, b.text_item_indices).get()?)
+                assert (r.x - text.x).abs() < 1.0 && (r.y - text.y).abs() < 1.0
+                assert (r.width - text.width).abs() < 1.5 && (r.height - text.height).abs() < 1.5
+            }
+        }
+    }
+}
+
+test "pages of the caller get blocks too" {
+    let title = TextItem { text: "Title", x: 72.0, y: 72.0, width: 60.0, height: 24.0, font_size: .Some(24.0) }
+    let text = TextItem { text: "Some text.", x: 72.0, y: 120.0, width: 60.0, height: 12.0, font_size: .Some(12.0) }
+    let page = Page { page_number: 4, page_width: 612.0, page_height: 792.0, text_items: [title, text] }
+    let result = parse_from_pages([move page], LiteParseConfig { quiet: true, ocr_enabled: false, output_format: .Text, extract_blocks: true })?
+    let blocks = result.pages[0].blocks.clone().get()?
+    assert blocks.map { b => b.text.clone() ?? "" } == ["Title", "Some text."]
+    assert blocks.map { b => b.text_item_indices.clone() } == [[0], [1]]
+}
+
+test "blocks follow the fixes of the Markdown" {
+    // typed text is no code, and a clause's number stays apart; see DIFFERENCES.md
+    let typed: Vec<TextItem> = []
+    for i in 0..CLAUSE.len() {
+        typed.push(TextItem { text: CLAUSE[i].clone(), x: 50.0, y: 50.0 + i.to_f32() * 12.0, width: CLAUSE[i].len().to_f32() * 6.0, height: 10.0, font_size: .Some(10.0), font_name: .Some("Courier") })
+    }
+    let page = Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: move typed }
+    let blocks = parse_from_pages([move page], LiteParseConfig { quiet: true, ocr_enabled: false, extract_blocks: true })?.pages[0].blocks.clone().get()?
+    assert blocks.len() == 1 && blocks[0].kind == "paragraph" && blocks[0].text_item_indices == [0, 1, 2, 3]
+    assert (blocks[0].text ?? "").contains("from which the company delivers the last sample")
+}

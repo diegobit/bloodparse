@@ -9,6 +9,8 @@ from .types import (
     ExtractedImage,
     FormField,
     ImageRect,
+    LayoutBlock,
+    LayoutCell,
     LayoutComplexityStats,
     OutlineTarget,
     PageComplexityStats,
@@ -107,6 +109,18 @@ def _vector_graphics(graphics: Json) -> VectorGraphics:
     )
 
 
+def _cells(row: List[Json]) -> List[LayoutCell]:
+    return [LayoutCell(bbox=_rect(cell.pop("bbox", None)), **cell) for cell in row]
+
+
+def _block(block: Json) -> LayoutBlock:
+    if "header" in block:
+        block["header"] = _cells(block["header"])
+    if "rows" in block:
+        block["rows"] = [_cells(row) for row in block["rows"]]
+    return LayoutBlock(bbox=_rect(block.pop("bbox", None)), **block)
+
+
 def page_complexity(stats: Json) -> PageComplexityStats:
     layout = stats.pop("layout", None)
     return PageComplexityStats(
@@ -135,6 +149,8 @@ def _page(page: Json) -> ParsedPage:
     if "structure_tree" in page:
         roots = page["structure_tree"]["roots"]
         result.structure_tree = StructureTree([_structure_element(e) for e in roots])
+    if "blocks" in page:
+        result.blocks = [_block(block) for block in page["blocks"]]
     if "content_bounds" in page:
         result.content_bounds = _tuple(page["content_bounds"])
     return result

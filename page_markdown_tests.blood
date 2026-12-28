@@ -1,8 +1,8 @@
 /// Ported from the tests of the Markdown stages in LiteParse crates/liteparse/src/stages.rs and
-/// crates/liteparse/src/parser.rs, but for those of the list of layout blocks.
+/// crates/liteparse/src/parser.rs.
 namespace bloodparse;
 
-priv fn markdown_of(mut pages: Vec<ParsedPage>) -> str { write_markdown(mut pages, [], LiteParseConfig {}) }
+priv fn markdown_of(mut pages: Vec<ParsedPage>) -> str { apply_layout(mut pages, [], LiteParseConfig {}, true) }
 
 test "no pages give no text" {
     let none: Vec<ParsedPage> = []
@@ -61,7 +61,7 @@ test "blocks point at the page's items" {
         items.push(TextItem { text: t.0.clone(), x: 50.0, y: t.1, width: 200.0, height: t.2, font_size: .Some(t.2), font_name: .Some("Arial") })
     }
     let page = project_page(page_with(items), false)
-    let blocks = page_blocks(page, BlockOptions { sizes: build_heading_map([page.clone()], compute_body_size([page.clone()])) })
+    let blocks = page_blocks(page, BlockOptions { sizes: build_heading_map([page.clone()], compute_body_size([page.clone()])) }).get()?
     assert blocks.len() == 2 && blocks[0].block is .Heading { .. } && blocks[1].block is .Paragraph { .. }
     assert blocks.map { b => b.text_item_indices.clone() } == [[0], [1, 2, 3]]
     assert page.text_items[0].text == "Heading For The Page"
@@ -70,9 +70,9 @@ test "blocks point at the page's items" {
 test "a page without lines shows its plain text" {
     let page = page_of([])
     page.text = "    hello   world\n\n\n  a_b *c*\n"
-    assert page_markdown(page, BlockOptions {}) == "hello   world\n\na_b \\*c\\*"
+    assert page_markdown(page, page_blocks(page, BlockOptions {})) == "hello   world\n\na_b \\*c\\*"
     page.text = " \n\n"
-    assert page_markdown(page, BlockOptions {}) == ""
+    assert page_markdown(page, page_blocks(page, BlockOptions {})) == ""
 }
 
 test "a large first line is the title" {

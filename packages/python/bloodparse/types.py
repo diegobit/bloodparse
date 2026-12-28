@@ -86,11 +86,13 @@ class LayoutBlock:
     """A classified block of page content, discriminated by ``kind``.
 
     ``kind`` is one of ``heading``, ``paragraph``, ``list_item``, ``code``,
-    ``table``, ``merged_table``, ``grid_fallback``, ``rule``, ``figure``. Fields that do not
-    apply to a block's kind are ``None``.
+    ``table``, ``merged_table``, ``grid_fallback``, ``rule``, ``figure``; with a table
+    model also ``page_header`` and ``page_footer``. Fields that do not apply to
+    a block's kind are ``None``.
     """
     kind: str
-    #: Rendered text for ``heading``, ``paragraph`` and ``list_item``.
+    #: Rendered text for ``heading``, ``paragraph``, ``list_item`` and page
+    #: headers and footers.
     text: Optional[str] = None
     #: Heading level (1-6), or list nesting depth for ``list_item``.
     level: Optional[int] = None
@@ -212,8 +214,9 @@ class ParsedPage:
     #: Present only when parsing with ``extract_structure_tree=True``.
     structure_tree: Optional[StructureTree] = None
     #: Classified layout blocks in reading order -- the blocks the page's
-    #: Markdown is built from. Always ``None``: bloodparse can't make this list yet, and
-    #: ``extract_blocks=True`` is refused.
+    #: Markdown is built from. With a table model, its headings, paragraphs and
+    #: lists take the place of those. Present only when parsing with
+    #: ``extract_blocks=True``.
     blocks: Optional[List[LayoutBlock]] = None
     #: Union bbox ``(x, y, width, height)`` of the page's top-level content
     #: objects in viewport coords (visible content extent). Present only when

@@ -77,8 +77,16 @@ test("errors name what failed", async () => {
   await assert.rejects(parser.isComplex(garbage), /^Error: is_complex failed: PDF error/);
   await assert.rejects(parser.openBatchSession(garbage), /^Error: open failed: PDF error/);
   await assert.rejects(parser.openBatchSession(sample, 0), /batch size must be at least 1/);
-  await assert.rejects(new LiteParse({ extractBlocks: true }).parse(sample), /not ported yet/);
   await assert.rejects(new LiteParse({ ocrEnabled: true }).parse(scans), /no `ocrEngine` callback was provided/);
+});
+
+test("blocks of the layout only when asked for", async () => {
+  assert.equal("blocks" in (await new LiteParse().parse(sample)).pages[0], false);
+  const { blocks, textItems } = (await new LiteParse({ extractBlocks: true }).parse(sample)).pages[0];
+  assert.equal(blocks[1].kind, "heading");
+  assert.equal(blocks[1].level, 1);
+  assert.equal("bold" in blocks[1], false);
+  assert.ok(blocks.every((block) => block.bbox.width > 0 && block.textItemIndices.every((i) => i < textItems.length)));
 });
 
 test("the same document gives the same result, also after pages were drawn", async () => {
