@@ -178,3 +178,16 @@ test "an SVG file that goes too deep is refused" {
         assert picture_error(std.bytes.of_str(svg), true) == "conversion error: SVG data parsing failed"
     }
 }
+
+// LiteParse's test, but for SVG files
+test "bytes without a name: pictures are wrapped, and PDFs and others are left alone" {
+    assert unnamed_picture_pdf(b"%PDF-1.7\n%%EOF\n")?.is_none()
+    assert unnamed_picture_pdf(b"not a document")?.is_none()
+    assert unnamed_picture_pdf([])?.is_none()
+    let .Some(pdf) = unnamed_picture_pdf(white_png(30, 20, .None, 0))? else { assert false; return }
+    assert pdf_has(pdf, "/MediaBox [0 0 14.4000 9.6000]")
+    for svg in ["<?xml version=\"1.0\"?><svg width=\"10\" height=\"10\"/>", "\u{feff} \n<svg/>", "<!DOCTYPE svg ><svg/>"] {
+        assert (try unnamed_picture_pdf(std.bytes.of_str(svg))) is .Err(e) && e.message().contains("SVG files aren't supported")
+    }
+    assert unnamed_picture_pdf(b"<html><svg/></html>")?.is_none() && unnamed_picture_pdf(b"<?xml?><html/>")?.is_none()
+}

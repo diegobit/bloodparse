@@ -35,6 +35,9 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `parse_session.blood`. Publish nothing and reserve no name without Doug's word.
 - `scripts/compare_pictures.py` compares the PDFs made of picture files (`bp dump FILE --picture-pdf`); with
   `--with LITEPARSE DUMP_PICTURE_PDF PICTURE...` those of any picture with a LiteParse build
+- `scripts/build_wasm.sh` builds packages/wasm (needs clang, lld and llvm). Then `node --test
+  packages/wasm/package.test.mjs`, `node scripts/check_wasm_browser.mjs`, and `node scripts/compare_wasm.mjs`, which
+  compares with what LiteParse's WebAssembly package gave; with `--with DIR PDF...` with a build of it
 - `scripts/benchmark.py` measures speed, memory, size and build times against LiteParse and writes the table in
   `BENCHMARKS.md` (about 45 minutes, on an otherwise idle machine). Don't write numbers there by hand
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
@@ -62,6 +65,13 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 
 - What PDFium drew before changes later pictures a little, even in a document opened again. So the pictures for the
   table model are drawn when LiteParse draws them, which during OCR is between those for OCR.
+
+## WebAssembly
+- The module keeps nothing between calls: each gets the document and the options, and JavaScript holds the rest
+  (`wasm.blood`, `outside_ocr.blood`). Tasks run at once there, so nothing may wait for one that waits too.
+- A new PDFium function in `pdfium.blood` needs nothing more: `wasm/gen_shim.py` writes its wrapper from the declaration.
+  A new C function from elsewhere has to be in `wasm/libc_stubs.c` or in Blood's own runtime.
+  One that calls back needs a wrapper by hand, as in `wasm/save_copy.c`.
 
 ## Table and OCR models
 - LlamaIndex's weights (OCRia-nano) aren't open source. Never add them, their config, their lists of characters or their
@@ -107,6 +117,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `fixtures/tesseract` is its output with built-in OCR (saved with `scripts/compare_tesseract.py --save`).
   `fixtures/office` is what LiteParse asks the stand-in for LibreOffice, what it makes of the answers, and the types it
   takes made-up files for (saved with `scripts/compare_office.py --save`).
+  `fixtures/wasm` is digests of what LiteParse's WebAssembly package gives (saved with `scripts/compare_wasm.mjs --save`).
   `fixtures/pictures` is made-up picture files (from `scripts/make_pictures.py`) and what LiteParse makes of them (saved
   with `scripts/compare_pictures.py --save` and `scripts/dump_picture_pdf.rs`).
   Never edit any of them to make a check pass.
@@ -115,7 +126,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `tessdata_files.blood` is written by `scripts/gen_tessdata_files.py`. The settings in `scripts/build_tesseract.sh` are
   those of the crate tesseract-rs; others can change what is read.
 - `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
-  four checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
+  five checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
   `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`, `file_signatures.blood` by
   `scripts/gen_signatures.py`, and `bidi_tables.blood` by `scripts/gen_bidi_tables.py`. Text rules work on

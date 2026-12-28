@@ -161,7 +161,14 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       through its hidden command `serve`. About 7,400 calls gave what LiteParse's packages give, field by field
       (`scripts/compare_packages.py`), but for two made-up PDFs whose results differ on purpose. Left out: `models` and the
       layout blocks; [packages/README.md](packages/README.md) has the smaller differences. Not published
-- [ ] WebAssembly
+- [x] A WebAssembly package for browsers and other JavaScript hosts, with PDFium in the same module (`crates/liteparse-wasm`):
+      parsing, `isComplex`, batches of pages, search, and OCR by the caller's engine with a preview of each page. Checked by
+      `scripts/compare_wasm.mjs`: what it gives equals what LiteParse's own WebAssembly package gives on every PDF in
+      `fixtures` and 173 made-up pictures, and did on 3 papers from arXiv and 112 generated PDFs, but for bugs that are
+      fixed here. For 4 more pictures, JPEG inside TIFF, some pixels differ by 1. It runs in Chromium, on the page and in a
+      worker (`scripts/check_wasm_browser.mjs`); other browsers were not tried. Left out: the engine ocria-nano with its
+      table model, SVG files, and layout blocks. Small differences are listed in
+      [packages/wasm/README.md](packages/wasm/README.md). It isn't published
 
 ## Open decisions
 - Name: `bloodparse` is a placeholder

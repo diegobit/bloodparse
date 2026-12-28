@@ -1,0 +1,126 @@
+/// The WebAssembly module's one function, for the package in packages/wasm. A counterpart of LiteParse
+/// crates/liteparse-wasm/src/lib.rs, whose JavaScript side is in that package.
+///
+/// JavaScript asks for one thing at a time, as in serve.blood, but nothing is kept from one request to the next: each
+/// has the configuration, and the document beside it. So an engine for OCR can take its time between requests, and
+/// several parses can take turns.
+namespace bloodparse;
+
+/// What the JavaScript around the module gives it.
+priv extern service Host {
+    /// Takes a part of the answer: 0 is its JSON, 1 the bytes of its pictures, one after the other.
+    fn give(part: u32, data: [u8]) = "bp_host_give";
+}
+
+@derive(std.Json)
+priv struct WasmRange { first: u32, last: u32, bookmarks: Vec<Bookmark> }
+
+/// Options that are NaN or infinite, which JSON can't say, as the bits of an `f32`.
+@derive(std.Json)
+priv struct WasmFloatBits {
+    dpi: Option<u32> = .None
+    /// Top, right, bottom and left.
+    crop_box: Option<Vec<u32>> = .None
+}
+
+@derive(std.Json)
+struct WasmRequest {
+    /// What to do: see `wasm_answer`.
+    op: str
+    config: LiteParseConfig
+    /// In place of the same in `config`.
+    float_bits: Option<WasmFloatBits> = .None
+    /// For `open`.
+    batch_size: u64 = 1
+    /// For `parse`: the pages of a batch, with the bookmarks that `open` gave.
+    range: Option<WasmRange> = .None
+    /// For `parse`: what the engine made of the pages that a first `parse` gave as `waiting`, and for `preview` of one.
+    outcomes: Option<Vec<OcrOutcomeJson>> = .None
+    /// For `picture` and `preview`: one of those that a `parse` gave.
+    waiting: Option<WaitingPage> = .None
+}
+
+@derive(std.Json)
+priv struct WasmWaiting { waiting: Vec<WaitingPage> }
+
+@derive(std.Json)
+priv struct WasmOverview { total_pages: u32, bookmarks: Vec<Bookmark> }
+
+@derive(Copy, std.Json)
+priv struct WasmPicture { page_number: u64, dpi: f32, has_native_text: bool, replace_native: bool, width: u32, height: u32 }
+
+@derive(std.Json)
+priv struct WasmFailure { error: str }
+
+/// Gives the answer's JSON: `{"result": ...}`, `{"waiting": [...]}` or `{"error": "..."}`. Only there on WebAssembly: exported
+/// from native builds too, it makes tests with `std.tasks.Tasks.Deterministic` wait in real time.
+@target(os: "wasm")
+@export("bp_request")
+pub fn wasm_request(json: [u8], data: [u8]) {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Null, Pdfium, OnnxRuntime.Missing, GlyphShapes.Unknown, OcrEngine.Absent, Host } {
+        let files: Vec<u8> = []
+        let out = match (try wasm_answer(json, data, mut files)) {
+            .Ok(answer) => answer
+            .Err(e) => std.json.encode(WasmFailure { error: e.message() })
+        }
+        Host.give(1, files)
+        Host.give(0, std.bytes.of_str(out))
+    }
+}
+
+/// `picture_pdf` makes a PDF of a picture file, if it is one; `parse` reads a document, or gives the pages that wait for their text if `outcomes` is missing; `picture` renders one
+/// of those and `preview` lays it out with its outcome; `is_complex` gives the signals about each page; and `open`
+/// says how many pages there are for parsing in batches.
+fn wasm_answer(json: [u8], data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let request = try { std.json.decode<WasmRequest>(std.text.from_utf8(json.to_vec())?)? } catch { _ => fail .Other("the request is not as expected") }
+    let c = request.config.clone()
+    if request.float_bits is .Some(f) {
+        if f.dpi is .Some(b) { c.dpi = .Some(std.f32.from_bits(b)) }
+        if f.crop_box is .Some(b) && b.len() == 4 {
+            c.crop_box = .Some(CropBox { top: std.f32.from_bits(b[0]), right: std.f32.from_bits(b[1]), bottom: std.f32.from_bits(b[2]), left: std.f32.from_bits(b[3]) })
+        }
+    }
+    let op = request.op.clone()
+    if op == "parse" {
+        let outside: Option<OutsideOcr> = .Some(OutsideOcr {
+            answers: if request.outcomes is .Some(all) { .Some(all.map { o => o.outcome() }) } else { .None }
+        })
+        let range: Option<PageRange> = if request.range is .Some(r) { .Some(PageRange { first: r.first, last: r.last, bookmarks: r.bookmarks.clone() }) } else { .None }
+        let result = try parse_with_engine(.Bytes(data), c, .None, range, mut outside)
+        if outside is .Some(o) && !o.waiting.is_empty() { return std.json.encode(WasmWaiting { waiting: o.waiting.clone() }) }
+        let r = match move result { .Ok(r) => move r, .Err(e) => fail e }
+        return "{\"result\":${std.json.encode(library_result(r, c, mut files))}}"
+    }
+    if op == "picture_pdf" {
+        let made = unnamed_picture_pdf(data)?
+        let is_made = made.is_some()
+        files = move made ?? []
+        return "{\"result\":$is_made}"
+    }
+    if op == "is_complex" { return "{\"result\":${std.json.encode(document_complexity(.Bytes(data), c)?)}}" }
+    if op == "open" {
+        check_session(c, request.batch_size)?
+        check_ported(c)?
+        let (total_pages, bookmarks) = read_overview(.Bytes(data), c)?
+        return "{\"result\":${std.json.encode(WasmOverview { total_pages, bookmarks })}}"
+    }
+    let .Some(waiting) = request.waiting else { fail .Other("unknown request: $op") }
+    if op == "picture" {
+        Pdfium.init()
+        let .Some(p) = picture_for_ocr(.Bytes(data), waiting, c)? else { return "{\"result\":null}" }
+        files = encode_pixels_png(p.image.data, p.image.width, p.image.height)?
+        return "{\"result\":${std.json.encode(WasmPicture {
+            page_number: p.outcome.page_number, dpi: p.outcome.dpi, has_native_text: p.outcome.has_native_text
+            replace_native: p.outcome.replace_native, width: p.image.width, height: p.image.height
+        })}}"
+    }
+    if op == "preview" && request.outcomes is .Some(o) && o.len() == 1 {
+        return "{\"result\":${std.json.encode(library_page(preview_page(waiting.clone(), o[0].outcome(), c)?, c))}}"
+    }
+    fail .Other("unknown request: $op")
+}
+
+/// The module calls no engine: see outside_ocr.blood.
+layer OcrEngine.Absent: OcrEngine {
+    fn recognize(_image: OcrPixels, _options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } { fail OcrFailure { message: "no engine" } }
+}

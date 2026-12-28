@@ -6,7 +6,8 @@ namespace bloodparse;
 @repr(C)
 pub struct FileWriter { version: i32 = 1, write: u64, data: u64 = 0, room: u64 = 0, len: u64 = 0 }
 
-/// PDFium calls this with each piece of the file. 0 stops it.
+/// PDFium calls this with each piece of the file. 0 stops it. For WebAssembly wasm/save_copy.c has another.
+@target(os: "linux", os: "macos")
 @c_fn("bloodparse_write_file_block")
 pub fn write_file_block(mut w: FileWriter, piece: [u8]) -> i32 needs { Pdfium } {
     if piece.len() > w.room - w.len {
@@ -35,7 +36,7 @@ fn decrypted_pdf(data: [u8]) -> Option<Vec<u8>> needs { Pdfium } {
     if Pdfium.security_revision(doc) == -1 { return .None }
     let unmarked = unmarked_pdf(data)
     if (try pdf.parse_doc(unmarked)) is .Err(_) { return .None }
-    let w = FileWriter { write: Pdfium.file_block_writer().raw() }
+    let w = FileWriter { write: if std.os.target() is .Wasm { 0 } else { Pdfium.file_block_writer().raw() } }
     let saved = Pdfium.save_copy(doc, mut w, REMOVE_SECURITY)
     let out: Option<Vec<u8>> = .None
     if saved != 0 && w.len > 0 {

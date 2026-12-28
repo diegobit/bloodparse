@@ -1,5 +1,5 @@
 /// Merges made-up OCR results into made-up pages, for `scripts/compare_ocr_merge.py`, which compares it with what
-/// `scripts/dump_ocr_merge.rs` writes. OCR itself doesn't use this.
+/// `scripts/dump_ocr_merge.rs` writes. The WebAssembly module gets outcomes in the same form.
 namespace bloodparse;
 
 @derive(std.Json)
@@ -45,6 +45,13 @@ fn OcrResultJson.result(r: OcrResultJson) -> OcrResult {
     }
 }
 
+fn OcrOutcomeJson.outcome(o: OcrOutcomeJson) -> PageOcrOutcome {
+    PageOcrOutcome {
+        page_number: o.page_number, dpi: o.dpi, has_native_text: o.has_native_text, replace_native: o.replace_native
+        results: o.results.map { r => r.result() }, error: o.error.clone()
+    }
+}
+
 fn OcrResultJson.from_result(r: OcrResult) -> OcrResultJson {
     let polygon: Option<Vec<Vec<f32>>> = .None
     if r.polygon is .Some(q) { polygon = .Some(Vec.from_fn(4) { i => [q[i][0], q[i][1]] }) }
@@ -84,12 +91,7 @@ priv fn four(v: Vec<f32>) -> [f32; 4] { [v[0], v[1], v[2], v[3]] }
 /// What becomes of one case, as a line of JSON.
 fn ocr_merge_line(line: str) -> str needs { std.sys.Stdio } fails { std.json.Bad } {
     let c: OcrMergeCase = std.json.decode(line)?
-    let outcomes = c.outcomes.map { o =>
-        PageOcrOutcome {
-            page_number: o.page_number, dpi: o.dpi, has_native_text: o.has_native_text, replace_native: o.replace_native
-            results: o.results.map { r => r.result() }, error: o.error.clone()
-        }
-    }
+    let outcomes = c.outcomes.map { o => o.outcome() }
     let pages = c.pages.clone()
     let error = (try merge_ocr_results(mut pages, outcomes, c.fatal, c.words)).err()
     let parsed: Vec<ParsedPage> = []

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, Tesseract, resvg, and ONNX
-# Runtime for a check.
+# Runtime for a check. With --wasm, only what scripts/build_wasm.sh needs, which downloads a PDFium of its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BLOOD=0.0.25
@@ -13,6 +13,10 @@ if [ "$(blood --version 2>/dev/null | awk '{print $2}')" != "$BLOOD" ]; then
     git -C vendor/blood-installer sparse-checkout set tools/install
   fi
   sh vendor/blood-installer/tools/install/install.sh --version "$BLOOD"
+fi
+if [ "${1:-}" = --wasm ]; then
+  blood pkg fetch
+  exit
 fi
 case "$(uname -sm)" in
   "Linux x86_64") a=pdfium-linux-x64; sum=710f32f225a40161fe08d0abadb900661a85a7995ce618d7e56825ec6521df75; lib=libpdfium.so ;;

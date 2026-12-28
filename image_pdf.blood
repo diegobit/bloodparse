@@ -181,11 +181,7 @@ fn png_stream(data: [u8]) -> Option<EmbeddedImage> {
 
 priv fn dpi_or_default(data: [u8]) -> Density { read_image_dpi(data) ?? Density { x: DEFAULT_IMAGE_DPI, y: DEFAULT_IMAGE_DPI } }
 
-priv fn prepare_image(data: [u8], is_svg: bool) -> EmbeddedImage needs { Resvg } fails { ParseError } {
-    if is_svg {
-        let p = draw_svg(data)?
-        return EmbeddedImage { width: p.width, height: p.height, dpi: Density { x: DEFAULT_IMAGE_DPI, y: DEFAULT_IMAGE_DPI }, payload: .RgbWithAlpha { rgb: p.rgb, alpha: p.alpha ?? [] } }
-    }
+priv fn prepare_image(data: [u8]) -> EmbeddedImage fails { ParseError } {
     if picture_type(data) == .Some(.Jpeg) && read_jpeg_frame(data) is .Some(f) && (f.components == 1 || f.components == 3 || f.components == 4) {
         return EmbeddedImage { width: f.width, height: f.height, dpi: dpi_or_default(data), payload: .Jpeg { components: f.components } }
     }
@@ -201,7 +197,31 @@ priv fn prepare_image(data: [u8], is_svg: bool) -> EmbeddedImage needs { Resvg }
 /// A picture as a PDF whose one page is as large as the picture says it is. Whether it is an SVG file is known from its
 /// name.
 pub fn image_to_pdf(data: [u8], is_svg: bool) -> Vec<u8> needs { Resvg } fails { ParseError } {
-    let image = prepare_image(data, is_svg)?
+    if !is_svg { return pdf_of_image(prepare_image(data)?, data) }
+    let p = draw_svg(data)?
+    pdf_of_image(EmbeddedImage { width: p.width, height: p.height, dpi: Density { x: DEFAULT_IMAGE_DPI, y: DEFAULT_IMAGE_DPI }, payload: .RgbWithAlpha { rgb: p.rgb, alpha: p.alpha ?? [] } }, data)
+}
+
+/// The same for bytes without a name, where there is no resvg: a PDF made of a picture, or `.None` for what isn't one.
+/// `pdf_or_image_to_pdf` in LiteParse, which also draws SVG files.
+fn unnamed_picture_pdf(data: [u8]) -> Option<Vec<u8>> fails { ParseError } {
+    let head = data[0..std.num.min(1024, data.len())]
+    if find_from(head, 0, "%PDF-").is_some() { return .None }
+    if picture_type(data).is_some() { return .Some(pdf_of_image(prepare_image(data)?, data)) }
+    if is_svg(head) { fail .Image("SVG files aren't supported in WebAssembly") }
+    .None
+}
+
+/// Whether `head` begins an SVG document: `<svg` is its first element, after an XML declaration, comments and a doctype.
+fn is_svg(head: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(head.to_vec())
+    let unmarked: Option<str> = try std.text.strip_prefix(text, "\u{feff}")
+    text = (unmarked ?? text).trim_start()
+    (text.starts_with("<?xml") || text.starts_with("<!--") || text.starts_with("<!DOCTYPE svg") || text.starts_with("<svg")) && text.contains("<svg")
+}
+
+/// `data` is the picture's file, which a JPEG picture is taken from as it is.
+priv fn pdf_of_image(image: EmbeddedImage, data: [u8]) -> Vec<u8> {
     let page_width = std.text.fmt_f32_fixed_ties_even(image.width.to_f32() * 72.0 / image.dpi.x, 4)
     let page_height = std.text.fmt_f32_fixed_ties_even(image.height.to_f32() * 72.0 / image.dpi.y, 4)
     let out = PdfWriter { data: [], offsets: [] }

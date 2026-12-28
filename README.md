@@ -94,6 +94,10 @@ Unlike in LiteParse, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, and the headers
 `Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL. What else differs a
 little is listed in [ROADMAP.md](ROADMAP.md#small-differences-from-liteparse-that-are-left).
 
+## In the browser
+`scripts/build_wasm.sh` builds a WebAssembly package with the names of LiteParse's, for browsers and Node. See
+[packages/wasm/README.md](packages/wasm/README.md).
+
 ## More options
 
 Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,

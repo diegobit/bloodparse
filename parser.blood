@@ -121,17 +121,34 @@ struct PageRange {
 }
 
 fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let config = config.with_installed_engine()
+    let outside: Option<OutsideOcr> = .None
+    if ocr_server(config) is .Some(s) {
+        return provide { OcrEngine.Server(s.clone()) } { parse_with_engine(input, config, net, range, mut outside)? }
+    }
+    if config.ocr_enabled && config.effective_ocr_backend() == .OcriaNano {
+        // missing models are an error also if no page needs them, but one in the options comes first
+        check_output_config(config)?
+        check_ported(config)?
+        let _ = target_pages(config)?
+        let dir = try { checked_nano_dir()? } catch { e => fail .Ocr(e.message) }
+        return provide { OcrEngine.Nano(dir) } { parse_with_engine(input, config, net, range, mut outside)? }
+    }
+    provide { OcrEngine.Tesseract(tessdata_dir(config)) } { parse_with_engine(input, config, net, range, mut outside)? }
+}
+
+/// The same with the OCR engine that is in place, whichever the configuration names, or with `outside`.
+fn parse_with_engine(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, mut outside: Option<OutsideOcr>) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
-    let config = config.with_installed_engine()
     Pdfium.init()
     // the whole parse reads the repaired file, but for the facts about the file itself
     let repaired: Option<Vec<u8>> = .None
     if config.extract_form_fields { repaired = repaired_input(input, config.password) }
     let result = if repaired is .Some(data) {
-        parse_pages(.Bytes(data), input, true, config, net, range, start)?
-    } else { parse_pages(input, input, false, config, net, range, start)? }
+        parse_pages(.Bytes(data), input, true, config, net, range, mut outside, start)?
+    } else { parse_pages(input, input, false, config, net, range, mut outside, start)? }
     if config.effective_extract_images() && config.image_output_dir is .Some(dir) {
         try { write_images(dir, mut result.images)? } catch { e => fail ParseError.from_io(e) }
     }
@@ -139,14 +156,14 @@ fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, r
 }
 
 /// See `repair_orphaned_widgets`, which needs the whole file. It is let go of before the pages are read.
-priv fn repaired_input(input: PdfInput, password: Option<str>) -> Option<Vec<u8>> needs { Pdfium, std.sys.Fs } {
+fn repaired_input(input: PdfInput, password: Option<str>) -> Option<Vec<u8>> needs { Pdfium, std.sys.Fs } {
     if input is .Bytes(data) { return repair_orphaned_widgets(data, password) }
     let data = input.read()?
     repair_orphaned_widgets(data, password)
 }
 
 /// Parses `input`. `original` is the PDF as it came, which differs where `input` is a `repaired` one.
-priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, start: u64) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, mut outside: Option<OutsideOcr>, start: u64) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     let targets = target_pages(config)?
@@ -157,9 +174,6 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
         targets = .Some(move set)
         max_pages = std.u64.MAX
     }
-    // missing models are an error also if no page needs them
-    let nano_dir: Option<str> = .None
-    if config.ocr_enabled && config.ocr_server_url.is_none() && config.effective_ocr_backend() == .OcriaNano { nano_dir = .Some(try { checked_nano_dir()? } catch { e => fail .Ocr(e.message) }) }
     let doc = open_document(input, config)?
     let form_type: Option<i32> = if config.extract_form_fields { .Some(Pdfium.form_type(doc)) } else { .None }
     let creator = info_text(doc, c"Creator")
@@ -179,16 +193,10 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let pages = read.pages
     let start_ocr = std.sys.Clock.now()
     if config.ocr_enabled {
-        let outcomes = if ocr_server(config) is .Some(s) {
-            if !config.quiet && uses_tls(s.url) {
-                std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
-            }
-            provide { OcrEngine.Server(s.clone()) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
-        } else if nano_dir is .Some(dir) {
-            provide { OcrEngine.Nano(dir.clone()) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
-        } else {
-            provide { OcrEngine.Tesseract(tessdata_dir(config)) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
+        if !config.quiet && ocr_server(config) is .Some(s) && uses_tls(s.url) {
+            std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
         }
+        let outcomes = if outside is .Some(_) { outside_outcomes(input, pages, read.flattened, config, mut outside)? } else { ocr_document(input, pages, read.flattened, config, mut inputs)? }
         merge_ocr_results(mut pages, outcomes, config.ocr_failure_fatal, config.effective_emit_word_boxes())?
     }
     log_time(config, "ocr", std.sys.Clock.now() - start_ocr, "")
@@ -294,7 +302,7 @@ pub fn data_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageComplexit
 }
 
 /// Takes away what the configuration leaves out. Text from OCR counts too, so this comes after it.
-priv fn filter_content(mut pages: Vec<Page>, c: LiteParseConfig) {
+fn filter_content(mut pages: Vec<Page>, c: LiteParseConfig) {
     for page in mut pages { apply_content_filters(mut page, c.crop_box, c.skip_diagonal_text) }
 }
 

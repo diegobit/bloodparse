@@ -1,0 +1,60 @@
+/// OCR by an engine that this program can't call while it parses, such as one in JavaScript, whose answers come later.
+/// A first parse stops at the pages that need OCR; the caller has the picture of each read, as many at once as it
+/// likes; and a second parse takes the answers. It gives what the OCR loop of LiteParse crates/liteparse/src/parser.rs
+/// gives, with `OcrPageCallback` there for the previews.
+namespace bloodparse;
+
+struct OutsideOcr {
+    /// What came of the pages that need OCR. Without them the parse stops where it finds such pages.
+    answers: Option<Vec<PageOcrOutcome>> = .None
+    /// Those pages, after a parse that stopped.
+    waiting: Vec<WaitingPage> = []
+}
+
+/// A page as it was extracted, which its picture and its preview are made from.
+@derive(std.Json)
+struct WaitingPage {
+    page: Page
+    /// Its form fields were made part of it.
+    flattened: bool
+}
+
+/// The outcomes for `parse_pages`.
+fn outside_outcomes(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig, mut outside: Option<OutsideOcr>) -> Vec<PageOcrOutcome> needs { Pdfium } fails { ParseError } {
+    if outside is .Some(o) && o.answers is .Some(a) { return a.clone() }
+    let numbers = pages_needing_ocr(input, pages, flattened, config)?
+    if numbers.is_empty() { return [] }
+    let waiting: Vec<WaitingPage> = []
+    for page in pages {
+        if numbers.contains(page.page_number) {
+            waiting.push(WaitingPage { page: page.clone(), flattened: flattened.contains(page.page_number.to_u32()) })
+        }
+    }
+    outside = .Some(OutsideOcr { waiting })
+    fail .Ocr("pages wait for their text")
+}
+
+/// The page's picture for the engine. `.None` for a page that can't be rendered, if the configuration says to go on.
+fn picture_for_ocr(input: PdfInput, waiting: WaitingPage, config: LiteParseConfig) -> Option<OcrPage> needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { ParseError } {
+    let repaired: Option<Vec<u8>> = .None
+    if config.extract_form_fields { repaired = repaired_input(input, config.password) }
+    let flattened: Set<u32> = Set.new()
+    if waiting.flattened { let _ = flattened.insert(waiting.page.page_number.to_u32()) }
+    let options = OcrRunOptions.from_config(config, false)
+    let at: u64 = 0
+    let pages = [waiting.page.clone()]
+    if repaired is .Some(data) { return next_ocr_page(.Bytes(data), pages, mut at, flattened, config, options)? }
+    next_ocr_page(input, pages, mut at, flattened, config, options)?
+}
+
+/// The page with its text from OCR, laid out by itself: no Markdown and no signals about it.
+fn preview_page(move waiting: WaitingPage, move outcome: PageOcrOutcome, config: LiteParseConfig) -> ParsedPage needs { std.sys.Stdio } fails { ParseError } {
+    let pages: Vec<Page> = [move waiting.page]
+    let state = OcrMergeState {}
+    state.merge(mut pages, [move outcome], config.effective_emit_word_boxes())?
+    filter_content(mut pages, config)
+    let out = project_page(pages[0].clone(), config.output_format == .Markdown)
+    turn_page_back(mut out)
+    undo_deskew(mut out)
+    out
+}

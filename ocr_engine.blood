@@ -69,7 +69,7 @@ struct OcrJob { order: u64, image: OcrPixels, options: OcrOptions }
 priv struct OcrAnswer { order: u64, read: Result<Vec<OcrResult>, OcrFailure> }
 
 /// A page to read, with what the merge has to know of it.
-priv struct OcrPage { outcome: PageOcrOutcome, image: OcrPixels, options: OcrOptions }
+struct OcrPage { outcome: PageOcrOutcome, image: OcrPixels, options: OcrOptions }
 
 /// Has the engine read the pages that `next` gives, at most `workers` at once. `next` answers `.None` after the last
 /// one. A page is only rendered when it can be sent right away, always by the calling thread, as PDFium allows no
@@ -173,7 +173,7 @@ priv fn add_passed_pictures(input: PdfInput, pages: [Page], at: u64, config: Lit
 
 /// The next page from `pages[at]` on that needs OCR. Opens the document anew each time, so that no page's streams
 /// stay in memory while the engine works.
-priv fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
     if at >= pages.len() { return .None }
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
@@ -199,10 +199,13 @@ priv fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Se
     .None
 }
 
-/// The page's picture, or `.None` if the page doesn't need OCR.
-priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
+/// What the merge has to know of a page that needs OCR.
+@derive(Copy)
+priv struct OcrNeed { has_native_text: bool, replace_native: bool }
+
+/// Loads the page as extraction had it, which is lost since the document was opened again. The caller closes it.
+priv fn load_for_ocr(doc: Doc, page: Page, flatten: bool) -> PageH needs { Pdfium } fails { ParseError } {
     let index = (page.page_number - 1).to_i32()
-    // what extraction did to the page is lost since the document was opened again
     if page.auto_upright_turns != 0 {
         let .Some(p) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
         Pdfium.set_rotation(p, (Pdfium.rotation(p) + page.auto_upright_turns.to_i32()) % 4)
@@ -215,11 +218,45 @@ priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvir
         Pdfium.close_page(p)
     }
     let .Some(handle) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
-    defer Pdfium.close_page(handle)
+    handle
+}
+
+/// `.None` if the page doesn't need OCR.
+priv fn ocr_need(handle: PageH, page: Page) -> Option<OcrNeed> needs { Pdfium } {
     let stats = complexity_of(handle, page)
     if !stats.needs_ocr { return .None }
-    let replace_native = stats.reasons.contains(.InvisibleTextLayer)
-    let has_native_text = !(stats.reasons.any { r => r == .Scanned || r == .NoText || r == .Garbled || r == .AnnotationText || r == .InvisibleTextLayer })
+    .Some(OcrNeed {
+        has_native_text: !(stats.reasons.any { r => r == .Scanned || r == .NoText || r == .Garbled || r == .AnnotationText || r == .InvisibleTextLayer })
+        replace_native: stats.reasons.contains(.InvisibleTextLayer)
+    })
+}
+
+/// The numbers of the pages that need OCR, without rendering any. See `next_ocr_page` for the arguments. A page that
+/// can't be loaded counts too, so that rendering it says why.
+fn pages_needing_ocr(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<u64> needs { Pdfium } fails { ParseError } {
+    // PDFium keeps pointing at the bytes until the document is closed
+    defer keep(input)
+    let doc = open_document(input, config)?
+    defer Pdfium.close(doc)
+    let out: Vec<u64> = []
+    for page in pages {
+        let flatten = !config.render_form_fields && flattened.contains(page.page_number.to_u32())
+        match (try load_for_ocr(doc, page, flatten)) {
+            .Ok(handle) => {
+                if ocr_need(handle, page).is_some() { out.push(page.page_number) }
+                Pdfium.close_page(handle)
+            }
+            .Err(_) => out.push(page.page_number)
+        }
+    }
+    out
+}
+
+/// The page's picture, or `.None` if the page doesn't need OCR.
+priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
+    let handle = load_for_ocr(doc, page, flatten)?
+    defer Pdfium.close_page(handle)
+    let OcrNeed { has_native_text, replace_native } = ocr_need(handle, page)?
     let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: options.grayscale, clean_scans: options.clean_scans })?
     // The merge drops what the engine reads where it keeps the page's own text, so the engine needn't see that text.
     if has_native_text && !replace_native && garbled_scope(page) is .None { mask_native_text(mut image, page) }
