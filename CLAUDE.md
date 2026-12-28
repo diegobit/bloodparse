@@ -4,9 +4,11 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 
 ## Commands
 - `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`
-- Loop: `blood check`, `blood test` once tests exist, `blood build -o ./bp`, `scripts/compare.py`
+- Loop: `blood check`, `blood test`, `blood build -o ./bp`, `scripts/compare.py`
+- `scripts/compare.py` compares the text and JSON output byte for byte.
 - `scripts/compare_items.py -v` compares every text item and page field with LiteParse's, before layout, and
-  `scripts/compare_layout.py -v` compares the pages after it
+  `scripts/compare_layout.py -v` compares the pages after it. They read the hidden command
+  `bp dump FILE [--layout] [--markdown]`
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`
@@ -18,13 +20,15 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 
 ## PDFium safety
 - The ownership checker does not catch C code holding a pointer. PDFium keeps pointing at the PDF bytes
-  after `FPDF_LoadMemDocument64`, so `main.blood` holds them with `defer keep(data)`. Without it, pages came
+  after `FPDF_LoadMemDocument64`, so `parser.blood` holds them with `defer keep(data)`. Without it, pages came
   back empty or failed, once with exit code 0. Check the PDFium header for lifetime rules on every new call.
 - Pair every open with a `defer` close, in order: text page, page, document.
 - PDFium is not thread-safe. Keep calls on one thread.
 - Keep PDFium types out of the layout code, so a pure-Blood reader could replace PDFium later.
 
 ## Porting
+- An option that needs a part not ported yet is refused by `check_ported` in `parser.blood`; take it out there
+  when the part lands.
 - Reference: https://github.com/run-llama/liteparse at commit 4ba3c654a1177ed95095e466ad752c1296e0540b.
 - Port behaviour, including odd cases, and port the matching Rust unit tests with it.
 - Start each ported file with a comment naming its Rust source file.

@@ -1,0 +1,141 @@
+/// Ported from LiteParse crates/liteparse/src/output/json.rs.
+///
+/// A page's `complexity` and `blocks` need modules not ported yet and are left out.
+namespace bloodparse;
+
+@derive(std.Json)
+priv struct JsonTextItem {
+    text: str
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    @std.Json(omit_empty) rotation: Option<f32>
+    @std.Json(omit_empty) font_name: Option<str>
+    @std.Json(omit_empty) font_size: Option<f32>
+    @std.Json(omit_empty) font_height: Option<f32>
+    @std.Json(omit_empty) font_ascent: Option<f32>
+    @std.Json(omit_empty) font_descent: Option<f32>
+    @std.Json(omit_empty) font_weight: Option<i32>
+    @std.Json(omit_empty) text_width: Option<f32>
+    @std.Json(omit_empty) font_is_buggy: Option<bool>
+    @std.Json(omit_empty) mcid: Option<i32>
+    @std.Json(omit_empty) fill_color: Option<str>
+    @std.Json(omit_empty) stroke_color: Option<str>
+    @std.Json(omit_empty) char_codes: Vec<u32>
+    /// Only written when it is true.
+    @std.Json(omit_empty) trailing_space_generated: Option<bool>
+    @std.Json(omit_empty) confidence: Option<f32>
+}
+
+@derive(std.Json)
+priv struct JsonPage {
+    page: u64
+    @std.Json(omit_empty) page_label: Option<str>
+    width: f32
+    height: f32
+    @std.Json(omit_empty) content_bounds: Option<Rect>
+    text: str
+    text_items: Vec<JsonTextItem>
+    @std.Json(omit_empty) vector_graphics: Option<VectorGraphics>
+    @std.Json(omit_empty) annotations: Option<Vec<DocumentAnnotation>>
+    @std.Json(omit_empty) form_fields: Option<Vec<FormField>>
+    @std.Json(omit_empty) structure_tree: Option<StructureTree>
+}
+
+@derive(std.Json)
+priv struct JsonImage {
+    id: str
+    name: str
+    @std.Json(omit_empty) path: Option<str>
+    page: u32
+    bbox: Rect
+    width: u32
+    height: u32
+    rotation: f32
+    format: str
+    @std.Json(omit_empty) duplicate_of: Option<str>
+}
+
+@derive(std.Json)
+priv struct JsonResult {
+    total_pages: u32
+    pages: Vec<JsonPage>
+    outline: Vec<OutlineTarget>
+    @std.Json(omit_empty) page_errors: Vec<PageError>
+    @std.Json(omit_empty) images: Vec<JsonImage>
+    /// Only written when there are any.
+    @std.Json(omit_empty) image_error_count: Option<u32>
+    @std.Json(omit_empty) form_type: Option<i32>
+    @std.Json(omit_empty) xfa_packets: Option<Vec<XfaPacket>>
+}
+
+priv fn json_item(item: TextItem, metadata: bool) -> JsonTextItem {
+    let meta = item.text_metadata(metadata)
+    JsonTextItem {
+        text: item.text.clone()
+        x: item.x
+        y: item.y
+        width: item.width
+        height: item.height
+        rotation: if metadata { .Some(item.rotation) } else { .None }
+        font_name: item.font_name.clone()
+        font_size: item.font_size
+        font_height: meta.font_height
+        font_ascent: meta.font_ascent
+        font_descent: meta.font_descent
+        font_weight: meta.font_weight
+        text_width: meta.text_width
+        font_is_buggy: meta.font_is_buggy
+        mcid: meta.mcid
+        fill_color: meta.fill_color.clone()
+        stroke_color: meta.stroke_color.clone()
+        char_codes: meta.char_codes.clone() ?? []
+        trailing_space_generated: if meta.trailing_space_generated == .Some(true) { .Some(true) } else { .None }
+        confidence: .Some(item.confidence ?? 1.0)
+    }
+}
+
+priv fn json_page(page: ParsedPage, metadata: bool) -> JsonPage {
+    JsonPage {
+        page: page.page_number
+        page_label: page.page_label.clone()
+        width: page.page_width
+        height: page.page_height
+        content_bounds: page.content_bounds
+        text: page.text.clone()
+        text_items: page.text_items.map { it => json_item(it, metadata) }
+        vector_graphics: page.vector_graphics.clone()
+        annotations: page.annotations.clone()
+        form_fields: page.form_fields.clone()
+        structure_tree: page.structure_tree.clone()
+    }
+}
+
+/// The result of a parse as indented JSON, with what the PDF says of its text when `metadata` is
+/// on. The bytes of images are left out.
+pub fn format_json(result: ParseResult, metadata: bool) -> str {
+    let compact = std.json.encode(JsonResult {
+        total_pages: result.total_pages
+        pages: result.pages.map { p => json_page(p, metadata) }
+        outline: result.outline.clone()
+        page_errors: result.page_errors.clone()
+        images: result.images.map { i => JsonImage {
+            id: i.id.clone()
+            name: i.name.clone()
+            path: i.path.clone()
+            page: i.page
+            bbox: i.bbox
+            width: i.width
+            height: i.height
+            rotation: i.rotation
+            format: i.format.clone()
+            duplicate_of: i.duplicate_of.clone()
+        } }
+        image_error_count: if result.image_error_count > 0 { .Some(result.image_error_count) } else { .None }
+        form_type: result.form_type
+        xfa_packets: result.xfa_packets.clone()
+    })
+    // without a limit of its own, Blood stops at 64 MiB
+    std.json.format_pretty_with(compact, std.json.PrettyOptions { max_output: std.u64.MAX }) ?? compact
+}

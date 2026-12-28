@@ -40,7 +40,7 @@ def same(a, b):
 
 def check(dumps, markdown, pdf):
     want = [json.loads(l) for l in (dumps / f"{pdf.stem}.json").read_text().splitlines()]
-    run = subprocess.run([ROOT / "bp", pdf, "--items", *(["--markdown"] if markdown else [])], capture_output=True, text=True, env=env)
+    run = subprocess.run([ROOT / "bp", "dump", pdf, *(["--markdown"] if markdown else [])], capture_output=True, text=True, env=env)
     got = [json.loads(l) for l in run.stdout.splitlines()]
     notes, items, bad_items, fields = [], 0, 0, {}
     if run.returncode or len(got) != len(want):

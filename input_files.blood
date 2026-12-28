@@ -1,0 +1,42 @@
+/// Which files a parse takes, by extension. Ported from LiteParse
+/// crates/liteparse/src/conversion.rs, without the conversion itself: only PDFs can be read so far.
+namespace bloodparse;
+
+/// What LiteParse turns into a PDF first.
+const CONVERTIBLE: [str; 37] = [
+    "doc", "docx", "docm", "dot", "dotm", "dotx", "odt", "ott", "rtf", "pages"
+    "ppt", "pptx", "pptm", "pot", "potm", "potx", "odp", "otp", "key"
+    "xls", "xlsx", "xlsm", "xlsb", "ods", "ots", "csv", "tsv", "numbers"
+    "jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "webp", "svg"
+]
+
+/// The extension of a path's last part, in lower case and without its dot. A name with only a
+/// dot in front, such as ".pdf", has none.
+priv fn file_extension(path: str) -> str {
+    let name = ""
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { name = part.clone() }
+    }
+    if name == ".." { return "" }
+    let dot: u64 = 0
+    for i in 1..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == 0 { return "" }
+    std.text.ascii_lower_str(name[dot + 1..].clone())
+}
+
+pub fn is_pdf(path: str) -> bool { file_extension(path) == "pdf" }
+
+pub fn is_supported_extension(path: str) -> bool {
+    let ext = file_extension(path)
+    ext == "pdf" || (CONVERTIBLE.any { e => e == ext })
+}
+
+/// Refuses a file that is no PDF.
+pub fn check_input(path: str) fails { ParseError } {
+    if is_pdf(path) { return }
+    let ext = file_extension(path)
+    if (CONVERTIBLE.any { e => e == ext }) { fail .Conversion("reading .$ext files is not ported yet; convert the file to PDF first") }
+    fail .Conversion("unsupported file format: .$ext")
+}

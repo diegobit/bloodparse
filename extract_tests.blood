@@ -3,7 +3,7 @@
 namespace bloodparse;
 
 /// A PDF of these objects, numbered from 1; the first is the catalog.
-priv fn pdf_of(objects: [str]) -> Vec<u8> {
+fn pdf_of(objects: [str]) -> Vec<u8> {
     let out = "%PDF-1.7\n"
     let offsets: Vec<u64> = []
     for i in 0..objects.len() {
@@ -21,9 +21,9 @@ priv fn pdf_of(objects: [str]) -> Vec<u8> {
     std.bytes.of_str(out)
 }
 
-priv fn stream_of(content: str) -> str { "<< /Length ${content.len()} >>\nstream\n$content\nendstream" }
+fn stream_of(content: str) -> str { "<< /Length ${content.len()} >>\nstream\n$content\nendstream" }
 
-priv fn one_page_pdf(font: str, content: str) -> Vec<u8> {
+fn one_page_pdf(font: str, content: str) -> Vec<u8> {
     pdf_of([
         "<< /Type /Catalog /Pages 2 0 R >>"
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
@@ -38,10 +38,11 @@ priv fn read_pages(data: [u8]) -> Vec<Page> needs { Pdfium } fails { ParseError 
     // PDFium keeps pointing at `data` until the document is closed
     defer keep(data)
     Pdfium.init()
-    let .Some(doc) = Pdfium.load(data, .None) else { fail .BadPdf }
+    let .Some(doc) = Pdfium.load(data, .None) else { fail .Pdf(.InvalidFormat) }
     defer Pdfium.close(doc)
     for i in 0..Pdfium.page_count(doc) {
-        out.push(extract_page(doc, i, PageOptions {})?)
+        let read = extract_page(doc, i, PageOptions {})?
+        out.push(move read.page)
     }
     out
 }
@@ -92,7 +93,7 @@ test "lines a quarter turn round stay whole both ways" {
     }
 }
 
-priv fn two_page_pdf(first: str, second: str, a: str, b: str) -> Vec<u8> {
+fn two_page_pdf(first: str, second: str, a: str, b: str) -> Vec<u8> {
     pdf_of([
         "<< /Type /Catalog /Pages 2 0 R >>"
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"

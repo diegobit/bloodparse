@@ -1,0 +1,110 @@
+/// The files of `batch-parse` and where each result goes. Ported from LiteParse
+/// crates/liteparse/src/batch_output.rs, with `collect_files` from src/main.rs.
+namespace bloodparse;
+
+pub struct BatchFiles {
+    files: Vec<str>
+    /// Directories Blood can't list, as their names aren't UTF-8. LiteParse lists them and then
+    /// fails on each file.
+    unlisted: Vec<str>
+}
+
+/// The files in `dir` with this extension, or else those LiteParse can read, sorted. Links are
+/// followed.
+pub fn collect_files(dir: str, recursive: bool, extension: Option<str>) -> BatchFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ending: Option<str> = .None
+    if extension is .Some(e) {
+        let lower = std.text.lower(e)
+        ending = .Some(if lower.starts_with(".") { lower } else { ".$lower" })
+    }
+    let files: Vec<str> = []
+    let unlisted: Vec<str> = []
+    let todo: Vec<str> = [dir.clone()]
+    while !todo.is_empty() {
+        let at = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        let found = std.sys.Fs.list_lossless(at)?
+        let names = found.entries.map { e => e.name.clone() }
+        for raw in found.invalid {
+            let name = std.text.from_utf8_lossy(raw)
+            if is_dir(std.path.OsPath.from_str(at).join(raw)) {
+                if recursive { unlisted.push(join_path(at, name)) }
+            } else {
+                // such a file can't be opened by this name; it is reported as one that failed
+                names.push(name)
+            }
+        }
+        for name in names {
+            let path = join_path(at, name)
+            if is_dir(std.path.OsPath.from_str(path)) {
+                if recursive { todo.push(path) }
+                continue
+            }
+            if ending is .Some(e) {
+                if !std.text.lower(path).ends_with(e) { continue }
+            } else if !is_supported_extension(path) { continue }
+            files.push(path)
+        }
+    }
+    files.sort()
+    unlisted.sort()
+    BatchFiles { files, unlisted }
+}
+
+priv fn is_dir(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Where each file's result goes: its path under `input_dir`, in `output_dir`, with the
+/// extension of the output. Fails if two would go to the same file. macOS and Windows take
+/// Report.json and report.json for one file, so case doesn't count there.
+pub fn batch_output_paths(files: [str], input_dir: str, output_dir: str, extension: str) -> Vec<str> fails { ParseError } {
+    let os = std.os.target()
+    output_paths(files, input_dir, output_dir, extension, os == .MacOs || os == .Windows)?
+}
+
+fn output_paths(files: [str], input_dir: str, output_dir: str, extension: str, ignore_case: bool) -> Vec<str> fails { ParseError } {
+    let out: Vec<str> = []
+    let taken: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let path = join_path(output_dir, with_extension(path_under(files[i], input_dir), extension))
+        let key = if ignore_case { std.text.lower(path) } else { path.clone() }
+        if taken.lookup(key) is .Some(first) {
+            fail .Other("output path collision: ${files[first]} and ${files[i]} would both write to $path")
+        }
+        taken.insert(key, i)
+        out.push(path)
+    }
+    out
+}
+
+priv fn path_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    out
+}
+
+/// `path` without the directory it was found in.
+priv fn path_under(path: str, dir: str) -> str {
+    let parts = path_parts(path)
+    std.text.join(parts[std.num.min(path_parts(dir).len(), parts.len())..].to_vec(), "/")
+}
+
+/// The path with the extension of its last part replaced, or added when it has none.
+priv fn with_extension(path: str, extension: str) -> str {
+    let name: u64 = 0
+    let dot = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            name = i + 1
+            dot = path.len()
+        } else if path.byte(i) == '.' && i > name { dot = i }
+    }
+    "${path[0..dot]}.$extension"
+}

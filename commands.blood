@@ -1,0 +1,418 @@
+/// The command line. Ported from LiteParse crates/liteparse/src/main.rs, without the commands
+/// `screenshot` and `is-complex`, which need parts not ported yet.
+namespace bloodparse;
+
+priv const NAME: str = "bloodparse"
+priv const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "bloodparse", about: "Reads the text of PDF files, with its layout", version: "0.1.0")
+enum Command {
+    /// Parse a PDF file
+    Parse(ParseCommand)
+    /// Parse every document in a directory
+    BatchParse(BatchParseCommand)
+    /// Print each page as a line of JSON, as it is read or after layout [dev tool]
+    @cli.Command(hidden: true) Dump(DumpCommand)
+}
+
+@derive(cli.Command)
+struct ParseCommand {
+    /// Input file path, or - for a PDF on stdin
+    @cli.Command(positional: true) file: str
+    /// Output file path
+    @cli.Command(short: "o") output: Option<str>
+    /// Output format: json or text (markdown is not ported yet)
+    @cli.Command(default: "text") format: str = "text"
+    /// Disable OCR; needed for now, as OCR is not ported yet
+    no_ocr: bool
+    /// OCR language (Tesseract format, e.g. "eng", "fra", "deu")
+    @cli.Command(default: "eng") ocr_language: str = "eng"
+    /// HTTP OCR server URL (instead of the built-in --ocr-backend)
+    ocr_server_url: Option<str>
+    /// Extra header for OCR server requests, "Name: Value" (repeatable)
+    ocr_server_header: Vec<str>
+    /// Path to tessdata directory (overrides TESSDATA_PREFIX env var)
+    tessdata_path: Option<str>
+    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano
+    ocr_backend: Option<str>
+    /// Max pages to parse
+    @cli.Command(default: "1000") max_pages: u64 = 1000
+    /// Target pages (e.g., "1-5,10,15-20")
+    target_pages: Option<str>
+    /// Continue after page-level extraction errors and report them in JSON
+    continue_on_page_error: bool
+    /// Read large pages of dense small text in overlapping tiles with ocria-nano
+    with_tiling: bool
+    /// DPI for rendering [default: 250 with the ocria-nano OCR backend, else 150]
+    dpi: Option<f32>
+    /// Preserve very small text
+    preserve_small_text: bool
+    /// Password for encrypted/protected documents
+    password: Option<str>
+    /// Suppress progress output
+    @cli.Command(short: "q") quiet: bool
+    /// Number of concurrent OCR workers (default: CPU cores - 1)
+    num_workers: Option<u64>
+    /// How to surface raster images in markdown output: off, placeholder or embed
+    @cli.Command(default: "placeholder") image_mode: str = "placeholder"
+    /// Extract embedded image bytes and metadata (not ported yet)
+    extract_images: bool
+    /// Directory to write embedded images to; requires --extract-images
+    image_output_dir: Option<str>
+    /// Disable hyperlink extraction in markdown output
+    no_links: bool
+    /// Keep running headers/footers in markdown output
+    keep_headers_footers: bool
+    /// Learned table-structure model, a weights file (not ported yet)
+    table_model: Option<str>
+    /// Keep text hidden by rectangular clips (e.g. overflow from a fixed-height table cell)
+    keep_clipped_text: bool
+    /// Include document annotations in JSON output (not ported yet)
+    extract_annotations: bool
+    /// Include form fields and their values in JSON output (not ported yet)
+    extract_form_fields: bool
+    /// Include the tagged-PDF logical structure tree (not ported yet)
+    extract_structure_tree: bool
+    /// Include each page's classified layout blocks (not ported yet)
+    extract_blocks: bool
+    /// Include raw XFA packets in JSON output (not ported yet)
+    extract_xfa_packets: bool
+    /// Include the box around each page's content in JSON output
+    extract_content_bounds: bool
+    /// Include per-page complexity signals in JSON output (not ported yet)
+    complexity: bool
+    /// Include rich PDF text metadata in JSON output
+    extract_text_metadata: bool
+    /// Include vector shapes and lines in JSON output (not ported yet)
+    extract_vector_graphics: bool
+}
+
+@derive(cli.Command)
+struct BatchParseCommand {
+    /// Input directory
+    @cli.Command(positional: true) input_dir: str
+    /// Output directory
+    @cli.Command(positional: true) output_dir: str
+    /// Output format: json or text (markdown is not ported yet)
+    @cli.Command(default: "text") format: str = "text"
+    /// Disable OCR; needed for now, as OCR is not ported yet
+    no_ocr: bool
+    /// OCR language (Tesseract format, e.g. "eng", "fra", "deu")
+    @cli.Command(default: "eng") ocr_language: str = "eng"
+    /// HTTP OCR server URL (instead of the built-in --ocr-backend)
+    ocr_server_url: Option<str>
+    /// Extra header for OCR server requests, "Name: Value" (repeatable)
+    ocr_server_header: Vec<str>
+    /// Path to tessdata directory (overrides TESSDATA_PREFIX env var)
+    tessdata_path: Option<str>
+    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano
+    ocr_backend: Option<str>
+    /// Max pages to parse per file
+    @cli.Command(default: "1000") max_pages: u64 = 1000
+    /// Continue after page-level extraction errors and report them in JSON
+    continue_on_page_error: bool
+    /// Read large pages of dense small text in overlapping tiles with ocria-nano
+    with_tiling: bool
+    /// DPI for rendering [default: 250 with the ocria-nano OCR backend, else 150]
+    dpi: Option<f32>
+    /// Recursively search input directory
+    recursive: bool
+    /// Only process files with this extension (e.g., ".pdf")
+    extension: Option<str>
+    /// Password for encrypted/protected documents
+    password: Option<str>
+    /// Suppress progress output
+    @cli.Command(short: "q") quiet: bool
+    /// Number of concurrent OCR workers (default: CPU cores - 1)
+    num_workers: Option<u64>
+    /// Include per-page complexity signals in JSON output (not ported yet)
+    complexity: bool
+    /// Include rich PDF text metadata in JSON output
+    extract_text_metadata: bool
+    /// Extract embedded image bytes and metadata (not ported yet)
+    extract_images: bool
+    /// Include vector shapes and lines in JSON output (not ported yet)
+    extract_vector_graphics: bool
+    /// Learned table-structure model, a weights file (not ported yet)
+    table_model: Option<str>
+    /// Include document annotations in JSON output (not ported yet)
+    extract_annotations: bool
+    /// Include form fields and their values in JSON output (not ported yet)
+    extract_form_fields: bool
+    /// Include the tagged-PDF logical structure tree (not ported yet)
+    extract_structure_tree: bool
+    /// Include each page's classified layout blocks (not ported yet)
+    extract_blocks: bool
+    /// Include raw XFA packets in JSON output (not ported yet)
+    extract_xfa_packets: bool
+    /// Include the box around each page's content in JSON output
+    extract_content_bounds: bool
+}
+
+@derive(cli.Command)
+struct DumpCommand {
+    /// Input file path
+    @cli.Command(positional: true) file: str
+    /// Pages after layout, not before
+    layout: bool
+    /// Read what the Markdown output needs
+    markdown: bool
+}
+
+/// Why a command stopped. A usage error exits with 2, as an unknown option does.
+@derive(Show)
+enum CommandError { Usage(str), Failed(str) }
+
+priv fn failed(e: ParseError) -> CommandError { .Failed(e.message()) }
+priv fn io_failed(e: std.sys.IoError) -> CommandError { failed(ParseError.from_io(e)) }
+
+fn output_format(s: str) -> OutputFormat fails { CommandError } {
+    let name = std.text.lower(s)
+    if name == "json" { return .Json }
+    if name == "text" { return .Text }
+    if name == "markdown" || name == "md" { return .Markdown }
+    fail .Failed("unknown format '$s', expected 'json', 'text', or 'markdown'")
+}
+
+fn image_mode(s: str) -> ImageMode fails { CommandError } {
+    let name = std.text.lower(s)
+    if name == "off" || name == "none" { return .Off }
+    if name == "placeholder" { return .Placeholder }
+    if name == "embed" { return .Embed }
+    fail .Failed("unknown image-mode '$s', expected 'off', 'placeholder', or 'embed'")
+}
+
+/// Reads "Name: Value".
+fn header(s: str) -> HttpHeader fails { CommandError } {
+    let usage = "invalid value '$s' for '--ocr-server-header <OCR_SERVER_HEADER>': invalid header '$s'"
+    if !s.contains(":") { fail .Usage("$usage, expected 'Name: Value'") }
+    let parts = s.splitn(":", 2)
+    let name = parts[0].trim()
+    if name.is_empty() { fail .Usage("$usage, empty header name") }
+    HttpHeader { name, value: parts[1].trim() }
+}
+
+priv fn headers(all: [str]) -> Vec<HttpHeader> fails { CommandError } {
+    let out: Vec<HttpHeader> = []
+    for s in all { out.push(header(s)?) }
+    out
+}
+
+priv fn backend(name: Option<str>) -> Option<OcrBackend> fails { CommandError } {
+    let .Some(s) = name else { return .None }
+    try { .Some(OcrBackend.from_name(s)?) } catch {
+        e => fail .Usage("invalid value '$s' for '--ocr-backend <OCR_BACKEND>': ${e.message}")
+    }
+}
+
+fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError } {
+    // usage errors come first, as LiteParse finds them while reading the arguments
+    let ocr_server_headers = headers(c.ocr_server_header)?
+    let ocr_backend = backend(c.ocr_backend)?
+    LiteParseConfig {
+        output_format: output_format(c.format)?
+        image_mode: image_mode(c.image_mode)?
+        ocr_language: c.ocr_language.clone()
+        ocr_enabled: !c.no_ocr
+        ocr_server_url: c.ocr_server_url.clone()
+        ocr_server_headers
+        tessdata_path: c.tessdata_path.clone()
+        ocr_backend
+        ocr_tiling: c.with_tiling
+        max_pages: c.max_pages
+        target_pages: c.target_pages.clone()
+        continue_on_page_error: c.continue_on_page_error
+        dpi: c.dpi
+        preserve_very_small_text: c.preserve_small_text
+        password: c.password.clone()
+        quiet: c.quiet
+        num_workers: c.num_workers ?? 1
+        extract_images: c.extract_images
+        image_output_dir: c.image_output_dir.clone()
+        extract_links: !c.no_links
+        keep_headers_footers: c.keep_headers_footers
+        table_model: c.table_model.clone()
+        keep_clipped_text: c.keep_clipped_text
+        extract_annotations: c.extract_annotations
+        extract_form_fields: c.extract_form_fields
+        extract_structure_tree: c.extract_structure_tree
+        extract_blocks: c.extract_blocks
+        extract_xfa_packets: c.extract_xfa_packets
+        extract_content_bounds: c.extract_content_bounds
+        include_complexity: c.complexity
+        extract_text_metadata: c.extract_text_metadata
+        extract_vector_graphics: c.extract_vector_graphics
+    }
+}
+
+fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { CommandError } {
+    let ocr_server_headers = headers(c.ocr_server_header)?
+    let ocr_backend = backend(c.ocr_backend)?
+    LiteParseConfig {
+        output_format: output_format(c.format)?
+        ocr_language: c.ocr_language.clone()
+        ocr_enabled: !c.no_ocr
+        ocr_server_url: c.ocr_server_url.clone()
+        ocr_server_headers
+        tessdata_path: c.tessdata_path.clone()
+        ocr_backend
+        ocr_tiling: c.with_tiling
+        max_pages: c.max_pages
+        continue_on_page_error: c.continue_on_page_error
+        dpi: c.dpi
+        password: c.password.clone()
+        quiet: c.quiet
+        num_workers: c.num_workers ?? 1
+        extract_images: c.extract_images
+        table_model: c.table_model.clone()
+        extract_annotations: c.extract_annotations
+        extract_form_fields: c.extract_form_fields
+        extract_structure_tree: c.extract_structure_tree
+        extract_blocks: c.extract_blocks
+        extract_xfa_packets: c.extract_xfa_packets
+        extract_content_bounds: c.extract_content_bounds
+        include_complexity: c.complexity
+        extract_text_metadata: c.extract_text_metadata
+        extract_vector_graphics: c.extract_vector_graphics
+    }
+}
+
+/// Runs the command in `args` and answers the exit code.
+pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let command = try { cli.parse_versioned<Command>(NAME, VERSION, args)? } catch { u => { return cli.report(move u) } }
+    try {
+        match command {
+            .Parse(c) => run_parse(c)?
+            .BatchParse(c) => run_batch(c)?
+            .Dump(c) => run_dump(c)?
+        }
+    } catch {
+        CommandError.Usage(m) => {
+            std.sys.Stdio.eprintln("error: $m\n\nFor more information, try '--help'.")
+            2
+        }
+        CommandError.Failed(m) => {
+            std.sys.Stdio.eprintln("Error: $m")
+            1
+        }
+    }
+}
+
+fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let config = c.config()?
+    let result = if c.file == "-" {
+        let data = read_stdin()?
+        try { parse_bytes(data, config)? } catch { e => fail failed(e) }
+    } else {
+        try { parse_file(c.file, config)? } catch { e => fail failed(e) }
+    }
+    warn_page_errors(result, "")
+    let out = format_result(result, config)
+    if c.output is .Some(path) {
+        write_file(path, out)?
+        if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX wrote output to $path") }
+    } else {
+        out.push("\n")
+        try { std.sys.Stdio.write_out(out)? } catch { e => fail io_failed(e) }
+    }
+    0
+}
+
+priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { CommandError } {
+    let data = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail io_failed(e) }
+    if data.is_empty() {
+        fail .Failed("no data on stdin (input `-` expects a document piped in, e.g. `curl … | $NAME parse -`)")
+    }
+    // LiteParse looks at the first bytes of anything that comes without a name
+    if !data.view_of().starts_with(std.bytes.of_str("%PDF-")) {
+        fail failed(.Conversion("only PDF is supported on stdin so far, and this doesn't start as one"))
+    }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+fn format_result(result: ParseResult, config: LiteParseConfig) -> str {
+    if config.output_format == .Json { format_json(result, config.extract_text_metadata) } else { format_text(result.pages) }
+}
+
+/// Says which pages were skipped, also with `--quiet`: text output doesn't show it.
+priv fn warn_page_errors(result: ParseResult, file: str) needs { std.sys.Stdio } {
+    let of_file = if file.is_empty() { "" } else { "$file: " }
+    for e in result.page_errors {
+        std.sys.Stdio.eprintln("$LOG_PREFIX ${of_file}page ${e.page_number} failed to extract and was skipped: ${e.message}")
+    }
+}
+
+/// Writes in place, so that a device such as /dev/stdout works too.
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { CommandError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch { e => fail io_failed(e) }
+}
+
+fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let config = c.config()?
+    // these would fail for every file in the same way
+    try { check_ported(config)? } catch { e => fail failed(e) }
+    let extension = if config.output_format == .Json { "json" } else { "txt" }
+    let found = try { collect_files(c.input_dir, c.recursive, c.extension)? } catch { e => fail io_failed(e) }
+    let files = found.files
+    let outputs = try { batch_output_paths(files, c.input_dir, c.output_dir, extension)? } catch { e => fail failed(e) }
+    // an empty name is the current directory
+    if !c.output_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(c.output_dir)? } catch { e => fail io_failed(e) }
+    }
+    if files.is_empty() && found.unlisted.is_empty() {
+        std.sys.Stdio.eprintln("$LOG_PREFIX no matching files found in ${c.input_dir}")
+        return 0
+    }
+    if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX found ${files.len()} files to process") }
+    let failures = found.unlisted.len()
+    for dir in found.unlisted {
+        std.sys.Stdio.eprintln("$LOG_PREFIX error reading directory $dir: its name isn't valid UTF-8")
+    }
+    for i in 0..files.len() {
+        let start = std.sys.Clock.now()
+        if std.path.parent_view_in(.Posix, outputs[i]) is .Some(dir) && !dir.is_empty() {
+            try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_failed(e) }
+        }
+        match (try parse_file(files[i], config)) {
+            .Ok(result) => {
+                warn_page_errors(result, files[i])
+                write_file(outputs[i], format_result(result, config))?
+                if !c.quiet {
+                    std.sys.Stdio.eprintln("$LOG_PREFIX ${files[i]} → ${outputs[i]} (${millis(std.sys.Clock.now() - start)}ms)")
+                }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("$LOG_PREFIX error parsing ${files[i]}: ${e.message()}")
+                failures += 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("$LOG_PREFIX batch complete: ${files.len() + found.unlisted.len() - failures} succeeded, $failures failed")
+    if failures > 0 { 1 } else { 0 }
+}
+
+/// What `scripts/compare_items.py` and `scripts/compare_layout.py` read.
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+    let config = LiteParseConfig {}
+    if c.markdown {
+        config = LiteParseConfig { output_format: .Markdown, emit_word_boxes: true, extract_text_metadata: true, extract_content_bounds: true }
+    }
+    let options = PageOptions.from_config(config)
+    let data = try { std.sys.Fs.read(c.file)? } catch { e => fail io_failed(e) }
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    Pdfium.init()
+    let doc = try { open_document(data, config)? } catch { e => fail failed(e) }
+    defer Pdfium.close(doc)
+    for p in 0..Pdfium.page_count(doc) {
+        let page = try { extract_page(doc, p, options)?.page } catch { e => fail failed(e) }
+        let line = if c.layout { std.json.encode(project_page(page, c.markdown)) } else { std.json.encode(page) }
+        try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+    }
+    0
+}

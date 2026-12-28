@@ -1,0 +1,260 @@
+/// Ported from the tests of page errors in LiteParse crates/liteparse/src/extract.rs, those of
+/// the output settings in src/parser.rs, and tests/integration_test.rs, tests/turned_page_boxes.rs
+/// and tests/page_stream_memory.rs, as far as they concern parts ported so far.
+namespace bloodparse;
+
+priv fn plain() -> LiteParseConfig { LiteParseConfig { quiet: true } }
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/pdf/$name.pdf")? }
+
+priv fn error_of(data: [u8], c: LiteParseConfig) -> str needs { Pdfium, std.sys.Clock, std.sys.Stdio } {
+    match (try parse_bytes(data, c)) {
+        .Ok(_) => "no error"
+        .Err(e) => e.message()
+    }
+}
+
+test "a page error ends the parse by default" {
+    let errors: Vec<PageError> = []
+    let read: Result<u8, ParseError> = .Err(.Other("broken page"))
+    assert (try page_or_error(3, move read, false, mut errors)).is_err()
+    assert errors.is_empty()
+}
+
+test "a page error can be noted and skipped" {
+    let errors: Vec<PageError> = []
+    let read: Result<u8, ParseError> = .Err(.Other("broken page"))
+    assert page_or_error(3, move read, true, mut errors)?.is_none()
+    assert errors.len() == 1 && errors[0].page_number == 3 && errors[0].message == "broken page"
+}
+
+/// Its second page is missing from the file.
+priv fn pdf_with_missing_page() -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R 9 0 R 3 0 R] /Count 3 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        stream_of("BT /F1 12 Tf 72 700 Td (Here) Tj ET")
+    ])
+}
+
+test "a parse goes on after a page that fails, when asked" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_with_missing_page()
+        assert error_of(data, plain()) == "PDF error: page not found"
+        let c = plain()
+        c.continue_on_page_error = true
+        let result = parse_bytes(data, c)?
+        assert result.total_pages == 3
+        assert (result.pages.map { p => p.page_number }) == [1, 3]
+        assert result.page_errors.len() == 1
+        assert result.page_errors[0].page_number == 2 && result.page_errors[0].message == "PDF error: page not found"
+        // a failed page counts too
+        c.max_pages = 2
+        assert parse_bytes(data, c)?.pages.len() == 1
+    }
+}
+
+test "the total counts pages before any are chosen" {
+    provide { std.sys.Host, Pdfium } {
+        let c = plain()
+        c.target_pages = .Some("2")
+        let result = parse_bytes(fixture("filled_acroform")?, c)?
+        assert result.total_pages == 3 && result.pages.len() == 1 && result.pages[0].page_number == 2
+    }
+}
+
+test "page numbers that can't be read are refused" {
+    provide { std.sys.Host, Pdfium } {
+        let c = plain()
+        c.target_pages = .Some("5-1")
+        assert error_of(fixture("sample")?, c) == "invalid --target-pages: invalid range: 5-1"
+    }
+}
+
+test "why a file can't be opened" {
+    provide { std.sys.Host, Pdfium } {
+        assert error_of(std.bytes.of_str("not a PDF"), plain()) == "PDF error: invalid PDF format"
+        match (try parse_file("no/such/file.pdf", plain())) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "PDF error: file not found"
+        }
+    }
+}
+
+test "an image folder needs image extraction" {
+    let c = plain()
+    c.image_output_dir = .Some("images")
+    assert (try check_output_config(c)).is_err()
+    c.extract_images = true
+    check_output_config(c)?
+}
+
+test "what is not ported yet is refused" {
+    check_ported(plain())?
+    let c = plain()
+    c.extract_annotations = true
+    c.include_complexity = true
+    match (try check_ported(c)) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message() == "not ported yet: extracting annotations, complexity signals"
+    }
+    for c in [LiteParseConfig { ocr_enabled: true }, LiteParseConfig { output_format: .Markdown }, LiteParseConfig { image_mode: .Embed }] {
+        assert (try check_ported(c)).is_err()
+    }
+}
+
+priv fn corrected(name: str, move corrections: Vec<PageOrientationCorrection>) -> ParsedPage needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError, std.sys.IoError } {
+    let c = plain()
+    c.page_orientation_corrections = move corrections
+    parse_bytes(fixture(name)?, c)?.pages[0].clone()
+}
+
+test "a page upside down reads upright, with its boxes where they are shown" {
+    provide { std.sys.Host, Pdfium } {
+        let upright = corrected("sample", [])?
+        let turned = corrected("sample_rotated_180", [])?
+        assert turned.text == upright.text
+        assert (turned.text_items[0].y - upright.text_items[0].y).abs() > 1.0
+    }
+}
+
+test "a correction gives back the upright page" {
+    provide { std.sys.Host, Pdfium } {
+        let upright = corrected("sample", [])?
+        for (name, angle) in [("sample_rotated_180", 180u16), ("sample_rotated_90cw", 90u16)] {
+            let page = corrected(name, [PageOrientationCorrection { page: 1, angle }])?
+            assert page.text == upright.text
+            assert page.page_width == upright.page_width && page.page_height == upright.page_height
+        }
+    }
+}
+
+test "corrections for pages that aren't there are skipped" {
+    provide { std.sys.Host, Pdfium } {
+        let page = corrected("sample", [PageOrientationCorrection { page: 7, angle: 180 }, PageOrientationCorrection { page: 1, angle: 0 }])?
+        assert page.text == corrected("sample", [])?.text
+    }
+}
+
+test "a correction needs a right angle" {
+    provide { std.sys.Host, Pdfium } {
+        let c = plain()
+        c.page_orientation_corrections = [PageOrientationCorrection { page: 1, angle: 45 }]
+        let message = error_of(fixture("sample")?, c)
+        assert message.starts_with("invalid config: ") && message.contains("45")
+    }
+}
+
+test "the pages of a file full of images are read in groups" {
+    let mib: u64 = 1024 * 1024
+    assert page_groups(64 * mib, 8, .None, 1000) == [[1], [2], [3], [4], [5], [6], [7], [8]]
+    assert page_groups(12 * mib, 6, .None, 1000) == [[1, 2, 3, 4], [5, 6]]
+    assert page_groups(100, 1000, .None, 3) == [[1, 2, 3]]
+    let targets: Set<u32> = Set.new()
+    for n in [2u32, 5u32, 9u32] { let _ = targets.insert(n) }
+    assert page_groups(12 * mib, 6, .Some(move targets), 1000) == [[2, 5]]
+    assert page_groups(12 * mib, 0, .None, 1000).is_empty()
+}
+
+/// Five pages of about 3 MB each, the third missing, the others with a form field. Opening the
+/// document again would lose a field here, as earlier pages have taken the form away.
+test "once a form field was made part of its page, the document stays open" {
+    provide { std.sys.Host, Pdfium } {
+        let filler = Vec.filled(3_000_000, 32u8)
+        let pad = std.text.from_utf8(filler)?
+        let objects: Vec<str> = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 10 0 R 14 0 R 18 0 R] >> >>"
+            "<< /Type /Pages /Kids [4 0 R 8 0 R null 12 0 R 16 0 R] /Count 5 >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        ]
+        for number in [1u64, 2, 4, 5] {
+            let at = objects.len() + 1
+            let value = "BT /F1 9 Tf 2 4 Td (Field $number) Tj ET"
+            objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${at + 1} 0 R /Annots [${at + 2} 0 R] >>")
+            objects.push(stream_of("BT /F1 11 Tf 50 100 Td (Own text $number) Tj ET$pad"))
+            objects.push("<< /Type /Annot /Subtype /Widget /FT /Tx /T (f$number) /V (Field $number) /Rect [50 600 250 620] /F 4 /AP << /N ${at + 3} 0 R >> >>")
+            objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >> /Length ${value.len()} >>\nstream\n$value\nendstream")
+        }
+        let data = pdf_of(objects)
+        assert page_groups(data.len(), 5, .None, 1000).len() > 1
+        let c = plain()
+        c.continue_on_page_error = true
+        let result = parse_bytes(data, c)?
+        assert (result.pages.map { p => p.page_number }) == [1, 2, 4, 5]
+        for p in result.pages {
+            assert p.text.contains("Own text ${p.page_number}") && p.text.contains("Field ${p.page_number}")
+        }
+    }
+}
+
+/// Five pages of about 3 MB each, so that the document is opened again on the way.
+test "opening the document again changes no page" {
+    provide { std.sys.Host, Pdfium } {
+        let filler = Vec.filled(3_000_000, 32u8)
+        let pad = std.text.from_utf8(filler)?
+        let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R 12 0 R] /Count 5 >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+        for i in 1..6 {
+            objects.push("<< /Type /Page /Parent 2 0 R /Rotate 90 /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.len() + 2} 0 R >>")
+            objects.push(stream_of("BT /F1 12 Tf 72 700 Td (The text of page number $i) Tj ET$pad"))
+        }
+        let data = pdf_of(objects)
+        assert page_groups(data.len(), 5, .None, 1000).len() > 1
+        let result = parse_bytes(data, plain())?
+        assert result.pages.len() == 5
+        for i in 0..5 {
+            assert result.pages[i].text.contains("number ${i + 1}")
+            assert result.pages[i].page_width == 842.0
+            assert result.pages[i].text_items[0].x == result.pages[0].text_items[0].x
+        }
+    }
+}
+
+test "a bookmark under two parents is there twice" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"
+            "<< /First 5 0 R /Last 6 0 R >>"
+            "<< /Title (One) /Next 6 0 R /First 7 0 R /Dest [3 0 R /XYZ 0 700 0] >>"
+            "<< /Title (Two) /First 7 0 R /Dest [3 0 R /Fit] >>"
+            "<< /Title (Shared) /Dest [3 0 R /FitH 5] >>"
+        ])
+        let outline = parse_bytes(data, plain())?.outline
+        assert (outline.map { o => o.title.clone() }) == ["One", "Shared", "Two", "Shared"]
+    }
+}
+
+test "bookmarks that go round in a circle are read once" {
+    provide { std.sys.Host, Pdfium } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"
+            "<< /Type /Outlines /First 5 0 R /Last 6 0 R >>"
+            "<< /Title (One) /Parent 4 0 R /Next 6 0 R /First 7 0 R /Dest [3 0 R /XYZ 0 700 0] >>"
+            "<< /Title <FEFF00540077006F> /Parent 4 0 R /Next 5 0 R /Dest [3 0 R /Fit] >>"
+            "<< /Title (Child) /Parent 5 0 R /First 5 0 R /A << /S /GoTo /D [3 0 R /XYZ null 600 null] >> >>"
+        ])
+        let outline = parse_bytes(data, plain())?.outline
+        assert (outline.map { o => o.title.clone() }) == ["One", "Child", "Two"]
+        assert (outline.map { o => o.level }) == [1, 2, 1]
+        assert (outline.map { o => o.y_pdf }) == [.Some(700.0f32), .Some(600.0f32), .None]
+    }
+}
+
+/// Values from LiteParse, down to the last digit.
+test "upside-down text has LiteParse's rotation and font metrics" {
+    provide { std.sys.Host, Pdfium } {
+        let c = plain()
+        c.extract_text_metadata = true
+        for (size, ascent, descent) in [("7.3", 8.064339f32, -1.9115468f32), ("8.7", 9.610922f32, -2.2781446f32), ("9.1", 10.052794f32, -2.3828847f32), ("10.3", 11.378443f32, -2.6971123f32), ("13.3", 14.692575f32, -3.4826846f32)] {
+            let result = parse_bytes(one_page_pdf("Helvetica", "BT /F1 -$size Tf 300 400 Td (Upside down) Tj ET"), c)?
+            let item = result.pages[0].text_items[0].clone()
+            assert item.rotation == 180.0
+            assert item.font_ascent == .Some(ascent) && item.font_descent == .Some(descent)
+        }
+    }
+}

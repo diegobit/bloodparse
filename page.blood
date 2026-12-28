@@ -13,6 +13,13 @@ pub struct PageOptions {
     skip_diagonal: bool = false
 }
 
+pub struct ExtractedPage {
+    page: Page
+    /// Its form fields were made part of the page in the open document, which takes the form
+    /// itself away from the pages after it.
+    flattened: bool
+}
+
 pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
     let markdown = c.output_format == .Markdown
     PageOptions {
@@ -32,13 +39,13 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
 
 /// Reads page `index`, counted from 0. A page whose text reads sideways is turned upright, in
 /// the open document too.
-pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> Page needs { Pdfium } fails { ParseError } {
-    let .Some(page) = Pdfium.load_page(doc, index) else { fail .BadPage }
+pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage needs { Pdfium } fails { ParseError } {
+    let .Some(page) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
     let turns = upright_turns(page)
     if turns != 0 {
         Pdfium.set_rotation(page, (Pdfium.rotation(page) + turns.to_i32()) % 4)
         Pdfium.close_page(page)
-        let .Some(turned) = Pdfium.load_page(doc, index) else { fail .BadPage }
+        let .Some(turned) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
         page = turned
     }
     // closed before the page is flattened, and at the end otherwise
@@ -58,16 +65,17 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> Page needs { 
 
     let rects = widget_text_rects(page, g)
     let items: Vec<TextItem> = []
+    let flattened = false
     if rects.is_empty() {
         items = read_items(doc, page, g, text)?
     } else {
         // PDFium keeps only one of two texts that start at the same point, so a field's value can
         // knock out the page's own text under it: read that first
         let before = if text_lies_under(page, g, rects) { read_items(doc, page, g, text)? } else { [] }
-        let _ = flatten_widgets(page)
+        flattened = flatten_widgets(page)
         Pdfium.close_page(page)
         open = false
-        let .Some(flat) = Pdfium.load_page(doc, index) else { fail .BadPage }
+        let .Some(flat) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
         defer Pdfium.close_page(flat)
         items = read_items(doc, flat, with_view_of(flat, g), text)?
         restore_covered_text(mut items, before, rects)
@@ -93,11 +101,11 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> Page needs { 
         image_refs
     }
     apply_content_filters(mut out, options.crop_box, options.skip_diagonal)
-    out
+    ExtractedPage { page: out, flattened }
 }
 
 priv fn read_items(doc: Doc, page: PageH, g: PageGeometry, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } fails { ParseError } {
-    let .Some(text) = Pdfium.load_text(page) else { fail .BadPage }
+    let .Some(text) = Pdfium.load_text(page) else { fail .Pdf(.OperationFailed) }
     defer Pdfium.close_text(text)
     page_text_items(page, text, g, reads_right_to_left(doc), options)
 }

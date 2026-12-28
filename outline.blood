@@ -1,0 +1,70 @@
+/// The document's bookmarks. Ported from `extract_outline` in LiteParse
+/// crates/liteparse/src/extract.rs and `outline` in crates/pdfium/src/document.rs.
+///
+/// PDFium leaves bookmarks that lead back to themselves to the caller, and LiteParse goes round
+/// them without end; here the walk turns back there. It also stops at a million bookmarks, as a
+/// small file can make a tree that doubles at every level.
+namespace bloodparse;
+
+priv const MAX_BOOKMARKS: u64 = 1_000_000
+
+/// A step of the walk: read a bookmark, or be done with it and all that follows from it.
+@derive(Copy)
+priv enum BookmarkStep { Read { bookmark: BookmarkH, level: u8 }, Done { bookmark: BookmarkH } }
+
+/// The bookmarks that point at a page of this document, parents before children. One that two
+/// others lead to is there twice, as in LiteParse.
+pub fn read_outline(doc: Doc) -> Vec<OutlineTarget> needs { Pdfium } {
+    let out: Vec<OutlineTarget> = []
+    // those that led to the one being read: the ones before it on its level, their parent and so on
+    let above: Set<BookmarkH> = Set.new()
+    let count: u64 = 0
+    let todo: Vec<BookmarkStep> = []
+    if Pdfium.first_bookmark(doc, .None) is .Some(b) { todo.push(.Read { bookmark: b, level: 1 }) }
+    while !todo.is_empty() && count < MAX_BOOKMARKS {
+        let step = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        match step {
+            .Done { bookmark } => { let _ = above.remove(bookmark) }
+            .Read { bookmark, level } => {
+                if !above.insert(bookmark) { continue }
+                count += 1
+                let (page, y) = bookmark_target(doc, bookmark)
+                if page is .Some(page_index) {
+                    out.push(OutlineTarget { level, title: bookmark_title(bookmark), page_index, y_pdf: y })
+                }
+                // the last one in comes first: children, then the next on this level
+                todo.push(.Done { bookmark })
+                if Pdfium.next_bookmark(doc, bookmark) is .Some(b) { todo.push(.Read { bookmark: b, level }) }
+                if Pdfium.first_bookmark(doc, .Some(bookmark)) is .Some(b) {
+                    todo.push(.Read { bookmark: b, level: if level == 255 { 255 } else { level + 1 } })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn bookmark_title(b: BookmarkH) -> str needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len = Pdfium.bookmark_title(b, mut none)
+    if len < 2 { return "" }
+    let buf = Vec.filled(len, 0u8)
+    let written = std.num.min(Pdfium.bookmark_title(b, mut buf), len) / 2 * 2
+    if written < 2 { return "" }
+    if buf[written - 1] == 0 && buf[written - 2] == 0 { written -= 2 }
+    utf16_text(buf[0..written])
+}
+
+/// The page a bookmark goes to, counted from 0, and how far up it.
+priv fn bookmark_target(doc: Doc, b: BookmarkH) -> (Option<i32>, Option<f32>) needs { Pdfium } {
+    let dest = Pdfium.bookmark_dest(doc, b)
+    if dest.is_none() && Pdfium.bookmark_action(b) is .Some(a) { dest = Pdfium.action_dest(doc, a) }
+    let .Some(d) = dest else { return (.None, .None) }
+    let index = Pdfium.dest_page(doc, d)
+    let page: Option<i32> = if index >= 0 { .Some(index) } else { .None }
+    let (has_x, has_y, has_zoom) = (0i32, 0i32, 0i32)
+    let (x, y, zoom) = (0f32, 0f32, 0f32)
+    let ok = Pdfium.dest_location(d, mut has_x, mut has_y, mut has_zoom, mut x, mut y, mut zoom) != 0
+    (page, if ok && has_y != 0 { .Some(y) } else { .None })
+}

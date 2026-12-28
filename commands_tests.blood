@@ -1,0 +1,72 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/main.rs and tests/batch_cli.rs.
+namespace bloodparse;
+
+priv fn parse_config(args: [str]) -> LiteParseConfig fails { CommandError, cli.Usage } {
+    let all: Vec<str> = ["parse", "document.pdf"]
+    for a in args { all.push(a.clone()) }
+    match cli.parse_versioned<Command>(NAME, VERSION, all)? {
+        .Parse(c) => c.config()?
+        _ => fail .Failed("another command")
+    }
+}
+
+priv fn batch_config(args: [str]) -> LiteParseConfig fails { CommandError, cli.Usage } {
+    let all: Vec<str> = ["batch-parse", "input", "output"]
+    for a in args { all.push(a.clone()) }
+    match cli.parse_versioned<Command>(NAME, VERSION, all)? {
+        .BatchParse(c) => c.config()?
+        _ => fail .Failed("another command")
+    }
+}
+
+test "the flags for metadata, form fields and structure work for one file and for batches" {
+    assert parse_config(["--extract-text-metadata"])?.extract_text_metadata
+    assert batch_config(["--extract-text-metadata"])?.extract_text_metadata
+    assert parse_config(["--extract-form-fields"])?.extract_form_fields
+    assert batch_config(["--extract-form-fields"])?.extract_form_fields
+    assert parse_config(["--extract-structure-tree"])?.extract_structure_tree
+    assert batch_config(["--extract-structure-tree"])?.extract_structure_tree
+}
+
+test "defaults are LiteParse's" {
+    let c = parse_config([])?
+    assert c.output_format == .Text && c.ocr_enabled && c.max_pages == 1000 && c.extract_links
+    assert c.image_mode == .Placeholder && c.target_pages.is_none() && !c.quiet
+}
+
+test "options reach the configuration" {
+    let c = parse_config(["--format", "JSON", "--no-ocr", "--target-pages", "1-2", "--password", "pw", "-q", "--max-pages=3", "--ocr-server-header", "A: b:c"])?
+    assert c.output_format == .Json && !c.ocr_enabled && c.quiet && c.max_pages == 3
+    assert c.target_pages == .Some("1-2") && c.password == .Some("pw")
+    assert c.ocr_server_headers[0].name == "A" && c.ocr_server_headers[0].value == "b:c"
+}
+
+priv fn refuses(args: [str]) -> bool {
+    let c: Option<LiteParseConfig> = try parse_config(args)
+    c.is_none()
+}
+
+test "values that make no sense are refused" {
+    assert refuses(["--format", "xml"])
+    assert refuses(["--image-mode", "all"])
+    assert refuses(["--ocr-backend", "none"])
+    assert refuses(["--ocr-server-header", "nothing"])
+    assert refuses(["--ocr-server-header", ": x"])
+    assert refuses(["--no-such-option"])
+}
+
+test "a batch stops at a collision before it makes the output directory" {
+    provide { std.sys.Host, Pdfium } {
+        // the test runner removes it
+        let root = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
+        std.sys.Fs.make_dir_all("$root/input")?
+        std.sys.Fs.write("$root/input/report.pdf", std.sys.Fs.read("fixtures/pdf/sample.pdf")?)?
+        let args: Vec<str> = ["batch-parse", "$root/input", "$root/output", "--format", "json", "--no-ocr", "-q"]
+        assert run(args) == 0
+        assert "${std.sys.Fs.read_text("$root/output/report.json")?}" == std.sys.Fs.read_text("fixtures/expected/sample.json")?.trim()
+        std.sys.Fs.remove_tree("$root/output")?
+        std.sys.write_text("$root/input/report.svg", "<svg/>")?
+        assert run(args) == 1
+        assert !std.sys.Fs.exists("$root/output")?
+    }
+}

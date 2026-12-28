@@ -16,6 +16,8 @@ namespace bloodparse;
 @repr(transparent) @derive(Copy) pub struct AnnotH { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct LinkH { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct ActionH { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct BookmarkH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct DestH { priv raw: u64 }
 /// The caller closes it, before its page. Elements live as long as their tree.
 @repr(transparent) @derive(Copy) pub struct StructTreeH { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct StructElementH { priv raw: u64 }
@@ -63,10 +65,22 @@ const OBJ_FORM: i32 = 5
 pub extern service Pdfium {
     fn init() = "FPDF_InitLibrary";
     fn load(data: [u8], password: Option<std.ffi.CStr>) -> Option<Doc> = "FPDF_LoadMemDocument64";
+    /// Why the last `load` failed.
+    fn last_error() -> u64 = "FPDF_GetLastError";
     fn close(doc: Doc) = "FPDF_CloseDocument";
     fn page_count(doc: Doc) -> i32 = "FPDF_GetPageCount";
     fn page_label(doc: Doc, index: i32, mut buf: [u8]) -> u64 = "FPDF_GetPageLabel";
     fn viewer_name(doc: Doc, key: std.ffi.CStr, mut buf: [u8]) -> u64 = "FPDF_VIEWERREF_GetName";
+
+    /// `.None` for the first bookmark of the document.
+    fn first_bookmark(doc: Doc, parent: Option<BookmarkH>) -> Option<BookmarkH> = "FPDFBookmark_GetFirstChild";
+    fn next_bookmark(doc: Doc, bookmark: BookmarkH) -> Option<BookmarkH> = "FPDFBookmark_GetNextSibling";
+    fn bookmark_title(bookmark: BookmarkH, mut buf: [u8]) -> u64 = "FPDFBookmark_GetTitle";
+    fn bookmark_dest(doc: Doc, bookmark: BookmarkH) -> Option<DestH> = "FPDFBookmark_GetDest";
+    fn bookmark_action(bookmark: BookmarkH) -> Option<ActionH> = "FPDFBookmark_GetAction";
+    fn action_dest(doc: Doc, action: ActionH) -> Option<DestH> = "FPDFAction_GetDest";
+    fn dest_page(doc: Doc, dest: DestH) -> i32 = "FPDFDest_GetDestPageIndex";
+    fn dest_location(dest: DestH, mut has_x: i32, mut has_y: i32, mut has_zoom: i32, mut x: f32, mut y: f32, mut zoom: f32) -> i32 = "FPDFDest_GetLocationInPage";
 
     fn load_page(doc: Doc, index: i32) -> Option<PageH> = "FPDF_LoadPage";
     fn close_page(page: PageH) = "FPDF_ClosePage";

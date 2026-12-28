@@ -1,47 +1,8 @@
 namespace bloodparse;
 
-@derive(Copy)
-pub enum ParseError { BadPdf, BadPage }
-
 /// Keeps `v` alive to the end of the block that defers this.
 fn keep<T>(_v: T) {}
 
-/// `bloodparse FILE` prints the words of a PDF, one a line: page, x, y, width, height, text.
-/// `bloodparse FILE --items` prints each page as it is read, as a line of JSON; with
-/// `--markdown` too, as the Markdown output needs it.
-/// `bloodparse FILE --layout [--markdown]` does the same after layout.
-pub fn main() fails { std.sys.IoError, ParseError } {
-    provide { std.sys.Host, Pdfium } {
-        let args = std.os.args()
-        let items = args.contains("--items")
-        let layout = args.contains("--layout")
-        let markdown = args.contains("--markdown")
-        let config = LiteParseConfig { emit_word_boxes: !items && !layout }
-        if markdown {
-            config = LiteParseConfig { output_format: .Markdown, emit_word_boxes: true, extract_text_metadata: true, extract_content_bounds: true }
-        }
-        let options = PageOptions.from_config(config)
-        let data = std.sys.Fs.read(args[0])?
-        // PDFium keeps pointing at `data` after load; Blood would free it after its last use.
-        defer keep(data)
-        Pdfium.init()
-        let .Some(doc) = Pdfium.load(data, .None) else { fail .BadPdf }
-        defer Pdfium.close(doc)
-        for p in 0..Pdfium.page_count(doc) {
-            let page = extract_page(doc, p, options)?
-            if layout {
-                std.sys.Stdio.write_out("${std.json.encode(project_page(page, markdown))}\n")?
-                continue
-            }
-            if items {
-                std.sys.Stdio.write_out("${std.json.encode(page)}\n")?
-                continue
-            }
-            for item in page.text_items {
-                for w in item.words {
-                    std.sys.Stdio.write_out("${p + 1}\t${w.x}\t${w.y}\t${w.width}\t${w.height}\t${w.text}\n")?
-                }
-            }
-        }
-    }
+pub fn main() -> u8 {
+    provide { std.sys.Host, Pdfium } { run(std.os.args()) }
 }

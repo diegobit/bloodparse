@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Compare ./bp with the saved LiteParse outputs, by word count per PDF."""
-import collections, os, pathlib, re, subprocess, sys
+"""Compare the text and JSON ./bp prints with the saved LiteParse outputs, byte for byte."""
+import difflib, os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-# Known gaps: words we expect to be missing. Lower these as features land; never raise them.
-KNOWN_MISSING = {}
 lib = str(ROOT / "vendor/lib")
 env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 bad = 0
 for pdf in sorted((ROOT / "fixtures/pdf").glob("*.pdf")):
-    run = subprocess.run([ROOT / "bp", pdf], capture_output=True, text=True, env=env)
-    text = (ROOT / f"fixtures/expected/{pdf.stem}.txt").read_text()
-    want = collections.Counter(re.sub(r"^--- Page \d+ ---$", "", text, flags=re.M).split())
-    got = collections.Counter(l.split("\t")[-1] for l in run.stdout.splitlines())
-    missing, extra = sum((want - got).values()), sum((got - want).values())
-    ok = run.returncode == 0 and extra == 0 and missing == KNOWN_MISSING.get(pdf.stem, 0)
-    bad += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {pdf.stem}: want {sum(want.values())}, missing {missing}, extra {extra}, exit {run.returncode}")
+    for name, extension in (("text", "txt"), ("json", "json")):
+        run = subprocess.run([ROOT / "bp", "parse", pdf, "--no-ocr", "--quiet", "--format", name], capture_output=True, env=env)
+        want = (ROOT / f"fixtures/expected/{pdf.stem}.{extension}").read_bytes()
+        ok = run.returncode == 0 and run.stdout == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {pdf.stem}.{extension}: {len(want)} bytes, exit {run.returncode}")
+        if not ok:
+            a, b = (s.decode(errors="replace").splitlines() for s in (want, run.stdout))
+            print("\n".join(list(difflib.unified_diff(a, b, "LiteParse", "bp", n=0, lineterm=""))[:20]), run.stderr.decode(errors="replace")[-300:])
 sys.exit(bool(bad))

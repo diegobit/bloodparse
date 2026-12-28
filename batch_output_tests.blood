@@ -1,0 +1,71 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/batch_output.rs and
+/// crates/liteparse/src/conversion.rs.
+namespace bloodparse;
+
+test "a batch refuses inputs that would write the same file" {
+    match (try batch_output_paths(["docs/other.pdf", "docs/report.pdf", "docs/report.png"], "docs", "out", "txt")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message() == "output path collision: docs/report.pdf and docs/report.png would both write to out/report.txt"
+    }
+}
+
+test "a batch folds case only where the file system does" {
+    let files = ["docs/Report.pdf", "docs/report.svg"]
+    assert (try output_paths(files, "docs", "out", "json", true)).is_err()
+    assert output_paths(files, "docs", "out", "json", false)? == ["out/Report.json", "out/report.json"]
+}
+
+test "a batch keeps subdirectories apart" {
+    assert batch_output_paths(["docs/report.pdf", "docs/nested/report.png"], "docs", "out", "txt")? == ["out/report.txt", "out/nested/report.txt"]
+}
+
+test "output names replace the last extension only" {
+    assert batch_output_paths(["./a.b.pdf", "./.pdf", "./x.y/plain"], ".", "out/", "txt")? == ["out/a.b.txt", "out/.pdf.txt", "out/x.y/plain.txt"]
+}
+
+test "a batch finds files by extension, sorted" {
+    provide { std.sys.Host } {
+        // the test runner removes it
+        let root = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
+        for name in ["b.PDF", "a.pdf", "c.docx", "d.exe", "sub/e.pdf"] {
+            std.sys.Fs.make_dir_all("$root/sub")?
+            std.sys.write_text("$root/$name", "x")?
+        }
+        assert collect_files(root, false, .None)?.files == ["$root/a.pdf", "$root/b.PDF", "$root/c.docx"]
+        assert collect_files(root, true, .Some("Pdf"))?.files == ["$root/a.pdf", "$root/b.PDF", "$root/sub/e.pdf"]
+        assert collect_files(root, false, .Some(".exe"))?.files == ["$root/d.exe"]
+    }
+}
+
+test "a directory whose name is not UTF-8 is reported, not skipped" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(root).join([100, 255, 46, 112, 100, 102]), 448)?
+        let found = collect_files(root, true, .None)?
+        assert found.files.is_empty() && found.unlisted == ["$root/d\u{fffd}.pdf"]
+        // nor is it a file when directories are left out
+        let flat = collect_files(root, false, .None)?
+        assert flat.files.is_empty() && flat.unlisted.is_empty()
+    }
+}
+
+test "is pdf" {
+    for yes in ["foo.pdf", "foo.PDF", "/abs/dir/Bar.Pdf"] { assert is_pdf(yes) }
+    for no in ["foo.docx", "foo", "", ".pdf", "a.pdf/b"] { assert !is_pdf(no) }
+}
+
+test "is supported extension" {
+    for yes in ["a.pdf", "A.DOCX", "a.pptx", "a.xlsx", "a.png", "a.svg"] { assert is_supported_extension(yes) }
+    for no in ["a.exe", "noext"] { assert !is_supported_extension(no) }
+}
+
+test "other files are refused, each with its reason" {
+    match (try check_input("/some/file.xyz")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message() == "conversion error: unsupported file format: .xyz"
+    }
+    match (try check_input("a.docx")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message().contains("not ported yet")
+    }
+}

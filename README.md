@@ -3,8 +3,8 @@
 A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's local document parser,
 to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
 
-**Status: early.** It reads text with its position, font and style, lays it out in lines, columns and regions,
-and prints each word with its page and box. No text, JSON, Markdown or OCR output yet.
+**Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text
+or JSON. No Markdown and no OCR yet, so a scan comes out empty.
 See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
 Blood is pre-alpha, so don't use this in production.
 
@@ -12,10 +12,14 @@ Blood is pre-alpha, so don't use this in production.
 scripts/setup.sh                      # Blood 0.0.25 and PDFium; needs Clang 16+
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
-LD_LIBRARY_PATH=vendor/lib ./bp fixtures/pdf/sample.pdf
+export LD_LIBRARY_PATH=vendor/lib
+./bp parse fixtures/pdf/sample.pdf --no-ocr                  # text
+./bp parse fixtures/pdf/sample.pdf --no-ocr --format json    # text with boxes, fonts and bookmarks
+./bp batch-parse fixtures/pdf out --no-ocr                   # every PDF in a directory
 ```
 
-Output columns: page, x, y, width, height, word (origin top left). With `--items` it prints what it read
-from each page as a line of JSON, and with `--layout` each page after layout, for checking against LiteParse.
+The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
+`-o FILE` and more (`./bp parse --help`). LiteParse runs OCR unless told not to; as that isn't ported,
+`--no-ocr` is needed for now. An option that needs a part not ported yet stops with a message.
 
 Apache-2.0. See [NOTICE](NOTICE).
