@@ -69,9 +69,10 @@ priv struct OcrPage { outcome: PageOcrOutcome, image: OcrPixels, options: OcrOpt
 /// one. A page is only rendered when it can be sent right away, always by the calling thread, as PDFium allows no
 /// other. The outcomes are in the order the pages were sent, whichever was read first. A page the engine fails on
 /// doesn't stop the others.
+/// Before each wait for an answer, `next` is called with false: it must give no page then, but can use the time.
 /// Inlined, as Blood otherwise refuses a `next` that uses PDFium: it can't tell that no task runs it.
 @inline
-fn run_ocr(workers: u64, next: || -> Result<Option<OcrPage>, ParseError>) -> Vec<PageOcrOutcome> needs { OcrEngine, std.tasks.Tasks } fails { ParseError } {
+fn run_ocr(workers: u64, next: (bool) -> Result<Option<OcrPage>, ParseError>) -> Vec<PageOcrOutcome> needs { OcrEngine, std.tasks.Tasks } fails { ParseError } {
     let jobs: std.sync.Channel<OcrJob> = std.sync.Channel.unbounded<OcrJob>()
     defer { jobs.release() }
     let finished: std.sync.Channel<OcrAnswer> = std.sync.Channel.unbounded<OcrAnswer>()
@@ -87,19 +88,20 @@ fn run_ocr(workers: u64, next: || -> Result<Option<OcrPage>, ParseError>) -> Vec
                 record_answer(mut outcomes, move a)
                 running -= 1
             }
-            if !more || running >= workers {
-                if running == 0 { break }
-                let answer: Option<OcrAnswer> = try finished.recv()
-                if answer is .Some(a) { record_answer(mut outcomes, move a) }
-                running -= 1
-                continue
-            }
-            let found = match move next() {
+            let can_send = more && running < workers
+            let found = match move next(can_send) {
                 .Ok(p) => p
                 .Err(e) => {
                     failure = .Some(e)
                     break
                 }
+            }
+            if !can_send {
+                if running == 0 { break }
+                let answer: Option<OcrAnswer> = try finished.recv()
+                if answer is .Some(a) { record_answer(mut outcomes, move a) }
+                running -= 1
+                continue
             }
             let .Some(page) = found else {
                 more = false
@@ -137,14 +139,30 @@ priv fn read_jobs(jobs: std.sync.Channel<OcrJob>, finished: std.sync.Channel<Ocr
 }
 
 /// Reads the pages of the PDF that need OCR. `pages` are the same pages as they were extracted, and
-/// `flattened` the numbers of those whose form fields that made part of them.
-pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+/// `flattened` the numbers of those whose form fields that made part of them. Meanwhile, `inputs` get their pictures.
+pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
     let options = OcrRunOptions.from_config(config, OcrEngine.prefers_grayscale())
     // every request and its duplicates hold a thread while they wait
     let most = std.tasks.Tasks.carrier_limit() / (2 + config.ocr_hedge_delays_ms.len())
     let workers = std.num.max(std.num.min(options.workers, most), 1u64)
     let at: u64 = 0
-    run_ocr(workers, || try next_ocr_page(input, pages, mut at, flattened, config, options))?
+    run_ocr(workers) { can_send =>
+        if can_send {
+            try next_ocr_page(input, pages, mut at, flattened, config, options)
+        } else { try add_passed_pictures(input, pages, at, config, mut inputs) }
+    }?
+}
+
+/// Adds the pictures of the pages before `pages[at]`. Always `.None`.
+priv fn add_passed_pictures(input: PdfInput, pages: [Page], at: u64, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
+    if at == 0 { return .None }
+    let last = pages[at - 1].page_number
+    if !(inputs.any { t => t.wants_picture && t.page_number <= last }) { return .None }
+    defer keep(input)
+    let doc = open_document(input, config)?
+    defer Pdfium.close(doc)
+    add_pictures(doc, mut inputs, last)
+    .None
 }
 
 /// The next page from `pages[at]` on that needs OCR. Opens the document anew each time, so that no page's streams

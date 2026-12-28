@@ -1,0 +1,342 @@
+/// Rows and columns of a model's table that are really parts of the ones beside them. Ported from
+/// LiteParse crates/liteparse/src/table_model/decode.rs.
+namespace bloodparse;
+
+/// The space between two boxes across, 0 when they overlap.
+priv fn space_across(a: [f64; 4], b: [f64; 4]) -> f64 { (a[0] - b[2]).max(b[0] - a[2]).max(0.0) }
+
+/// The columns left and right of `q`.
+priv fn cols_beside(q: u64, n_cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if q > 0 { out.push(q - 1) }
+    if q + 1 < n_cols { out.push(q + 1) }
+    out
+}
+
+/// Folds columns with at most one cell below the header into the nearest column beside them.
+priv fn fold_sparse_cols(mut g: ModelGrid, h: f64) {
+    let q: u64 = 0
+    while g.n_cols >= 3 && q < g.n_cols {
+        let own = g.cells.filter { c => c.c0 == q && c.c1 == q && !c.text.is_empty() }
+        let best: Option<u64> = .None
+        if (own.count { c => !g.head_rows.contains(c.r0) }) <= 1 {
+            let least = 1.5 * h
+            for t in cols_beside(q, g.n_cols) {
+                for b in g.cells {
+                    if b.c0 != t || b.c1 != t || b.text.is_empty() { continue }
+                    for a in own {
+                        let gap = space_across(a.bx, b.bx)
+                        if gap < least {
+                            least = gap
+                            best = .Some(t)
+                        }
+                    }
+                }
+            }
+        }
+        if best is .Some(t) {
+            fold_col(mut g, q, t)
+            q = 0
+        } else { q += 1 }
+    }
+}
+
+priv fn is_dash_text(t: str) -> bool {
+    let s = trim_both(t)
+    s == "-" || s == "–" || s == "—"
+}
+
+/// The filled cells below the header in column `q` alone, as places in `cells`.
+priv fn body_cells(g: ModelGrid, q: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..g.cells.len() {
+        let c = g.cells[k]
+        if c.c0 == q && c.c1 == q && c.r0 == c.r1 && !g.head_rows.contains(c.r0) && c.is_filled() { out.push(k) }
+    }
+    out
+}
+
+/// Accounts print a zero as a dash, set in from the right edge of the numbers. A column of only
+/// dashes folds into the numbers beside it when no row has both.
+priv fn fold_dash_cols(mut g: ModelGrid, h: f64) {
+    let q: u64 = 0
+    while g.n_cols >= 3 && q < g.n_cols {
+        let dashes = body_cells(g, q)
+        let headed = g.cells.any { c => c.c0 == q && c.c1 == q && g.head_rows.contains(c.r0) && c.is_filled() }
+        let best: Option<u64> = .None
+        if !dashes.is_empty() && !headed && (dashes.all { k => is_dash_text(g.cells[k].text) }) {
+            let least = 1.5 * h
+            for t in cols_beside(q, g.n_cols) {
+                let values = body_cells(g, t)
+                if !(values.any { k => is_lone_number(g.cells[k].text) }) { continue }
+                let clash = false
+                for k in values {
+                    if (dashes.any { d => g.cells[d].r0 == g.cells[k].r0 }) { clash = true }
+                }
+                if clash { continue }
+                for d in dashes {
+                    for v in values {
+                        let gap = space_across(g.cells[d].bx, g.cells[v].bx)
+                        if gap < least {
+                            least = gap
+                            best = .Some(t)
+                        }
+                    }
+                }
+            }
+        }
+        if best is .Some(t) { fold_col(mut g, q, t) } else { q += 1 }
+    }
+}
+
+/// Moves the cells of column `k` into column `t` beside it, and drops column `k`.
+priv fn fold_col(mut g: ModelGrid, k: u64, t: u64) {
+    let movers: Vec<u64> = []
+    for i in 0..g.cells.len() {
+        if g.cells[i].c0 == k && g.cells[i].c1 == k { movers.push(i) }
+    }
+    let gone = Vec.filled(g.cells.len(), false)
+    for i in movers {
+        let r = g.cells[i].r0
+        let there = g.cells.find_index { c => c.covers(r, t) }
+        if there is .Some(j) && j != i {
+            if !g.cells[i].text.is_empty() {
+                let (a, b) = if t < k { (g.cells[j].text.clone(), g.cells[i].text.clone()) } else { (g.cells[i].text.clone(), g.cells[j].text.clone()) }
+                g.cells[j].text = trim_both("$a $b").to_owned()
+            }
+            gone[i] = true
+        } else {
+            g.cells[i].c0 = t
+            g.cells[i].c1 = t
+        }
+    }
+    let kept: Vec<ModelCell> = []
+    for i in 0..g.cells.len() {
+        if gone[i] { continue }
+        let c = g.cells[i].clone()
+        if c.c0 <= k && k <= c.c1 && c.c0 < c.c1 {
+            c.c1 -= 1
+        } else if c.c0 > k {
+            c.c0 -= 1
+            c.c1 -= 1
+        }
+        kept.push(move c)
+    }
+    g.cells = move kept
+    g.n_cols -= 1
+}
+
+/// Whether a text is one number, with its sign, currency and percent sign.
+priv fn is_lone_number(t: str) -> bool {
+    let cs = to_chars(trim_both(t))
+    while !cs.is_empty() && cs[cs.len() - 1] == '%' { cs.truncate(cs.len() - 1) }
+    let digits = false
+    for c in cs {
+        if is_ascii_digit(c) { digits = true; continue }
+        match c {
+            ',' | ' ' | '+' | '-' | '.' | '(' | ')' | '$' | 0x20AC | 0xA3 => {}
+            _ => return false
+        }
+    }
+    digits
+}
+
+/// Whether a text starts a list item, such as `1.2 `, `(a) ` or a bullet.
+priv fn starts_list_item(t: str) -> bool {
+    let words = words_of(t)
+    if words.is_empty() { return false }
+    let first = to_chars(words[0])
+    if first.len() == 1 && "•·▪◦‣-–—*●○■□".contains(words[0]) { return true }
+    // the whole text is one word
+    if words.len() == 1 && trim_front(t) == words[0] { return false }
+    let (from, to) = (0u64, first.len())
+    while from < to && first[from] == '(' { from += 1 }
+    while to > from && (first[to - 1] == ')' || first[to - 1] == '.' || first[to - 1] == ':') { to -= 1 }
+    if from == to { return false }
+    let core = first[from..to].to_vec()
+    if core.len() == 1 && is_ascii_letter(core[0]) { return first.len() > 1 }
+    // numbers with a point between them
+    let after_digit = false
+    for c in core {
+        if is_ascii_digit(c) { after_digit = true } else if c == '.' && after_digit { after_digit = false } else { return false }
+    }
+    after_digit
+}
+
+/// How often `c` is in `t`.
+priv fn count_char(t: str, c: u32) -> u64 { to_chars(t).count { x => x == c } }
+
+const PHRASE_LINKS: str = " and of the for to in on or per by with from "
+
+/// Whether `below` reads as the next line of `above`.
+priv fn reads_on(above: str, below: str) -> bool {
+    let a = trim_both(above).to_owned()
+    let start = first_char(trim_front(below))
+    if is_lowercase(start) || start == '(' || start == '[' || start == '{' { return true }
+    let end = last_char(a)
+    if end == '-' || end == '/' || end == ',' || end == '(' || end == '&' { return true }
+    if count_char(a, '(') > count_char(a, ')') { return true }
+    let words = words_of(a)
+    !words.is_empty() && is_listed(PHRASE_LINKS, lower_text(words[words.len() - 1]))
+}
+
+/// The filled cells of row `r` alone, as places in `cells`.
+priv fn filled_in_row(g: ModelGrid, r: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..g.cells.len() {
+        if g.cells[k].r0 == r && g.cells[k].r1 == r && g.cells[k].is_filled() { out.push(k) }
+    }
+    out
+}
+
+priv fn top_of_cells(g: ModelGrid, ks: Vec<u64>) -> f64 {
+    let top = std.f64.INFINITY
+    for k in ks { top = top.min(g.cells[k].bx[1]) }
+    top
+}
+
+/// Adds the text of cell `from` after that of cell `to`.
+priv fn add_below(mut g: ModelGrid, to: u64, from: u64) {
+    g.cells[to].text = "${trim_both(g.cells[to].text)} ${trim_both(g.cells[from].text)}"
+    g.cells[to].bx = union_box(g.cells[to].bx, g.cells[from].bx)
+}
+
+/// The cell right above `c`, which starts in row `r` and lies under all of it.
+priv fn cell_above(g: ModelGrid, c: ModelCell, r: u64, filled: bool) -> Option<u64> {
+    g.cells.find_index { a => a.r0 < r && r - 1 <= a.r1 && a.c0 <= c.c0 && c.c1 <= a.c1 && (!filled || a.is_filled()) }
+}
+
+/// Folds a row into the one above when all its cells are the next lines of cells there: fewer than
+/// above, none a number, and much closer than the rows of the table are.
+priv fn fold_wrapped_rows(mut g: ModelGrid) {
+    let pitches: Vec<f64> = []
+    for r in 1..g.n_rows {
+        let (a, b) = (filled_in_row(g, r - 1), filled_in_row(g, r))
+        if a.len() >= 2 && b.len() >= 2 { pitches.push(top_of_cells(g, b) - top_of_cells(g, a)) }
+    }
+    if pitches.len() < 2 { return }
+    let pitch = median_f64(pitches)
+    let r: u64 = 1
+    while r < g.n_rows {
+        let here = filled_in_row(g, r)
+        let above = wrapped_from(g, r, here, pitch)
+        if above.is_empty() { r += 1; continue }
+        for k in 0..here.len() { add_below(mut g, above[k], here[k]) }
+        drop_grid_row(mut g, r)
+    }
+}
+
+/// For each of the cells `here` of row `r` the one above that it goes on from, or none when one
+/// doesn't.
+priv fn wrapped_from(g: ModelGrid, r: u64, here: Vec<u64>, pitch: f64) -> Vec<u64> {
+    if g.head_rows.contains(r) != g.head_rows.contains(r - 1) || (g.cells.any { c => c.r0 == r && c.r1 > r }) { return [] }
+    if here.len() >= filled_in_row(g, r - 1).len() { return [] }
+    let out: Vec<u64> = []
+    for k in here {
+        let c = g.cells[k]
+        let .Some(j) = cell_above(g, c, r, false) else { return [] }
+        if !g.cells[j].is_filled() || is_lone_number(c.text) || starts_list_item(c.text) { return [] }
+        if !(c.bx[1] - g.cells[j].bx[1] < 0.8 * pitch && c.bx[1] - g.cells[j].bx[3] < 0.5 * pitch) { return [] }
+        out.push(j)
+    }
+    out
+}
+
+/// Folds a row down into the one below, for labels over several lines with their values on the
+/// last.
+priv fn fold_wrapped_labels(mut g: ModelGrid) {
+    let heights: Vec<f64> = []
+    for c in g.cells {
+        if c.is_filled() { heights.push(c.bx[3] - c.bx[1]) }
+    }
+    if heights.is_empty() { return }
+    let line = median_f64(heights)
+    let r = std.num.max(g.n_rows, 1) - 1
+    while r > 0 {
+        r -= 1
+        if g.head_rows.contains(r) || g.head_rows.contains(r + 1) || (g.cells.any { c => c.r0 != c.r1 && c.r0 <= r + 1 && r <= c.r1 }) { continue }
+        let (here, below) = (filled_in_row(g, r), filled_in_row(g, r + 1))
+        if here.is_empty() || (here.any { k => is_lone_number(g.cells[k].text) }) || !(below.any { k => is_lone_number(g.cells[k].text) }) { continue }
+        let goes_on: Vec<u64> = []
+        for k in here {
+            let a = g.cells[k]
+            let .Some(at) = below.find_index { j => g.cells[j].c0 == a.c0 && g.cells[j].c1 == a.c1 } else { break }
+            let b = g.cells[below[at]]
+            let start = first_char(trim_front(b.text))
+            // a bracket opens a part of its own, unless one is still open above
+            if (start == '(' || start == '[' || start == '{') && count_char(a.text, '(') <= count_char(a.text, ')') { break }
+            let h = (b.bx[3] - b.bx[1]).max(line)
+            if is_lone_number(b.text) || starts_list_item(b.text) || !reads_on(a.text, b.text) || !(h > 0.0 && b.bx[1] - a.bx[3] < 0.6 * h) { break }
+            goes_on.push(below[at])
+        }
+        if goes_on.len() != here.len() { continue }
+        for k in 0..here.len() {
+            let (from, to) = (here[k], goes_on[k])
+            g.cells[to].text = "${trim_both(g.cells[from].text)} ${trim_both(g.cells[to].text)}"
+            g.cells[to].bx = union_box(g.cells[to].bx, g.cells[from].bx)
+            g.cells[from].text = ""
+        }
+        drop_grid_row(mut g, r)
+    }
+}
+
+/// Drops row `r`, whose text is elsewhere now.
+priv fn drop_grid_row(mut g: ModelGrid, r: u64) {
+    g.cells.retain { c => c.r0 != r || c.r1 != r }
+    for k in 0..g.cells.len() {
+        if g.cells[k].r0 > r {
+            g.cells[k].r0 -= 1
+            g.cells[k].r1 -= 1
+        } else if g.cells[k].r1 >= r { g.cells[k].r1 -= 1 }
+    }
+    g.head_rows.retain { h => h != r }
+    for k in 0..g.head_rows.len() {
+        if g.head_rows[k] > r { g.head_rows[k] -= 1 }
+    }
+    g.n_rows -= 1
+}
+
+/// How many rows at the top may be lines of a header, four at most: those without numbers, or
+/// those marked as header rows.
+priv fn header_zone(g: ModelGrid) -> u64 {
+    let marked: u64 = 0
+    while marked < g.n_rows && g.head_rows.contains(marked) { marked += 1 }
+    let z: u64 = 0
+    while z < std.num.min(g.n_rows, 4) {
+        let f = filled_in_row(g, z)
+        if f.is_empty() || (f.any { k => is_lone_number(g.cells[k].text) }) { break }
+        z += 1
+    }
+    std.num.min(std.num.max(z, marked), 4)
+}
+
+/// Folds header rows that only hold the next lines of the headers above them.
+priv fn fold_wrapped_headers(mut g: ModelGrid) {
+    let r: u64 = 1
+    while r < header_zone(g) {
+        let here = filled_in_row(g, r)
+        let .Some(above) = header_wrapped_from(g, r, here) else {
+            r += 1
+            continue
+        }
+        for k in 0..here.len() { add_below(mut g, above[k], here[k]) }
+        drop_grid_row(mut g, r)
+    }
+}
+
+/// For each of the cells `here` of row `r` the header above that it goes on from, or `.None`
+/// when one doesn't.
+priv fn header_wrapped_from(g: ModelGrid, r: u64, here: Vec<u64>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let n_cols: u64 = 0
+    for c in g.cells { n_cols = std.num.max(n_cols, c.c1 + 1) }
+    if (here.len() < 2 && n_cols > 2) || (g.cells.any { c => c.r0 == r && c.r1 > r }) { return .None }
+    for k in here {
+        let c = g.cells[k]
+        let .Some(j) = cell_above(g, c, r, true) else { return .None }
+        if is_lone_number(c.text) || starts_list_item(c.text) { return .None }
+        if !(c.bx[1] - g.cells[j].bx[3] < 0.6 * (c.bx[3] - c.bx[1]).max(0.000001) && reads_on(g.cells[j].text, c.text)) { return .None }
+        out.push(j)
+    }
+    .Some(move out)
+}

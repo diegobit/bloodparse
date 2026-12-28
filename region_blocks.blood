@@ -1,7 +1,6 @@
 /// Turns the lines of one region into blocks: tables, headings, lists, code and paragraphs, with
 /// the page's rules and figures between them. Ported from LiteParse
-/// crates/liteparse/src/markdown_layout/classify.rs. What it asks of the learned table and layout
-/// models is left out, as is its debug output.
+/// crates/liteparse/src/markdown_layout/classify.rs. Its debug output is left out.
 namespace bloodparse;
 
 /// A block that stands at a height on the page and breaks the text there: a rule, a figure, or a
@@ -118,8 +117,9 @@ pub fn note_block(note: Cell) -> PositionedBlock {
     }
 }
 
-/// The tables of a region. `known` are those found while its rows were joined, if they were.
-priv fn region_tables(lines: Vec<ProjectedLine>, page: ParsedPage, segs: RuleSegments, known: Option<Vec<TableRun>>) -> Vec<TableRun> {
+/// The tables of a region, and those that the learned model denies. `known` are those found while
+/// its rows were joined, if they were.
+priv fn region_tables(lines: Vec<ProjectedLine>, page: ParsedPage, segs: RuleSegments, known: Option<Vec<TableRun>>) -> (Vec<TableRun>, Vec<TableRun>) {
     let ruled = detect_ruled_tables(lines, segs, page.page_width, page.page_height)
     let borderless: Vec<TableRun> = []
     if known is .Some(runs) && (runs.all { r => r.start < r.end && r.end <= lines.len() }) {
@@ -127,10 +127,21 @@ priv fn region_tables(lines: Vec<ProjectedLine>, page: ParsedPage, segs: RuleSeg
     } else {
         borderless = detect_tables_banded(lines, segs.hs, segs.raw_vs, page.page_height)
     }
+    // Beside the model's own tables, columns of text are no tables. One with merged cells was
+    // looked at before its cells were merged.
+    if !page.model_classes.is_empty() {
+        ruled.retain { r => r.filled_without_merges.is_some() || !table_block_is_prose(r.block) }
+        borderless.retain { r => !table_block_is_prose(r.block) }
+    }
     let out = merge_table_runs(ruled, borderless)
     // a table that loses much of its text is better left as text
     out.retain { r => r.start < r.end && r.end <= lines.len() && !((run_text_kept(r, lines) ?? 1.0) < TABLE_MIN_TEXT_KEPT) }
-    out
+    let kept: Vec<TableRun> = []
+    let denied: Vec<TableRun> = []
+    for r in move out {
+        if model_denies_table(page, lines.slice(r.start, r.end)) { denied.push(r) } else { kept.push(r) }
+    }
+    (kept, denied)
 }
 
 /// Where each table reaches, with room above for its header.
@@ -225,7 +236,16 @@ priv fn level_by_size(lines: Vec<ProjectedLine>, i: u64, above: Option<u64>, siz
 /// The blocks of the region with `lines`. `interruptions` are those beside them, from the top, and
 /// `known` its tables if they were found before.
 pub fn classify_region(own_lines: Vec<ProjectedLine>, move interruptions: Vec<Interruption>, page: ParsedPage, rules: PageRules, known: Option<Vec<TableRun>>) -> Vec<PositionedBlock> {
-    let runs = region_tables(own_lines, page, rules.segs, known)
+    let (runs, denied) = region_tables(own_lines, page, rules.segs, known)
+    for r in denied {
+        // lists side by side are read one after the other
+        if lists_side_by_side(own_lines, r) is .Some(lines) { return lines_to_blocks(lines, region_tables(lines, page, rules.segs, .None).0, interruptions, page, rules) }
+    }
+    lines_to_blocks(own_lines, runs, interruptions, page, rules)
+}
+
+/// The blocks of a region whose tables are `runs`.
+priv fn lines_to_blocks(own_lines: Vec<ProjectedLine>, runs: Vec<TableRun>, move interruptions: Vec<Interruption>, page: ParsedPage, rules: PageRules) -> Vec<PositionedBlock> {
     let covered: Set<u64> = Set.new()
     for r in runs {
         for i in r.start..r.end { covered.insert(i) }
@@ -300,7 +320,14 @@ pub fn classify_region(own_lines: Vec<ProjectedLine>, move interruptions: Vec<In
             level = .Some(rules.outline[b].level)
         }
         if level.is_none() && title is .Some(t) && i > t.first && i <= t.last { level = .Some(t.level) }
-        if level.is_none() && !is_entry { level = level_by_size(lines, i, flow.line_above(), rules.sizes) }
+        let learned = model_heading(page, line)
+        // the model knows better than a size that is a guess, but not than one that the font has
+        let is_denied = learned is .Some(m) && m.is_none() && line.font_size_is_estimated
+        if level.is_none() && !is_entry && !is_denied { level = level_by_size(lines, i, flow.line_above(), rules.sizes) }
+        if level.is_none() && !is_entry && learned is .Some(m) {
+            let goes_on = flow.line_above() is .Some(a) && continues_paragraph(lines[a], line)
+            level = level_by_model(line, text, m, goes_on, rules.sizes)
+        }
         if is_title {
             has_toc_title = true
             if level.is_none() { level = .Some(1) }
@@ -347,7 +374,7 @@ pub fn classify_region(own_lines: Vec<ProjectedLine>, move interruptions: Vec<In
             flow.list_line = .Some(i)
             continue
         }
-        if !is_entry && looks_like_bold_heading(lines, i, flow.line_above()) {
+        if !is_entry && looks_like_bold_heading(lines, i, flow.line_above()) && !(learned is .Some(m) && m.is_none()) {
             flow.push_heading(line, bold_level)
             heading = .Some(HeadingRun { level: bold_level, last_line: i, outline: .None })
             continue

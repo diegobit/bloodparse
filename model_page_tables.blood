@@ -1,0 +1,273 @@
+/// Puts the tables of the learned model into a page's blocks: which lines they take, and the header
+/// above them. Ported from LiteParse crates/liteparse/src/markdown_layout/classify.rs, with
+/// `absorb_header_band` from table_fix.rs and `to_span_rows` from table_model/mod.rs.
+namespace bloodparse;
+
+/// A piece of a line in a table: its item and its middle.
+@derive(Copy)
+priv struct TakenItem { item: u64, x: f32, y: f32 }
+
+/// The page's tables, with the text beside them, and the lines that are used up.
+pub struct ModelPageTables { found: Vec<Interruption> = [], used: Set<u64> = Set.new() }
+
+/// The grid's rows with every slot that no cell spans, and how many rows at its top are headers.
+pub fn ModelGrid.span_rows(g: ModelGrid) -> (Vec<Vec<SpanCell>>, u64) {
+    let starts: Vec<Option<u64>> = Vec.filled(g.n_rows * g.n_cols, .None)
+    let taken = Vec.filled(g.n_rows * g.n_cols, false)
+    for k in 0..g.cells.len() {
+        let c: view ModelCell = g.cells[k]
+        starts[c.r0 * g.n_cols + c.c0] = .Some(k)
+        for r in c.r0..=c.r1 {
+            for q in c.c0..=c.c1 { taken[r * g.n_cols + q] = true }
+        }
+    }
+    let rows: Vec<Vec<SpanCell>> = []
+    for r in 0..g.n_rows {
+        let row: Vec<SpanCell> = []
+        let q: u64 = 0
+        while q < g.n_cols {
+            let slot = r * g.n_cols + q
+            if starts[slot] is .Some(k) {
+                let c: view ModelCell = g.cells[k]
+                row.push(SpanCell { text: c.text.clone(), colspan: (c.c1 - q + 1).to_u16(), rowspan: (c.r1 - r + 1).to_u16(), bbox: .Some(rect_of_box(c.bx)) })
+                q = c.c1 + 1
+                continue
+            }
+            if !taken[slot] { row.push(SpanCell { text: "" }) }
+            q += 1
+        }
+        rows.push(row)
+    }
+    let headers: u64 = 0
+    while headers < g.n_rows && g.head_rows.contains(headers) { headers += 1 }
+    (rows, headers)
+}
+
+/// Letters, digits and signs outside ASCII. The model's units leave out dots and the like, so these
+/// say nothing about whose text it is.
+priv fn is_text_char(c: u32) -> bool { is_alphanumeric(c) || (c >= 0x80 && !is_whitespace(c) && c != 0xAD) }
+
+priv fn is_leader_sign(c: u32) -> bool { c == '.' || c == 0xB7 || c == 0x2026 || c == 0x2022 || c == '_' || c == 0x2219 }
+
+/// How often each character that counts is in `text`, but for runs of three or more leader dots.
+priv fn text_chars(text: str) -> Map<u32, u64> {
+    let cs = to_chars(text)
+    let out: Map<u32, u64> = Map.new()
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if is_leader_sign(c) {
+            let j = i
+            let n: u64 = 0
+            while j < cs.len() && (cs[j] == c || cs[j] == ' ') {
+                if cs[j] == c { n += 1 }
+                j += 1
+            }
+            if n >= 3 {
+                i = j
+                continue
+            }
+        }
+        if is_text_char(c) { out.insert(c, (out.get_cloned(c) ?? 0) + 1) }
+        i += 1
+    }
+    out
+}
+
+/// Gives each cell the items it was read from: the cell around an item's middle, or the nearest.
+priv fn link_items(mut rows: Vec<Vec<SpanCell>>, move items: Vec<TakenItem>) {
+    // from the top of a cell, then from the left
+    items.sort_by { a, b => if total_cmp(a.y, b.y) != .Equal { total_cmp(a.y, b.y) } else { total_cmp(a.x, b.x) } }
+    for it in items {
+        let best: Option<(u64, u64)> = .None
+        let least: f32 = 0.0
+        for r in 0..rows.len() {
+            for c in 0..rows[r].len() {
+                let .Some(b) = rows[r][c].bbox else { continue }
+                let dx = (b.x - it.x).max(it.x - (b.x + b.width)).max(0.0)
+                let dy = (b.y - it.y).max(it.y - (b.y + b.height)).max(0.0)
+                let d = dx * dx + dy * dy
+                if best.is_none() || total_cmp(d, least) == .Less {
+                    best = .Some((r, c))
+                    least = d
+                }
+            }
+        }
+        if best is .Some(p) && !rows[p.0][p.1].text_item_indices.contains(it.item) { rows[p.0][p.1].text_item_indices.push(it.item) }
+    }
+}
+
+/// How far each column reaches, by the cells in it alone. `.None` when one has no such cell.
+priv fn column_reaches(g: ModelGrid) -> Option<Vec<(f64, f64)>> {
+    let out: Vec<(f64, f64)> = Vec.filled(g.n_cols, (std.f64.INFINITY, -std.f64.INFINITY))
+    let known = Vec.filled(g.n_cols, false)
+    for c in g.cells {
+        if !c.is_filled() || c.c0 != c.c1 { continue }
+        out[c.c0] = (out[c.c0].0.min(c.bx[0]), out[c.c0].1.max(c.bx[2]))
+        known[c.c0] = true
+    }
+    if known.contains(false) { .None } else { .Some(out) }
+}
+
+/// A cell of a header above a table.
+priv struct BandCell { col: u64, text: str, bx: [f64; 4] }
+
+/// The pieces of a line as header cells of the columns, or `.None` when it reads as text or fills no
+/// empty column. `h` is the usual height of a cell.
+priv fn band_cells(line: ProjectedLine, cols: Vec<(f64, f64)>, empty: Vec<u64>, h: f64) -> Option<Vec<BandCell>> {
+    let text = trim_both(line.text)
+    if words_of(text).len() > 16 || (text.ends_with(".") && text.len() > 40) { return .None }
+    let spans = line.spans.filter { s => !is_blank(s.text) }
+    spans.sort_by { a, b => total_cmp(a.x, b.x) }
+    let has_gap = false
+    for k in 1..std.num.max(spans.len(), 1) {
+        if (spans[k].x - (spans[k - 1].x + spans[k - 1].width)).to_f64() >= 1.5 * h { has_gap = true }
+    }
+    if !has_gap { return .None }
+    let out: Vec<BandCell> = []
+    for s in spans {
+        let x = (s.x + s.width / 2.0).to_f64()
+        let col: u64 = 0
+        let least = std.f64.INFINITY
+        for c in 0..cols.len() {
+            let d = if x < cols[c].0 { cols[c].0 - x } else if x > cols[c].1 { x - cols[c].1 } else { 0.0 }
+            if d < least {
+                least = d
+                col = c
+            }
+        }
+        if !(least <= 2.0 * h) { return .None }
+        let b: [f64; 4] = [s.x.to_f64(), s.y.to_f64(), (s.x + s.width).to_f64(), (s.y + s.height).to_f64()]
+        if (out.find_index { e => e.col == col }) is .Some(k) {
+            out[k].text.push(" ")
+            out[k].text.push(trim_both(s.text))
+            out[k].bx = union_box(out[k].bx, b)
+        } else { out.push(BandCell { col, text: trim_both(s.text).to_owned(), bx: b }) }
+    }
+    if out.len() < 2 || !(out.any { e => empty.contains(e.col) }) { return .None }
+    .Some(out)
+}
+
+/// Makes up to two lines right above the table header rows, when its first row has empty columns
+/// that they fill. Answers these lines.
+priv fn take_header_band(mut g: ModelGrid, lines: Vec<ProjectedLine>, boxes: Vec<Rect>, used: Set<u64>) -> Vec<u64> {
+    if g.n_cols < 2 || g.n_rows < 2 { return [] }
+    let empty = Vec.from_fn(g.n_cols) { c => c }.filter { c => !(g.cells.any { x => x.covers(0, c) && x.is_filled() }) }
+    if empty.is_empty() { return [] }
+    let cols = column_reaches(g) ?? return []
+    let heights = g.cells.filter { c => c.is_filled() }.map { c => c.bx[3] - c.bx[1] }
+    let h = upper_middle(heights).max(1.0)
+    let top = std.f64.INFINITY
+    for c in g.cells { top = top.min(c.bx[1]) }
+    // from the nearest upwards
+    let near = Vec.from_fn(lines.len()) { i => i }.filter { i =>
+        let foot = (boxes[i].y + boxes[i].height).to_f64()
+        let x = (boxes[i].x + boxes[i].width / 2.0).to_f64()
+        !used.contains(i) && lines[i].spans.len() >= 2 && foot <= top + 0.3 * h && top - foot <= 2.5 * h && cols[0].0 - h <= x && x <= cols[g.n_cols - 1].1 + h
+    }
+    near.sort_by { a, b => total_cmp(boxes[b].y, boxes[a].y) }
+    let taken: Vec<u64> = []
+    let rows: Vec<Vec<BandCell>> = []
+    let edge = top
+    for i in near {
+        if edge - (boxes[i].y + boxes[i].height).to_f64() > 2.0 * h || rows.len() >= 2 { break }
+        let .Some(cells) = band_cells(lines[i], cols, empty, h) else { break }
+        rows.push(cells.map { c => BandCell { col: c.col, text: c.text.clone(), bx: c.bx } })
+        taken.push(i)
+        edge = boxes[i].y.to_f64()
+    }
+    if rows.is_empty() { return [] }
+    rows.reverse()
+    taken.reverse()
+    let n = rows.len()
+    for c in mut g.cells {
+        c.r0 += n
+        c.r1 += n
+    }
+    let heads: Vec<u64> = Vec.from_fn(n) { r => r }
+    for r in g.head_rows { heads.push(r + n) }
+    heads.sort()
+    heads.dedup()
+    g.head_rows = heads
+    for r in 0..n {
+        for q in 0..g.n_cols {
+            let cell = ModelCell { r0: r, c0: q, r1: r, c1: q, text: "", bx: [0.0, 0.0, 0.0, 0.0] }
+            for b in rows[r] {
+                if b.col == q {
+                    cell.text = b.text.clone()
+                    cell.bx = b.bx
+                }
+            }
+            g.cells.push(cell)
+        }
+    }
+    g.n_rows += n
+    taken
+}
+
+/// Takes the lines of the model's tables out of a page. The pieces of a line are matched with the
+/// table by their characters, as the model cuts text elsewhere. What it left out stays as a
+/// paragraph, so no text is lost or doubled.
+pub fn place_model_tables(page: ParsedPage, lines: Vec<ProjectedLine>) -> ModelPageTables {
+    let out = ModelPageTables {}
+    if page.model_tables.is_empty() { return out }
+    let boxes = line_page_boxes(page, lines)
+    for t in page.model_tables {
+        let inside = Vec.from_fn(lines.len()) { i => i }.filter { i => box_holds_middle(t.bbox, boxes[i]) }
+        if inside.is_empty() { continue }
+        let grid = t.grid.clone()
+        let items: Vec<TakenItem> = []
+        for i in take_header_band(mut grid, lines, boxes, out.used) {
+            out.used.insert(i)
+            for k in 0..lines[i].spans.len() { take_item(mut items, lines[i], k) }
+        }
+        let pool: Map<u32, u64> = Map.new()
+        for c in grid.cells {
+            for u in to_chars(c.text) {
+                if is_text_char(u) { pool.insert(u, (pool.get_cloned(u) ?? 0) + 1) }
+            }
+        }
+        let matched: Vec<u64> = []
+        let rests: Vec<Interruption> = []
+        for i in inside {
+            let line: view ProjectedLine = lines[i]
+            let rest: Vec<u64> = []
+            for k in 0..line.spans.len() {
+                let need = text_chars(line.spans[k].text)
+                let fits = true
+                for (c, n) in need.entries() {
+                    if (pool.get_cloned(c) ?? 0) < n { fits = false }
+                }
+                if !fits {
+                    rest.push(k)
+                    continue
+                }
+                for (c, n) in need.entries() { pool.insert(c, (pool.get_cloned(c) ?? 0) - n) }
+                take_item(mut items, line, k)
+            }
+            if rest.len() == line.spans.len() { continue }
+            matched.push(i)
+            if residual_line(line, rest) is .Some(l) {
+                // handed back to its region it could become a table again
+                let text = escape_inline(l.text)
+                rests.push(Interruption { y: l.bbox.y, is_table: true, block: block_of_line(.Paragraph { text, bold: l.all_bold, italic: l.all_italic }, l) })
+            }
+        }
+        if matched.is_empty() { continue }
+        let (rows, header_rows) = grid.span_rows()
+        link_items(mut rows, items)
+        // in the flow it stands where layout has its first line
+        let y = std.f32.INFINITY
+        for i in inside { y = y.min(lines[i].bbox.y) }
+        out.found.push(Interruption { y, is_table: true, block: PositionedBlock { block: .MergedTable { rows, header_rows }, bbox: .Some(t.bbox) } })
+        out.found.append_move(rests)
+        for i in matched { out.used.insert(i) }
+    }
+    out
+}
+
+priv fn take_item(mut items: Vec<TakenItem>, line: ProjectedLine, k: u64) {
+    if line.span_item_indices.len() != line.spans.len() || is_blank(line.spans[k].text) { return }
+    let s: view TextItem = line.spans[k]
+    items.push(TakenItem { item: line.span_item_indices[k], x: s.x + s.width / 2.0, y: s.y + s.height / 2.0 })
+}

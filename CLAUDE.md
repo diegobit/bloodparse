@@ -21,6 +21,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   (`bp dump FILE --ocr-merge`)
 - `scripts/compare_ocr.py` compares parses with OCR on, and what they send, against a stand-in for an OCR server
   (`scripts/ocr_stand_in.py`); with `--with LITEPARSE PDF...` those of any PDF with a LiteParse build
+- `scripts/compare_table_model.py -v` compares what table models with made-up weights read and find, and the parses
+  with them (`bp dump FILE --table-model MODEL`); with `--with LITEPARSE DUMP_TABLE_MODEL PDF...` those of any PDF
 - `scripts/compare_tesseract.py` compares parses with the built-in OCR; with `--with LITEPARSE PDF...` those of any PDF
   with a LiteParse build that has Tesseract
 - `scripts/compare_office.py` compares how files other than PDFs are read, with a stand-in for LibreOffice
@@ -46,6 +48,15 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   renders pages.
 - Keep PDFium types out of the layout code, so a pure-Blood reader could replace PDFium later.
 
+- What PDFium drew before changes later pictures a little, even in a document opened again. So the pictures for the
+  table model are drawn when LiteParse draws them, which during OCR is between those for OCR.
+
+## Table models
+- LlamaIndex's weights (OCRia-nano) aren't open source. Never add them, their config or their output to the repository,
+  and don't add a command that downloads them. `scripts/make_table_model.py` makes the weights for the checks.
+- `onnx_runtime.blood` finds the functions of ONNX Runtime by their place in its table (API version 8). Check a new
+  one against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
+
 ## Porting
 - An option that needs a part not ported yet is refused by `check_ported` in `parser.blood`; take it out there
   when the part lands.
@@ -69,6 +80,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `scripts/dump_ocr_merge.rs`), and an invoice from its tests.
   `fixtures/ocr` is what LiteParse sends to the stand-in OCR server and what it makes of the answers (saved with
   `scripts/compare_ocr.py --save`).
+  `fixtures/table_model` is what LiteParse makes of some PDFs here with table models that have made-up weights (saved
+  with `scripts/compare_table_model.py --save`).
   `fixtures/tesseract` is its output with built-in OCR (saved with `scripts/compare_tesseract.py --save`).
   `fixtures/office` is what LiteParse asks the stand-in for LibreOffice, what it makes of the answers, and the types it
   takes made-up files for (saved with `scripts/compare_office.py --save`).

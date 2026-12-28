@@ -1,0 +1,83 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/resegment.rs, and those of
+/// markdown_layout/classify.rs that touch the table model.
+namespace bloodparse;
+
+priv fn line_in_path(text: str, x: f32, y: f32, path: [u16]) -> ProjectedLine {
+    let l = plain_line(text, x, y, 12.0, 10.0)
+    l.bbox.width = 80.0
+    l.region_path = path.to_vec()
+    l
+}
+
+priv fn text_block(text: str, x: f32, y: f32, width: f32, height: f32, before: [f32]) -> ModelBlock {
+    ModelBlock { bbox: Rect { x, y, width, height }, class: CLASS_TEXT, text: text.clone(), before: before.to_vec() }
+}
+
+priv fn ordered_texts(p: ParsedPage) -> Vec<str> { p.projected_lines.map { l => l.text.clone() } }
+
+test "the order stays when the model has none or is not sure" {
+    let p = page_of([line_in_path("A1", 10.0, 10.0, [0]), line_in_path("B1", 210.0, 10.0, [1])])
+    p.model_blocks = [text_block("A", 0.0, 0.0, 100.0, 40.0, []), text_block("B", 200.0, 0.0, 100.0, 40.0, [])]
+    order_by_model(mut p)
+    assert ordered_texts(p) == ["A1", "B1"]
+    assert p.projected_lines[0].region_path == [0]
+    p.model_blocks[0].before = [0.0, -1.5]
+    p.model_blocks[1].before = [1.5, 0.0]
+    order_by_model(mut p)
+    assert ordered_texts(p) == ["A1", "B1"]
+    assert p.projected_lines[0].region_path == [0]
+}
+
+test "blocks move when the model is sure, and the page number stays last" {
+    let p = page_of([
+        line_in_path("A1", 10.0, 10.0, [0])
+        line_in_path("A2", 10.0, 30.0, [0])
+        line_in_path("B1", 210.0, 10.0, [1])
+        line_in_path("1", 250.0, 750.0, [FOOTER_PATH])
+    ])
+    p.model_blocks = [text_block("A", 0.0, 0.0, 100.0, 60.0, [0.0, -3.5]), text_block("B", 200.0, 0.0, 100.0, 60.0, [3.5, 0.0])]
+    order_by_model(mut p)
+    assert ordered_texts(p) == ["B1", "A1", "A2", "1"]
+}
+
+test "one column is read from the top, whatever the model says" {
+    let p = page_of([line_in_path("Top heading", 60.0, 60.0, [0]), line_in_path("Bottom paragraph", 60.0, 210.0, [0])])
+    p.model_blocks = [text_block("Top", 50.0, 50.0, 400.0, 100.0, [0.0, -4.0]), text_block("Bot", 50.0, 200.0, 400.0, 100.0, [4.0, 0.0])]
+    order_by_model(mut p)
+    assert ordered_texts(p) == ["Top heading", "Bottom paragraph"]
+    // a centred header and a short line below it to the left
+    let q = page_of([line_in_path("Header", 305.0, 32.0, [0]), line_in_path("who acquire access.", 105.0, 86.0, [0])])
+    q.model_blocks = [text_block("Header", 300.0, 30.0, 240.0, 12.0, [0.0, -4.0]), text_block("who acquire access.", 100.0, 85.0, 180.0, 12.0, [4.0, 0.0])]
+    order_by_model(mut q)
+    assert ordered_texts(q) == ["Header", "who acquire access."]
+}
+
+test "numbers and bullets that stand in margins" {
+    for t in ["19", "14:00-14:10", "2pm", "5:35pm", "(3)", "§3.1", "2025", "1.2.3."] { assert is_margin_number(t) }
+    for t in ["Abstract", "a", "pm", "Room", "7F", "COVID-19", "-", "..."] { assert !is_margin_number(t) }
+    for t in ["\u{F0B7}", "•", "▪", "-", "*", "»"] { assert is_margin_bullet(t) }
+    for t in ["A", "1.", "word", "--", "•x"] { assert !is_margin_bullet(t) }
+}
+
+test "what is left of a line keeps the items of its pieces" {
+    let l = plain_line("a b c", 50.0, 50.0, 10.0, 10.0)
+    l.spans = [text_item("a", 50.0, 50.0, 10.0, 10.0), text_item("b", 70.0, 50.0, 10.0, 10.0), text_item("c", 90.0, 50.0, 10.0, 10.0)]
+    l.span_item_indices = [7, 8, 9]
+    let left = residual_line(l, [0, 2])
+    assert left.is_some()
+    if left is .Some(r) {
+        assert r.text == "a c"
+        assert r.span_item_indices == [7, 9]
+    }
+}
+
+test "cells of the model know the items they cover" {
+    let rows: Vec<Vec<SpanCell>> = [[
+        SpanCell { text: "Date", bbox: .Some(Rect { x: 50.0, y: 100.0, width: 50.0, height: 12.0 }) }
+        SpanCell { text: "2024-01-15", bbox: .Some(Rect { x: 120.0, y: 100.0, width: 50.0, height: 12.0 }) }
+    ]]
+    // one in the middle of each cell, and one just past the second
+    link_items(mut rows, [TakenItem { item: 4, x: 140.0, y: 106.0 }, TakenItem { item: 3, x: 70.0, y: 106.0 }, TakenItem { item: 5, x: 175.0, y: 106.0 }])
+    assert rows[0][0].text_item_indices == [3]
+    assert rows[0][1].text_item_indices == [4, 5]
+}

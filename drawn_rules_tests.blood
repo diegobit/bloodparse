@@ -1,0 +1,73 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/table_model/features.rs. The test of
+/// pictures that a caller brings is left out, as those can't be passed in here.
+namespace bloodparse;
+
+/// A page of `width` by `height` with lines, thick bars and specks of ink.
+priv fn specked_page(width: u64, height: u64, seed: u64) -> GreyPage {
+    let s = seed
+    let next = 0u64
+    let data = Vec.filled(width * height, 255u8)
+    for y in 0..height {
+        for x in 0..width {
+            s ^= s << 13
+            s ^= s >> 7
+            s ^= s << 17
+            let ink = (y % 37 < 2 && x > width / 10) || (x % 53 < 2 && y > height / 7) || (x % 211 < 120 && y % 300 < 6) || s % 9 == 0
+            next = s >> 20
+            data[y * width + x] = if ink { (next % 160).to_u8() } else { (170 + next % 86).to_u8() }
+        }
+    }
+    GreyPage { data, width, height, dpi: 150.0 }
+}
+
+/// Runs of ink along rows, or down columns, found a pixel at a time.
+priv fn plain_runs(g: GreyPage, down: bool) -> Vec<(u64, u64, u64)> {
+    let (lines, long) = if down { (g.width, g.height) } else { (g.height, g.width) }
+    let least = std.num.max(15, (long.to_f32() * 0.03).to_u64())
+    let out: Vec<(u64, u64, u64)> = []
+    for l in 0..lines {
+        let start: Option<u64> = .None
+        for i in 0..=long {
+            let ink = i < long && (if down { g.data[i * g.width + l] } else { g.data[l * g.width + i] }) < 170
+            if ink {
+                if start.is_none() { start = .Some(i) }
+            } else {
+                if start is .Some(s) && i - s >= least { out.push((l, s, i - 1)) }
+                start = .None
+            }
+        }
+    }
+    out
+}
+
+test "runs of ink are those that a plain scan finds" {
+    let seed: u64 = 0x9E3779B9
+    for size in [(1275u64, 1650u64), (130u64, 97u64), (64u64, 64u64), (65u64, 300u64), (1u64, 40u64)] {
+        let g = specked_page(size.0, size.1, seed)
+        let (across, down) = ink_runs(g)
+        assert across.map { r => (r.line, r.from, r.to) } == plain_runs(g, false)
+        assert down.map { r => (r.line, r.from, r.to) } == plain_runs(g, true)
+        seed += 1
+    }
+}
+
+/// The lines found on a page with two of them, rendered at `dpi`.
+priv fn two_line_page(dpi: f32) -> Vec<[f32; 3]> {
+    let (width, height) = ((8.5 * dpi).to_u64(), (11.0 * dpi).to_u64())
+    let data = Vec.filled(width * height, 255u8)
+    for x in dpi.to_u64()..(540.0 * dpi / 72.0).to_u64() {
+        for y in [2 * dpi.to_u64(), 4 * dpi.to_u64()] {
+            for t in 0..(dpi / 75.0).ceil().to_u64() { data[(y + t) * width + x] = 0 }
+        }
+    }
+    drawn_rules(GreyPage { data, width, height, dpi }).across
+}
+
+test "lines are at the same places at another resolution" {
+    let (fine, coarse) = (two_line_page(150.0), two_line_page(75.0))
+    assert fine.len() == 2
+    assert coarse.len() == 2
+    for i in 0..2 {
+        for k in 0..3 { assert (fine[i][k] - coarse[i][k]).abs() <= 72.0 / 75.0 + 0.01 }
+    }
+}

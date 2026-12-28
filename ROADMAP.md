@@ -30,7 +30,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       no encrypted files; damaged files can differ in both; and XMP packed with LZW or ASCII85 comes out packed
 - [x] Layout: lines, columns, spacing (`projection.rs`, about 6,500, with `figure_cluster.rs` and the grid search
       of `markdown_layout/tables.rs`). Text, items, lines, regions and figures equal LiteParse's on every fixture
-      (`scripts/compare_layout.py`). The signals for the table models are left out, like the models
+      (`scripts/compare_layout.py`)
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
       Left out until its part is ported, and refused with a message: layout blocks. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
@@ -42,14 +42,14 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       numbers in the margin (`inline.rs`, `paragraphs.rs`, `lists.rs`, `headings.rs`, `hr.rs`, `repetition.rs`), with
       the types of blocks and the parts of `tables.rs` that every search for tables shares. What each rule says about
       each page and line equals LiteParse's on every fixture (`scripts/compare_signals.py`), and did on 20 papers from
-      arXiv and thousands of generated PDFs and pages. Left out: running lines found by the layout model
+      arXiv and thousands of generated PDFs and pages
 - [x] Tables without drawn lines (`tables.rs`, to line 4010). The tables equal LiteParse's on every fixture
       (`scripts/compare_text_tables.py`), and did on 34 papers from arXiv and thousands of generated pages
 - [x] Tables with drawn lines (the rest of `tables.rs`). The tables found equal LiteParse's on every fixture
       (`scripts/compare_ruled_tables.py`), and did on 16 papers from arXiv and thousands of generated pages
 - [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Its output equalled
       LiteParse's for the blocks LiteParse finds in the fixtures and 32 papers from arXiv, and for thousands of
-      generated ones. Left out: joining the header above a table that the table model found (`absorb_header_band`)
+      generated ones.
 - [x] Putting pages together, and turning Markdown on (`classify.rs`, `cross_region.rs`, the Markdown stages of
       `stages.rs`). Checked by `scripts/compare.py`, also on generated PDFs (`fixtures/markdown`). The output equalled
       LiteParse's on 36 papers from arXiv and about 4,700 generated PDFs, but for two on which LiteParse itself aborts, and
@@ -109,7 +109,17 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       LiteParse for five made-up inputs, which are checked against results of our own in `fixtures/fixed`
 
 ## Later
-- [ ] Table models, Node and Python packages, WebAssembly
+- [x] LiteParse's table models (`table_model/`, about 8,500 lines, with `resegment.rs` and their parts of `stages.rs` and
+      `classify.rs`): `--table-model FILE` has a small neural network find tables, columns, the reading order, headings
+      and running lines. Weights in a `.bin` file run in Blood, and `.onnx` files in ONNX Runtime, which is loaded only
+      then. The licence of LlamaIndex's own weights isn't an open source one, so none come with this. What models
+      with made-up weights read and find, and the output, equal LiteParse's on the fixtures
+      (`scripts/compare_table_model.py`) and did in 155 runs on real documents; with LlamaIndex's weights the output
+      was the same on 45 PDFs. Scores differ in their last digits, so a score right at a limit could go the
+      other way. Left out: settings for experiments (environment variables), a model or page pictures that a library
+      caller brings, and ONNX Runtime on macOS. A model that can't be read is ignored in
+      both, with a warning here, and so is one whose parts don't fit together, where LiteParse mostly crashes
+- [ ] Node and Python packages, WebAssembly
 - [ ] Speed comparison with LiteParse (none has been run)
 
 ## Open decisions

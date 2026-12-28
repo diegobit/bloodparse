@@ -1,0 +1,369 @@
+/// Puts the lines of a page in the order of the blocks that the model found: lines that run across
+/// two columns are cut, and columns follow one another. Ported from LiteParse
+/// crates/liteparse/src/resegment.rs.
+namespace bloodparse;
+
+/// The gap between two pieces of a line that may part columns, in type sizes. A space is about
+/// 0.25 to 0.33.
+const COLUMN_GAP_EM: f32 = 0.5;
+/// Lines that a block needs in one region to be a column.
+const MIN_COLUMN_BLOCK_LINES: u64 = 3;
+/// A block this narrow, as a share of the text's width, with this share of numbers is a margin of
+/// line numbers or times.
+const MARGIN_BLOCK_WIDTH: f32 = 0.15;
+const MARGIN_BLOCK_NUMBERS: f32 = 0.8;
+/// How sure the model must be of the order of two blocks to change it.
+const SURE_ORDER: f32 = 2.0;
+/// Starts the path of lines put in the model's order. No region has it.
+const MODEL_ORDER_PATH: u16 = 65534;
+
+/// A line number, a time, a range of times or the number of a section.
+priv fn is_margin_number(word: str) -> bool {
+    let cs = to_chars(word)
+    while !cs.is_empty() && is_time_ending(cs[cs.len() - 1]) { cs.truncate(cs.len() - 1) }
+    if cs.is_empty() || cs.len() > 14 || !(cs.any { c => is_ascii_digit(c) }) { return false }
+    cs.all { c => is_ascii_digit(c) || is_margin_sign(c) }
+}
+
+priv fn is_time_ending(c: u32) -> bool {
+    match c {
+        'a' | 'p' | 'A' | 'P' | 'm' | 'M' | '.' => true
+        _ => false
+    }
+}
+
+priv fn is_margin_sign(c: u32) -> bool {
+    match c {
+        ':' | '.' | ',' | '-' | 0x2013 | 0x2014 | '(' | ')' | '/' | 0xA7 => true
+        _ => false
+    }
+}
+
+/// A bullet alone. A narrow block of them stands beside its list and is no column.
+priv fn is_margin_bullet(word: str) -> bool {
+    let cs = to_chars(word)
+    if cs.len() != 1 { return false }
+    let c = cs[0]
+    match c {
+        0x2022 | 0x2023 | 0x2043 | 0x2219 | 0x25E6 | '-' | 0x2013 | 0x2014 | '*' | '+' | '>' | 0xBB | 0xB7 => true
+        _ => (c >= 0x25AA && c <= 0x25CF) || (c >= 0x2713 && c <= 0x2718) || (c >= 0x27A2 && c <= 0x27A4) || (c >= 0xE000 && c <= 0xF8FF)
+    }
+}
+
+/// The smallest block that holds the point, among those that `counts` picks.
+priv fn model_block_at(blocks: Vec<ModelBlock>, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let area: f32 = 0.0
+    for k in 0..blocks.len() {
+        let b = blocks[k].bbox
+        if !(b.x <= x && x <= b.x + b.width && b.y <= y && y <= b.y + b.height) { continue }
+        if best.is_none() || total_cmp(b.width * b.height, area) == .Less {
+            best = .Some(k)
+            area = b.width * b.height
+        }
+    }
+    best
+}
+
+priv fn block_of_middle(blocks: Vec<ModelBlock>, r: Rect) -> Option<u64> { model_block_at(blocks, r.x + r.width / 2.0, r.y + r.height / 2.0) }
+
+/// Whether the lines of a block keep their region, by which tables are found.
+priv fn keeps_region(b: ModelBlock) -> bool { b.class == CLASS_TABLE || b.class == CLASS_FIGURE_TEXT }
+
+/// A line, or a piece of one, with the block that it is in.
+priv struct BlockLine { line: ProjectedLine, block: Option<u64> }
+
+/// From the left edge of the first line to the right edge of the last.
+priv fn lines_reach(lines: Vec<ProjectedLine>) -> (f32, f32) {
+    let (left, right) = (std.f32.MAX, -std.f32.MAX)
+    for l in lines {
+        left = left.min(l.bbox.x)
+        right = right.max(l.bbox.x + l.bbox.width)
+    }
+    (left, right)
+}
+
+/// Which blocks are margins of numbers or bullets beside the text. `at` has the block of each piece
+/// of each line.
+priv fn margin_blocks(lines: Vec<ProjectedLine>, blocks: Vec<ModelBlock>, at: Vec<Vec<Option<u64>>>) -> Vec<bool> {
+    let (left, right) = lines_reach(lines)
+    let words = Vec.filled(blocks.len(), 0u64)
+    let numbers = Vec.filled(blocks.len(), 0u64)
+    for i in 0..lines.len() {
+        for k in 0..at[i].len() {
+            let .Some(b) = at[i][k] else { continue }
+            for w in words_of(lines[i].spans[k].text) {
+                words[b] += 1
+                if is_margin_number(w) || is_margin_bullet(w) { numbers[b] += 1 }
+            }
+        }
+    }
+    Vec.from_fn(blocks.len()) { b =>
+        words[b] > 0 && blocks[b].bbox.width <= MARGIN_BLOCK_WIDTH * (right - left).max(1.0)
+            && numbers[b].to_f32() >= MARGIN_BLOCK_NUMBERS * words[b].to_f32()
+    }
+}
+
+/// A place to cut a line: before which piece, and where on the page.
+@derive(Copy)
+priv struct ColumnCut { before: u64, x: f32 }
+
+/// Where a line goes from one block to another across a gap.
+priv fn cuts_of_line(line: ProjectedLine, at: Vec<Option<u64>>, blocks: Vec<ModelBlock>, margin: Vec<bool>) -> Vec<ColumnCut> {
+    let out: Vec<ColumnCut> = []
+    if line.spans.len() < 2 || line.rtl || line.all_mono || (line.spans.any { s => s.rotation.abs() > 1.0 }) { return out }
+    if (at.any { b => b is .Some(k) && keeps_region(blocks[k]) }) { return out }
+    let least = COLUMN_GAP_EM * line.dominant_font_size.max(4.0)
+    let prev = at[0]
+    for i in 1..line.spans.len() {
+        let end = line.spans[i - 1].x + line.spans[i - 1].width
+        let start = line.spans[i].x
+        if prev is .Some(p) && at[i] is .Some(b) && p != b && !margin[p] && !margin[b] && start - end >= least {
+            out.push(ColumnCut { before: i, x: (end + start) / 2.0 })
+        }
+        if at[i].is_some() { prev = at[i] }
+    }
+    out
+}
+
+/// The block that most pieces of a line are in, the first of them on a tie.
+priv fn main_block(at: Vec<Option<u64>>) -> Option<u64> {
+    let found: Vec<u64> = []
+    for b in at {
+        if b is .Some(k) { found.push(k) }
+    }
+    most_voted(found)
+}
+
+/// The piece of a line from span `from` to span `to`.
+priv fn line_piece(line: ProjectedLine, from: u64, to: u64) -> ProjectedLine {
+    let out = line.clone()
+    out.spans = line.spans.slice(from, to)
+    let box = item_box(out.spans[0])
+    for s in out.spans[1..] { box = box.union(item_box(s)) }
+    out.text = std.text.join(out.spans.filter { s => !is_blank(s.text) }.map { s => trim_both(s.text).to_owned() }, " ")
+    out.indent_x = line.indent_x + (box.x - line.bbox.x)
+    out.bbox = box
+    // as in LiteParse the piece keeps the items of the whole line
+    out
+}
+
+/// The end of the run of lines from `i` that are in one region.
+priv fn end_of_region(lines: Vec<BlockLine>, i: u64) -> u64 {
+    let j = i + 1
+    while j < lines.len() && lines[j].line.region_path == lines[i].line.region_path { j += 1 }
+    j
+}
+
+/// Whether whole lines of a region lie in columns side by side, three or more in each.
+priv fn has_columns(lines: [BlockLine], blocks: Vec<ModelBlock>, margin: Vec<bool>) -> bool {
+    let mono: u64 = 0
+    let counts = Vec.filled(blocks.len(), 0u64)
+    for l in lines {
+        if l.line.all_mono { mono += 1 }
+        if l.block is .Some(b) { counts[b] += 1 }
+    }
+    if mono * 2 > lines.len() { return false }
+    let cols = Vec.from_fn(blocks.len()) { b => b }.filter { b => counts[b] >= MIN_COLUMN_BLOCK_LINES && !margin[b] }
+    cols.any { a =>
+        cols.any { b =>
+            let (p, q) = (blocks[a].bbox, blocks[b].bbox)
+            a != b && p.x + p.width <= q.x && p.y < q.y + q.height && q.y < p.y + p.height
+        }
+    }
+}
+
+/// How far `x` is from the stretch from `from` to `to`.
+priv fn distance_to(x: f32, from: f32, to: f32) -> f32 { if x < from { from - x } else if x > to { x - to } else { 0.0 } }
+
+/// A column: its blocks and how far they reach.
+priv struct BlockColumn { blocks: Vec<u64>, left: f32, right: f32 }
+
+/// The columns of a region. Blocks over one another share one. A block nearly as wide as the region,
+/// such as a heading over all columns, has none.
+priv fn block_columns(lines: [BlockLine], blocks: Vec<ModelBlock>, margin: Vec<bool>) -> Vec<BlockColumn> {
+    let (left, right) = (std.f32.MAX, -std.f32.MAX)
+    let is_in = Vec.filled(blocks.len(), false)
+    for l in lines {
+        left = left.min(l.line.bbox.x)
+        right = right.max(l.line.bbox.x + l.line.bbox.width)
+        if l.block is .Some(b) && !margin[b] { is_in[b] = true }
+    }
+    let present = Vec.from_fn(blocks.len()) { b => b }.filter { b => is_in[b] && !(blocks[b].bbox.width > 0.6 * (right - left).max(1.0)) }
+    present.sort_by { a, b => total_cmp(blocks[a].bbox.x, blocks[b].bbox.x) }
+    let out: Vec<BlockColumn> = []
+    for b in present {
+        let r = blocks[b].bbox
+        let last = out.len()
+        if last > 0 && r.x < out[last - 1].right {
+            out[last - 1].right = out[last - 1].right.max(r.x + r.width)
+            out[last - 1].blocks.push(b)
+        } else { out.push(BlockColumn { blocks: [b], left: r.x, right: r.x + r.width }) }
+    }
+    out
+}
+
+/// The column of a line: its block's, or else the nearest.
+priv fn block_column_of(l: BlockLine, cols: Vec<BlockColumn>) -> u64 {
+    if l.block is .Some(b) {
+        for c in 0..cols.len() {
+            if cols[c].blocks.contains(b) { return c }
+        }
+    }
+    let x = l.line.bbox.x + l.line.bbox.width / 2.0
+    let best: u64 = 0
+    for c in 1..std.num.max(cols.len(), 1) {
+        if total_cmp(distance_to(x, cols[c].left, cols[c].right), distance_to(x, cols[best].left, cols[best].right)) == .Less { best = c }
+    }
+    best
+}
+
+/// Cuts lines that layout ran across two of the model's blocks, and reads each region with such
+/// lines, or with columns side by side, column by column. Other regions stay as they are.
+pub fn split_model_columns(mut page: ParsedPage) {
+    if page.model_blocks.len() < 2 || page.projected_lines.is_empty() { return }
+    let blocks: view Vec<ModelBlock> = page.model_blocks
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    let at: Vec<Vec<Option<u64>>> = lines.map { l => l.spans.map { s => block_of_middle(blocks, item_box(s)) } }
+    let margin = margin_blocks(lines, blocks, at)
+    let cuts: Vec<Vec<ColumnCut>> = Vec.from_fn(lines.len()) { i => cuts_of_line(lines[i], at[i], blocks, margin) }
+    let out: Vec<BlockLine> = []
+    let changed: Vec<Vec<u16>> = []
+    for i in 0..lines.len() {
+        // A gap between columns shows in several lines of the region. One line with a wide space
+        // is text that goes on.
+        let em = lines[i].dominant_font_size.max(4.0)
+        let ends: Vec<u64> = []
+        for c in cuts[i] {
+            let n: u64 = 0
+            for j in 0..lines.len() {
+                if lines[j].region_path == lines[i].region_path && (cuts[j].any { d => (d.x - c.x).abs() <= em }) { n += 1 }
+            }
+            if n >= MIN_COLUMN_BLOCK_LINES { ends.push(c.before) }
+        }
+        if ends.is_empty() {
+            out.push(BlockLine { line: lines[i].clone(), block: main_block(at[i]) })
+            continue
+        }
+        if !changed.contains(lines[i].region_path) { changed.push(lines[i].region_path.clone()) }
+        ends.push(lines[i].spans.len())
+        let from: u64 = 0
+        for to in ends {
+            let block: Option<u64> = .None
+            for k in from..to {
+                if block.is_none() { block = at[i][k] }
+            }
+            out.push(BlockLine { line: line_piece(lines[i], from, to), block })
+            from = to
+        }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let j = end_of_region(out, i)
+        if !changed.contains(out[i].line.region_path) && has_columns(out[i..j], blocks, margin) { changed.push(out[i].line.region_path.clone()) }
+        i = j
+    }
+    if changed.is_empty() { return }
+
+    let result: Vec<ProjectedLine> = []
+    i = 0
+    while i < out.len() {
+        let j = end_of_region(out, i)
+        if !changed.contains(out[i].line.region_path) {
+            for k in i..j { result.push(out[k].line.clone()) }
+            i = j
+            continue
+        }
+        let cols = block_columns(out[i..j], blocks, margin)
+        let order: Vec<(u64, u64)> = Vec.from_fn(j - i) { k => (block_column_of(out[i + k], cols), i + k) }
+        order.sort_by { a, b =>
+            let (p, q) = (out[a.1].line.bbox, out[b.1].line.bbox)
+            if a.0 != b.0 { a.0.cmp(b.0) } else if total_cmp(p.y, q.y) != .Equal { total_cmp(p.y, q.y) } else { total_cmp(p.x, q.x) }
+        }
+        for o in order {
+            let line = out[o.1].line.clone()
+            line.region_path.push(o.0.to_u16())
+            result.push(line)
+        }
+        i = j
+    }
+    page.projected_lines = result
+}
+
+/// Whether block `a` is read before `b`. Blocks above one another are read from the top, whatever
+/// the model says; for others it must be sure, or else the order of layout stays.
+priv fn is_read_first(blocks: Vec<ModelBlock>, a: u64, b: u64, first: Vec<Option<u64>>) -> bool {
+    let (p, q) = (blocks[a].bbox, blocks[b].bbox)
+    let shared = (p.x + p.width).min(q.x + q.width) - p.x.max(q.x)
+    let is_stacked = shared >= 0.5 * p.width.min(q.width).max(1.0) && (p.y + p.height <= q.y + 2.0 || q.y + q.height <= p.y + 2.0)
+    if is_stacked { return p.y < q.y }
+    let sure: f32 = if b < blocks[a].before.len() { blocks[a].before[b] } else { 0.0 }
+    if sure.abs() > SURE_ORDER { sure > 0.0 } else { (first[a] ?? 0) < (first[b] ?? 0) }
+}
+
+/// Whether two blocks with lines stand side by side. If none do, the page is read from the top.
+priv fn has_side_by_side(blocks: Vec<ModelBlock>, first: Vec<Option<u64>>) -> bool {
+    for a in 0..blocks.len() {
+        if first[a].is_none() { continue }
+        for b in a + 1..blocks.len() {
+            if first[b].is_none() { continue }
+            let (p, q) = (blocks[a].bbox, blocks[b].bbox)
+            let shared = (p.y + p.height).min(q.y + q.height) - p.y.max(q.y)
+            let is_apart = p.x + p.width <= q.x + 4.0 || q.x + q.width <= p.x + 4.0
+            if shared >= 0.2 * p.height.min(q.height).max(1.0) && is_apart { return true }
+        }
+    }
+    false
+}
+
+/// Puts the lines in the order in which the model reads its blocks, if it knows one. Page numbers at
+/// the foot stay last.
+pub fn order_by_model(mut page: ParsedPage) {
+    let blocks: view Vec<ModelBlock> = page.model_blocks
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    if blocks.len() < 2 || lines.len() < 2 || (blocks.all { b => b.before.is_empty() }) { return }
+    let at = lines.map { l => block_of_middle(blocks, l.bbox) }
+    let first: Vec<Option<u64>> = Vec.filled(blocks.len(), .None)
+    for i in 0..at.len() {
+        if at[i] is .Some(b) && first[b].is_none() { first[b] = .Some(i) }
+    }
+    if !has_side_by_side(blocks, first) { return }
+    let wins = Vec.filled(blocks.len(), 0u64)
+    for a in 0..blocks.len() {
+        for b in a + 1..blocks.len() {
+            if first[a].is_none() || first[b].is_none() { continue }
+            if is_read_first(blocks, a, b, first) { wins[a] += 1 } else { wins[b] += 1 }
+        }
+    }
+    let ranked: Vec<u64> = Vec.from_fn(blocks.len()) { b => b }
+    ranked.sort_by { a, b => if wins[a] != wins[b] { wins[b].cmp(wins[a]) } else { (first[a] ?? std.u64.MAX).cmp(first[b] ?? std.u64.MAX) } }
+    let rank = Vec.filled(blocks.len(), 0u64)
+    for r in 0..ranked.len() { rank[ranked[r]] = r }
+    // a line in no block goes on after the one before it
+    let carry: f32 = -1.0
+    let keys: Vec<f32> = []
+    for b in at {
+        carry = if b is .Some(k) { rank[k].to_f32() } else { carry + 0.5 }
+        keys.push(carry)
+    }
+    let order: Vec<u64> = Vec.from_fn(lines.len()) { i => i }
+    order.sort_by { a, b => total_cmp(keys[a], keys[b]) }
+    if (Vec.from_fn(order.len()) { i => i }.all { i => order[i] == i }) { return }
+    let out: Vec<ProjectedLine> = []
+    let path: Vec<u16> = [MODEL_ORDER_PATH, FOOTER_PATH]
+    for i in order {
+        if is_foot_number(lines[i]) { continue }
+        let line = lines[i].clone()
+        if at[i] is .Some(b) {
+            if !keeps_region(blocks[b]) { line.region_path = [MODEL_ORDER_PATH, b.to_u16()] }
+        } else { line.region_path = path.clone() }
+        path = line.region_path.clone()
+        out.push(line)
+    }
+    for l in lines {
+        if is_foot_number(l) { out.push(l.clone()) }
+    }
+    page.projected_lines = out
+}
+
+priv fn is_foot_number(l: ProjectedLine) -> bool { l.region_path.len() == 1 && l.region_path[0] == FOOTER_PATH }

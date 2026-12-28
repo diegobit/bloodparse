@@ -1,0 +1,332 @@
+/// Which units make a table, from what the table model says. Ported from the first half of
+/// LiteParse crates/liteparse/src/table_model/decode.rs.
+namespace bloodparse;
+
+/// The middle height of some units, or 1 when there is none.
+priv fn median_unit_height(units: Vec<Unit>, idxs: Vec<u64>) -> f64 {
+    if idxs.is_empty() { return 1.0 }
+    let m = median_f64(idxs.map { i => units[i].h })
+    if m == 0.0 || m.is_nan() { 1.0 } else { m }
+}
+
+/// The best partner of a group: the mean of their scores, and the partner.
+@derive(Copy)
+priv struct BestPartner { mean: f64, other: u64 }
+
+/// The first of the `alive` groups with the highest mean score with `g`.
+priv fn best_partner(sums: Vec<f64>, counts: Vec<f64>, n: u64, alive: Vec<u64>, g: u64) -> BestPartner {
+    let best = BestPartner { mean: -std.f64.INFINITY, other: std.u64.MAX }
+    for h in alive {
+        if h == g { continue }
+        let v = sums[g * n + h] / counts[g * n + h]
+        if v > best.mean { best = BestPartner { mean: v, other: h } }
+    }
+    best
+}
+
+/// Joins `n` things into groups, always the two groups with the highest mean score `p` between
+/// their members, while that is above 0. Each group is in order.
+pub fn mean_linked_groups(p: Vec<f64>, n: u64) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = Vec.from_fn(n) { i => [i] }
+    let sums = p.clone()
+    let counts = Vec.filled(n * n, 1f64)
+    let alive: Vec<u64> = Vec.from_fn(n) { i => i }
+    let best: Vec<BestPartner> = Vec.from_fn(n) { g => best_partner(sums, counts, n, alive, g) }
+    while alive.len() > 1 {
+        let ga = alive[0]
+        for g in alive {
+            if best[g].mean > best[ga].mean { ga = g }
+        }
+        if best[ga].mean <= 0.0 || best[ga].other == std.u64.MAX { break }
+        let gb = best[ga].other
+        let moved = std.mem.take(mut groups[gb])
+        groups[ga].append_copy(moved)
+        for k in 0..n {
+            sums[ga * n + k] += sums[gb * n + k]
+            counts[ga * n + k] += counts[gb * n + k]
+        }
+        for k in 0..n {
+            sums[k * n + ga] += sums[k * n + gb]
+            counts[k * n + ga] += counts[k * n + gb]
+        }
+        alive.retain { g => g != gb }
+        best[ga] = best_partner(sums, counts, n, alive, ga)
+        for r in alive {
+            if r == ga { continue }
+            let b = best[r]
+            if b.other == ga || b.other == gb {
+                best[r] = best_partner(sums, counts, n, alive, r)
+            } else {
+                let c = sums[r * n + ga] / counts[r * n + ga]
+                if c > b.mean || (c == b.mean && ga < b.other) { best[r] = BestPartner { mean: c, other: ga } }
+            }
+        }
+    }
+    alive.map { g =>
+        let v = groups[g].clone()
+        v.sort()
+        v
+    }
+}
+
+/// Things that go with two others that don't go with each other, as a header over several columns.
+priv fn bridging_things(p: Vec<f64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let near: Vec<u64> = []
+        for j in 0..n {
+            if j != i && p[i * n + j] > 0.0 { near.push(j) }
+        }
+        if near.len() < 2 { continue }
+        let (total, apart) = (0u64, 0u64)
+        for a in 0..near.len() {
+            for b in a + 1..near.len() {
+                total += 1
+                if p[near[a] * n + near[b]] < -1.0 { apart += 1 }
+            }
+        }
+        if apart.to_f64() / total.to_f64() > 0.3 { out.push(i) }
+    }
+    out
+}
+
+/// Rows or columns of cells. A cell that bridges groups is in each it goes with, or in the best.
+priv fn spanning_groups(p: Vec<f64>, n: u64) -> Vec<Vec<u64>> {
+    let bridging = bridging_things(p, n)
+    let core: Vec<u64> = []
+    for i in 0..n {
+        if !bridging.contains(i) { core.push(i) }
+    }
+    if core.is_empty() { return mean_linked_groups(p, n) }
+    let m = core.len()
+    let sub: Vec<f64> = Vec.from_fn(m * m) { k => p[core[k / m] * n + core[k % m]] }
+    let groups = mean_linked_groups(sub, m).map { g => g.map { i => core[i] } }
+    for i in bridging {
+        let means = groups.map { g =>
+            let sum: f64 = 0.0
+            for j in g { sum += p[i * n + j] }
+            sum / g.len().to_f64()
+        }
+        let best: u64 = 0
+        let found = false
+        for k in 0..means.len() {
+            if means[k] > means[best] { best = k }
+            if means[k] > 0.0 {
+                groups[k].push(i)
+                found = true
+            }
+        }
+        if !found { groups[best].push(i) }
+    }
+    for k in 0..groups.len() { groups[k].sort() }
+    groups
+}
+
+/// The parts of a cell in reading order. A part is on a line when it overlaps the line's first part
+/// by over 30% of the lower of the two.
+priv fn cell_part_order(boxes: Vec<[f64; 4]>) -> Vec<u64> {
+    let order: Vec<u64> = Vec.from_fn(boxes.len()) { i => i }
+    order.sort_by { a, b => total_cmp_f64(boxes[a][1], boxes[b][1]) }
+    let line = Vec.filled(order.len(), 0u64)
+    let (lead, current) = (0u64, 0u64)
+    for j in 1..order.len() {
+        let (a, b) = (boxes[order[lead]], boxes[order[j]])
+        if !(a[1].max(b[1]) < a[3].min(b[3]) - 0.3 * (a[3] - a[1]).min(b[3] - b[1])) {
+            lead = j
+            current += 1
+        }
+        line[order[j]] = current
+    }
+    order.sort_by { a, b => if line[a] != line[b] { line[a].cmp(line[b]) } else { total_cmp_f64(boxes[a][0], boxes[b][0]) } }
+    order
+}
+
+/// A line of boxes that overlap by over half the lower of the two.
+priv struct BoxLine { top: f64, bottom: f64, members: Vec<u64> }
+
+/// The boxes in reading order: line after line, each from left to right.
+pub fn boxes_in_reading_order(boxes: Vec<[f64; 4]>) -> Vec<u64> {
+    let order: Vec<u64> = Vec.from_fn(boxes.len()) { i => i }
+    order.sort_by { a, b => order_f64(boxes[a][1], boxes[b][1]) }
+    let lines: Vec<BoxLine> = []
+    for k in order {
+        let b = boxes[k]
+        if (lines.find_index { l => l.bottom.min(b[3]) - l.top.max(b[1]) > 0.5 * (l.bottom - l.top).min(b[3] - b[1]) }) is .Some(at) {
+            lines[at].members.push(k)
+            lines[at].top = lines[at].top.min(b[1])
+            lines[at].bottom = lines[at].bottom.max(b[3])
+        } else {
+            lines.push(BoxLine { top: b[1], bottom: b[3], members: [k] })
+        }
+    }
+    lines.sort_by { a, b => order_f64(a.top, b.top) }
+    let out: Vec<u64> = []
+    for l in lines {
+        let ks = l.members.clone()
+        ks.sort_by { a, b => order_f64(boxes[a][0], boxes[b][0]) }
+        out.append_copy(ks)
+    }
+    out
+}
+
+/// The box around some units.
+priv fn box_of_units(units: Vec<Unit>, g: Vec<u64>) -> [f64; 4] {
+    let b = no_box()
+    for i in g { b = union_box(b, units[i].bx) }
+    b
+}
+
+const CAPTION_STARTS: [str; 8] = ["table", "tab.", "figure", "fig.", "exhibit", "chart", "source", "note"]
+
+/// Whether a text starts as a caption or a note does.
+priv fn starts_as_caption(text: str) -> bool {
+    let t = to_chars(lower_text(trim_front(text).to_owned()))
+    for w in CAPTION_STARTS {
+        let word = to_chars(w)
+        let end = word.len()
+        if t.len() < end || t[0..end].to_vec() != word { continue }
+        if end < t.len() && t[end] == 's' && is_word_boundary(t, end + 1) { return true }
+        if is_word_boundary(t, end) { return true }
+    }
+    false
+}
+
+priv fn is_word_boundary(t: Vec<u32>, at: u64) -> bool {
+    let before = at > 0 && (is_alphanumeric(t[at - 1]) || t[at - 1] == '_')
+    let after = at < t.len() && (is_alphanumeric(t[at]) || t[at] == '_')
+    before != after
+}
+
+/// Lets a table take in up to three lines above it that look like its header.
+priv fn take_header_lines(units: Vec<Unit>, l: Logits, mut g: Vec<u64>, mut taken: Vec<bool>, hm: f64) {
+    for _ in 0..3 {
+        let b = box_of_units(units, g)
+        let above: Vec<u64> = []
+        for i in 0..units.len() {
+            let u = units[i].bx
+            if !taken[i] && l.of_unit(i, 0) > -8.0 && u[3] <= b[1] + 0.2 * hm && b[1] - u[3] < 4.0 * 1.4 * hm { above.push(i) }
+        }
+        if above.is_empty() { break }
+        let low = above[0]
+        for i in above {
+            if units[i].bx[3] > units[low].bx[3] { low = i }
+        }
+        let lb = units[low].bx
+        let line = above.filter { i => units[i].bx[3].min(lb[3]) - units[i].bx[1].max(lb[1]) > 0.3 * hm }
+        if !is_header_line(units, l, g, line, b, hm) { break }
+        for i in line {
+            g.push(i)
+            taken[i] = true
+        }
+    }
+    g.sort()
+}
+
+/// Whether `line`, just above the table `g` with the box `b`, reads as a part of its header.
+priv fn is_header_line(units: Vec<Unit>, l: Logits, g: Vec<u64>, line: Vec<u64>, b: [f64; 4], hm: f64) -> bool {
+    if line.len() < 2 { return false }
+    let w = b[2] - b[0]
+    if !(line.all { i => units[i].bx[0] >= b[0] - 0.05 * w && units[i].bx[2] <= b[2] + 0.05 * w }) { return false }
+    if !(line.all { i => l.of_unit(i, 0) > -1.5 }) {
+        let bottom = -std.f64.INFINITY
+        for i in line { bottom = bottom.max(units[i].bx[3]) }
+        if !(b[1] - bottom < 1.5 * 1.4 * hm) || !(line.all { i => l.of_unit(i, 0) > -4.0 }) { return false }
+        for i in line {
+            if !(g.any { j => units[i].bx[2].min(units[j].bx[2]) - units[i].bx[0].max(units[j].bx[0]) > 0.0 }) { return false }
+        }
+    }
+    if (line.any { i => starts_as_caption(units[i].text) }) { return false }
+    let headers = line.count { i => l.of_unit(i, 1) > 0.0 }
+    if !(headers.to_f64() / line.len().to_f64() > 0.5) { return false }
+    !(line.any { i =>
+        let end = trim_back(units[i].text)
+        words_of(units[i].text).len() > 6 || end.ends_with(".") || end.ends_with(":")
+    })
+}
+
+/// Joins two groups, one just below the other and lined up with it. Returns whether it did.
+priv fn join_stacked(units: Vec<Unit>, mut groups: Vec<Vec<u64>>, hm: f64) -> bool {
+    let boxes = groups.map { g => box_of_units(units, g) }
+    for a in 0..groups.len() {
+        for b in 0..groups.len() {
+            if a == b { continue }
+            let (p, q) = (boxes[a], boxes[b])
+            let gap = q[1] - p[3]
+            if gap >= 0.0 && gap < 3.0 * 1.4 * hm && p[2].min(q[2]) - p[0].max(q[0]) > 0.7 * (p[2] - p[0]).min(q[2] - q[0]) {
+                join_groups(mut groups, a, b)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn join_groups(mut groups: Vec<Vec<u64>>, into: u64, from: u64) {
+    let moved = std.mem.take(mut groups[from])
+    groups[into].append_copy(moved)
+    groups[into].sort()
+    let _ = groups.remove(from) ?? []
+}
+
+/// Joins a small group into a bigger one whose box, a line larger, holds half of it. The groups
+/// are put in order, largest first. Returns whether it did.
+priv fn join_inner(units: Vec<Unit>, mut groups: Vec<Vec<u64>>, hm: f64) -> bool {
+    groups.sort_by { a, b => b.len().cmp(a.len()) }
+    let boxes = groups.map { g => box_of_units(units, g) }
+    let pad = 1.4 * hm
+    let s = groups.len()
+    while s > 1 {
+        s -= 1
+        let p = boxes[s]
+        let area = ((p[2] - p[0]) * (p[3] - p[1])).max(0.000001)
+        for b in 0..s {
+            if groups[s].len().to_f64() > 0.5 * groups[b].len().to_f64() { continue }
+            let q = boxes[b]
+            let shared = (p[2].min(q[2] + pad) - p[0].max(q[0] - pad)).max(0.0) * (p[3].min(q[3] + pad) - p[1].max(q[1] - pad)).max(0.0)
+            if shared >= 0.5 * area {
+                join_groups(mut groups, b, s)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The units of each table.
+pub fn table_groups(units: Vec<Unit>, l: Logits) -> Vec<Vec<u64>> {
+    let n = units.len()
+    let on: Vec<u64> = []
+    for i in 0..n {
+        if l.of_unit(i, 0) > 0.0 { on.push(i) }
+    }
+    if on.len() < 2 { return [] }
+    let m = on.len()
+    let p: Vec<f64> = Vec.from_fn(m * m) { k => l.of_pair(0, on[k / m], on[k % m]).to_f64() }
+    let groups: Vec<Vec<u64>> = []
+    for g in mean_linked_groups(p, m) {
+        if g.len() >= 2 { groups.push(g.map { i => on[i] }) }
+    }
+    if groups.is_empty() { return groups }
+    let hm = median_unit_height(units, Vec.from_fn(n) { i => i })
+    while groups.len() > 1 && join_stacked(units, mut groups, hm) {}
+    while groups.len() > 1 && join_inner(units, mut groups, hm) {}
+    let taken = Vec.filled(n, false)
+    for g in groups {
+        for i in g { taken[i] = true }
+    }
+    for k in 0..groups.len() {
+        let b = box_of_units(units, groups[k])
+        for i in 0..n {
+            if taken[i] || l.of_unit(i, 0) < -8.0 { continue }
+            let u = units[i].bx
+            let (cx, cy) = ((u[0] + u[2]) / 2.0, (u[1] + u[3]) / 2.0)
+            if b[0] <= cx && cx <= b[2] && b[1] <= cy && cy <= b[3] {
+                groups[k].push(i)
+                taken[i] = true
+            }
+        }
+        groups[k].sort()
+    }
+    for k in 0..groups.len() { take_header_lines(units, l, mut groups[k], mut taken, hm) }
+    groups
+}

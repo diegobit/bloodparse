@@ -1,0 +1,73 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/table_model/units.rs.
+namespace bloodparse;
+
+/// A unit of words with their left and right edges.
+priv fn unit_of_words(words: [(str, f64, f64)], y: f64, h: f64) -> Unit {
+    let bx: [f64; 4] = [words[0].1, y, words[words.len() - 1].2, y + h]
+    let made: Vec<UnitWord> = []
+    for w in words { made.push(UnitWord { x0: w.1, x1: w.2, text: w.0.clone() }) }
+    Unit { bx, pbox: bx, text: std.text.join(made.map { w => w.text.clone() }, " "), h, size: h, words: made }
+}
+
+priv fn texts_of_cut(cut: Vec<CutUnit>) -> Vec<str> { cut.map { c => c.unit.text.clone() } }
+
+test "narrow gutters cut the rows of a table and leave a label alone" {
+    // rows with a gutter of 1.3 heights at 55 to 68 and a unit in a third column
+    let units: Vec<Unit> = [
+        unit_of_words([("Organ", 0.0, 30.0), ("Status", 68.0, 100.0)], 0.0, 10.0)
+        unit_of_words([("Count", 150.0, 180.0)], 0.0, 10.0)
+        unit_of_words([("Respiratory", 0.0, 55.0), ("Absent", 68.0, 100.0)], 14.0, 10.0)
+        unit_of_words([("12", 150.0, 162.0)], 14.0, 10.0)
+        unit_of_words([("Cardiac", 0.0, 40.0), ("Present", 68.0, 105.0)], 28.0, 10.0)
+        unit_of_words([("5", 150.0, 156.0)], 28.0, 10.0)
+        // the same gap, with no unit beside it on its line
+        unit_of_words([("7.7", 0.0, 18.0), ("Hybrid", 31.0, 62.0), ("Securities", 65.0, 115.0)], 120.0, 10.0)
+    ]
+    let texts = texts_of_cut(split_gutters(units, true))
+    for t in ["Organ", "Status", "Respiratory", "Absent", "Cardiac", "Present", "7.7 Hybrid Securities"] { assert texts.contains(t) }
+    assert !texts.contains("7.7")
+}
+
+test "a currency sign goes with the number after it" {
+    // LiteParse issue 753: the sign of an accounting format is close to the count before it
+    let units: Vec<Unit> = [
+        unit_of_words([("502.427", 101.4, 119.2), ("€", 122.5, 125.3), ("124.861.427.998,78", 127.4, 171.4)], 269.8, 3.7)
+        unit_of_words([("15.860", 104.6, 119.2), ("€", 122.5, 125.3)], 276.7, 3.7)
+        unit_of_words([("4.766.460.274,45", 135.0, 171.4)], 276.7, 3.7)
+    ]
+    assert texts_of_cut(split_ocr_units(units)) == ["502.427", "€ 124.861.427.998,78", "15.860 €", "4.766.460.274,45"]
+}
+
+test "an OCR box over two cells is cut" {
+    // LiteParse issue 757: one box for a header over two columns, and for a date and a year
+    let units: Vec<Unit> = [
+        unit_of_words([("Data", 123.5, 139.0), ("trasmissione", 142.5, 190.0), ("Soggetto", 203.0, 235.8), ("erogante", 240.2, 272.1)], 17.0, 7.6)
+        unit_of_words([("N°eroganti", 362.1, 405.3)], 17.0, 7.6)
+        unit_of_words([("21/03/2024", 32.3, 70.4), ("2024", 86.9, 103.3)], 44.6, 7.6)
+        unit_of_words([("24/06/2025", 124.2, 165.3)], 44.6, 7.6)
+        unit_of_words([("BUZZETTI", 204.9, 242.1), ("FABRIZIO", 244.7, 278.5)], 44.6, 7.6)
+        unit_of_words([("21/03/2024", 30.5, 72.6)], 56.3, 7.6)
+        unit_of_words([("2024", 84.2, 104.2)], 56.3, 7.6)
+        unit_of_words([("24/06/2025", 125.0, 165.5)], 56.3, 7.6)
+        unit_of_words([("URSINO", 204.6, 231.8), ("CARMELO", 238.3, 273.2)], 56.3, 7.6)
+    ]
+    let cut = split_ocr_units(units).map { c => (c.from, c.unit.text.clone()) }
+    assert cut.slice(0, 5) == [(0, "Data trasmissione"), (0, "Soggetto erogante"), (1, "N°eroganti"), (2, "21/03/2024"), (2, "2024")]
+    assert cut.contains((4, "BUZZETTI FABRIZIO"))
+    assert cut.contains((8, "URSINO CARMELO"))
+    assert cut.len() == 11
+}
+
+test "a phrase in each row of an OCR column stays whole" {
+    // its own gaps line up, but no box of its own stands on each side of them
+    let units: Vec<Unit> = []
+    for r in 0..4 {
+        let y = 100.0 + 12.0 * r.to_f64()
+        units.push(unit_of_words([("AG-108m", 40.0, 75.0)], y, 8.8))
+        units.push(unit_of_words([("Not", 129.7, 145.9), ("Detected", 157.0, 207.6)], y, 8.8))
+        units.push(unit_of_words([("2.98E-002", 330.0, 370.0)], y, 8.8))
+    }
+    let texts = texts_of_cut(split_ocr_units(units))
+    assert texts.len() == 12
+    assert !texts.contains("Not")
+}

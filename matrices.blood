@@ -1,0 +1,152 @@
+/// Multiplies matrices of 32-bit numbers, for the table model. LiteParse uses the Rust library
+/// matrixmultiply there. This goes over `k` in the same blocks and adds in the same order, so that
+/// the sums come out the same.
+namespace bloodparse;
+
+/// How many products go into one sum before it is added to the result.
+const PRODUCT_BLOCK: u64 = 256
+/// The rows and columns of the result that are worked out at a time.
+const TILE_ROWS: u64 = 6
+const TILE_COLS: u64 = 16
+
+/// Where the numbers of a matrix are in a list: the first, and the steps to the next row and column.
+@derive(Copy)
+pub struct Strides { at: u64 = 0, row: u64, col: u64 }
+
+/// Puts `scale * a * b` into `c`, or adds it. `a` has `m` rows and `k` columns, `b` has `k` rows
+/// and `n` columns. The columns of `c` must be next to each other.
+pub fn multiply(m: u64, k: u64, n: u64, scale: f32, a: [f32], sa: Strides, b: [f32], sb: Strides, add: bool, mut c: [f32], sc: Strides) {
+    if m == 0 || n == 0 { return }
+    if k == 0 {
+        if !add {
+            for i in 0..m {
+                for j in 0..n { c[sc.at + i * sc.row + j] = 0.0 }
+            }
+        }
+        return
+    }
+    let depth = std.num.min(k, PRODUCT_BLOCK)
+    let rows = Vec.filled((m + TILE_ROWS - 1) / TILE_ROWS * TILE_ROWS * depth, 0f32)
+    let cols = Vec.filled(TILE_COLS * depth, 0f32)
+    let tile = Vec.filled(TILE_ROWS * TILE_COLS, 0f32)
+    let from: u64 = 0
+    while from < k {
+        let kc = std.num.min(k - from, PRODUCT_BLOCK)
+        // the rows of `a`, six at a time, with the numbers of a column side by side
+        for i in 0..m {
+            let (strip, lane) = (i / TILE_ROWS * TILE_ROWS * kc, i % TILE_ROWS)
+            let at = sa.at + i * sa.row + from * sa.col
+            for p in 0..kc { rows[strip + p * TILE_ROWS + lane] = a[at + p * sa.col] }
+        }
+        let j: u64 = 0
+        while j < n {
+            let nc = std.num.min(n - j, TILE_COLS)
+            for p in 0..kc {
+                let at = sb.at + (from + p) * sb.row + j * sb.col
+                let to = p * TILE_COLS
+                if nc == TILE_COLS && sb.col == 1 {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, at), mut cols, to)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, at + 8), mut cols, to + 8)
+                } else {
+                    for q in 0..nc { cols[to + q] = b[at + q * sb.col] }
+                }
+            }
+            let i: u64 = 0
+            while i < m {
+                let mc = std.num.min(m - i, TILE_ROWS)
+                product_tile(kc, rows[i * kc..(i + TILE_ROWS) * kc], cols, mut tile)
+                for r in 0..mc { add_scaled(scale, tile[r * TILE_COLS..r * TILE_COLS + nc], add || from > 0, mut c, sc.at + (i + r) * sc.row + j) }
+                i += TILE_ROWS
+            }
+            j += TILE_COLS
+        }
+        from += kc
+    }
+}
+
+/// Puts `scale * row` into `c` from `at` on, or adds it.
+@inline
+priv fn add_scaled(scale: f32, row: [f32], add: bool, mut c: [f32], at: u64) {
+    if row.len() == TILE_COLS {
+        let s = std.simd.f32x8.splat(scale)
+        let halves: [u64; 2] = [0, 8]
+        for h in halves {
+            let before = if add { std.simd.f32x8.load_slice(c, at + h) } else { std.simd.f32x8.splat(0.0) }
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(row, h), before), mut c, at + h)
+        }
+        return
+    }
+    for q in 0..row.len() { c[at + q] = std.f32.fma(scale, row[q], if add { c[at + q] } else { 0.0 }) }
+}
+
+/// Six rows by sixteen columns of a product of depth `kc`.
+@inline(never)
+priv fn product_tile(kc: u64, rows: [f32], cols: [f32], mut out: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (a0, a1, b0, b1, c0, c1) = (zero, zero, zero, zero, zero, zero)
+    let (d0, d1, e0, e1, f0, f1) = (zero, zero, zero, zero, zero, zero)
+    for p in 0..kc {
+        let (at, to) = (p * TILE_ROWS, p * TILE_COLS)
+        let x = std.simd.f32x8.load_slice(cols, to)
+        let y = std.simd.f32x8.load_slice(cols, to + 8)
+        let v = std.simd.f32x8.splat(rows[at])
+        a0 = std.simd.f32x8.fma(v, x, a0)
+        a1 = std.simd.f32x8.fma(v, y, a1)
+        v = std.simd.f32x8.splat(rows[at + 1])
+        b0 = std.simd.f32x8.fma(v, x, b0)
+        b1 = std.simd.f32x8.fma(v, y, b1)
+        v = std.simd.f32x8.splat(rows[at + 2])
+        c0 = std.simd.f32x8.fma(v, x, c0)
+        c1 = std.simd.f32x8.fma(v, y, c1)
+        v = std.simd.f32x8.splat(rows[at + 3])
+        d0 = std.simd.f32x8.fma(v, x, d0)
+        d1 = std.simd.f32x8.fma(v, y, d1)
+        v = std.simd.f32x8.splat(rows[at + 4])
+        e0 = std.simd.f32x8.fma(v, x, e0)
+        e1 = std.simd.f32x8.fma(v, y, e1)
+        v = std.simd.f32x8.splat(rows[at + 5])
+        f0 = std.simd.f32x8.fma(v, x, f0)
+        f1 = std.simd.f32x8.fma(v, y, f1)
+    }
+    std.simd.f32x8.store_slice(a0, mut out, 0)
+    std.simd.f32x8.store_slice(a1, mut out, 8)
+    std.simd.f32x8.store_slice(b0, mut out, 16)
+    std.simd.f32x8.store_slice(b1, mut out, 24)
+    std.simd.f32x8.store_slice(c0, mut out, 32)
+    std.simd.f32x8.store_slice(c1, mut out, 40)
+    std.simd.f32x8.store_slice(d0, mut out, 48)
+    std.simd.f32x8.store_slice(d1, mut out, 56)
+    std.simd.f32x8.store_slice(e0, mut out, 64)
+    std.simd.f32x8.store_slice(e1, mut out, 72)
+    std.simd.f32x8.store_slice(f0, mut out, 80)
+    std.simd.f32x8.store_slice(f1, mut out, 88)
+}
+
+/// Makes each row of `n` numbers positive with a sum of 1, larger where the number was larger.
+pub fn softmax_rows(mut v: [f32], n: u64) {
+    if n == 0 { return }
+    for r in 0..v.len() / n {
+        let from = r * n
+        let top = -std.f32.INFINITY
+        for i in from..from + n { top = top.max(v[i]) }
+        let sum: f32 = 0.0
+        for i in from..from + n {
+            v[i] = std.f32.exp(v[i] - top)
+            sum += v[i]
+        }
+        let f = 1.0 / sum
+        for i in from..from + n { v[i] *= f }
+    }
+}
+
+priv fn drop_negatives(mut v: Vec<f32>) {
+    for i in 0..v.len() { v[i] = v[i].max(0.0) }
+}
+
+priv fn add_all(mut to: [f32], v: [f32]) {
+    for i in 0..std.num.min(to.len(), v.len()) { to[i] += v[i] }
+}
+
+priv fn push_numbers(mut to: Vec<f32>, v: [f32]) {
+    for x in v { to.push(x) }
+}

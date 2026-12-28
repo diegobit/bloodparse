@@ -1,0 +1,76 @@
+/// What `dump --table-model` prints of each page, as scripts/dump_table_model.rs does of LiteParse's.
+namespace bloodparse;
+
+@derive(std.Json)
+struct UnitFacts { bx: Vec<f64>, pbox: Vec<f64>, text: str, h: f64, size: f64, bold: Option<bool>, q: u8, minor: bool, words: Vec<WordFacts> }
+@derive(std.Json)
+struct WordFacts { x0: f64, x1: f64, text: str }
+/// `pixels` is a hash.
+@derive(std.Json)
+struct ImageFacts { width: u64, height: u64, scale: f32, pixels: u32 }
+@derive(std.Json)
+struct ReadFacts { wh: Vec<f64>, ocr: bool, units: Vec<UnitFacts>, rules: Option<Vec<Vec<Vec<f32>>>>, image: Option<ImageFacts> }
+@derive(std.Json)
+struct ModelTableFacts { bbox: Rect, rows: u64, cols: u64, head: Vec<u64>, cells: Vec<ModelCell> }
+@derive(std.Json)
+struct ClassFacts { bbox: Rect, chars: u64, probs: Vec<f32> }
+@derive(std.Json)
+struct BlockFacts { bbox: Rect, class: u64, text: str, prec: Vec<f32> }
+@derive(std.Json)
+struct LineFacts { text: str, bbox: Rect }
+@derive(std.Json)
+struct ModelPageFacts { page: u64, read: Option<ReadFacts>, tables: Vec<ModelTableFacts>, classes: Vec<ClassFacts>, blocks: Vec<BlockFacts>, lines: Vec<LineFacts> }
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn pixel_hash(px: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for p in px { h = (h ^ p.to_u32()) * 16777619 }
+    h
+}
+
+priv fn rule_numbers(rules: Vec<[f32; 3]>) -> Vec<Vec<f32>> { rules.map { r => [r[0], r[1], r[2]] } }
+
+/// What the model reads of a page, before OCR results replace any of it.
+fn read_facts(input: TableInput) -> ReadFacts {
+    let rules: Option<Vec<Vec<Vec<f32>>>> = .None
+    let image: Option<ImageFacts> = .None
+    if input.picture is .Some(g) {
+        let r = drawn_rules(g)
+        rules = .Some([rule_numbers(r.across), rule_numbers(r.down)])
+        if model_image(g) is .Some(m) { image = .Some(ImageFacts { width: m.width, height: m.height, scale: m.scale, pixels: pixel_hash(m.data) }) }
+    }
+    ReadFacts {
+        wh: [input.width, input.height]
+        ocr: input.is_ocr
+        units: input.units.map { u =>
+            UnitFacts {
+                bx: [u.bx[0], u.bx[1], u.bx[2], u.bx[3]]
+                pbox: [u.pbox[0], u.pbox[1], u.pbox[2], u.pbox[3]]
+                text: u.text.clone()
+                h: u.h
+                size: u.size
+                bold: u.bold
+                q: u.q
+                minor: u.minor
+                words: u.words.map { w => WordFacts { x0: w.x0, x1: w.x1, text: w.text.clone() } }
+            }
+        }
+        rules: move rules
+        image: move image
+    }
+}
+
+/// A line for a page that the model has been run on.
+fn model_page_line(p: ParsedPage, move read: Option<ReadFacts>) -> str {
+    std.json.encode(ModelPageFacts {
+        page: p.page_number
+        read: move read
+        tables: p.model_tables.map { t =>
+            ModelTableFacts { bbox: t.bbox, rows: t.grid.n_rows, cols: t.grid.n_cols, head: t.grid.head_rows.clone(), cells: t.grid.cells.clone() }
+        }
+        classes: p.model_classes.map { c => ClassFacts { bbox: c.bbox, chars: c.chars, probs: c.shares.clone() } }
+        blocks: p.model_blocks.map { b => BlockFacts { bbox: b.bbox, class: b.class, text: b.text.clone(), prec: b.before.clone() } }
+        lines: p.projected_lines.map { l => LineFacts { text: l.text.clone(), bbox: l.bbox } }
+    })
+}

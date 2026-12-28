@@ -1,0 +1,223 @@
+/// What the learned model says about the lines of a page. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/classify.rs, with `model_furniture_lines` from
+/// repetition.rs beside it.
+namespace bloodparse;
+
+/// A table found by rules stays only if the model gives its lines this chance of being one.
+const LEAST_TABLE_SHARE: f32 = 0.3;
+/// The chance of being a heading that makes a line one, and that takes it away from one whose size
+/// is a guess.
+const HEADING_SHARE: f32 = 0.6;
+const NO_HEADING_SHARE: f32 = 0.15;
+/// The share of the page at its top and foot where the model may find headers and footers.
+const MODEL_CHROME_BAND: f32 = 0.2;
+/// The gap that parts two lists side by side, in points.
+const LIST_GUTTER_PT: f32 = 8.0;
+
+priv fn box_holds_middle(b: Rect, r: Rect) -> bool {
+    let (x, y) = (r.x + r.width / 2.0, r.y + r.height / 2.0)
+    b.x - 1.0 <= x && x <= b.x + b.width + 1.0 && b.y - 1.0 <= y && y <= b.y + b.height + 1.0
+}
+
+/// Where the lines are on the page. Layout may have moved them down, or turned them upright.
+pub fn line_page_boxes(page: ParsedPage, lines: Vec<ProjectedLine>) -> Vec<Rect> {
+    let out = unmoved_boxes(page, lines)
+    if page.projected_item_frames.is_empty() { return out }
+    for i in 0..lines.len() {
+        let box: Option<Rect> = .None
+        for f in page.projected_item_frames {
+            if box_holds_middle(lines[i].bbox, f.projected) { Rect.extend(mut box, f.original) }
+        }
+        if box is .Some(b) { out[i] = b }
+    }
+    out
+}
+
+/// Text with its place across the page, which layout doesn't change.
+priv fn item_key(it: TextItem) -> (str, i64, i64) { (it.text.clone(), quarter_points(it.x), quarter_points(it.width)) }
+priv fn quarter_points(v: f32) -> i64 { (v * 4.0).round().to_i64() }
+
+/// The boxes moved back to where the page has them. Each piece of a line is looked up among the
+/// page's items; one that fits several takes the move that most lines have.
+priv fn unmoved_boxes(page: ParsedPage, lines: Vec<ProjectedLine>) -> Vec<Rect> {
+    let heights: Map<(str, i64, i64), Vec<f32>> = Map.new()
+    for it in page.text_items {
+        let key = item_key(it)
+        let at = heights.get_cloned(key) ?? []
+        at.push(it.y)
+        heights.insert(key, at)
+    }
+    // the moves, in half points, that fit the pieces of each line
+    let moves: Vec<Vec<i64>> = []
+    let votes: Map<i64, u64> = Map.new()
+    for l in lines {
+        let own: Vec<i64> = []
+        for s in l.spans {
+            if heights.get_view(item_key(s)) is .Some(ys) {
+                for y in ys { own.push(((s.y - y) * 2.0).round().to_i64()) }
+            }
+        }
+        let once = own.clone()
+        once.sort()
+        once.dedup()
+        for d in once { votes.insert(d, (votes.get_cloned(d) ?? 0) + 1) }
+        moves.push(own)
+    }
+    Vec.from_fn(lines.len()) { i =>
+        let best: Option<i64> = .None
+        let most: u64 = 0
+        for d in moves[i] {
+            let n = votes.get_cloned(d) ?? 0
+            if best is .Some(b) && (n < most || (n == most && d.abs() > b.abs())) { continue }
+            best = .Some(d)
+            most = n
+        }
+        let b = lines[i].bbox
+        Rect { x: b.x, y: b.y - (best ?? 0).to_f32() / 2.0, width: b.width, height: b.height }
+    }
+}
+
+/// The line with only the pieces `keep`, or `.None` when they have no text.
+pub fn residual_line(line: ProjectedLine, keep: [u64]) -> Option<ProjectedLine> {
+    if (keep.all { k => is_blank(line.spans[k].text) }) { return .None }
+    let out = line.clone()
+    out.spans = keep.to_vec().map { k => line.spans[k].clone() }
+    let (x0, y0, x1, y1) = (std.f32.MAX, std.f32.MAX, -std.f32.MAX, -std.f32.MAX)
+    for s in out.spans {
+        x0 = x0.min(s.x)
+        y0 = y0.min(s.y)
+        x1 = x1.max(s.x + s.width)
+        y1 = y1.max(s.y + s.height)
+    }
+    out.text = std.text.join(out.spans.filter { s => !is_blank(s.text) }.map { s => trim_both(s.text).to_owned() }, " ")
+    out.bbox = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+    out.indent_x = x0
+    out.span_item_indices = if line.span_item_indices.len() == line.spans.len() { keep.to_vec().map { k => line.span_item_indices[k] } } else { [] }
+    .Some(out)
+}
+
+/// Whether the model reads the lines of a table found by rules as something else.
+pub fn model_denies_table(page: ParsedPage, lines: Vec<ProjectedLine>) -> bool {
+    if page.model_classes.is_empty() { return false }
+    let boxes = line_page_boxes(page, lines)
+    let (chars, table) = (0f32, 0f32)
+    for u in page.model_classes {
+        if !(boxes.any { b => box_holds_middle(b, u.bbox) }) { continue }
+        let n = std.num.max(u.chars, 1).to_f32()
+        chars += n
+        table += n * u.shares[CLASS_TABLE]
+    }
+    chars > 0.0 && table / chars < LEAST_TABLE_SHARE
+}
+
+/// How likely the model finds a line to be a heading, title included, and to be a title.
+@derive(Copy)
+pub struct HeadingShares { heading: f32, title: f32 }
+
+pub fn HeadingShares.is_none(s: HeadingShares) -> bool { s.heading <= NO_HEADING_SHARE }
+
+pub fn model_heading(page: ParsedPage, line: ProjectedLine) -> Option<HeadingShares> {
+    let (chars, heading, title) = (0f32, 0f32, 0f32)
+    for u in page.model_classes {
+        if !box_holds_middle(line.bbox, u.bbox) { continue }
+        let n = std.num.max(u.chars, 1).to_f32()
+        chars += n
+        heading += n * (u.shares[CLASS_HEADING] + u.shares[CLASS_TITLE])
+        title += n * u.shares[CLASS_TITLE]
+    }
+    if chars > 0.0 { .Some(HeadingShares { heading: heading / chars, title: title / chars }) } else { .None }
+}
+
+/// The level that the model gives a line, when it is sure and the line doesn't read as text.
+/// `goes_on` tells that the line goes on with the text above.
+pub fn level_by_model(line: ProjectedLine, text: str, shares: HeadingShares, goes_on: bool, sizes: Vec<HeadingSize>) -> Option<u8> {
+    if !(shares.heading >= HEADING_SHARE) || goes_on || text.char_count() > HEADING_MAX_TEXT_CHARS || is_caption_line(text) || ends_sentence_final(text) { return .None }
+    // on a scan the rest of the word is in the text below
+    if line.font_size_is_estimated && ends_open_hyphen(text) { return .None }
+    // a bracket that opened in a line above
+    if (to_chars(text).count { c => c == ')' }) > (to_chars(text).count { c => c == '(' }) { return .None }
+    if shares.title * 2.0 > shares.heading { return .Some(1) }
+    .Some(heading_level_for(heading_size_of(line), sizes) ?? std.num.min(sizes.len() + 1, MAX_HEADING_LEVELS).to_u8())
+}
+
+/// The lines with those of `run` column by column, when the table that the model denies is lists
+/// side by side. Labels with their values are read row by row, so no column may be mostly numbers.
+pub fn lists_side_by_side(lines: Vec<ProjectedLine>, run: TableRun) -> Option<Vec<ProjectedLine>> {
+    if run.end > lines.len() || run.end < run.start + 2 { return .None }
+    let reaches: Vec<(f32, f32)> = []
+    for i in run.start..run.end {
+        for s in lines[i].spans {
+            if !is_blank(s.text) { reaches.push((s.x, s.x + s.width)) }
+        }
+    }
+    reaches.sort_by { a, b => total_cmp(a.0, b.0) }
+    let cuts: Vec<f32> = []
+    let end = -std.f32.INFINITY
+    for r in reaches {
+        if end.is_finite() && r.0 - end >= LIST_GUTTER_PT { cuts.push((r.0 + end) / 2.0) }
+        end = end.max(r.1)
+    }
+    if cuts.is_empty() { return .None }
+    let out = lines.slice(0, run.start)
+    for c in 0..=cuts.len() {
+        let (count, numeric) = (0u64, 0u64)
+        for i in run.start..run.end {
+            let own: Vec<u64> = []
+            for k in 0..lines[i].spans.len() {
+                let x = lines[i].spans[k].x + lines[i].spans[k].width / 2.0
+                if (cuts.count { v => v < x }) == c { own.push(k) }
+            }
+            if residual_line(lines[i], own) is .Some(l) {
+                count += 1
+                if is_half_numbers(l.text) { numeric += 1 }
+                out.push(l.clone())
+            }
+        }
+        if count < 2 || numeric * 2 >= count { return .None }
+    }
+    out.append_move(lines.slice(run.end, lines.len()))
+    .Some(out)
+}
+
+priv fn is_half_numbers(text: str) -> bool {
+    let cs = to_chars(text)
+    let ink = std.num.max(cs.count { c => !is_whitespace(c) }, 1)
+    (cs.count { c => is_ascii_digit(c) || c == '.' || c == ',' || c == '%' || c == '$' || c == '-' || c == 0x20AC }) * 2 >= ink
+}
+
+/// The lines that the model finds to be running headers and footers: those with half of their text
+/// in such a block, and those in no block that are nearer to the page's edge than all of them.
+pub fn model_chrome(page: ParsedPage) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let h = page.page_height
+    if h <= 0.0 || page.model_blocks.is_empty() { return out }
+    let boxes = line_page_boxes(page, page.projected_lines)
+    for i in 0..boxes.len() {
+        let line: view ProjectedLine = page.projected_lines[i]
+        let b = boxes[i]
+        if is_blank(line.text) || is_rotated_line(line) || !(b.y + b.height <= h * MODEL_CHROME_BAND || b.y >= h * (1.0 - MODEL_CHROME_BAND)) { continue }
+        let y = b.y + b.height / 2.0
+        let ink: f32 = 0.0
+        for s in line.spans { ink += s.width.max(0.0) }
+        // widths of the pieces, as a line may be two words with dots between
+        let covered: f32 = 0.0
+        let (is_free, has_body, is_beyond) = (true, false, true)
+        let gap = b.height.max(1.0)
+        for m in page.model_blocks {
+            let r = m.bbox
+            let shared: f32 = 0.0
+            if r.y <= y && y <= r.y + r.height {
+                for s in line.spans { shared += ((s.x + s.width).min(r.x + r.width) - s.x.max(r.x)).max(0.0) }
+            }
+            if m.class == CLASS_PAGE_HEADER || m.class == CLASS_PAGE_FOOTER {
+                covered += shared
+                continue
+            }
+            has_body = true
+            if shared > 0.0 { is_free = false }
+            if !(if y < h / 2.0 { r.y >= b.y + b.height + gap } else { r.y + r.height <= b.y - gap }) { is_beyond = false }
+        }
+        if (ink > 0.0 && covered >= 0.5 * ink) || (is_free && has_body && is_beyond) { out.insert(i) }
+    }
+    out
+}

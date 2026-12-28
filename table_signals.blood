@@ -1,0 +1,176 @@
+/// What the table model reads of a page's layout, for each item and then for each unit. Ported from
+/// LiteParse crates/liteparse/src/projection.rs (`ProjSignals`) and table_model/mod.rs
+/// (`ocr_units`, `join_signals`).
+namespace bloodparse;
+
+/// What layout says of an item. Its box is where the page has it: x, y, width and height.
+pub struct SignalItem {
+    text: str
+    bx: [f32; 4]
+    /// Whether its block is flowing text.
+    flowing: bool
+    /// How many items share its left, right and middle edge.
+    lefts: u64
+    rights: u64
+    centers: u64
+    /// The edge it is drawn by: `L`, `R` or `C`, else a space.
+    snap: u32
+    block: u64
+    /// A faint reading by an OCR engine.
+    faint: bool
+    words: Vec<UnitWord>
+    is_ocr: bool
+}
+
+/// An item's box, and the path to its region.
+pub struct SignalLeaf { bx: [f32; 4], path: Vec<u16> }
+
+pub struct ProjectionSignals { width: f32, height: f32, items: Vec<SignalItem>, leaves: Vec<SignalLeaf> }
+
+priv fn signal_leaves(items: Vec<ProjectedTextItem>, regions: Region) -> Vec<SignalLeaf> {
+    let leaves: Vec<(Vec<u16>, Vec<u64>)> = []
+    collect_leaves(regions, [], mut leaves)
+    let out: Vec<SignalLeaf> = []
+    for l in leaves {
+        for i in l.1 {
+            if i >= items.len() { continue }
+            let p = items[i]
+            out.push(SignalLeaf { bx: [p.orig_x, p.orig_y, p.orig_width, p.orig_height], path: l.0.clone() })
+        }
+    }
+    out
+}
+
+/// A number for each path, by when it is first seen.
+priv struct PathNumbers { paths: Vec<Vec<u16>> }
+
+fn PathNumbers.number(mut n: PathNumbers, path: Vec<u16>) -> u64 {
+    if (n.paths.find_index { p => p == path }) is .Some(at) { return at }
+    n.paths.push(path.clone())
+    n.paths.len() - 1
+}
+
+/// A faint reading as the model should read it: a lone value there made it join a table's rows, a
+/// word of the same length does not.
+priv fn faint_mask(t: str) -> str { std.text.join(to_chars(t).map { _ => "x" }, "") }
+
+/// The units of a page that OCR read, with what layout says of them: one for each item, on a page
+/// of `width` by `height` points.
+priv fn ocr_units(s: ProjectionSignals, width: f64, height: f64) -> (Vec<Unit>, Vec<Option<LayoutSignals>>) {
+    let sx = width / s.width.max(1.0).to_f64()
+    let sy = height / s.height.max(1.0).to_f64()
+    let numbers = PathNumbers { paths: [] }
+    let units: Vec<Unit> = []
+    let signals: Vec<LayoutSignals> = []
+    for it in s.items {
+        let t = trim_both(it.text).to_owned()
+        let b = it.bx
+        if t.is_empty() || b[2] <= 0.0 || b[3] <= 0.0 { continue }
+        let bx: [f64; 4] = [b[0].to_f64() * sx, b[1].to_f64() * sy, (b[0] + b[2]).to_f64() * sx, (b[1] + b[3]).to_f64() * sy]
+        let leaf: f32 = -1.0
+        if (s.leaves.find_index { l => tenths(l.bx[0]) == tenths(b[0]) && tenths(l.bx[1]) == tenths(b[1]) }) is .Some(at) {
+            leaf = numbers.number(s.leaves[at].path).to_f32()
+        }
+        units.push(Unit {
+            bx
+            pbox: bx
+            text: t
+            // the boxes of OCR are higher than the letters
+            h: (bx[3] - bx[1]) / 1.4
+            size: 0.0
+            bold: .None
+            q: 0
+            minor: false
+            words: if it.words.len() >= 2 { it.words.map { w => UnitWord { x0: w.x0 * sx, x1: w.x1 * sx, text: w.text.clone() } } } else { [] }
+        })
+        signals.push(LayoutSignals {
+            read_as: if it.faint { .Some("") } else { .None }
+            flow: as_flag(it.flowing)
+            lefts: it.lefts.to_f32()
+            rights: it.rights.to_f32()
+            centers: it.centers.to_f32()
+            snap: it.snap
+            block: it.block.to_f32()
+            leaf
+        })
+    }
+    // a box over two cells is cut in two, and each part keeps the item's signals
+    let cut = split_ocr_units(units)
+    let out: Vec<Unit> = []
+    let of: Vec<Option<LayoutSignals>> = []
+    for c in cut {
+        let p = signals[c.from].clone()
+        if p.read_as.is_some() { p.read_as = .Some(faint_mask(c.unit.text)) }
+        out.push(c.unit.clone())
+        of.push(.Some(move p))
+    }
+    (move out, move of)
+}
+
+priv fn tenths(v: f32) -> i64 { (v * 10.0).round().to_i64() }
+
+/// The most frequent of some values, the first of them on a tie.
+priv fn most_voted(v: Vec<u64>) -> Option<u64> {
+    let kinds: Vec<u64> = []
+    let votes: Vec<u64> = []
+    for x in v {
+        if (kinds.find_index { k => k == x }) is .Some(at) { votes[at] += 1 } else {
+            kinds.push(x)
+            votes.push(1)
+        }
+    }
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for k in 0..kinds.len() {
+        if votes[k] > most {
+            most = votes[k]
+            best = .Some(kinds[k])
+        }
+    }
+    best
+}
+
+/// What layout says of each unit, from the items with their middles in its box.
+priv fn signals_of_units(units: Vec<Unit>, s: ProjectionSignals, width: f64, height: f64) -> Vec<Option<LayoutSignals>> {
+    let sx = width / s.width.max(1.0).to_f64()
+    let sy = height / s.height.max(1.0).to_f64()
+    let items: Vec<(f64, f64)> = s.items.map { it => ((it.bx[0] + it.bx[2] / 2.0).to_f64() * sx, (it.bx[1] + it.bx[3] / 2.0).to_f64() * sy) }
+    let leaves: Vec<(f64, f64)> = s.leaves.map { l => ((l.bx[0] + l.bx[2] / 2.0).to_f64() * sx, (l.bx[1] + l.bx[3] / 2.0).to_f64() * sy) }
+    let numbers = PathNumbers { paths: [] }
+    let leaf_numbers: Vec<u64> = []
+    for l in s.leaves { leaf_numbers.push(numbers.number(l.path)) }
+    let out: Vec<Option<LayoutSignals>> = []
+    for u in units {
+        let b = u.pbox
+        let pad = 0.2 * (b[3] - b[1])
+        let grown: [f64; 4] = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+        let hits: Vec<u64> = []
+        for i in 0..items.len() {
+            if is_in_box(items[i], grown) { hits.push(i) }
+        }
+        if hits.is_empty() {
+            out.push(.None)
+            continue
+        }
+        let p = LayoutSignals {}
+        for i in hits {
+            let it = s.items[i]
+            p.flow += as_flag(it.flowing)
+            p.lefts = p.lefts.max(it.lefts.to_f32())
+            p.rights = p.rights.max(it.rights.to_f32())
+            p.centers = p.centers.max(it.centers.to_f32())
+        }
+        p.flow /= hits.len().to_f32()
+        p.snap = (most_voted(hits.map { i => s.items[i].snap.to_u64() }) ?? 0x20).to_u32()
+        p.block = (most_voted(hits.map { i => s.items[i].block }) ?? 0).to_f32()
+        let near: Vec<u64> = []
+        for i in 0..leaves.len() {
+            if is_in_box(leaves[i], grown) { near.push(leaf_numbers[i]) }
+        }
+        p.leaf = if most_voted(near) is .Some(l) { l.to_f32() } else { -1.0 }
+        out.push(.Some(move p))
+    }
+    out
+}
+
+priv fn is_in_box(p: (f64, f64), b: [f64; 4]) -> bool { b[0] <= p.0 && p.0 <= b[2] && b[1] <= p.1 && p.1 <= b[3] }

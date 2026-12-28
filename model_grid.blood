@@ -1,0 +1,307 @@
+/// One table's rows, columns and cells, from what the table model says. Ported from the middle of
+/// LiteParse crates/liteparse/src/table_model/decode.rs.
+///
+/// Units that share a cell are joined first, then cells into rows and columns. A cell that goes
+/// with several rows or columns spans them.
+namespace bloodparse;
+
+/// A cell with its first and last row and column.
+pub struct ModelCell { r0: u64, c0: u64, r1: u64, c1: u64, text: str, bx: [f64; 4] }
+
+/// The same with its box as a list, which can be written.
+@derive(std.Json)
+priv struct WrittenCell { r0: u64, c0: u64, r1: u64, c1: u64, text: str, bx: Vec<f64> }
+
+impl std.Json for ModelCell {
+    fn to_json(x: ModelCell, mut out: [u8], mut at: u64) {
+        WrittenCell { r0: x.r0, c0: x.c0, r1: x.r1, c1: x.c1, text: x.text.clone(), bx: x.bx.to_vec() }.to_json(mut out, mut at)
+    }
+    fn absent() -> ModelCell fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a cell", found: .Null } }
+    fn from_json(bytes: [u8], mut at: u64) -> ModelCell fails { std.json.Bad } { ModelCell.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ModelCell fails { std.json.Bad } {
+        let c = WrittenCell.from_json_at(bytes, mut at, depth)?
+        if c.bx.len() != 4 { fail std.json.Bad { at, expected: "four numbers", found: .Null } }
+        ModelCell { r0: c.r0, c0: c.c0, r1: c.r1, c1: c.c1, text: c.text.clone(), bx: [c.bx[0], c.bx[1], c.bx[2], c.bx[3]] }
+    }
+}
+
+pub fn ModelCell.is_filled(c: ModelCell) -> bool { !is_blank(c.text) }
+pub fn ModelCell.covers(c: ModelCell, r: u64, q: u64) -> bool { c.r0 <= r && r <= c.r1 && c.c0 <= q && q <= c.c1 }
+
+@derive(std.Json)
+pub struct ModelGrid { cells: Vec<ModelCell>, head_rows: Vec<u64>, n_rows: u64, n_cols: u64 }
+
+/// What two units must have over 0 for sharing a cell, when one is just below the other.
+const STACKED_CELL_MARGIN: f32 = 1.5
+/// What cells that don't overlap lose of their score for sharing a row or column.
+const NO_OVERLAP_LOSS: f64 = 3.0
+
+/// The units of a table with the cells, rows and columns made of them. Cells hold places in `idx`,
+/// and rows and columns hold cells.
+struct GridParts {
+    idx: Vec<u64>
+    cells: Vec<Vec<u64>>
+    boxes: Vec<[f64; 4]>
+    rows: Vec<Vec<u64>>
+    cols: Vec<Vec<u64>>
+    /// The rows and columns that each cell is in.
+    rows_of: Vec<Vec<u64>>
+    cols_of: Vec<Vec<u64>>
+}
+
+pub fn decode_grid(units: Vec<Unit>, idx: Vec<u64>, l: Logits) -> ModelGrid {
+    if idx.is_empty() { return ModelGrid { cells: [], head_rows: [], n_rows: 0, n_cols: 0 } }
+    let cells = unit_cells(units, idx, l)
+    let boxes = cells.map { g => box_of_units(units, g.map { i => idx[i] }) }
+    let rows: Vec<Vec<u64>> = [[0]]
+    let cols: Vec<Vec<u64>> = [[0]]
+    if cells.len() > 1 {
+        rows = in_place_order(spanning_groups(cell_scores(l, idx, cells, boxes, 1), cells.len()), boxes, 1)
+        cols = in_place_order(spanning_groups(cell_scores(l, idx, cells, boxes, 2), cells.len()), boxes, 0)
+    }
+    let rows_of = groups_of_each(rows, cells.len())
+    let cols_of = groups_of_each(cols, cells.len())
+    let p = GridParts { idx: idx.clone(), cells: move cells, boxes: move boxes, rows: move rows, cols: move cols, rows_of: move rows_of, cols_of: move cols_of }
+    split_stacked_labels(units, l, mut p)
+    let g = ModelGrid { cells: placed_cells(units, p), head_rows: [], n_rows: p.rows.len(), n_cols: p.cols.len() }
+    for k in 0..p.rows.len() {
+        let (total, headers) = (0u64, 0u64)
+        for c in p.rows[k] {
+            for i in p.cells[c] {
+                total += 1
+                if l.of_unit(idx[i], 1) > 0.0 { headers += 1 }
+            }
+        }
+        if headers.to_f64() / total.to_f64() > 0.5 { g.head_rows.push(k) }
+    }
+    let h = median_unit_height(units, idx)
+    fold_sparse_cols(mut g, h)
+    fold_dash_cols(mut g, h)
+    fold_wrapped_rows(mut g)
+    fold_wrapped_labels(mut g)
+    fold_wrapped_headers(mut g)
+    g
+}
+
+/// The cells, as places in `idx`.
+priv fn unit_cells(units: Vec<Unit>, idx: Vec<u64>, l: Logits) -> Vec<Vec<u64>> {
+    let m = idx.len()
+    let boxes: Vec<[f32; 4]> = idx.map { i =>
+        let b = units[i].bx
+        [b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()]
+    }
+    let heights = boxes.map { b => (b[3] - b[1]).max(0.001) }
+    let scores = Vec.filled(m * m, 0f64)
+    // units just below one another that share a row and a column are in one cell in any case
+    let forced = Vec.filled(m * m, false)
+    for a in 0..m {
+        for b in 0..m {
+            let (p, q) = (boxes[a], boxes[b])
+            let gap = (q[1] - p[3]).max(p[1] - q[3])
+            let shared = p[2].min(q[2]) - p[0].max(q[0])
+            let headers = l.of_unit(idx[a], 1) > 0.0 && l.of_unit(idx[b], 1) > 0.0
+            let least = -std.f32.INFINITY
+            if gap.to_f64() < 0.8 * heights[a].min(heights[b]).to_f64() && gap > -0.5 * heights[a] && shared > 0.0 {
+                least = l.of_pair(1, idx[a], idx[b]).min(l.of_pair(2, idx[a], idx[b])) - STACKED_CELL_MARGIN
+            }
+            forced[a * m + b] = least > 0.0
+            let same = l.of_pair(3, idx[a], idx[b])
+            // headers side by side are one cell only when they share a column
+            if headers && shared < 0.0 && gap < -0.5 * heights[a].min(heights[b]) { same = same.min(l.of_pair(2, idx[a], idx[b])) }
+            scores[a * m + b] = same.max(least).to_f64()
+        }
+    }
+    let cells = mean_linked_groups(scores, m)
+    if cells.len() < 2 { return cells }
+    let cell_of = Vec.filled(m, 0u64)
+    for k in 0..cells.len() {
+        for i in cells[k] { cell_of[i] = k }
+    }
+    let parent: Vec<u64> = Vec.from_fn(cells.len()) { k => k }
+    for a in 0..m {
+        for b in 0..m {
+            if !forced[a * m + b] { continue }
+            let ra = run_group_root(mut parent, cell_of[a])
+            let rb = run_group_root(mut parent, cell_of[b])
+            if ra != rb { parent[ra] = rb }
+        }
+    }
+    let roots: Vec<u64> = []
+    let out: Vec<Vec<u64>> = []
+    for k in 0..cells.len() {
+        let r = run_group_root(mut parent, k)
+        if (roots.find_index { x => x == r }) is .Some(at) {
+            out[at].append_copy(cells[k])
+        } else {
+            roots.push(r)
+            out.push(cells[k].clone())
+        }
+    }
+    for k in 0..out.len() { out[k].sort() }
+    out
+}
+
+/// How well each two cells go together: the mean score of their units with the model's `head`, 1
+/// for rows and 2 for columns, less when they don't overlap that way.
+priv fn cell_scores(l: Logits, idx: Vec<u64>, cells: Vec<Vec<u64>>, boxes: Vec<[f64; 4]>, head: u64) -> Vec<f64> {
+    let n = cells.len()
+    let axis = 2 - head
+    let out = Vec.filled(n * n, 0f64)
+    for a in 0..n {
+        for b in a + 1..n {
+            let sum: f64 = 0.0
+            for i in cells[a] {
+                for j in cells[b] { sum += l.of_pair(head, idx[i], idx[j]).to_f64() }
+            }
+            let v = sum / (cells[a].len() * cells[b].len()).to_f64()
+            if boxes[a][axis + 2].min(boxes[b][axis + 2]) - boxes[a][axis].max(boxes[b][axis]) <= 0.0 { v -= NO_OVERLAP_LOSS }
+            out[a * n + b] = v
+            out[b * n + a] = v
+        }
+    }
+    out
+}
+
+/// Rows from top to bottom (`axis` 1), or columns from left to right (0), by the middles of the
+/// cells that are in them alone.
+priv fn in_place_order(groups: Vec<Vec<u64>>, boxes: Vec<[f64; 4]>, axis: u64) -> Vec<Vec<u64>> {
+    let of = groups_of_each(groups, boxes.len())
+    let place = groups.map { g =>
+        let own = g.filter { c => of[c].len() == 1 }
+        let sum: f64 = 0.0
+        for c in if own.is_empty() { g } else { own } { sum += (boxes[c][axis] + boxes[c][axis + 2]) / 2.0 }
+        sum / (if own.is_empty() { g.len() } else { own.len() }).to_f64()
+    }
+    let order: Vec<u64> = Vec.from_fn(groups.len()) { k => k }
+    order.sort_by { a, b => order_f64(place[a], place[b]) }
+    order.map { k => groups[k].clone() }
+}
+
+/// The groups that each of `n` things is in.
+priv fn groups_of_each(groups: Vec<Vec<u64>>, n: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.from_fn(n) { _ => [] }
+    for k in 0..groups.len() {
+        for c in groups[k] { out[c].push(k) }
+    }
+    out
+}
+
+/// Splits a cell over several rows whose lines are each the label of one of the rows.
+priv fn split_stacked_labels(units: Vec<Unit>, l: Logits, mut p: GridParts) {
+    let count = p.cells.len()
+    for c in 0..count {
+        let Some(line_row) = rows_of_lines(units, l, p, c) else { continue }
+        let parts = std.mem.take(mut p.cells[c])
+        let spanned = p.rows_of[c].clone()
+        for j in 0..parts.len() {
+            let r = spanned[line_row[j]]
+            let bx = units[p.idx[parts[j]]].bx
+            if j == 0 {
+                p.cells[c] = [parts[0]]
+                p.boxes[c] = bx
+                for other in spanned {
+                    if other != r { p.rows[other].retain { o => o != c } }
+                }
+            } else {
+                p.rows[r].push(p.cells.len())
+                p.cells.push([parts[j]])
+                p.boxes.push(bx)
+                p.rows_of.push([r])
+                let cols = p.cols_of[c].clone()
+                p.cols_of.push(move cols)
+            }
+        }
+        p.rows_of[c] = [spanned[line_row[0]]]
+    }
+}
+
+/// For each unit of cell `c`, which of the cell's rows it is the label of; `.None` when the cell
+/// is one wrapped text.
+priv fn rows_of_lines(units: Vec<Unit>, l: Logits, p: GridParts, c: u64) -> Option<Vec<u64>> {
+    let n = p.rows_of[c].len()
+    if n < 2 || p.cells[c].len() != n || (p.cells[c].any { i => l.of_unit(p.idx[i], 1) > 0.0 }) { return .None }
+    let next: u64 = 0
+    for q in p.cols_of[c] { next = std.num.max(next, q + 1) }
+    let centers: Vec<f64> = []
+    for r in p.rows_of[c] {
+        // each row has a cell of its own in the next column
+        if !(p.rows[r].any { o => o != c && p.rows_of[o].len() == 1 && p.cols_of[o].contains(next) }) { return .None }
+        let (sum, count) = (0f64, 0u64)
+        for o in p.rows[r] {
+            if o == c || p.rows_of[o].len() != 1 || (p.cols_of[o].any { q => p.cols_of[c].contains(q) }) { continue }
+            sum += (p.boxes[o][1] + p.boxes[o][3]) / 2.0
+            count += 1
+        }
+        if count == 0 { return .None }
+        centers.push(sum / count.to_f64())
+    }
+    let out: Vec<u64> = []
+    for i in p.cells[c] {
+        let b = units[p.idx[i]].bx
+        let y = (b[1] + b[3]) / 2.0
+        let k: u64 = 0
+        for j in 1..n {
+            if (centers[j] - y).abs() < (centers[k] - y).abs() { k = j }
+        }
+        if (centers[k] - y).abs() > 0.35 * (b[3] - b[1]) || out.contains(k) { return .None }
+        out.push(k)
+    }
+    // a phrase or list broken over the lines is one cell
+    let by_y = p.cells[c].map { i => p.idx[i] }
+    by_y.sort_by { a, b => order_f64(units[a].bx[1], units[b].bx[1]) }
+    for k in 1..by_y.len() {
+        let above = units[by_y[k - 1]].text
+        if trim_back(above).ends_with(";") || reads_on(above, units[by_y[k]].text) { return .None }
+    }
+    .Some(move out)
+}
+
+/// The cells in their places, a cell in a taken place moved or added to the one there.
+priv fn placed_cells(units: Vec<Unit>, p: GridParts) -> Vec<ModelCell> {
+    let (n_rows, n_cols) = (p.rows.len(), p.cols.len())
+    let out: Vec<ModelCell> = []
+    let owner: Vec<Option<u64>> = Vec.filled(n_rows * n_cols, .None)
+    let spans: Vec<[u64; 4]> = Vec.from_fn(p.cells.len()) { c => cell_span(p.rows_of[c], p.cols_of[c]) }
+    let order: Vec<u64> = Vec.from_fn(p.cells.len()) { c => c }
+    order.sort_by { a, b => if spans[a][0] != spans[b][0] { spans[a][0].cmp(spans[b][0]) } else { spans[a][1].cmp(spans[b][1]) } }
+    for c in order {
+        let s = spans[c]
+        let members = p.cells[c].map { i => p.idx[i] }
+        let parts = boxes_in_reading_order(members.map { i => units[i].bx }).map { k => units[members[k]].text.clone() }
+        let text = std.text.join(parts, " ")
+        let free: Option<[u64; 2]> = .None
+        let taken = false
+        for r in s[0]..=s[2] {
+            for q in s[1]..=s[3] {
+                if owner[r * n_cols + q].is_some() { taken = true } else if free.is_none() { free = .Some([r, q]) }
+            }
+        }
+        if taken {
+            let .Some(f) = free else {
+                let at = owner[s[0] * n_cols + s[1]] ?? 0
+                out[at].text = "${out[at].text} $text"
+                continue
+            }
+            s = [f[0], f[1], f[0], f[1]]
+        }
+        for r in s[0]..=s[2] {
+            for q in s[1]..=s[3] { owner[r * n_cols + q] = .Some(out.len()) }
+        }
+        out.push(ModelCell { r0: s[0], c0: s[1], r1: s[2], c1: s[3], text, bx: p.boxes[c] })
+    }
+    out
+}
+
+/// The first row and column, then the last.
+priv fn cell_span(rows: Vec<u64>, cols: Vec<u64>) -> [u64; 4] {
+    let s: [u64; 4] = [rows[0], cols[0], rows[0], cols[0]]
+    for r in rows {
+        s[0] = std.num.min(s[0], r)
+        s[2] = std.num.max(s[2], r)
+    }
+    for q in cols {
+        s[1] = std.num.min(s[1], q)
+        s[3] = std.num.max(s[3], q)
+    }
+    s
+}

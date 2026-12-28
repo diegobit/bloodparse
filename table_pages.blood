@@ -1,0 +1,417 @@
+/// Runs the table model on a page: its units and lines in, tables, the kinds of its text and its
+/// blocks out. Ported from LiteParse crates/liteparse/src/table_model/mod.rs.
+///
+/// LiteParse also reads some settings for trying out the grid head from the environment, which
+/// are left out: this always does what it does without them.
+namespace bloodparse;
+
+/// Pages with more units are left to the rules, as the work grows with the square.
+const MAX_MODEL_UNITS: u64 = 1500
+
+/// The kinds of block, in the order of the model's scores.
+const CLASS_TEXT: u64 = 0
+const CLASS_HEADING: u64 = 1
+const CLASS_TITLE: u64 = 2
+const CLASS_PAGE_HEADER: u64 = 3
+const CLASS_PAGE_FOOTER: u64 = 4
+const CLASS_LIST: u64 = 5
+const CLASS_TABLE: u64 = 6
+const CLASS_FIGURE_TEXT: u64 = 11
+
+/// What the model needs from an open page.
+pub struct TableInput {
+    page_number: u64
+    units: Vec<Unit>
+    width: f64
+    height: f64
+    /// The page has no text of its own to speak of, so the units come from what OCR read.
+    is_ocr: bool
+    /// No picture was tried yet.
+    wants_picture: bool = true
+    picture: Option<GreyPage> = .None
+}
+
+@derive(std.Json)
+pub struct ModelTable { bbox: Rect, grid: ModelGrid }
+
+/// How likely each kind of block is for a unit, with its box and length.
+@derive(std.Json)
+pub struct UnitClass { bbox: Rect, chars: u64, shares: Vec<f32> }
+
+@derive(std.Json)
+pub struct ModelBlock {
+    bbox: Rect
+    class: u64
+    text: str
+    /// For each block of the page how much more likely this one is read before it than after it.
+    before: Vec<f32> = []
+}
+
+pub struct PageModel { tables: Vec<ModelTable> = [], classes: Vec<UnitClass> = [], blocks: Vec<ModelBlock> = [], failure: Option<str> = .None }
+
+/// Reads what the model needs from a page, on which extraction has run before: PDFium then gives
+/// slightly different boxes. `.None` for pages with too much text.
+pub fn table_input(page: PageH, page_number: u64) -> Option<TableInput> needs { Pdfium } {
+    let p = read_units(page)
+    if p.units.len() > MAX_MODEL_UNITS { return .None }
+    repair_unit_texts(mut p.units)
+    let is_ocr = char_total(p.units) < 20
+    .Some(TableInput { page_number, width: p.width, height: p.height, is_ocr, units: if is_ocr { [] } else { p.units.clone() } })
+}
+
+/// Adds a picture of the page, for its lines and for models that look at it.
+pub fn TableInput.add_picture(mut input: TableInput, page: PageH) needs { Pdfium } {
+    input.wants_picture = false
+    let drawn: Option<PageBitmap> = try render_page(page, RULES_DPI, .None)
+    let .Some(b) = drawn else { return }
+    input.picture = .Some(grey_page(b, RULES_DPI))
+}
+
+priv fn char_total(units: Vec<Unit>) -> u64 {
+    let n: u64 = 0
+    for u in units { n += u.text.char_count() }
+    n
+}
+
+/// A page as the model reads it, with its main text upright.
+struct ModelPage { units: Vec<Unit>, width: f64, height: f64, is_ocr: bool, rules: Option<DrawnRules>, image: Option<ModelImage> }
+
+/// The way at least 60% of a page's text runs, when that is not to the right.
+priv fn main_turn(input: TableInput) -> Option<u8> {
+    if input.is_ocr { return .None }
+    let by_turn: [u64; 4] = [0, 0, 0, 0]
+    let total: u64 = 0
+    for u in input.units {
+        let n = to_chars(u.text).count { c => !is_whitespace(c) }
+        by_turn[(u.q & 3).to_u64()] += n
+        total += n
+    }
+    for q in 1u64..4 {
+        if total > 0 && by_turn[q] * 10 >= total * 6 { return .Some(q.to_u8()) }
+    }
+    .None
+}
+
+/// Runs the model on a page. A page with its text on its side is turned upright first, as the
+/// model knows tables, and the boxes found are turned back.
+pub fn TableNet.read_page(net: TableNet, input: TableInput, signals: Option<ProjectionSignals>) -> PageModel needs { OnnxRuntime } {
+    let rules: Option<DrawnRules> = .None
+    let image: Option<ModelImage> = .None
+    if input.picture is .Some(g) {
+        rules = .Some(drawn_rules(g))
+        if net.wants_image() { image = model_image(g) }
+    }
+    let (w, h) = (input.width, input.height)
+    let page = ModelPage { units: input.units.clone(), width: w, height: h, is_ocr: input.is_ocr, rules: move rules, image: move image }
+    let .Some(q) = main_turn(input) else { return net.read_upright(page, signals) }
+    for u in mut page.units { u.pbox = to_reading_frame(u.pbox, q, w, h) }
+    if q % 2 == 1 {
+        page.width = h
+        page.height = w
+    }
+    if page.rules is .Some(r) { page.rules = .Some(turned_rules(r, q, w, h)) }
+    if page.image is .Some(im) { page.image = .Some(turned_image(im, q)) }
+    let m = net.read_upright(page, signals)
+    for t in mut m.tables {
+        t.bbox = box_turned_back(t.bbox, q, w, h)
+        for c in mut t.grid.cells { c.bx = from_reading_frame(c.bx, q, w, h) }
+    }
+    for c in mut m.classes { c.bbox = box_turned_back(c.bbox, q, w, h) }
+    for b in mut m.blocks { b.bbox = box_turned_back(b.bbox, q, w, h) }
+    m
+}
+
+priv fn box_turned_back(r: Rect, q: u8, w: f64, h: f64) -> Rect {
+    rect_of_box(from_reading_frame([r.x.to_f64(), r.y.to_f64(), (r.x + r.width).to_f64(), (r.y + r.height).to_f64()], q, w, h))
+}
+
+priv fn rect_of_box(b: [f64; 4]) -> Rect { Rect { x: b[0].to_f32(), y: b[1].to_f32(), width: (b[2] - b[0]).to_f32(), height: (b[3] - b[1]).to_f32() } }
+
+priv fn turned_rules(r: DrawnRules, q: u8, w: f64, h: f64) -> DrawnRules {
+    let boxes = r.across.map { s => [s[1], s[0], s[2], s[0]] }
+    for s in r.down { boxes.push([s[0], s[1], s[0], s[2]]) }
+    let out = DrawnRules {}
+    for s in boxes {
+        let b = to_reading_frame([s[0].to_f64(), s[1].to_f64(), s[2].to_f64(), s[3].to_f64()], q, w, h)
+        let (x0, y0, x1, y1) = (b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32())
+        if (y1 - y0).abs() <= (x1 - x0).abs() {
+            out.across.push([(y0 + y1) / 2.0, x0.min(x1), x0.max(x1)])
+        } else {
+            out.down.push([(x0 + x1) / 2.0, y0.min(y1), y0.max(y1)])
+        }
+    }
+    out
+}
+
+priv fn turned_image(im: ModelImage, q: u8) -> ModelImage {
+    let (w, h) = (im.width, im.height)
+    let (nw, nh) = if q % 2 == 1 { (h, w) } else { (w, h) }
+    let data = Vec.filled(nw * nh, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = if q == 1 { (h - 1 - y, x) } else if q == 2 { (w - 1 - x, h - 1 - y) } else { (y, w - 1 - x) }
+            data[ny * nw + nx] = im.data[y * w + x]
+        }
+    }
+    ModelImage { data: move data, width: nw, height: nh, scale: im.scale }
+}
+
+/// Keeps units that run against the page's main direction out of all tables.
+pub fn Logits.leave_out(mut l: Logits, units: Vec<Unit>) {
+    let n = l.n
+    for i in 0..n {
+        if !units[i].minor { continue }
+        l.node[i * 2] = -9.0
+        l.node[i * 2 + 1] = -9.0
+        for k in 0u64..4 {
+            for j in 0..n {
+                l.pair[(k * n + i) * n + j] = -9.0
+                l.pair[(k * n + j) * n + i] = -9.0
+            }
+        }
+    }
+}
+
+/// The units and signals of a page, or no units when the model has nothing to go by.
+priv fn units_to_read(p: ModelPage, signals: Option<ProjectionSignals>) -> (Vec<Unit>, Vec<Option<LayoutSignals>>) {
+    if p.is_ocr { return if signals is .Some(s) { ocr_units(s, p.width, p.height) } else { ([], []) } }
+    (p.units.clone(), if signals is .Some(s) { signals_of_units(p.units, s, p.width, p.height) } else { Vec.from_fn(p.units.len()) { _ => .None } })
+}
+
+fn TableNet.read_upright(net: TableNet, p: ModelPage, signals: Option<ProjectionSignals>) -> PageModel needs { OnnxRuntime } {
+    let (units, layout) = units_to_read(p, signals)
+    let n = units.len()
+    if n < 2 || n > MAX_MODEL_UNITS || char_total(units) < 20 { return PageModel {} }
+    let l = net.answer_units(units, layout, p)
+    l.leave_out(units)
+    let out = PageModel { failure: l.failure.clone() }
+    for g in table_groups(units, l) {
+        let members = g.filter { i => !units[i].minor }
+        if members.len() < 2 { continue }
+        if (net.read_table(units, members, l, p, signals)) is .Some(t) { out.tables.push(t.clone()) }
+    }
+    if l.class_count > 0 {
+        for i in 0..n {
+            if units[i].minor { continue }
+            out.classes.push(UnitClass { bbox: rect_of_box(units[i].pbox), chars: units[i].text.char_count(), shares: class_shares(l, i) })
+        }
+        if l.heads == 5 { out.blocks = model_blocks(units, l) }
+    }
+    out
+}
+
+fn TableNet.answer_units(net: TableNet, units: Vec<Unit>, layout: Vec<Option<LayoutSignals>>, p: ModelPage) -> Logits needs { OnnxRuntime } {
+    let n = units.len()
+    let read: Vec<FeatureUnit> = Vec.from_fn(n) { i =>
+        let u = units[i]
+        FeatureUnit { bx: box_f32(u.bx), pbox: box_f32(u.pbox), text: u.text.clone(), h: u.h.to_f32(), bold: u.bold, layout: layout[i].clone() }
+    }
+    let boxes = read.map { u => u.pbox }
+    let features = unit_features(read, p.width.to_f32(), p.height.to_f32(), p.rules, net.cfg.text_feats)
+    let lines = if p.rules is .Some(r) { pair_rule_features(boxes, r) } else { Vec.filled(n * n * 2, 0f32) }
+    let image: Option<ModelImageInput> = if p.image is .Some(im) { .Some(im.input(boxes, net.image_side())) } else { .None }
+    net.answer(features, lines, n, image)
+}
+
+priv fn box_f32(b: [f64; 4]) -> [f32; 4] { [b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()] }
+
+/// The table that the units `g` make, unless it is no table after all.
+fn TableNet.read_table(net: TableNet, units: Vec<Unit>, g: Vec<u64>, l: Logits, p: ModelPage, signals: Option<ProjectionSignals>) -> Option<ModelTable> {
+    let grid = decode_grid(units, g, l)
+    let upright = g.all { i => units[i].q == 0 }
+    let ruled = false
+    if p.rules is .Some(r) && upright {
+        if (grid.lattice(r, units, g)) is .Some(found) {
+            grid = found.clone()
+            ruled = true
+        } else { grid.merge_unruled_rows(r.across) }
+    }
+    if !ruled && (net.refine_grid(l, units, g, grid)) is .Some(better) { grid = better.clone() }
+    // one column is a list, and lines around a list of contents make it a table
+    if grid.n_cols < 2 || (!ruled && grid.is_contents()) || grid.is_chart() || grid.is_prose() { return .None }
+    let members = g.clone()
+    if upright {
+        members.append_copy(grid.place_rotated(units))
+        if !p.is_ocr && signals is .Some(s) { grid.place_ocr(ocr_in_grid(grid, s, p)) }
+    }
+    let b = no_box()
+    for i in members { b = union_box(b, units[i].pbox) }
+    .Some(ModelTable { bbox: rect_of_box(b), grid: move grid })
+}
+
+/// What OCR read inside a table on a page with text of its own.
+priv fn ocr_in_grid(grid: ModelGrid, s: ProjectionSignals, p: ModelPage) -> Vec<LooseText> {
+    let sx = p.width / s.width.max(1.0).to_f64()
+    let sy = p.height / s.height.max(1.0).to_f64()
+    let t = no_box()
+    for c in grid.cells {
+        if c.is_filled() { t = union_box(t, c.bx) }
+    }
+    let out: Vec<LooseText> = []
+    for it in s.items {
+        if !it.is_ocr || is_blank(it.text) { continue }
+        let v = it.bx
+        let b: [f64; 4] = [v[0].to_f64() * sx, v[1].to_f64() * sy, (v[0] + v[2]).to_f64() * sx, (v[1] + v[3]).to_f64() * sy]
+        if !is_in_box(((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0), t) { continue }
+        out.push(LooseText { from: out.len(), bx: b, text: it.text.clone(), order: b[0] })
+    }
+    out
+}
+
+/// The scores of unit `i` for each kind of block, as shares of 1.
+priv fn class_shares(l: Logits, i: u64) -> Vec<f32> {
+    let v = l.classes.slice(i * l.class_count, (i + 1) * l.class_count)
+    let top = -std.f32.INFINITY
+    for x in v { top = top.max(x) }
+    let sum: f32 = 0.0
+    for k in 0..v.len() {
+        v[k] = std.f32.exp(v[k] - top)
+        sum += v[k]
+    }
+    v.map { x => x / sum }
+}
+
+/// The kind with the highest total score for some units, the last of them on a tie.
+priv fn class_of(l: Logits, g: Vec<u64>) -> u64 {
+    let sums = Vec.filled(l.class_count, 0f32)
+    for i in g {
+        for k in 0..l.class_count { sums[k] += l.classes[i * l.class_count + k] }
+    }
+    let best: u64 = 0
+    for k in 1..sums.len() {
+        if total_cmp(sums[k], sums[best]) != .Less { best = k }
+    }
+    best
+}
+
+/// The blocks of a page. Units that the model puts together are cut again at wide gaps, between
+/// paragraphs and where a heading ends.
+priv fn model_blocks(units: Vec<Unit>, l: Logits) -> Vec<ModelBlock> {
+    let out: Vec<ModelBlock> = []
+    let members: Vec<Vec<u64>> = []
+    for g in block_groups(units, l) {
+        for part in parts_at_gaps(g, units) {
+            for own in parts_at_paragraphs(part, units, l) {
+                let order = boxes_in_reading_order(own.map { i => units[i].bx })
+                let b = no_box()
+                for i in own { b = union_box(b, units[i].pbox) }
+                out.push(ModelBlock { bbox: rect_of_box(b), class: class_of(l, own), text: std.text.join(order.map { k => units[own[k]].text.clone() }, " ") })
+                members.push(own.clone())
+            }
+        }
+    }
+    if l.order.is_empty() || out.len() < 2 { return out }
+    for a in 0..out.len() { out[a].before = Vec.filled(out.len(), 0f32) }
+    for a in 0..out.len() {
+        for b in a + 1..out.len() {
+            let sum: f32 = 0.0
+            for i in members[a] {
+                for j in members[b] { sum += (l.before(i, j) - l.before(j, i)) * 0.5 }
+            }
+            let mean = sum / (members[a].len() * members[b].len()).to_f32()
+            out[a].before[b] = mean
+            out[b].before[a] = -mean
+        }
+    }
+    out
+}
+
+/// The units that the model puts in one block.
+priv fn block_groups(units: Vec<Unit>, l: Logits) -> Vec<Vec<u64>> {
+    let keep: Vec<u64> = []
+    for i in 0..l.n {
+        if !units[i].minor { keep.push(i) }
+    }
+    let m = keep.len()
+    let parent: Vec<u64> = Vec.from_fn(m) { k => k }
+    for a in 0..m {
+        for b in a + 1..m {
+            if l.of_pair(4, keep[a], keep[b]) > 0.0 {
+                let (ra, rb) = (run_group_root(mut parent, a), run_group_root(mut parent, b))
+                if ra != rb { parent[ra] = rb }
+            }
+        }
+    }
+    let parts: Vec<Vec<u64>> = Vec.from_fn(m) { _ => [] }
+    for a in 0..m { parts[run_group_root(mut parent, a)].push(keep[a]) }
+    let out: Vec<Vec<u64>> = []
+    for c in parts {
+        let k = c.len()
+        if k == 0 { continue }
+        let p: Vec<f64> = Vec.from_fn(k * k) { at => l.of_pair(4, c[at / k], c[at % k]).to_f64() }
+        for g in mean_linked_groups(p, k) { out.push(g.map { i => c[i] }) }
+    }
+    out
+}
+
+/// The value in the middle, the higher one of two.
+priv fn upper_middle(v: Vec<f64>) -> f64 {
+    let s = v.clone()
+    s.sort_by { a, b => total_cmp_f64(a, b) }
+    s[s.len() / 2]
+}
+
+/// Parts of `g` with more than a line's height between them across the page.
+priv fn parts_at_gaps(g: Vec<u64>, units: Vec<Unit>) -> Vec<Vec<u64>> {
+    let gap = upper_middle(g.map { i => units[i].pbox[3] - units[i].pbox[1] }).max(1.0)
+    let by_x = g.clone()
+    by_x.sort_by { a, b => total_cmp_f64(units[a].pbox[0], units[b].pbox[0]) }
+    let out: Vec<Vec<u64>> = []
+    let right = -std.f64.INFINITY
+    for i in by_x {
+        let b = units[i].pbox
+        if out.is_empty() || b[0] - right > gap { out.push([]) }
+        out[out.len() - 1].push(i)
+        right = right.max(b[2])
+    }
+    out
+}
+
+/// Parts of `g` with a paragraph's gap between them down the page, or a change between heading and
+/// text.
+priv fn parts_at_paragraphs(g: Vec<u64>, units: Vec<Unit>, l: Logits) -> Vec<Vec<u64>> {
+    if g.len() < 2 || l.class_count < 3 { return [g.clone()] }
+    let by_y = g.clone()
+    by_y.sort_by { a, b => total_cmp_f64((units[a].pbox[1] + units[a].pbox[3]) / 2.0, (units[b].pbox[1] + units[b].pbox[3]) / 2.0) }
+    let lines: Vec<BoxLine> = []
+    for i in by_y {
+        let b = units[i].pbox
+        let at = lines.len()
+        if at > 0 && lines[at - 1].bottom.min(b[3]) - lines[at - 1].top.max(b[1]) > 0.5 * (lines[at - 1].bottom - lines[at - 1].top).min(b[3] - b[1]) {
+            lines[at - 1].top = lines[at - 1].top.min(b[1])
+            lines[at - 1].bottom = lines[at - 1].bottom.max(b[3])
+            lines[at - 1].members.push(i)
+        } else {
+            lines.push(BoxLine { top: b[1], bottom: b[3], members: [i] })
+        }
+    }
+    if lines.len() < 2 { return [g.clone()] }
+    let height = upper_middle(lines.map { b => b.bottom - b.top }).max(1.0)
+    let out: Vec<Vec<u64>> = [lines[0].members.clone()]
+    for k in 1..lines.len() {
+        if lines[k].top - lines[k - 1].bottom > height || is_heading_line(lines[k].members, units, l) != is_heading_line(lines[k - 1].members, units, l) {
+            out.push([])
+        }
+        out[out.len() - 1].append_copy(lines[k].members)
+    }
+    out
+}
+
+/// Whether over half of a line, by characters, is a heading or title.
+priv fn is_heading_line(members: Vec<u64>, units: Vec<Unit>, l: Logits) -> bool {
+    let (head, all) = (0f32, 0f32)
+    for i in members {
+        let v = l.classes.slice(i * l.class_count, (i + 1) * l.class_count)
+        let top = -std.f32.INFINITY
+        for x in v { top = top.max(x) }
+        let sum: f32 = 0.0
+        for k in 0..v.len() {
+            v[k] = std.f32.exp(v[k] - top)
+            sum += v[k]
+        }
+        let n = std.num.max(to_chars(units[i].text).count { c => !is_whitespace(c) }, 1).to_f32()
+        head += n * (v[CLASS_HEADING] + v[CLASS_TITLE]) / sum
+        all += n
+    }
+    head * 2.0 > all
+}

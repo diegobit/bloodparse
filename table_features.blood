@@ -1,0 +1,346 @@
+/// What the table model reads about each unit of text and each two of them. Ported from the first
+/// half of LiteParse crates/liteparse/src/table_model/features.rs.
+///
+/// A unit has 68 numbers: 21 for its place, text and style, 32 sines and cosines of its centre, 8
+/// from the page's layout, 5 for the lines drawn near it, and the numbers of its block and leaf.
+/// Some models read 76 more about the text, before the last two.
+namespace bloodparse;
+
+/// What the page's layout says of a unit.
+pub struct LayoutSignals {
+    /// The text to read instead of the unit's own, for a faint reading by an OCR engine.
+    read_as: Option<str> = .None
+    /// The share of its items that are in flowing text.
+    flow: f32 = 0.0
+    /// How many items share its left, right and middle edge.
+    lefts: f32 = 0.0
+    rights: f32 = 0.0
+    centers: f32 = 0.0
+    /// The column edge it was put at: `L`, `R` or `C`, else a space.
+    snap: u32 = 0x20
+    block: f32 = 0.0
+    leaf: f32 = 0.0
+}
+
+/// A unit as the features read it, with the boxes of `Unit`.
+pub struct FeatureUnit {
+    bx: [f32; 4]
+    pbox: [f32; 4]
+    text: str
+    h: f32
+    bold: Option<bool>
+    layout: Option<LayoutSignals>
+}
+
+/// The lines drawn on a page, in points: `[y, x0, x1]` across and `[x, y0, y1]` down.
+@derive(Default)
+pub struct DrawnRules { across: Vec<[f32; 3]> = [], down: Vec<[f32; 3]> = [] }
+
+const FOURIER_TERMS: u64 = 8
+const UNIT_FEATURES: u64 = 68
+const TEXT_FEATURES: u64 = 76
+
+/// Leading brackets, currency signs and signs, a number, then marks and letters.
+priv fn is_numeric_text(cs: [u32]) -> bool {
+    let i: u64 = 0
+    while i < cs.len() && is_number_lead(cs[i]) { i += 1 }
+    let start = i
+    while i < cs.len() && (is_ascii_digit(cs[i]) || cs[i] == '.' || cs[i] == ',') { i += 1 }
+    if i == start { return false }
+    for c in cs[i..] {
+        if !(c == '%' || c == ')' || c == ']' || c == '*' || c == 0x2020 || c == 0x2021 || c == 0xA7 || is_ascii_letter(c)) { return false }
+    }
+    true
+}
+
+priv fn is_number_lead(c: u32) -> bool {
+    match c {
+        '(' | '[' | '$' | 0x20AC | 0xA3 | 0xA5 | '+' | '-' | 0x2013 | 0x2212 | 0xB1 | '<' | '>' | 0x2264 | 0x2265 | '~' => true
+        _ => is_whitespace(c)
+    }
+}
+
+/// A digit, also raised or lowered.
+priv fn is_any_digit(c: u32) -> bool {
+    is_ascii_digit(c) || c == 0xB2 || c == 0xB3 || c == 0xB9 || (c >= 0x2070 && c <= 0x2079) || (c >= 0x2080 && c <= 0x2089)
+}
+
+/// The middle value, or the mean of the two in the middle. `v` has one at least.
+priv fn median_f32(v: Vec<f32>) -> f32 {
+    let s = v.clone()
+    s.sort_by { a, b => total_cmp(a, b) }
+    let n = s.len()
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+
+priv fn as_flag(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Whether there is a line just above, below, left and right of each unit.
+priv fn unit_rule_features(units: Vec<FeatureUnit>, rules: DrawnRules) -> Vec<[f32; 4]> {
+    units.map { u =>
+        let b = u.pbox
+        let hh = u.h.max(0.5)
+        let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for r in rules.across {
+            if !(b[2].min(r[2]) - b[0].max(r[1]) > 0.0) { continue }
+            let (above, below) = (b[1] - r[0], r[0] - b[3])
+            if above >= -0.3 * hh && above < 1.5 * hh { out[0] = 1.0 }
+            if below >= -0.3 * hh && below < 1.5 * hh { out[1] = 1.0 }
+        }
+        for r in rules.down {
+            if !(b[3].min(r[2]) - b[1].max(r[1]) > 0.0) { continue }
+            let (left, right) = (b[0] - r[0], r[0] - b[2])
+            if left >= -0.3 * hh && left < 2.0 * hh { out[2] = 1.0 }
+            if right >= -0.3 * hh && right < 2.0 * hh { out[3] = 1.0 }
+        }
+        out
+    }
+}
+
+/// For each two units, how many lines across and down lie between them and reach both, as a share
+/// of three at most.
+priv fn pair_rule_features(boxes: Vec<[f32; 4]>, rules: DrawnRules) -> Vec<f32> {
+    let n = boxes.len()
+    let out = Vec.filled(n * n * 2, 0f32)
+    for r in rules.across { count_between(boxes, r, 1, 0, mut out) }
+    for r in rules.down { count_between(boxes, r, 0, 1, mut out) }
+    for k in 0..out.len() {
+        if out[k] != 0.0 { out[k] = out[k].min(3.0) / 3.0 }
+    }
+    out
+}
+
+/// Adds one to `out[.. + slot]` for each two units on either side of `rule` that it reaches. `axis`
+/// is 1 for a line across, which parts units by their y, and 0 for a line down.
+priv fn count_between(boxes: Vec<[f32; 4]>, rule: [f32; 3], axis: u64, slot: u64, mut out: Vec<f32>) {
+    let n = boxes.len()
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    for i in 0..n {
+        let b = boxes[i]
+        if !(rule[1] <= b[3 - axis] && rule[2] >= b[1 - axis]) { continue }
+        let c = (b[axis] + b[axis + 2]) / 2.0
+        if c < rule[0] { before.push(i) } else if c > rule[0] { after.push(i) }
+    }
+    for i in before {
+        for j in after {
+            out[(i * n + j) * 2 + slot] += 1.0
+            out[(j * n + i) * 2 + slot] += 1.0
+        }
+    }
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool { is_ascii_digit(b.to_u32()) || is_ascii_letter(b.to_u32()) }
+
+/// Whether the text has a year from 1900 to 2099 as a word of its own.
+priv fn has_year_word(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        if ((b[i] == '1' && b[i + 1] == '9') || (b[i] == '2' && b[i + 1] == '0'))
+            && is_ascii_digit(b[i + 2].to_u32()) && is_ascii_digit(b[i + 3].to_u32())
+            && (i == 0 || !is_ascii_word_byte(b[i - 1])) && (i + 4 == b.len() || !is_ascii_word_byte(b[i + 4])) { return true }
+        i += 1
+    }
+    false
+}
+
+/// `q1` to `q4`, `h1`, `h2`, `ytd`, `mtd`, `fy24` or `fy2024`.
+priv fn is_quarter_word(t: str) -> bool {
+    let b: [u8] = t
+    if b.len() == 2 { return (b[0] == 'q' && b[1] >= '1' && b[1] <= '4') || (b[0] == 'h' && (b[1] == '1' || b[1] == '2')) }
+    if t == "ytd" || t == "mtd" { return true }
+    if (b.len() != 4 && b.len() != 6) || b[0] != 'f' || b[1] != 'y' { return false }
+    for c in b[2..] {
+        if !is_ascii_digit(c.to_u32()) { return false }
+    }
+    true
+}
+
+/// A number in brackets, as accounts write negative ones. `cs` is trimmed.
+priv fn is_bracketed_number(cs: [u32]) -> bool {
+    let i: u64 = 0
+    if i < cs.len() && (cs[i] == '$' || cs[i] == 0x20AC || cs[i] == 0xA3 || cs[i] == 0xA5) { i += 1 }
+    while i < cs.len() && is_whitespace(cs[i]) { i += 1 }
+    let end = cs.len()
+    if end < i + 2 || cs[i] != '(' || cs[end - 1] != ')' { return false }
+    end -= 1
+    if cs[end - 1] == '%' { end -= 1 }
+    let digits = false
+    for c in cs[std.num.min(i + 1, end)..end] {
+        if is_ascii_digit(c) { digits = true } else if c != ',' && c != '.' { return false }
+    }
+    digits
+}
+
+const TOTAL_WORDS: str = " total subtotal sub-total net sum grand balance overall combined consolidated "
+const HEADER_WORDS: str = " date name description amount rate type category item period year month quarter value price cost units share percent change ratio class state code id status count average mean median "
+const NOTE_WORDS: str = " note notes source sources see footnote footnotes excludes includes represents adjusted "
+const CAPTION_WORDS: str = " table exhibit schedule appendix figure chart panel "
+const EMPTY_WORDS: str = " - — – − -- --- n/a na nil none n.a. "
+
+/// Whether `list`, words between spaces, has `word`, which has no space in it.
+priv fn is_listed(list: str, word: str) -> bool { !word.is_empty() && list.contains(" $word ") }
+
+priv fn is_word_edge(c: u32) -> bool {
+    match c {
+        '.' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '*' | '$' | '%' | '#' => true
+        _ => false
+    }
+}
+
+/// `t` without the punctuation around it.
+priv fn without_edges(t: str) -> str {
+    let cs = to_chars(t)
+    let (from, to) = (0u64, cs.len())
+    while from < to && is_word_edge(cs[from]) { from += 1 }
+    while to > from && is_word_edge(cs[to - 1]) { to -= 1 }
+    from_chars(cs[from..to])
+}
+
+/// Twelve signs of what the text is, and 64 numbers from a hash of each three bytes in a row.
+priv fn text_features(raw: str, mut out: [f32]) {
+    let s = trim_both(raw).to_owned()
+    let cs = to_chars(s)
+    let low = lower_text(s)
+    let words = words_of(low).map { w => without_edges(w) }
+    let letters = cs.filter { c => is_alphabetic(c) }
+    out[0] = as_flag(has_year_word(s))
+    out[1] = as_flag(words.any { w => is_quarter_word(w) })
+    out[2] = as_flag(cs.any { c => c == '$' || c == 0x20AC || c == 0xA3 || c == 0xA5 })
+    out[3] = as_flag(cs.contains('%'))
+    out[4] = as_flag(words.any { w => is_listed(TOTAL_WORDS, w) })
+    out[5] = as_flag(words.any { w => is_listed(HEADER_WORDS, w) })
+    out[6] = as_flag((words.any { w => is_listed(NOTE_WORDS, w) }) || s.starts_with("*"))
+    out[7] = as_flag(!words.is_empty() && is_listed(CAPTION_WORDS, words[0]))
+    out[8] = as_flag(!low.contains(" ") && is_listed(EMPTY_WORDS, low))
+    out[9] = as_flag(is_bracketed_number(cs))
+    out[10] = as_flag(letters.len() >= 2 && (letters.all { c => is_uppercase(c) }))
+    out[11] = as_flag(!cs.is_empty() && is_uppercase(cs[0]) && (cs.any { c => is_lowercase(c) }))
+    let low_chars = to_chars(low)
+    let marked = "^${from_chars(low_chars[0..std.num.min(low_chars.len(), 64)])}$"
+    let b: [u8] = marked
+    if b.len() < 3 { return }
+    for k in 0..b.len() - 2 {
+        let h = three_byte_hash(b[k], b[k + 1], b[k + 2])
+        out[12 + (h & 63).to_u64()] += if (h >> 6) & 1 == 0 { 1.0 } else { -1.0 }
+    }
+    let sum: f32 = 0.0
+    for k in 12..TEXT_FEATURES { sum += out[k] * out[k] }
+    let norm = sum.sqrt()
+    if norm > 0.000001 {
+        for k in 12..TEXT_FEATURES { out[k] /= norm }
+    }
+}
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn three_byte_hash(a: u8, b: u8, c: u8) -> u32 {
+    let h: u32 = 2166136261
+    h = (h ^ a.to_u32()) * 16777619
+    h = (h ^ b.to_u32()) * 16777619
+    (h ^ c.to_u32()) * 16777619
+}
+
+/// How many units share a unit's line, itself included, and the space to the nearest on either
+/// side, 20 median heights at most.
+priv struct LineNeighbors { count: f32, left: f32, right: f32 }
+
+priv fn line_neighbors(units: Vec<FeatureUnit>, heights: Vec<f32>, i: u64, hm: f32) -> LineNeighbors {
+    let b = units[i].bx
+    let mid = (b[1] + b[3]) / 2.0
+    let h = heights[i]
+    let out = LineNeighbors { count: 0.0, left: 20.0, right: 20.0 }
+    let left: Option<f32> = .None
+    let right: Option<f32> = .None
+    for j in 0..units.len() {
+        let o = units[j].bx
+        if !(((o[1] + o[3]) / 2.0 - mid).abs() < 0.5 * heights[j].max(h)) { continue }
+        out.count += 1.0
+        if j == i { continue }
+        if o[2] <= b[0] + 0.5 * h { left = .Some(if left is .Some(l) { l.max(o[2]) } else { o[2] }) }
+        if o[0] >= b[2] - 0.5 * h { right = .Some(if right is .Some(r) { r.min(o[0]) } else { o[0] }) }
+    }
+    if left is .Some(l) { out.left = ((b[0] - l) / hm).min(20.0) }
+    if right is .Some(r) { out.right = ((r - b[2]) / hm).min(20.0) }
+    out
+}
+
+/// The features of the units on a `width` by `height` page, a row for each. `rules` is `.None` when
+/// nobody looked for lines.
+pub fn unit_features(units: Vec<FeatureUnit>, width: f32, height: f32, rules: Option<DrawnRules>, with_text: bool) -> Vec<f32> {
+    let stride = UNIT_FEATURES + if with_text { TEXT_FEATURES } else { 0 }
+    let f = Vec.filled(units.len() * stride, 0f32)
+    if units.is_empty() { return f }
+    let heights = units.map { u => u.h.max(0.5) }
+    let hm = median_f32(heights)
+    let ruled = if rules is .Some(r) { unit_rule_features(units, r) } else { [] }
+    for i in 0..units.len() {
+        let u = units[i]
+        let b = u.bx
+        let near = line_neighbors(units, heights, i, hm)
+        let cx = (b[0] + b[2]) / 2.0 / width
+        let cy = (b[1] + b[3]) / 2.0 / height
+        let text = u.text.clone()
+        if u.layout is .Some(p) && p.read_as is .Some(t) { text = t.clone() }
+        let cs = to_chars(text)
+        let len = cs.len().to_f32()
+        let letters = (cs.count { c => is_alphabetic(c) }).to_f32()
+        let end = last_char(trim_back(text))
+        let row = i * stride
+        let base: [f32; 21] = [
+            cx, cy, (b[2] - b[0]) / width, (b[3] - b[1]) / height
+            b[0] / width, b[2] / width, b[1] / height, b[3] / height
+            heights[i] / hm
+            std.f32.log1p(len) / 5.0
+            std.f32.log1p(words_of(text).len().to_f32()) / 3.0
+            (cs.count { c => is_any_digit(c) }).to_f32() / len.max(1.0)
+            letters / len.max(1.0)
+            (cs.count { c => is_uppercase(c) }).to_f32() / letters.max(1.0)
+            as_flag(is_numeric_text(cs))
+            as_flag(end == '.' || end == ':' || end == ';' || end == ',')
+            std.f32.log1p(near.count) / 3.0
+            near.left / 20.0
+            near.right / 20.0
+            as_flag(u.bold ?? false)
+            as_flag(u.bold.is_some())
+        ]
+        for k in 0u64..21 { f[row + k] = base[k] }
+        let k = row + 21
+        let scale: f32 = 3.14159265358979
+        for _ in 0..FOURIER_TERMS {
+            f[k] = std.f32.sin(scale * cx)
+            f[k + 1] = std.f32.cos(scale * cx)
+            f[k + 2] = std.f32.sin(scale * cy)
+            f[k + 3] = std.f32.cos(scale * cy)
+            scale *= 2.0
+            k += 4
+        }
+        let (block, leaf) = (-1f32, -1f32)
+        if u.layout is .Some(p) {
+            f[k] = 1.0
+            f[k + 1] = p.flow
+            f[k + 2] = std.f32.log1p(p.lefts) / 3.0
+            f[k + 3] = std.f32.log1p(p.rights) / 3.0
+            f[k + 4] = std.f32.log1p(p.centers) / 3.0
+            f[k + 5] = as_flag(p.snap == 'L')
+            f[k + 6] = as_flag(p.snap == 'R')
+            f[k + 7] = as_flag(p.snap == 'C')
+            block = p.block
+            leaf = p.leaf
+        }
+        k += 8
+        if i < ruled.len() {
+            for s in 0u64..4 { f[k + s] = ruled[i][s] }
+            f[k + 4] = 1.0
+        }
+        k += 5
+        if with_text {
+            text_features(text, mut f.slice_mut(k, k + TEXT_FEATURES))
+            k += TEXT_FEATURES
+        }
+        f[k] = block
+        f[k + 1] = leaf
+    }
+    f
+}

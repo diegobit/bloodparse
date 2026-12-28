@@ -75,6 +75,12 @@ Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-st
 
 Markdown has options of its own: `--image-mode off|placeholder|embed`, `--no-links` and `--keep-headers-footers`.
 
+`--table-model FILE` has a neural network in LiteParse's format help to find tables and the parts of a page. No weights
+come with this. LlamaIndex publishes some for LiteParse, under a licence with limits on who may use them and for what,
+so read it first. A `.bin` file runs as it is. An `.onnx` file needs [ONNX Runtime](https://onnxruntime.ai): name its library in
+`ORT_DYLIB_PATH`, or put it at `runtime/libonnxruntime.so` beside the model. The program runs what is in that file, so only
+name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
+
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.
 

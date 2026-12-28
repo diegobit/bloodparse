@@ -1,0 +1,114 @@
+/// Grids that the table model finds in things that are no tables: lists of contents, charts and
+/// text in columns. Ported from LiteParse crates/liteparse/src/table_model/mod.rs.
+namespace bloodparse;
+
+/// Whether most rows, three at least, end in a page number, and the numbers rise.
+pub fn ModelGrid.is_contents(g: ModelGrid) -> bool {
+    if g.n_cols > 3 { return false }
+    let rows: Vec<Vec<u64>> = Vec.from_fn(g.n_rows) { _ => [] }
+    for k in 0..g.cells.len() {
+        if g.cells[k].is_filled() { rows[g.cells[k].r0].push(k) }
+    }
+    let (filled, hits) = (0u64, 0u64)
+    let numbers: Vec<u64> = []
+    for row in rows {
+        if row.is_empty() { continue }
+        filled += 1
+        let at = row[0]
+        for k in row {
+            if g.cells[k].c0 >= g.cells[at].c0 { at = k }
+        }
+        let last = to_chars(trim_both(g.cells[at].text))
+        let roman = last.len() <= 7 && (last.all { c => is_roman_digit(c) })
+        let arabic = last.len() <= 4 && (last.all { c => is_ascii_digit(c) })
+        if row.len() < 2 || !(roman || arabic) { continue }
+        hits += 1
+        if arabic {
+            let v: u64 = 0
+            for c in last { v = v * 10 + (c - '0').to_u64() }
+            numbers.push(v)
+        }
+    }
+    let falls: u64 = 0
+    for k in 1..std.num.max(numbers.len(), 1) {
+        if numbers[k] < numbers[k - 1] { falls += 1 }
+    }
+    hits >= 3 && hits * 5 >= filled * 3 && falls <= numbers.len() / 10
+}
+
+/// Whether the cells are pieces of running text: long, seldom numbers, and going on in the cell
+/// below.
+pub fn ModelGrid.is_prose(g: ModelGrid) -> bool {
+    let cells = g.cells.filter { c => c.is_filled() }
+    if cells.len() < 6 { return false }
+    let counts = cells.map { c => words_of(c.text).len() }
+    counts.sort()
+    if counts[counts.len() / 2] < 4 { return false }
+    let numeric = cells.count { c => words_of(c.text).len() <= 3 && (to_chars(c.text).any { x => is_ascii_digit(x) }) }
+    if numeric * 10 >= cells.len() * 3 { return false }
+    let (pairs, flowing) = (0u64, 0u64)
+    for q in 0..g.n_cols {
+        let col = cells.filter { c => c.c0 == q && c.c1 == q }
+        col.sort_by { a, b => a.r0.cmp(b.r0) }
+        for k in 1..std.num.max(col.len(), 1) {
+            if col[k].r0 > col[k - 1].r1 + 2 { continue }
+            pairs += 1
+            let end = last_char(trim_back(col[k - 1].text))
+            let ended = end == '.' || end == '!' || end == '?' || end == ':' || end == ';'
+            if !ended && starts_lowercase(trim_front(col[k].text)) { flowing += 1 }
+        }
+    }
+    pairs >= 3 && flowing * 10 >= pairs * 4
+}
+
+/// The number a cell holds alone.
+priv fn tick_number(t: str) -> Option<f64> {
+    let cs = to_chars(trim_both(t))
+    while !cs.is_empty() && cs[cs.len() - 1] == '%' { cs.truncate(cs.len() - 1) }
+    cs.retain { c => c != ',' }
+    let at: u64 = if !cs.is_empty() && (cs[0] == '-' || cs[0] == '+') { 1 } else { 0 }
+    let (digits, points) = (0u64, 0u64)
+    for c in cs[at..] {
+        if is_ascii_digit(c) { digits += 1 } else if c == '.' { points += 1 } else { return .None }
+    }
+    if digits == 0 || points > 1 { return .None }
+    // Blood reads neither `.5` nor `5.`
+    let s = from_chars(cs[at..])
+    if s.starts_with(".") { s = "0$s" }
+    if s.ends_with(".") { s = "${s}0" }
+    let number: Option<f64> = try std.num.parse_f64(s)
+    let .Some(v) = number else { return .None }
+    .Some(if cs[0] == '-' { -v } else { v })
+}
+
+/// Whether three or more numbers go up or down by equal steps.
+priv fn is_stepped(v: Vec<f64>) -> bool {
+    if v.len() < 3 { return false }
+    let step = v[1] - v[0]
+    if step == 0.0 { return false }
+    for k in 1..v.len() {
+        if !((v[k] - v[k - 1] - step).abs() <= 0.000001 * step.abs().max(1.0)) { return false }
+    }
+    true
+}
+
+/// Whether the grid is a chart: half empty, mostly numbers, and with an axis.
+pub fn ModelGrid.is_chart(g: ModelGrid) -> bool {
+    let slots = g.n_rows * g.n_cols
+    if slots == 0 { return false }
+    let (covered, filled) = (0u64, 0u64)
+    let ticks: Vec<ModelCell> = []
+    for c in g.cells {
+        if !c.is_filled() { continue }
+        filled += 1
+        covered += (c.r1 - c.r0 + 1) * (c.c1 - c.c0 + 1)
+        if tick_number(c.text).is_some() { ticks.push(c.clone()) }
+    }
+    if covered * 2 >= slots || ticks.len() * 2 < filled { return false }
+    ticks.sort_by { a, b => if a.r0 != b.r0 { a.r0.cmp(b.r0) } else { a.c0.cmp(b.c0) } }
+    if is_stepped(ticks.map { c => tick_number(c.text) ?? 0.0 }) { return true }
+    for q in 0..g.n_cols {
+        if is_stepped(ticks.filter { c => c.c0 == q && c.c1 == q }.map { c => tick_number(c.text) ?? 0.0 }) { return true }
+    }
+    false
+}

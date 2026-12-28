@@ -8,8 +8,9 @@ To compare other PDFs with a LiteParse build: compare_ocr.py --with LITEPARSE PD
 
 Where a bug of LiteParse is fixed here (DIFFERENCES.md), fixtures/fixed/ocr has the file that ./bp must match instead.
 To save those from ./bp, by the name of the PDF: compare_ocr.py --save-fixed NAME..."""
-import concurrent.futures, difflib, gzip, json, os, pathlib, re, subprocess, sys
+import concurrent.futures, difflib, gzip, json, os, pathlib, re, subprocess, sys, tempfile
 
+import make_table_model
 from ocr_stand_in import StandIn
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -36,11 +37,20 @@ ONE_PDF = [
     ("/status/404", ""), ("/status/418", ""), ("/truncate", ""), ("/html", ""),
     ("/redirect/302", ""), ("/redirect/307", ""),
 ]
+# with ocr_signals_2.pdf only. MODEL: names a made-up table model. The model's picture of a page is drawn between those
+# for OCR, which changes them a little, so with several workers LiteParse's own requests depend on the timing.
+WITH_MODEL = [
+    ("/lines", "--format markdown --num-workers 1 --table-model MODEL:layout"),
+    ("/skewed", "--format json --num-workers 1 --table-model MODEL:picture"),
+]
+MODELS = tempfile.TemporaryDirectory()
+models = make_table_model.write(MODELS.name)
 
 
 def run(program, pdf, case):
     """What a program does with a PDF. The order of requests may differ, as several are sent at once."""
     path, more = case
+    more = re.sub(r"MODEL:(\w+)", lambda m: str(models[m[1]]), more)
     server = StandIn()
     try:
         p = subprocess.run([program, "parse", pdf, "-q", "--ocr-server-url", server.url(path), *more.split()],
@@ -60,7 +70,7 @@ def run(program, pdf, case):
     return {"requests": sorted(requests, key=json.dumps), "exit": p.returncode, "messages": messages, "output": p.stdout.decode()}
 
 
-def cases_of(pdf): return EVERY_PDF + (ONE_PDF if pdf.name == "ocr_signals_1.pdf" else [])
+def cases_of(pdf): return EVERY_PDF + {"ocr_signals_1.pdf": ONE_PDF, "ocr_signals_2.pdf": WITH_MODEL}.get(pdf.name, [])
 
 
 def differences(want, got):

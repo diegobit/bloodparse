@@ -1,0 +1,251 @@
+/// Finds the lines drawn on a page in a picture of it, and makes the picture the table model reads.
+/// Ported from the second half of LiteParse crates/liteparse/src/table_model/features.rs.
+///
+/// Dark runs at least 3% of the page long are lines, as no glyph is that long. Runs that touch in
+/// neighbouring rows are one line, unless they are more than 2.5 points thick together.
+namespace bloodparse;
+
+/// The resolution pages are rendered at here. The model was trained on that.
+const RULES_DPI: f32 = 150.0
+/// Grey below this is ink.
+const DARK_GREY: u8 = 170
+/// The model reads a square picture with sides of this many pixels.
+const MODEL_IMAGE_SIDE: u64 = 1024
+
+/// A page in grey, without gaps between its rows.
+pub struct GreyPage { data: Vec<u8>, width: u64, height: u64, dpi: f32 }
+
+/// The grey of a rendered page. The model was trained with the weights of red and blue changed
+/// over, so they are here as well.
+pub fn grey_page(b: PageBitmap, dpi: f32) -> GreyPage {
+    let data = Vec.filled(b.data.len() / 4, 0u8)
+    for i in 0..data.len() {
+        let (blue, green, red) = (b.data[i * 4].to_u32(), b.data[i * 4 + 1].to_u32(), b.data[i * 4 + 2].to_u32())
+        data[i] = ((4899 * blue + 9617 * green + 1868 * red + 8192) >> 14).to_u8()
+    }
+    GreyPage { data, width: b.width.to_u64(), height: b.height.to_u64(), dpi }
+}
+
+/// The runs of ink across and down a page.
+priv fn ink_runs(g: GreyPage) -> (Vec<InkRun>, Vec<InkRun>) { InkBits.of(g).runs() }
+
+/// Which pixels are ink, one bit each, in rows of whole words.
+priv struct InkBits { width: u64, height: u64, words: u64, bits: Vec<u64> }
+
+priv fn InkBits.of(g: GreyPage) -> InkBits {
+    let words = (g.width + 63) / 64
+    let bits = Vec.filled(words * g.height, 0u64)
+    for y in 0..g.height {
+        for x in 0..g.width {
+            if g.data[y * g.width + x] < DARK_GREY { bits[y * words + x / 64] |= 1u64 << (x % 64) }
+        }
+    }
+    InkBits { width: g.width, height: g.height, words, bits }
+}
+
+/// A dark run on row or column `line`, both ends included.
+@derive(Copy)
+priv struct InkRun { line: u64, from: u64, to: u64 }
+
+/// The long runs across, by row, and down, by column.
+priv fn InkBits.runs(k: InkBits) -> (Vec<InkRun>, Vec<InkRun>) {
+    let least_across = std.num.max(15, (k.width.to_f32() * 0.03).to_u64())
+    let least_down = std.num.max(15, (k.height.to_f32() * 0.03).to_u64())
+    let across: Vec<InkRun> = []
+    let down: Vec<InkRun> = []
+    // where the run down each column began
+    let open = Vec.filled(k.width, 0u64)
+    for y in 0..=k.height {
+        for w in 0..k.words {
+            let here = if y < k.height { k.bits[y * k.words + w] } else { 0 }
+            let changed = here ^ if y > 0 { k.bits[(y - 1) * k.words + w] } else { 0 }
+            while changed != 0 {
+                let bit = changed.trailing_zeros()
+                changed &= changed - 1
+                let x = w * 64 + bit
+                if (here >> bit) & 1 == 1 {
+                    open[x] = y
+                } else if y - open[x] >= least_down {
+                    down.push(InkRun { line: x, from: open[x], to: y - 1 })
+                }
+            }
+        }
+        if y == k.height { break }
+        let x = k.next_bit(y, 0, true)
+        while x < k.width {
+            let end = k.next_bit(y, x, false)
+            if end - x >= least_across { across.push(InkRun { line: y, from: x, to: end - 1 }) }
+            x = k.next_bit(y, end, true)
+        }
+    }
+    down.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.from.cmp(b.from) } }
+    (across, down)
+}
+
+/// The first pixel of row `y` from `from` on that is ink, or is not; the width when none is.
+priv fn InkBits.next_bit(k: InkBits, y: u64, from: u64, ink: bool) -> u64 {
+    let w = from / 64
+    if w >= k.words { return k.width }
+    let flip: u64 = if ink { 0 } else { std.u64.MAX }
+    let word = (k.bits[y * k.words + w] ^ flip) & (std.u64.MAX << (from % 64))
+    while word == 0 {
+        w += 1
+        if w >= k.words { return k.width }
+        word = k.bits[y * k.words + w] ^ flip
+    }
+    std.num.min(w * 64 + word.trailing_zeros(), k.width)
+}
+
+priv fn run_group_root(mut parent: Vec<u64>, k: u64) -> u64 {
+    let at = k
+    while parent[at] != at {
+        parent[at] = parent[parent[at]]
+        at = parent[at]
+    }
+    at
+}
+
+/// The lines that `runs` make. They are in the order of their rows or columns, `scale` pixels to a
+/// point.
+priv fn rules_of_runs(runs: Vec<InkRun>, scale: f32) -> Vec<[f32; 3]> {
+    let n = runs.len()
+    let parent: Vec<u64> = Vec.from_fn(n) { i => i }
+    let start: u64 = 0
+    let before: (u64, u64) = (0, 0)
+    while start < n {
+        let end = start
+        while end < n && runs[end].line == runs[start].line { end += 1 }
+        if before.1 > before.0 && runs[before.0].line + 1 == runs[start].line {
+            for a in before.0..before.1 {
+                for b in start..end {
+                    if runs[b].from <= runs[a].to + 1 && runs[b].to + 1 >= runs[a].from {
+                        let (ra, rb) = (run_group_root(mut parent, a), run_group_root(mut parent, b))
+                        if ra != rb { parent[ra] = rb }
+                    }
+                }
+            }
+        }
+        before = (start, end)
+        start = end
+    }
+    // the first and last row, and the ends, of each group of runs, at its root
+    let found: Vec<Option<(InkRun, u64)>> = Vec.filled(n, .None)
+    for k in 0..n {
+        let r = run_group_root(mut parent, k)
+        let c = runs[k]
+        if found[r] is .Some(g) {
+            let whole = InkRun { line: std.num.min(g.0.line, c.line), from: std.num.min(g.0.from, c.from), to: std.num.max(g.0.to, c.to) }
+            found[r] = .Some((whole, std.num.max(g.1, c.line)))
+        } else {
+            found[r] = .Some((c, c.line))
+        }
+    }
+    let out: Vec<[f32; 3]> = []
+    for f in found {
+        let .Some(g) = f else { continue }
+        let thick = (g.1 - g.0.line + 1).to_f32()
+        if thick > 2.5 * scale { continue }
+        let along = (g.0.to - g.0.from + 1).to_f32()
+        let from = g.0.from.to_f32()
+        out.push([one_decimal((g.0.line.to_f32() + thick / 2.0) / scale), one_decimal(from / scale), one_decimal((from + along) / scale)])
+    }
+    out
+}
+
+priv fn one_decimal(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
+
+pub fn drawn_rules(g: GreyPage) -> DrawnRules {
+    if g.width == 0 || g.height == 0 { return DrawnRules {} }
+    let (across, down) = ink_runs(g)
+    let scale = g.dpi / 72.0
+    DrawnRules { across: rules_of_runs(across, scale), down: rules_of_runs(down, scale) }
+}
+
+/// A page in grey with its longer side at `MODEL_IMAGE_SIDE`, and its pixels to a point.
+pub struct ModelImage { data: Vec<u8>, width: u64, height: u64, scale: f32 }
+
+pub fn model_image(g: GreyPage) -> Option<ModelImage> {
+    if g.width == 0 || g.height == 0 { return .None }
+    let s = MODEL_IMAGE_SIDE.to_f32() / std.num.max(g.width, g.height).to_f32()
+    let width = std.num.max((g.width.to_f32() * s).round().to_u64(), 8)
+    let height = std.num.max((g.height.to_f32() * s).round().to_u64(), 8)
+    .Some(ModelImage { data: resampled(g.data, g.width, g.height, width, height), width, height, scale: g.dpi / 72.0 * s })
+}
+
+/// What the model takes: the ink on a square with sides of `side` pixels, from 0 for white to 1,
+/// the units' boxes, and how much of the square the page covers, all as shares of the side.
+pub struct ModelImageInput { side: u64, ink: Vec<f32>, boxes: Vec<[f32; 4]>, valid: [f32; 2] }
+
+pub fn ModelImage.input(m: ModelImage, boxes: Vec<[f32; 4]>, side: u64) -> ModelImageInput {
+    let long = std.num.max(m.width, m.height)
+    let (width, height, scale) = (m.width, m.height, m.scale)
+    let smaller: Vec<u8> = []
+    let resized = side != MODEL_IMAGE_SIDE && long != side
+    if resized {
+        let s = side.to_f32() / long.to_f32()
+        width = std.num.min(std.num.max((m.width.to_f32() * s).round().to_u64(), 8), side)
+        height = std.num.min(std.num.max((m.height.to_f32() * s).round().to_u64(), 8), side)
+        smaller = resampled(m.data, m.width, m.height, width, height)
+        scale = m.scale * s
+    }
+    let px: [u8] = if resized { smaller } else { m.data }
+    let ink = Vec.filled(side * side, 0f32)
+    for y in 0..std.num.min(height, side) {
+        for x in 0..std.num.min(width, side) { ink[y * side + x] = (255.0 - px[y * width + x].to_f32()) / 255.0 }
+    }
+    let f = scale / side.to_f32()
+    ModelImageInput {
+        side
+        ink
+        boxes: boxes.map { b => [as_share(b[0] * f), as_share(b[1] * f), as_share(b[2] * f), as_share(b[3] * f)] }
+        valid: [width.to_f32() / side.to_f32(), height.to_f32() / side.to_f32()]
+    }
+}
+
+priv fn as_share(v: f32) -> f32 { v.max(0.0).min(1.0) }
+
+/// Which pixels each pixel of a resized row is made of, and how much of each.
+priv struct PixelTaps { at: Vec<u64>, from: Vec<u64>, share: Vec<f32> }
+
+priv fn PixelTaps.of(size: u64, wanted: u64) -> PixelTaps {
+    let f = size.to_f32() / wanted.to_f32()
+    let t = PixelTaps { at: [0], from: [], share: [] }
+    for o in 0..wanted {
+        let (a, b) = (o.to_f32() * f, (o.to_f32() + 1.0) * f)
+        let i = a.floor().to_u64()
+        while i.to_f32() < b && i < size {
+            let part = (b.min(i.to_f32() + 1.0) - a.max(i.to_f32())).max(0.0)
+            if part > 0.0 {
+                t.from.push(i)
+                t.share.push(part / f)
+            }
+            i += 1
+        }
+        t.at.push(t.from.len())
+    }
+    t
+}
+
+/// The picture at another size, each pixel the mean of what it covers.
+priv fn resampled(px: [u8], width: u64, height: u64, to_width: u64, to_height: u64) -> Vec<u8> {
+    let (cols, rows) = (PixelTaps.of(width, to_width), PixelTaps.of(height, to_height))
+    let half = Vec.filled(height * to_width, 0f32)
+    for y in 0..height {
+        for x in 0..to_width {
+            let s: f32 = 0.0
+            for k in cols.at[x]..cols.at[x + 1] { s += px[y * width + cols.from[k]].to_f32() * cols.share[k] }
+            half[y * to_width + x] = s
+        }
+    }
+    let out = Vec.filled(to_width * to_height, 0u8)
+    let sums = Vec.filled(to_width, 0f32)
+    for y in 0..to_height {
+        for x in 0..to_width { sums[x] = 0.0 }
+        for k in rows.at[y]..rows.at[y + 1] {
+            let from = rows.from[k] * to_width
+            for x in 0..to_width { sums[x] += half[from + x] * rows.share[k] }
+        }
+        for x in 0..to_width { out[y * to_width + x] = sums[x].round().max(0.0).min(255.0).to_u8() }
+    }
+    out
+}

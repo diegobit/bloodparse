@@ -1,7 +1,7 @@
 /// Turns a page into blocks. First come the tables that no region holds whole; then each region is
 /// read on its own, so that columns don't mix; then a paragraph that goes on in the next region is
-/// joined. Ported from LiteParse crates/liteparse/src/markdown_layout/classify.rs. The tables of
-/// its learned model are left out, as is its debug output.
+/// joined. Ported from LiteParse crates/liteparse/src/markdown_layout/classify.rs. Its debug
+/// output is left out.
 namespace bloodparse;
 
 /// What the blocks of a page depend on besides the page.
@@ -117,6 +117,7 @@ priv fn tables_across_regions(lines: Vec<ProjectedLine>, page: ParsedPage, segs:
         if table_column_count(t.run.block) < 2 { continue }
         let groups = by_region(lines, t.consumed)
         if groups.len() < 2 || (groups.any { g => region_has_table(lines, g, t, page, segs) }) { continue }
+        if model_denies_table(page, t.consumed.map { i => lines[i].clone() }) { continue }
         let top = std.f32.INFINITY
         for i in t.consumed {
             top = top.min(lines[i].bbox.y)
@@ -127,6 +128,17 @@ priv fn tables_across_regions(lines: Vec<ProjectedLine>, page: ParsedPage, segs:
         }
         let block = PositionedBlock { block: t.run.block.clone(), bbox: t.run.bbox, text_item_indices: t.run.item_indices.clone() }
         out.found.push(Interruption { y: top, is_table: true, block })
+    }
+    out
+}
+
+priv fn without_lines(move lines: Vec<ProjectedLine>, used: Set<u64>) -> Vec<ProjectedLine> {
+    if used.len() == 0 { return lines }
+    let out: Vec<ProjectedLine> = []
+    let i: u64 = 0
+    for l in move lines {
+        if !used.contains(i) { out.push(l) }
+        i += 1
     }
     out
 }
@@ -226,15 +238,12 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
         is_toc: is_contents_page(page)
         is_turned: rotated_text_is_content(page)
     }
+    let learned = place_model_tables(page, lines)
+    lines = without_lines(lines, learned.used)
     let global = tables_across_regions(lines, page, rules.segs)
-    let used = std.mem.take(mut global.used)
-    if used.len() > 0 {
-        let rest: Vec<ProjectedLine> = []
-        for i in 0..lines.len() {
-            if !used.contains(i) { rest.push(lines[i].clone()) }
-        }
-        lines = rest
-    }
+    lines = without_lines(lines, global.used)
+    let tables = std.mem.take(mut global.found)
+    tables.append_move(std.mem.take(mut learned.found))
     // the numbers and titles of a table of contents would make a fine table
     let joined: Vec<JoinedRows> = []
     if !rules.is_toc {
@@ -243,7 +252,7 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
         joined = found
     }
 
-    let interruptions = page_interruptions(page, options.image_mode, global.found)
+    let interruptions = page_interruptions(page, options.image_mode, tables)
     let next: u64 = 0
     let blocks: Vec<PositionedBlock> = []
     // where the blocks of each region start

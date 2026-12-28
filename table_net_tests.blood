@@ -1,0 +1,172 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/table_model/net.rs and mod.rs.
+namespace bloodparse;
+
+priv fn even_layer(ins: u64, outs: u64, bias: f32) -> LinearLayer { LinearLayer { w: Vec.filled(ins * outs, 0f32), b: Vec.filled(outs, bias), outs, ins } }
+priv fn even_norm(d: u64) -> RowNorm { RowNorm { g: Vec.filled(d, 1f32), b: Vec.filled(d, 0f32) } }
+
+test "the grid head answers for each pair of cells" {
+    let d: u64 = 8
+    let head = GridHead {
+        input: even_layer(23, d, 0.5)
+        layers: [GridLayer {
+            row_norm: even_norm(d)
+            row_inputs: even_layer(d, 3 * d, 0.1)
+            row_output: even_layer(d, d, 0.0)
+            col_norm: even_norm(d)
+            col_inputs: even_layer(d, 3 * d, -0.1)
+            col_output: even_layer(d, d, 0.0)
+            norm: even_norm(d)
+            lin1: even_layer(d, 2 * d, 0.2)
+            lin2: even_layer(2 * d, d, 0.0)
+            heads: 2
+        }]
+        merge_right: even_layer(2 * d, 1, 1.25)
+        merge_down: even_layer(2 * d, 1, -0.75)
+        header: even_layer(d, 1, 0.5)
+    }
+    let s = head.apply(Vec.filled(3 * 4 * 23, 0.25f32), 3, 4)
+    assert s.right.len() == 9
+    assert s.down.len() == 8
+    assert s.header.len() == 12
+    assert s.right.all { v => (v - 1.25).abs() < 0.00001 }
+    assert s.down.all { v => (v + 0.75).abs() < 0.00001 }
+    assert s.header.all { v => (v - 0.5).abs() < 0.00001 }
+}
+
+/// A weight file whose header has the given names and shapes, with weights of 0.
+priv fn empty_weights(tensors: Vec<(str, Vec<u64>)>) -> Vec<u8> { empty_weights_with("\"d\":2,\"layers\":0,\"heads\":1,\"pair_d\":2", 4, tensors) }
+
+/// The same for a header with other `sizes`.
+priv fn empty_weights_with(sizes: str, feat_dim: u64, tensors: Vec<(str, Vec<u64>)>) -> Vec<u8> {
+    let entries: Vec<str> = []
+    let total: u64 = 0
+    for t in tensors {
+        entries.push("{\"name\":\"${t.0}\",\"shape\":[${std.text.join(t.1.map { v => "$v" }, ",")}],\"offset\":$total}")
+        let n: u64 = 1
+        for v in t.1 { n *= v }
+        total += n
+    }
+    let header = "{\"cfg\":{$sizes,\"stack_feats\":false,\"rule_feats\":false},\"feat_dim\":$feat_dim,\"tensors\":[${std.text.join(entries, ",")}]}"
+    let out: Vec<u8> = ['T', 'N', 'E', 'T']
+    for k in 0..4 { out.push(((header.len() >> (8 * k)) & 255).to_u8()) }
+    let text: [u8] = header
+    out.append_copy(text.to_vec())
+    for _ in 0..total * 4 { out.push(0) }
+    out
+}
+
+/// The parts of a model without layers.
+priv fn small_model() -> Vec<(str, Vec<u64>)> {
+    [
+        ("inp.0.weight", [2, 2])
+        ("inp.0.bias", [2])
+        ("inp.2.weight", [2, 2])
+        ("inp.2.bias", [2])
+        ("node.weight", [2, 2])
+        ("node.bias", [2])
+        ("qk.weight", [16, 2])
+        ("qk.bias", [16])
+        ("pair_geo.weight", [4, 8])
+        ("pair_geo.bias", [4])
+    ]
+}
+
+test "a weight file is read, and damaged or missing ones are refused" {
+    let good = empty_weights(small_model())
+    provide { std.sys.Host, OnnxRuntime.Missing } {
+        let dir = "/tmp/bloodparse-table-model-test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/good.bin", good)?
+        std.sys.Fs.write("$dir/short.bin", good.slice(0, good.len() - 4))?
+        std.sys.Fs.write("$dir/other.bin", ['P', 'K', 3, 4, 0, 0, 0, 0, 0])?
+        let missing: Option<TableNet> = try load_table_model("$dir/none.bin")
+        let short: Option<TableNet> = try load_table_model("$dir/short.bin")
+        let other: Option<TableNet> = try load_table_model("$dir/other.bin")
+        assert missing.is_none()
+        assert short.is_none()
+        assert other.is_none()
+        assert load_table_model("$dir/good.bin")?.feat_dim == 4
+        // an ONNX file that can't be used gives way to the weights beside it
+        std.sys.Fs.write("$dir/good.onnx", [1, 2, 3])?
+        assert load_table_model("$dir/good.onnx")?.onnx.is_none()
+        assert folder_of("$dir/good.onnx") == "$dir/"
+        assert without_extension("a.b/c") == "a.b/c"
+        assert without_extension("a.b/c.onnx") == "a.b/c"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Why a model with these sizes in its header and these parts is refused, or nothing.
+priv fn model_refusal(sizes: str, feat_dim: u64, tensors: Vec<(str, Vec<u64>)>) -> str {
+    match (try TableNet.from_bytes(empty_weights_with(sizes, feat_dim, tensors))) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a model whose parts don't fit together is refused" {
+    let sizes = "\"d\":2,\"layers\":0,\"heads\":1,\"pair_d\":2"
+    assert model_refusal(sizes, 4, small_model()) == ""
+    assert model_refusal(sizes, 5, small_model()).contains("inp.0")
+    assert model_refusal(sizes, 1, small_model()) == "it reads 1 numbers a unit"
+    assert model_refusal("\"d\":2,\"layers\":0,\"heads\":1,\"pair_d\":3", 4, small_model()).contains("qk")
+    assert model_refusal("\"d\":2,\"layers\":0,\"heads\":3,\"pair_d\":2", 4, small_model()) == "3 heads can't share 2 numbers"
+    assert model_refusal("\"d\":2,\"layers\":0,\"heads\":0,\"pair_d\":2", 4, small_model()) == "0 heads can't share 2 numbers"
+    assert model_refusal("\"d\":2,\"layers\":0,\"heads\":1099511627776,\"pair_d\":2", 4, small_model()) == "its header has a size of 1099511627776"
+    assert model_refusal("\"d\":2,\"layers\":1,\"heads\":1,\"pair_d\":2", 4, small_model()).contains("enc.layers.0")
+    for i in 0..small_model().len() {
+        let parts = small_model()
+        parts[i] = (parts[i].0.clone(), if parts[i].1.len() == 1 { [3] } else { [3, 3] })
+        assert !model_refusal(sizes, 4, parts).is_empty()
+    }
+}
+
+/// Gives for two units what `outputs` of a model say, whatever it reads.
+layer OnnxRuntime.Saying(move answers: Vec<Option<OnnxTensor>>): OnnxRuntime {
+    fn open(_model: str) -> OnnxModel fails { BadTableModel } { fail BadTableModel { message: "nothing to open" } }
+    fn metadata(_m: OnnxModel, _key: std.ffi.CStr) -> Option<str> fails { BadTableModel } { .None }
+    fn run(_m: OnnxModel, _features: [f32], _lines: [f32], _n: u64, _image: ModelImageInput) -> Vec<Option<OnnxTensor>> fails { BadTableModel } {
+        answers.map { a => if a is .Some(t) { .Some(OnnxTensor { shape: t.shape.clone(), data: t.data.clone() }) } else { .None } }
+    }
+}
+
+priv fn halves(shape: Vec<u64>) -> Option<OnnxTensor> {
+    let n: u64 = 1
+    for s in shape { n *= s }
+    .Some(OnnxTensor { shape: shape.clone(), data: Vec.filled(n, 0.5f32) })
+}
+
+/// What a model says of two units whose outputs `node`, `pair`, `cls`, `order` and another are `answers`.
+priv fn said(move answers: Vec<Option<OnnxTensor>>) -> Logits {
+    let cfg = TableNetConfig { d: 2, layers: 1, heads: 1, pair_d: 2, stack_feats: false, rule_feats: false, img: .Some(ImageNetConfig {}) }
+    let m = OnnxModel { api: 0, session: 0, memory: 0, outputs: ["node", "pair", "cls", "order", "other"] }
+    let net = TableNet { cfg: move cfg, feat_dim: 68, layers: .None, grid: .None, onnx: .Some(move m) }
+    let image = ModelImageInput { side: 1, ink: [0.0], boxes: [[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]], valid: [1.0, 1.0] }
+    provide { OnnxRuntime.Saying(move answers) } { net.answer([], [], 2, .Some(image)) }
+}
+
+test "outputs of another kind are left out, and those of a wrong size refused" {
+    let good = said([halves([1, 2, 2]), halves([1, 5, 2, 2]), halves([1, 2, 13]), halves([1, 2, 2]), .None])
+    assert good.failure.is_none()
+    assert good.heads == 5 && good.class_count == 13 && good.before(0, 1) == 0.5
+    // whole numbers for the order, say
+    let unordered = said([halves([1, 2, 2]), halves([1, 4, 2, 2]), halves([1, 2, 0]), .None, .None])
+    assert unordered.failure.is_none()
+    assert unordered.of_unit(1, 1) == 0.5 && unordered.before(0, 1) == 0.0
+    let lacking = said([.None, halves([1, 4, 2, 2]), halves([1, 2, 13]), .None, .None])
+    assert lacking.failure == .Some("the model lacks an output")
+    assert lacking.of_unit(0, 0) == -1.0
+    assert said([halves([1, 1, 2]), halves([1, 4, 2, 2]), halves([1, 2, 13]), .None, .None]).failure.is_some()
+    assert said([halves([1, 2, 2]), halves([1, 3, 2, 2]), halves([1, 2, 13]), .None, .None]).failure.is_some()
+    assert said([halves([1, 2, 2]), halves([1, 4, 1, 2]), halves([1, 2, 13]), .None, .None]).failure.is_some()
+    assert said([halves([1, 2, 2]), halves([1, 4, 2, 2]), halves([1, 1, 13]), .None, .None]).failure.is_some()
+    assert said([halves([1, 2, 2]), halves([1, 4, 2, 2]), halves([1, 2, 6]), .None, .None]).failure == .Some("it knows only 6 kinds of block")
+    assert said([halves([1, 2, 2]), halves([1, 4, 2, 2]), halves([1, 2, 13]), halves([1, 1, 2]), .None]).failure.is_some()
+}
+
+test "a score that is no number makes no heading" {
+    let sizes: Vec<HeadingSize> = []
+    let line = plain_line("Results", 50.0, 50.0, 60.0, 12.0)
+    assert level_by_model(line, "Results", HeadingShares { heading: 0.7, title: 0.0 }, false, sizes).is_some()
+    assert level_by_model(line, "Results", HeadingShares { heading: std.f32.NAN, title: 0.0 }, false, sizes).is_none()
+}

@@ -1,0 +1,362 @@
+/// The parts the table model is built from, and its weight file. Ported from LiteParse
+/// crates/liteparse/src/table_model/net.rs.
+///
+/// A weight file is `TNET`, the length of the header in 4 bytes, the header as JSON, then the
+/// weights as 32-bit numbers. All matrices are in rows.
+namespace bloodparse;
+
+/// A model file that can't be used.
+@derive(Show)
+pub struct BadTableModel { message: str }
+
+/// One set of weights, with the size of each dimension.
+struct WeightTensor { shape: Vec<u64>, data: Vec<f32> }
+
+@derive(std.Json)
+struct WeightEntry { name: str, shape: Vec<u64>, offset: u64 }
+
+/// The weights of a file by name. The layers take them out as they are built.
+struct WeightSet { by_name: Map<str, WeightTensor> }
+
+/// The weights in `data`. Offsets count numbers or, for the file of the grid head alone, bytes.
+fn WeightSet.of(entries: Vec<WeightEntry>, data: [u8], in_bytes: bool) -> WeightSet fails { BadTableModel } {
+    let by_name: Map<str, WeightTensor> = Map.new()
+    for e in entries {
+        let count: u64 = 1
+        for n in e.shape {
+            if n != 0 && count > data.len() / n { fail BadTableModel { message: "tensor ${e.name} out of range" } }
+            count *= n
+        }
+        if e.offset > data.len() || count * 4 > data.len() { fail BadTableModel { message: "tensor ${e.name} out of range" } }
+        let from = if in_bytes { e.offset } else { e.offset * 4 }
+        if from + count * 4 > data.len() { fail BadTableModel { message: "tensor ${e.name} out of range" } }
+        let raw = data[from..from + count * 4]
+        by_name.insert(e.name.clone(), WeightTensor { shape: e.shape.clone(), data: Vec.from_fn(count) { i => f32_at(raw, i * 4) } })
+    }
+    WeightSet { by_name: move by_name }
+}
+
+@inline
+priv fn f32_at(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+}
+
+fn WeightSet.has(s: WeightSet, name: str) -> bool { s.by_name.contains(name) }
+
+fn WeightSet.take(mut s: WeightSet, name: str) -> WeightTensor fails { BadTableModel } {
+    s.by_name.remove(name) ?? fail BadTableModel { message: "missing tensor $name" }
+}
+
+/// `y = x * w + b` for each row of `x`. `w` has a row for each number that comes out.
+struct LinearLayer { w: Vec<f32>, b: Vec<f32>, outs: u64, ins: u64 }
+
+priv fn linear_layer(move w: WeightTensor, move b: Vec<f32>, name: str, ins: u64) -> LinearLayer fails { BadTableModel } {
+    if w.shape.len() < 2 || b.len() != w.shape[0] || ins != w.shape[1] || w.data.len() != b.len() * ins { fail wrong_shape(name) }
+    LinearLayer { outs: b.len(), ins, b: move b, w: move w.data }
+}
+
+priv fn wrong_shape(name: str) -> BadTableModel { BadTableModel { message: "tensor $name has a shape that doesn't fit the rest" } }
+
+/// The layer `name`, which must take `ins` numbers and may give any count.
+fn WeightSet.linear_from(mut s: WeightSet, name: str, ins: u64) -> LinearLayer fails { BadTableModel } {
+    let w = s.take("$name.weight")?
+    let b = s.take("$name.bias")?
+    linear_layer(move w, move b.data, name, ins)?
+}
+
+fn WeightSet.linear(mut s: WeightSet, name: str, ins: u64, outs: u64) -> LinearLayer fails { BadTableModel } {
+    let l = s.linear_from(name, ins)?
+    if l.outs != outs { fail wrong_shape(name) }
+    l
+}
+
+/// The layer that makes the queries, keys and values of an attention, each `d` numbers wide.
+fn WeightSet.attention_input(mut s: WeightSet, name: str, d: u64) -> LinearLayer fails { BadTableModel } {
+    let w = s.take("$name.in_proj_weight")?
+    let b = s.take("$name.in_proj_bias")?
+    let l = linear_layer(move w, move b.data, name, d)?
+    if l.outs != 3 * d { fail wrong_shape(name) }
+    l
+}
+
+fn LinearLayer.apply(l: LinearLayer, x: [f32], n: u64) -> Vec<f32> { l.apply_part(x, n, 0, l.outs) }
+
+/// As `apply`, for `count` of the numbers that come out, from `from` on.
+fn LinearLayer.apply_part(l: LinearLayer, x: [f32], n: u64, from: u64, count: u64) -> Vec<f32> {
+    let y = Vec.with_capacity<f32>(n * count)
+    for _ in 0..n { push_numbers(mut y, l.b[from..from + count]) }
+    multiply(n, l.ins, count, 1.0, x, Strides { row: l.ins, col: 1 }, l.w, Strides { at: from * l.ins, row: 1, col: l.ins }, true, mut y, Strides { row: count, col: 1 })
+    y
+}
+
+/// Gives each row a mean of 0 and a spread of 1, then scales and shifts its numbers.
+struct RowNorm { g: Vec<f32>, b: Vec<f32> }
+
+fn WeightSet.norm(mut s: WeightSet, name: str, d: u64) -> RowNorm fails { BadTableModel } {
+    let g = s.take("$name.weight")?
+    let b = s.take("$name.bias")?
+    if g.data.len() != d || b.data.len() != d { fail wrong_shape(name) }
+    RowNorm { g: move g.data, b: move b.data }
+}
+
+fn RowNorm.apply(l: RowNorm, x: [f32], n: u64) -> Vec<f32> {
+    let d = l.g.len()
+    let y = Vec.filled(x.len(), 0f32)
+    for r in 0..n {
+        let at = r * d
+        let sum: f32 = 0.0
+        for k in at..at + d { sum += x[k] }
+        let mean = sum / d.to_f32()
+        let square: f32 = 0.0
+        for k in at..at + d { square += (x[k] - mean) * (x[k] - mean) }
+        let inv = 1.0 / (square / d.to_f32() + 0.00001).sqrt()
+        for k in 0..d { y[at + k] = (x[at + k] - mean) * inv * l.g[k] + l.b[k] }
+    }
+    y
+}
+
+/// Attention with several heads. `n` rows ask and `m` rows answer. The queries, keys and values of
+/// a head are `width` columns of `q`, `k` and `v`, next to those of the head before. `bias` holds
+/// `n` by `m` numbers a head to add to the scores.
+priv fn attend(q: [f32], sq: Strides, k: [f32], sk: Strides, v: [f32], sv: Strides, n: u64, m: u64, heads: u64, width: u64, bias: Option<[f32]>) -> Vec<f32> {
+    let d = heads * width
+    let scale = 1.0 / width.to_f32().sqrt()
+    let out = Vec.filled(n * d, 0f32)
+    let scores = Vec.filled(n * m, 0f32)
+    for h in 0..heads {
+        let from = h * width
+        multiply(n, width, m, scale, q, Strides { at: sq.at + from, ..sq }, k, Strides { at: sk.at + from, row: sk.col, col: sk.row }, false, mut scores, Strides { row: m, col: 1 })
+        if bias is .Some(b) { add_all(mut scores, b[h * n * m..(h + 1) * n * m]) }
+        softmax_rows(mut scores, m)
+        multiply(n, m, width, 1.0, scores, Strides { row: m, col: 1 }, v, Strides { at: sv.at + from, ..sv }, false, mut out, Strides { at: from, row: d, col: 1 })
+    }
+    out
+}
+
+/// Attention among the `n` rows of `x`, with `inputs` making queries, keys and values at once.
+priv fn self_attention(inputs: LinearLayer, output: LinearLayer, x: [f32], n: u64, d: u64, heads: u64, bias: Option<[f32]>) -> Vec<f32> {
+    let qkv = inputs.apply(x, n)
+    let first = Strides { row: 3 * d, col: 1 }
+    let mixed = attend(qkv, first, qkv, Strides { at: d, ..first }, qkv, Strides { at: 2 * d, ..first }, n, n, heads, d / heads, bias)
+    output.apply(mixed, n)
+}
+
+/// One layer of the encoder: attention among units, then two linear layers.
+struct EncoderLayer { inputs: LinearLayer, output: LinearLayer, lin1: LinearLayer, lin2: LinearLayer, norm1: RowNorm, norm2: RowNorm }
+
+fn WeightSet.encoder_layer(mut s: WeightSet, name: str, d: u64) -> EncoderLayer fails { BadTableModel } {
+    let lin1 = s.linear_from("$name.linear1", d)?
+    EncoderLayer {
+        inputs: s.attention_input("$name.self_attn", d)?
+        output: s.linear("$name.self_attn.out_proj", d, d)?
+        lin2: s.linear("$name.linear2", lin1.outs, d)?
+        lin1: move lin1
+        norm1: s.norm("$name.norm1", d)?
+        norm2: s.norm("$name.norm2", d)?
+    }
+}
+
+fn EncoderLayer.apply(l: EncoderLayer, mut x: Vec<f32>, n: u64, d: u64, heads: u64, bias: Option<[f32]>) {
+    let a = self_attention(l.inputs, l.output, l.norm1.apply(x, n), n, d, heads, bias)
+    add_all(mut x, a)
+    let f = l.lin1.apply(l.norm2.apply(x, n), n)
+    drop_negatives(mut f)
+    add_all(mut x, l.lin2.apply(f, n))
+}
+
+/// Mixes what is known of two units with what is known of each and a third.
+struct TriangleMix { norm: RowNorm, a: LinearLayer, b: LinearLayer, norm_mixed: RowNorm, output: LinearLayer, gate: LinearLayer }
+
+fn WeightSet.triangle_mix(mut s: WeightSet, name: str, end: str, width: u64) -> TriangleMix fails { BadTableModel } {
+    TriangleMix {
+        norm: s.norm("$name.norm1$end", width)?
+        a: s.linear("$name.proj_a$end", width, 2 * width)?
+        b: s.linear("$name.proj_b$end", width, 2 * width)?
+        norm_mixed: s.norm("$name.norm_t$end", width)?
+        output: s.linear("$name.out_proj$end", width, width)?
+        gate: s.linear("$name.out_gate$end", width, width)?
+    }
+}
+
+priv fn logistic(v: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-v)) }
+
+/// The first half of each of the `rows` rows, each number times how open its gate in the other half
+/// is. The numbers of a column are next to each other in the result.
+priv fn gated_columns(x: Vec<f32>, rows: u64, width: u64) -> Vec<f32> {
+    let out = Vec.filled(rows * width, 0f32)
+    for r in 0..rows {
+        for c in 0..width { out[c * rows + r] = x[r * 2 * width + c] * logistic(x[(r * 2 + 1) * width + c]) }
+    }
+    out
+}
+
+/// `x` holds numbers for each two of `n` units. `outgoing` sums over the units both point to, else
+/// over those that point to both.
+fn TriangleMix.apply(t: TriangleMix, mut x: Vec<f32>, n: u64, outgoing: bool) {
+    let nn = n * n
+    let width = t.norm.g.len()
+    let h = t.norm.apply(x, nn)
+    let a = gated_columns(t.a.apply(h, nn), nn, width)
+    let b = gated_columns(t.b.apply(h, nn), nn, width)
+    let scale = 1.0 / std.num.max(n, 1).to_f32().sqrt()
+    let mixed = Vec.filled(nn * width, 0f32)
+    let one = Vec.filled(nn, 0f32)
+    for c in 0..width {
+        let at = c * nn
+        let across = Strides { at, row: n, col: 1 }
+        let down = Strides { at, row: 1, col: n }
+        multiply(n, n, n, scale, a, if outgoing { across } else { down }, b, if outgoing { down } else { across }, false, mut one, Strides { row: n, col: 1 })
+        for i in 0..nn { mixed[i * width + c] = one[i] }
+    }
+    let out = t.output.apply(t.norm_mixed.apply(mixed, nn), nn)
+    let gate = t.gate.apply(h, nn)
+    for i in 0..x.len() { x[i] += out[i] / (1.0 + std.f32.exp(-gate[i])) }
+}
+
+struct PairBlock { outgoing: TriangleMix, incoming: Option<TriangleMix>, norm: RowNorm, lin1: LinearLayer, lin2: LinearLayer }
+
+/// Improves the scores of each two units from those of others.
+struct PairRefiner { input: LinearLayer, input_norm: RowNorm, blocks: Vec<PairBlock>, norm: RowNorm, output: LinearLayer }
+
+/// For `heads` scores and `geometry` other numbers for each two units.
+fn WeightSet.pair_refiner(mut s: WeightSet, heads: u64, geometry: u64) -> PairRefiner fails { BadTableModel } {
+    let input = s.linear_from("pair_ref.inp.0", heads + geometry)?
+    let width = input.outs
+    let input_norm = s.norm("pair_ref.inp.1", width)?
+    let blocks: Vec<PairBlock> = []
+    while s.has("pair_ref.blocks.${blocks.len()}.norm1.weight") {
+        let name = "pair_ref.blocks.${blocks.len()}"
+        let incoming: Option<TriangleMix> = .None
+        if s.has("$name.norm1_in.weight") { incoming = .Some(s.triangle_mix(name, "_in", width)?) }
+        let lin1 = s.linear_from("$name.mlp.0", width)?
+        blocks.push(PairBlock {
+            incoming: move incoming
+            outgoing: s.triangle_mix(name, "", width)?
+            norm: s.norm("$name.norm2", width)?
+            lin2: s.linear("$name.mlp.2", lin1.outs, width)?
+            lin1: move lin1
+        })
+    }
+    PairRefiner { input: move input, input_norm: move input_norm, blocks: move blocks, norm: s.norm("pair_ref.norm", width)?, output: s.linear("pair_ref.out", width, heads)? }
+}
+
+/// `scores` holds `heads` matrices of `n` by `n`, and `geometry` a row of `width` numbers for each
+/// two units.
+fn PairRefiner.apply(p: PairRefiner, mut scores: Vec<f32>, geometry: Vec<f32>, n: u64, heads: u64, width: u64) {
+    let nn = n * n
+    let all = Vec.with_capacity<f32>(nn * (heads + width))
+    for i in 0..nn {
+        for h in 0..heads { all.push(scores[h * nn + i]) }
+        push_numbers(mut all, geometry[i * width..(i + 1) * width])
+    }
+    let x = p.input_norm.apply(p.input.apply(all, nn), nn)
+    for b in p.blocks {
+        b.outgoing.apply(mut x, n, true)
+        if b.incoming is .Some(t) { t.apply(mut x, n, false) }
+        let f = b.lin1.apply(b.norm.apply(x, nn), nn)
+        drop_negatives(mut f)
+        add_all(mut x, b.lin2.apply(f, nn))
+    }
+    let change = p.output.apply(p.norm.apply(x, nn), nn)
+    for h in 0..heads {
+        for i in 0..n {
+            for j in 0..n { scores[(h * n + i) * n + j] += 0.5 * (change[(i * n + j) * heads + h] + change[(j * n + i) * heads + h]) }
+        }
+    }
+}
+
+/// How many numbers a slot of the grid has besides those of its units.
+const SLOT_FEATURES: u64 = 7
+/// The heads of the attention in the grid head.
+const GRID_HEADS: u64 = 4
+
+/// One layer of the grid head: attention along rows, then down columns, then two linear layers.
+struct GridLayer {
+    row_norm: RowNorm
+    row_inputs: LinearLayer
+    row_output: LinearLayer
+    col_norm: RowNorm
+    col_inputs: LinearLayer
+    col_output: LinearLayer
+    norm: RowNorm
+    lin1: LinearLayer
+    lin2: LinearLayer
+    heads: u64
+}
+
+fn GridLayer.apply(l: GridLayer, mut x: Vec<f32>, rows: u64, cols: u64, d: u64) {
+    let total = rows * cols
+    let h = l.row_norm.apply(x, total)
+    for r in 0..rows {
+        let at = r * cols * d
+        let out = self_attention(l.row_inputs, l.row_output, h[at..at + cols * d], cols, d, l.heads, .None)
+        for i in 0..out.len() { x[at + i] += out[i] }
+    }
+    let h2 = l.col_norm.apply(x, total)
+    for c in 0..cols {
+        let column = Vec.with_capacity<f32>(rows * d)
+        for r in 0..rows { push_numbers(mut column, h2[(r * cols + c) * d..(r * cols + c + 1) * d]) }
+        let out = self_attention(l.col_inputs, l.col_output, column, rows, d, l.heads, .None)
+        for r in 0..rows {
+            for k in 0..d { x[(r * cols + c) * d + k] += out[r * d + k] }
+        }
+    }
+    let f = l.lin1.apply(l.norm.apply(x, total), total)
+    drop_negatives(mut f)
+    add_all(mut x, l.lin2.apply(f, total))
+}
+
+/// Looks at the cells of a table's grid once more, for cells to join and header rows.
+pub struct GridHead { input: LinearLayer, layers: Vec<GridLayer>, merge_right: LinearLayer, merge_down: LinearLayer, header: LinearLayer }
+
+/// What the grid head says: whether a cell belongs with the one right of it (`rows` by
+/// `cols - 1`), with the one below (`rows - 1` by `cols`), and in a header.
+pub struct GridScores { right: Vec<f32>, down: Vec<f32>, header: Vec<f32> }
+
+/// The grid head, if there is one. `unit_width` is how many numbers the model has for a unit.
+fn WeightSet.grid_head(mut s: WeightSet, unit_width: u64) -> Option<GridHead> fails { BadTableModel } {
+    if !s.has("axial.cell_proj.weight") { return .None }
+    let input = s.linear_from("axial.cell_proj", unit_width + SLOT_FEATURES)?
+    let d = input.outs
+    if d == 0 || d % GRID_HEADS != 0 { fail wrong_shape("axial.cell_proj") }
+    let layers: Vec<GridLayer> = []
+    while s.has("axial.blocks.${layers.len()}.rn.weight") {
+        let name = "axial.blocks.${layers.len()}"
+        let lin1 = s.linear_from("$name.ff.0", d)?
+        layers.push(GridLayer {
+            row_norm: s.norm("$name.rn", d)?
+            row_inputs: s.attention_input("$name.ra", d)?
+            row_output: s.linear("$name.ra.out_proj", d, d)?
+            col_norm: s.norm("$name.cn", d)?
+            col_inputs: s.attention_input("$name.ca", d)?
+            col_output: s.linear("$name.ca.out_proj", d, d)?
+            norm: s.norm("$name.fn", d)?
+            lin2: s.linear("$name.ff.2", lin1.outs, d)?
+            lin1: move lin1
+            heads: GRID_HEADS
+        })
+    }
+    .Some(GridHead { input: move input, layers: move layers, merge_right: s.linear("axial.merge_r", 2 * d, 1)?, merge_down: s.linear("axial.merge_d", 2 * d, 1)?, header: s.linear("axial.hdr", d, 1)? })
+}
+
+pub fn GridHead.apply(g: GridHead, cells: [f32], rows: u64, cols: u64) -> GridScores {
+    let d = g.input.outs
+    let h = g.input.apply(cells, rows * cols)
+    for l in g.layers { l.apply(mut h, rows, cols, d) }
+    let right = Vec.with_capacity<f32>(rows * (cols - 1) * 2 * d)
+    for r in 0..rows {
+        for c in 0..cols - 1 { push_numbers(mut right, h[(r * cols + c) * d..(r * cols + c + 2) * d]) }
+    }
+    let down = Vec.with_capacity<f32>((rows - 1) * cols * 2 * d)
+    for r in 0..rows - 1 {
+        for c in 0..cols {
+            push_numbers(mut down, h[(r * cols + c) * d..(r * cols + c + 1) * d])
+            push_numbers(mut down, h[((r + 1) * cols + c) * d..((r + 1) * cols + c + 1) * d])
+        }
+    }
+    GridScores {
+        right: g.merge_right.apply(right, rows * (cols - 1))
+        down: g.merge_down.apply(down, (rows - 1) * cols)
+        header: g.header.apply(h, rows * cols)
+    }
+}

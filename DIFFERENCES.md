@@ -29,7 +29,10 @@ LiteParse stops with a crash, which also ends a whole `batch-parse`, where blood
 
 - a bookmark that leads to itself (its stack overflows, or it never ends);
 - a very large page with a drawn line on it, such as 14,400 by 14,400 units with a `/UserUnit` of 100 (it asks for
-  12 GB of memory, and for 585 GB on some others).
+  12 GB of memory, and for 585 GB on some others);
+- a table model whose parts don't fit together, or that reads pages at a size it can't: a `.bin` file at another than 1024
+  pixels, an `.onnx` file at more than 4096 here. Some such models LiteParse runs, but it reads numbers past the ends of
+  its lists. They are ignored here, with a warning.
 
 ## Odd, but kept
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.

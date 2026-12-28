@@ -7,12 +7,15 @@
 ///   `figure_cluster.blood` and `table_grid.blood` find.
 /// - `projected_lines.blood` and `text_styles.blood` describe the lines for Markdown.
 ///
-/// The signals that LiteParse's table model reads are left out, like the model.
+/// `table_signals.blood` has what the table model reads of a page's layout.
 namespace bloodparse;
 
 /// Lays out a page. `for_markdown` keeps the pieces of items merged across a change of emphasis,
 /// so each can be written in its own style.
-pub fn project_page(move page: Page, for_markdown: bool) -> ParsedPage {
+pub fn project_page(move page: Page, for_markdown: bool) -> ParsedPage { project_with_signals(move page, for_markdown, false).0 }
+
+/// As `project_page`, with what the table model reads when `with_signals` is on.
+pub fn project_with_signals(move page: Page, for_markdown: bool, with_signals: bool) -> (ParsedPage, ProjectionSignals) {
     let boxes: Vec<ProjectedTextItem> = Vec.with_capacity(page.text_items.len())
     for i in 0..page.text_items.len() {
         let it: view TextItem = page.text_items[i]
@@ -28,7 +31,7 @@ pub fn project_page(move page: Page, for_markdown: bool) -> ParsedPage {
             stream_index: i
         })
     }
-    let grid = project_to_grid(boxes, page.page_width, page.page_height, for_markdown)
+    let grid = project_to_grid(boxes, page.page_width, page.page_height, for_markdown, with_signals)
     let figures = detect_figure_rects(page.graphics, page.text_items, page.page_width, page.page_height)
     let obstacles = figures.clone()
     for t in detect_table_grids(page.graphics, page.page_width, page.page_height) {
@@ -42,7 +45,8 @@ pub fn project_page(move page: Page, for_markdown: bool) -> ParsedPage {
         }
         .None => .None
     }
-    ParsedPage {
+    let signals = ProjectionSignals { width: page.page_width, height: page.page_height, items: grid.signals.clone(), leaves: if with_signals { signal_leaves(grid.items, regions) } else { [] } }
+    let parsed = ParsedPage {
         page_number: page.page_number
         page_label: page.page_label
         page_width: page.page_width
@@ -64,6 +68,7 @@ pub fn project_page(move page: Page, for_markdown: bool) -> ParsedPage {
         ocr_deskew: page.ocr_deskew
         auto_upright_turns: page.auto_upright_turns
     }
+    (move parsed, move signals)
 }
 
 /// The merged items, where they stand on the page.

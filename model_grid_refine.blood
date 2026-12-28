@@ -1,0 +1,246 @@
+/// Joins cells of a table without lines as the model's grid head says. Ported from LiteParse
+/// crates/liteparse/src/table_model/mod.rs (`refine_grid_axial`).
+namespace bloodparse;
+
+/// The score over which a cell is joined with the one right of it, and with the one below.
+const JOIN_RIGHT_SCORE: f32 = 3.0
+const JOIN_DOWN_SCORE: f32 = 99.0
+
+/// The rows or columns of a grid, as shares of the table's height or width.
+struct GridBands { from: Vec<f32>, to: Vec<f32> }
+
+fn GridBands.has(b: GridBands, k: u64) -> bool { b.from[k].is_finite() && b.to[k].is_finite() && b.to[k] > b.from[k] }
+fn GridBands.middle(b: GridBands, k: u64) -> f32 { 0.5 * (b.from[k] + b.to[k]) }
+
+/// The band from `lo` to `hi` with its middle nearest to `v`.
+fn GridBands.nearest(b: GridBands, v: f32, lo: u64, hi: u64) -> u64 {
+    let best = lo
+    for k in lo..=hi {
+        if (b.middle(k) - v).abs() < (b.middle(best) - v).abs() { best = k }
+    }
+    best
+}
+
+/// Gives bands without a cell of their own a place between the others, and parts those that
+/// overlap.
+fn GridBands.fill(mut b: GridBands) {
+    let n = b.from.len()
+    let known: Vec<u64> = []
+    for k in 0..n {
+        if b.has(k) { known.push(k) }
+    }
+    if known.is_empty() {
+        for k in 0..n {
+            b.from[k] = k.to_f32() / n.to_f32()
+            b.to[k] = (k + 1).to_f32() / n.to_f32()
+        }
+        return
+    }
+    for k in 0..n {
+        if b.has(k) { continue }
+        let left: Option<u64> = .None
+        let right: Option<u64> = .None
+        for j in known {
+            if j < k { left = .Some(j) } else if j > k && right.is_none() { right = .Some(j) }
+        }
+        let (c, h) = (0.5f32, 0f32)
+        if left is .Some(l) && right is .Some(r) {
+            let t = (k - l).to_f32() / (r - l).to_f32()
+            c = (1.0 - t) * 0.5 * (b.from[l] + b.to[l]) + t * 0.5 * (b.from[r] + b.to[r])
+            h = 0.5 * ((b.to[l] - b.from[l]) + (b.to[r] - b.from[r]))
+        } else if left is .Some(l) {
+            h = b.to[l] - b.from[l]
+            c = b.to[l] + (k - l).to_f32() * h - 0.5 * h
+        } else if right is .Some(r) {
+            h = b.to[r] - b.from[r]
+            c = b.from[r] - (r - k).to_f32() * h + 0.5 * h
+        }
+        b.from[k] = as_share(c - 0.45 * h)
+        b.to[k] = (c + 0.45 * h).max((b.from[k] + 0.001).min(1.0)).min(1.0)
+    }
+    for k in 1..n {
+        if b.to[k - 1] > b.from[k] {
+            let m = 0.5 * (b.to[k - 1] + b.from[k])
+            b.to[k - 1] = (b.from[k - 1] + 0.0001).max(m)
+            b.from[k] = (b.to[k] - 0.0001).min(m)
+        }
+    }
+}
+
+/// A rectangle of slots that is one cell. It is gone when another took it in.
+@derive(Copy)
+struct SlotGroup { r0: u64, r1: u64, c0: u64, c1: u64, gone: bool = false, filled: bool = false }
+
+/// Two slots side by side that may be one cell.
+@derive(Copy)
+struct SlotEdge { score: f32, a: u64, b: u64 }
+
+/// What a grid is refined with: where its rows and columns are, and the table's box.
+struct GridPlaces { rows: GridBands, cols: GridBands, x: f64, y: f64, w: f64, h: f64 }
+
+fn GridPlaces.share_x(p: GridPlaces, v: f64) -> f32 { ((v - p.x) / p.w).max(0.0).min(1.0).to_f32() }
+fn GridPlaces.share_y(p: GridPlaces, v: f64) -> f32 { ((v - p.y) / p.h).max(0.0).min(1.0).to_f32() }
+
+priv fn grid_places(units: Vec<Unit>, g: Vec<u64>, grid: ModelGrid) -> GridPlaces {
+    let t = box_of_units(units, g)
+    let empty: (f32, f32) = (std.f32.INFINITY, -std.f32.INFINITY)
+    let p = GridPlaces {
+        rows: GridBands { from: Vec.filled(grid.n_rows, empty.0), to: Vec.filled(grid.n_rows, empty.1) }
+        cols: GridBands { from: Vec.filled(grid.n_cols, empty.0), to: Vec.filled(grid.n_cols, empty.1) }
+        x: t[0]
+        y: t[1]
+        w: (t[2] - t[0]).max(1.0)
+        h: (t[3] - t[1]).max(1.0)
+    }
+    for c in grid.cells {
+        if c.r0 == c.r1 && c.r0 < grid.n_rows {
+            p.rows.from[c.r0] = p.rows.from[c.r0].min(p.share_y(c.bx[1]))
+            p.rows.to[c.r0] = p.rows.to[c.r0].max(p.share_y(c.bx[3]))
+        }
+        if c.c0 == c.c1 && c.c0 < grid.n_cols {
+            p.cols.from[c.c0] = p.cols.from[c.c0].min(p.share_x(c.bx[0]))
+            p.cols.to[c.c0] = p.cols.to[c.c0].max(p.share_x(c.bx[2]))
+        }
+    }
+    p.rows.fill()
+    p.cols.fill()
+    p
+}
+
+/// What the grid head reads of each slot: the mean of its units, whether it has any, and its box.
+priv fn slot_features(l: Logits, d: u64, units: Vec<Unit>, g: Vec<u64>, p: GridPlaces) -> Vec<f32> {
+    let (n_rows, n_cols, width) = (p.rows.from.len(), p.cols.from.len(), d + SLOT_FEATURES)
+    let out = Vec.filled(n_rows * n_cols * width, 0f32)
+    let counts = Vec.filled(n_rows * n_cols, 0u64)
+    for i in g {
+        let b = units[i].bx
+        let r = p.rows.nearest(p.share_y(0.5 * (b[1] + b[3])), 0, n_rows - 1)
+        let c = p.cols.nearest(p.share_x(0.5 * (b[0] + b[2])), 0, n_cols - 1)
+        let slot = r * n_cols + c
+        for k in 0..d { out[slot * width + k] += l.units[i * d + k] }
+        counts[slot] += 1
+    }
+    for slot in 0..counts.len() {
+        let (r, c, at) = (slot / n_cols, slot % n_cols, slot * width)
+        if counts[slot] > 0 {
+            let f = 1.0 / counts[slot].to_f32()
+            for k in at..at + d { out[k] *= f }
+            out[at + d] = 1.0
+        }
+        out[at + d + 1] = p.cols.from[c]
+        out[at + d + 2] = p.rows.from[r]
+        out[at + d + 3] = p.cols.to[c]
+        out[at + d + 4] = p.rows.to[r]
+        out[at + d + 5] = p.cols.to[c] - p.cols.from[c]
+        out[at + d + 6] = p.rows.to[r] - p.rows.from[r]
+    }
+    out
+}
+
+/// The slot that each filled cell counts for: its own, or of a cell over several the one at its
+/// middle.
+priv fn slots_of_cells(grid: ModelGrid, p: GridPlaces) -> Vec<Option<u64>> {
+    grid.cells.map { c =>
+        if !c.is_filled() { .None } else {
+            let (r1, c1) = (std.num.min(c.r1, grid.n_rows - 1), std.num.min(c.c1, grid.n_cols - 1))
+            let r = if c.r0 == r1 { r1 } else { p.rows.nearest(p.share_y(0.5 * (c.bx[1] + c.bx[3])), c.r0, r1) }
+            let q = if c.c0 == c1 { c1 } else { p.cols.nearest(p.share_x(0.5 * (c.bx[0] + c.bx[2])), c.c0, c1) }
+            .Some(r * grid.n_cols + q)
+        }
+    }
+}
+
+/// The slots of a grid as groups, and the group that each is in.
+struct SlotGroups { groups: Vec<SlotGroup>, owner: Vec<u64>, n_cols: u64 }
+
+/// Starts with the cells of `grid`, those over several slots as they are where the slots are free.
+priv fn slot_groups(grid: ModelGrid, slots: Vec<Option<u64>>) -> SlotGroups {
+    let n = grid.n_cols
+    let total = grid.n_rows * n
+    let s = SlotGroups {
+        groups: Vec.from_fn(total) { k => SlotGroup { r0: k / n, r1: k / n, c0: k % n, c1: k % n } }
+        owner: Vec.from_fn(total) { k => k }
+        n_cols: n
+    }
+    for i in 0..slots.len() {
+        let .Some(slot) = slots[i] else { continue }
+        let c = grid.cells[i]
+        let free = c.r0 != c.r1 || c.c0 != c.c1
+        if free {
+            for r in c.r0..=c.r1 {
+                for q in c.c0..=c.c1 {
+                    let k = r * n + q
+                    if s.owner[k] != k || s.groups[k].filled { free = false }
+                }
+            }
+        }
+        if !free {
+            s.groups[slot].filled = true
+            continue
+        }
+        let root = c.r0 * n + c.c0
+        for r in c.r0..=c.r1 {
+            for q in c.c0..=c.c1 {
+                s.owner[r * n + q] = root
+                s.groups[r * n + q].gone = true
+            }
+        }
+        s.groups[root] = SlotGroup { r0: c.r0, r1: c.r1, c0: c.c0, c1: c.c1, filled: true }
+    }
+    s
+}
+
+/// Joins the groups of two slots when one of them is empty and they make a rectangle.
+fn SlotGroups.join(mut s: SlotGroups, a: u64, b: u64) {
+    let (ia, ib) = (s.owner[a], s.owner[b])
+    let (p, q) = (s.groups[ia], s.groups[ib])
+    if ia == ib || (p.filled && q.filled) { return }
+    let beside = p.r0 == q.r0 && p.r1 == q.r1 && (p.c1 + 1 == q.c0 || q.c1 + 1 == p.c0)
+    let below = p.c0 == q.c0 && p.c1 == q.c1 && (p.r1 + 1 == q.r0 || q.r1 + 1 == p.r0)
+    if !beside && !below { return }
+    s.groups[ia] = SlotGroup { r0: std.num.min(p.r0, q.r0), r1: std.num.max(p.r1, q.r1), c0: std.num.min(p.c0, q.c0), c1: std.num.max(p.c1, q.c1), filled: p.filled || q.filled }
+    s.groups[ib].gone = true
+    for r in q.r0..=q.r1 {
+        for c in q.c0..=q.c1 { s.owner[r * s.n_cols + c] = ia }
+    }
+}
+
+/// The grid with cells joined, or `.None` when the model has no grid head or the grid is not of a
+/// size for it.
+fn TableNet.refine_grid(net: TableNet, l: Logits, units: Vec<Unit>, g: Vec<u64>, grid: ModelGrid) -> Option<ModelGrid> {
+    let .Some(head) = net.grid else { return .None }
+    let (n_rows, n_cols, d) = (grid.n_rows, grid.n_cols, net.cfg.d)
+    if n_rows < 2 || n_cols < 2 || n_rows > 110 || n_cols > 48 || l.units.len() < l.n * d { return .None }
+    let p = grid_places(units, g, grid)
+    let scores = head.apply(slot_features(l, d, units, g, p), n_rows, n_cols)
+    let slots = slots_of_cells(grid, p)
+    let s = slot_groups(grid, slots)
+    let edges: Vec<SlotEdge> = []
+    for r in 0..n_rows {
+        for c in 0..n_cols - 1 {
+            let v = scores.right[r * (n_cols - 1) + c]
+            if v > JOIN_RIGHT_SCORE { edges.push(SlotEdge { score: v, a: r * n_cols + c, b: r * n_cols + c + 1 }) }
+        }
+    }
+    for k in 0..(n_rows - 1) * n_cols {
+        if scores.down[k] > JOIN_DOWN_SCORE { edges.push(SlotEdge { score: scores.down[k], a: k, b: k + n_cols }) }
+    }
+    edges.sort_by { a, b => total_cmp(b.score, a.score) }
+    for e in edges { s.join(e.a, e.b) }
+    let members: Vec<Vec<u64>> = Vec.from_fn(s.groups.len()) { _ => [] }
+    for i in 0..slots.len() {
+        if slots[i] is .Some(slot) { members[s.owner[slot]].push(i) }
+    }
+    let out: Vec<ModelCell> = []
+    for k in 0..s.groups.len() {
+        if s.groups[k].gone || members[k].is_empty() { continue }
+        let q = s.groups[k]
+        let cis = members[k].clone()
+        let b = no_box()
+        for i in cis { b = union_box(b, grid.cells[i].bx) }
+        let parts = boxes_in_reading_order(cis.map { i => grid.cells[i].bx }).map { at => grid.cells[cis[at]].text.clone() }
+        out.push(ModelCell { r0: q.r0, c0: q.c0, r1: q.r1, c1: q.c1, text: std.text.join(parts, " "), bx: b })
+    }
+    out.sort_by { a, b => if a.r0 != b.r0 { a.r0.cmp(b.r0) } else { a.c0.cmp(b.c0) } }
+    .Some(ModelGrid { cells: move out, head_rows: grid.head_rows.clone(), n_rows, n_cols })
+}

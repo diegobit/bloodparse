@@ -180,3 +180,18 @@ priv fn repair_text_items(mut items: Vec<TextItem>) -> u64 {
 
 /// The item's font, with items without one kept apart from a font named "".
 priv fn font_key(it: TextItem) -> str { if it.font_name is .Some(name) { "=$name" } else { "" } }
+
+/// The same repairs for the units of the table model, so that the text in its tables matches the
+/// page's.
+priv fn repair_unit_texts(mut units: Vec<Unit>) {
+    if units.is_empty() { return }
+    let all = std.text.join(units.map { u => "${u.text}\n" }, "")
+    let t = encoding_tables()
+    let fix: Option<EncodingFix> = .None
+    if is_cp1251_mojibake(t, all) { fix = .Some(.Cp1251) } else if is_greek_shifted(all) { fix = .Some(.GreekShift) } else if is_cp1252_as_macroman(all) { fix = .Some(.MacRoman) }
+    let .Some(f) = fix else { return }
+    for u in mut units {
+        u.text = apply_encoding_fix(t, f, u.text)
+        for w in mut u.words { w.text = apply_encoding_fix(t, f, w.text) }
+    }
+}

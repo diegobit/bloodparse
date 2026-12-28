@@ -1,0 +1,893 @@
+/// Text units, the pieces of text that the table model reads, from a page's characters. Ported from
+/// LiteParse crates/liteparse/src/table_model/units.rs.
+///
+/// A unit is a run of text written together, cut where a gap is wide enough to part two cells: a
+/// gap of more than `CELL_GAP` glyph heights, a dot leader, a gap between two plain numbers, or a
+/// space far wider than the run's others. Boxes are built in the frame the text is read in, so
+/// that a sideways table reads in its own direction; `pbox` is the box on the page as shown. All in
+/// points from the top left, as left, top, right, bottom.
+namespace bloodparse;
+
+const CELL_GAP: f64 = 1.8
+/// The least leader characters (`.`, `·`, `…`, `•`, U+FFFD, `_`) that make a dot leader.
+const UNIT_LEADER_MIN: u64 = 3
+const NUM_GAP: f64 = 0.5
+const ADAPT_X: f64 = 2.5
+const ADAPT_MIN: f64 = 0.6
+/// A column gutter this narrow, in glyph heights, counts when other rows line up with it.
+const TIGHT_GUTTER: f64 = 1.15
+
+pub struct UnitWord { x0: f64, x1: f64, text: str }
+
+pub struct Unit {
+    /// The box in the frame the text is read in, and on the page as shown.
+    bx: [f64; 4]
+    pbox: [f64; 4]
+    text: str
+    /// The height of its glyphs.
+    h: f64
+    size: f64
+    bold: Option<bool> = .None
+    /// The way the text runs on the page: 0 right, 1 up, 2 left, 3 down.
+    q: u8 = 0
+    /// Runs against the page's main direction: a sidebar, a turned label.
+    minor: bool = false
+    words: Vec<UnitWord> = []
+}
+
+/// A character: its box on the page as shown, and then in the frame it is read in.
+@derive(Copy)
+priv struct UnitChar { c: u32, box: [f64; 4], size: f64, bold: Option<bool> }
+
+priv fn UnitChar.is_space(ch: UnitChar) -> bool { is_whitespace(ch.c) }
+
+/// A box with nothing in it, for `union_box` to grow.
+priv fn no_box() -> [f64; 4] { [std.f64.INFINITY, std.f64.INFINITY, 0.0 - std.f64.INFINITY, 0.0 - std.f64.INFINITY] }
+
+priv fn union_box(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// As Rust's `partial_cmp` on numbers: the two zeros are equal.
+priv fn order_f64(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Rust's `f64::total_cmp`.
+priv fn total_cmp_f64(a: f64, b: f64) -> Ordering { total_key_f64(a).cmp(total_key_f64(b)) }
+
+priv fn total_key_f64(x: f64) -> i64 {
+    let bits = x.to_bits().to_i64()
+    bits ^ ((bits >> 63).to_u64() >> 1).to_i64()
+}
+
+priv fn round_even(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+
+/// From the page as shown, `w` by `h`, to the frame that text running in direction `q` is read in.
+priv fn to_reading_frame(b: [f64; 4], q: u8, w: f64, h: f64) -> [f64; 4] {
+    match q {
+        1 => [h - b[3], b[0], h - b[1], b[2]]
+        2 => [w - b[2], h - b[3], w - b[0], h - b[1]]
+        3 => [b[1], w - b[2], b[3], w - b[0]]
+        _ => b
+    }
+}
+
+priv fn from_reading_frame(b: [f64; 4], q: u8, w: f64, h: f64) -> [f64; 4] {
+    match q {
+        1 => [b[1], h - b[2], b[3], h - b[0]]
+        2 => [w - b[2], h - b[3], w - b[0], h - b[1]]
+        3 => [w - b[3], b[0], w - b[1], b[2]]
+        _ => b
+    }
+}
+
+/// The middle value, or the mean of the two in the middle. `v` has one at least.
+priv fn median_f64(v: Vec<f64>) -> f64 {
+    let s = v.clone()
+    s.sort_by { a, b => order_f64(a, b) }
+    let n = s.len()
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+
+/// Text from what PDFium gives: halves of a pair are put together, and lone halves left out.
+priv fn paired_text(cs: [u32]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        i += 1
+        if c >= 0xD800 && c < 0xDC00 && i < cs.len() && cs[i] >= 0xDC00 && cs[i] < 0xE000 {
+            c = 0x10000 + ((c - 0xD800) << 10) + (cs[i] - 0xDC00)
+            i += 1
+        }
+        if is_valid_char(c) { out.push_char(as_char(c)) }
+    }
+    out
+}
+
+/// Whether the text is a number or a range of two, with an optional sign, dollar and percent.
+priv fn is_unit_number(cs: [u32]) -> bool {
+    let i: u64 = 0
+    if i < cs.len() && is_range_dash(cs[i]) { i += 1 }
+    if i < cs.len() && cs[i] == '$' { i += 1 }
+    i = number_end(cs, i)
+    if i == 0 { return false }
+    if i == cs.len() { return true }
+    is_range_dash(cs[i]) && number_end(cs, i + 1) == cs.len()
+}
+
+priv fn is_range_dash(c: u32) -> bool { c == '-' || c == 0x2013 || c == 0x2212 }
+
+/// Where the number that starts at `i` ends, or 0.
+priv fn number_end(cs: [u32], i: u64) -> u64 {
+    if i >= cs.len() || !is_ascii_digit(cs[i]) { return 0 }
+    let at = i + 1
+    while at < cs.len() && (is_ascii_digit(cs[at]) || cs[at] == ',' || cs[at] == '.') { at += 1 }
+    if at < cs.len() && cs[at] == '%' { at + 1 } else { at }
+}
+
+priv fn is_leader_char(c: u32) -> bool {
+    c == '.' || c == 0xB7 || c == 0x2026 || c == 0x2022 || c == 0xFFFD || c == '_'
+}
+
+/// Which characters belong to a dot leader.
+priv fn leader_mask(chars: [UnitChar]) -> Vec<bool> {
+    let mask = Vec.filled(chars.len(), false)
+    let i: u64 = 0
+    while i < chars.len() {
+        if !is_leader_char(chars[i].c) {
+            i += 1
+            continue
+        }
+        let end = i
+        let found: u64 = 0
+        while end < chars.len() && (is_leader_char(chars[end].c) || chars[end].is_space()) {
+            if is_leader_char(chars[end].c) { found += 1 }
+            end += 1
+        }
+        if found >= UNIT_LEADER_MIN {
+            for m in i..end { mask[m] = true }
+        }
+        i = end
+    }
+    mask
+}
+
+/// The gap above which a space in this run is a column gutter; `.None` with too few spaces to tell.
+priv fn gutter_gap(chars: [UnitChar], h: f64) -> Option<f64> {
+    let gaps: Vec<f64> = []
+    let prev: Option<f64> = .None
+    let spaced = false
+    for c in chars {
+        if c.is_space() {
+            spaced = true
+            continue
+        }
+        if prev is .Some(p) && spaced { gaps.push(c.box[0] - p) }
+        prev = .Some(c.box[2])
+        spaced = false
+    }
+    if gaps.len() < 3 { return .None }
+    .Some((ADAPT_X * median_f64(gaps)).max(ADAPT_MIN * h))
+}
+
+/// Cuts one run, with its boxes in the reading frame, into units.
+priv fn cut_run(chars: [UnitChar], h: f64) -> Vec<Unit> {
+    let lead = leader_mask(chars)
+    let gutter = gutter_gap(chars, h)
+    let groups: Vec<Vec<UnitChar>> = []
+    let cur: Vec<UnitChar> = []
+    let prev: Option<f64> = .None
+    let word: Vec<u32> = []
+    let last_word: Vec<u32> = []
+    let spaced = false
+    for k in 0..chars.len() {
+        let c = chars[k]
+        if lead[k] {
+            if !cur.is_empty() {
+                groups.push(std.mem.take(mut cur))
+                prev = .None
+                word.clear()
+                last_word.clear()
+                spaced = false
+            }
+            continue
+        }
+        if c.is_space() {
+            if !cur.is_empty() {
+                cur.push(c)
+                if !word.is_empty() { last_word = std.mem.take(mut word) }
+                spaced = true
+            }
+            continue
+        }
+        let is_cut = false
+        if prev is .Some(p) {
+            let gap = c.box[0] - p
+            is_cut = gap > CELL_GAP * h
+            if !is_cut && spaced && gutter is .Some(g) && gap > g { is_cut = true }
+            if !is_cut && spaced && gap > NUM_GAP * h && is_unit_number(last_word) {
+                let next: Vec<u32> = []
+                for x in k..std.num.min(k + 24, chars.len()) {
+                    if chars[x].is_space() { break }
+                    if is_valid_char(chars[x].c) { next.push(chars[x].c) }
+                }
+                is_cut = is_unit_number(next)
+            }
+        }
+        if is_cut {
+            groups.push(std.mem.take(mut cur))
+            last_word.clear()
+        }
+        cur.push(c)
+        if is_valid_char(c.c) { word.push(c.c) }
+        spaced = false
+        prev = .Some(c.box[2])
+    }
+    if !cur.is_empty() { groups.push(cur) }
+    let out: Vec<Unit> = []
+    for g in groups {
+        if unit_of(g) is .Some(u) { out.push(u) }
+    }
+    out
+}
+
+/// The unit that these characters make, unless they are all spaces.
+priv fn unit_of(g: Vec<UnitChar>) -> Option<Unit> {
+    let ink = g.filter { c => !c.is_space() }
+    if ink.is_empty() { return .None }
+    let text = std.text.join(words_of(paired_text(g.map { c => c.c })), " ")
+    if text.is_empty() { return .None }
+    let bx = no_box()
+    let bold: u64 = 0
+    let known: u64 = 0
+    for c in ink {
+        bx = union_box(bx, c.box)
+        if c.bold is .Some(b) {
+            known += 1
+            if b { bold += 1 }
+        }
+    }
+    let words: Vec<UnitWord> = []
+    let from: u64 = 0
+    for k in 0..=g.len() {
+        if k < g.len() && !g[k].is_space() { continue }
+        if from < k {
+            let (x0, x1) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+            for c in g[from..k] {
+                x0 = x0.min(c.box[0])
+                x1 = x1.max(c.box[2])
+            }
+            words.push(UnitWord { x0, x1, text: paired_text(g.slice(from, k).map { c => c.c }) })
+        }
+        from = k + 1
+    }
+    .Some(Unit {
+        bx
+        pbox: bx
+        text
+        h: median_f64(ink.map { c => c.box[3] - c.box[1] })
+        size: median_f64(ink.map { c => c.size })
+        bold: if known == 0 { .None } else { .Some(bold.to_f64() > known.to_f64() / 2.0) }
+        words
+    })
+}
+
+/// Marks that sit high or low: quotes, commas, periods, and marks over or under a letter. One
+/// right after a glyph goes with it, and the glyph after one is placed against the last other
+/// glyph. Else "Treasurer's" came out as three units.
+priv fn is_riding_mark(c: u32) -> bool {
+    match c {
+        '\'' | 0x2019 | 0x2018 | 0x2BC | '`' | 0xB4 | '"' | 0x201C | 0x201D | ',' | '.' => true
+        _ => is_combining_mark(c)
+    }
+}
+
+/// The units of the characters between two of PDFium's line breaks, read in direction `q`.
+priv fn units_of_run(chars: [UnitChar], q: u8, w: f64, h: f64, minor: bool) -> Vec<Unit> {
+    let runs: Vec<Vec<UnitChar>> = []
+    let cur: Vec<UnitChar> = []
+    // the last glyph of `cur`, and the last that is no riding mark
+    let prev: Option<[f64; 4]> = .None
+    let anchor: Option<[f64; 4]> = .None
+    for c in chars {
+        let bx = to_reading_frame(c.box, q, w, h)
+        let space = c.is_space()
+        let mark = is_riding_mark(c.c)
+        if !space && prev is .Some(pb) {
+            let bb = anchor ?? pb
+            let hh = (bb[3] - bb[1]).max(bx[3] - bx[1]).max(1.0)
+            let rides = mark && bx[0] >= pb[0] && bx[0] - pb[2] < 0.5 * hh
+            // the anchor only corrects the height; a step back is measured from the glyph right
+            // before, or "3.000" in a right-to-left run would read "000 3."
+            if !rides && (((bx[1] + bx[3]) / 2.0 - (bb[1] + bb[3]) / 2.0).abs() > 0.6 * hh || bx[0] < pb[0] - hh) {
+                runs.push(std.mem.take(mut cur))
+                anchor = .None
+            }
+        }
+        cur.push(UnitChar { box: bx, ..c })
+        if !space {
+            prev = .Some(bx)
+            if !mark { anchor = .Some(bx) }
+        }
+    }
+    if !cur.is_empty() { runs.push(cur) }
+    let units: Vec<Unit> = []
+    for run in runs {
+        // letters and digits give the scale: flat marks would bring it near zero
+        let solid = run.filter { c => is_valid_char(c.c) && is_alphanumeric(c.c) }
+        if solid.is_empty() { solid = run.filter { c => !c.is_space() } }
+        if solid.is_empty() { continue }
+        units.append_move(move cut_run(run, median_f64(solid.map { c => c.box[3] - c.box[1] })))
+    }
+    for u in mut units {
+        u.pbox = from_reading_frame(u.bx, q, w, h)
+        u.q = q
+        u.minor = minor
+    }
+    units
+}
+
+/// Joins pieces that were cut for their height but touch: a raised number, a symbol from another
+/// font.
+priv fn join_touching(units: Vec<Unit>) -> Vec<Unit> {
+    let order: Vec<u64> = Vec.from_fn(units.len()) { i => i }
+    order.sort_by { a, b => order_f64(units[a].bx[0], units[b].bx[0]) }
+    let used = Vec.filled(units.len(), false)
+    let out: Vec<Unit> = []
+    for i in order {
+        if used[i] { continue }
+        let u = units[i].clone()
+        let grew = true
+        while grew {
+            grew = false
+            for j in order {
+                if used[j] || j == i || units[j].q != u.q { continue }
+                let b = units[j].bx
+                let hh = u.h.min(units[j].h).max(1.0)
+                let gap = b[0] - u.bx[2]
+                if !(-0.5 * hh <= gap && gap < 0.1 * hh && u.bx[3].min(b[3]) - u.bx[1].max(b[1]) > 0.0) { continue }
+                u.bx = union_box(u.bx, b)
+                u.text.push(units[j].text)
+                u.h = u.h.max(units[j].h)
+                for k in 0..units[j].words.len() {
+                    let next = units[j].words[k].clone()
+                    // its first word goes on with the last one here
+                    if k == 0 && !u.words.is_empty() {
+                        let last = u.words.len() - 1
+                        u.words[last].x0 = u.words[last].x0.min(next.x0)
+                        u.words[last].x1 = u.words[last].x1.max(next.x1)
+                        u.words[last].text.push(next.text)
+                    } else {
+                        u.words.push(next)
+                    }
+                }
+                used[j] = true
+                grew = true
+            }
+        }
+        used[i] = true
+        u.pbox = u.bx
+        out.push(u)
+    }
+    out.sort_by { a, b =>
+        let (ay, by) = (round_even(a.bx[1]), round_even(b.bx[1]))
+        if ay != by { ay.cmp(by) } else { order_f64(a.bx[0], b.bx[0]) }
+    }
+    out
+}
+
+/// The unit made of the words `from..to` of `u`.
+priv fn unit_piece(u: Unit, from: u64, to: u64) -> Unit {
+    let words = u.words.slice(from, to)
+    let bx = [words[0].x0, u.bx[1], words[words.len() - 1].x1, u.bx[3]]
+    Unit { bx, pbox: bx, text: std.text.join(words.map { w => w.text.clone() }, " "), words, ..u.clone() }
+}
+
+/// A unit and the index of the one it was cut from.
+priv struct CutUnit { from: u64, unit: Unit }
+
+/// The pieces of `u` between each two neighbours in `cuts`.
+priv fn cut_at(u: Unit, from: u64, cuts: Vec<u64>, mut out: Vec<CutUnit>) {
+    for k in 1..cuts.len() { out.push(CutUnit { from, unit: unit_piece(u, cuts[k - 1], cuts[k]) }) }
+}
+
+/// Runs `split` on the units and leads each piece back to the unit it first came from.
+priv fn split_again(cut: Vec<CutUnit>, split: (Vec<Unit>) -> Vec<CutUnit>) -> Vec<CutUnit> {
+    split(cut.map { c => c.unit.clone() }).map { p => CutUnit { from: cut[p.from].from, unit: p.unit.clone() } }
+}
+
+/// `self_evidence`: whether another unit's own wide gap is enough to confirm a gutter.
+priv fn split_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<CutUnit> {
+    let stacked = split_stacked_gutters(units, self_evidence)
+    split_again(split_again(stacked) { u => split_aligned(u) }) { u => split_currency_prefix(u) }
+}
+
+priv fn is_lone_currency(t: str) -> bool { t == "€" || t == "$" || t == "£" || t == "¥" }
+
+/// Where a currency sign stands on the page.
+@derive(Copy)
+priv struct SignPlace { x: f64, y: f64, q: u8 }
+
+priv fn middle_of(u: Unit) -> f64 { (u.bx[1] + u.bx[3]) / 2.0 }
+
+/// Accounting formats put the currency sign at the left of the cell and the amount at the right,
+/// so the sign is close to the number of the column before: "502.427 € 124.861.427.998,78" is two
+/// cells. Cuts a number, sign, number before the sign when the sign lines up with one in another
+/// row. In "1.200 € 3.400 €" the signs follow their amounts, so it is left alone.
+priv fn split_currency_prefix(units: Vec<Unit>) -> Vec<CutUnit> {
+    let signs: Vec<SignPlace> = []
+    for u in units {
+        if u.minor { continue }
+        for w in u.words {
+            if is_lone_currency(w.text) { signs.push(SignPlace { x: w.x0, y: middle_of(u), q: u.q }) }
+        }
+        if u.words.is_empty() && is_lone_currency(u.text) { signs.push(SignPlace { x: u.bx[0], y: middle_of(u), q: u.q }) }
+    }
+    let out: Vec<CutUnit> = []
+    for i in 0..units.len() {
+        let u = units[i]
+        let n = u.words.len()
+        let h = u.h.max(1.0)
+        let tol = (0.25 * h).max(1.5)
+        let cy = middle_of(u)
+        let cuts: Vec<u64> = [0]
+        if !u.minor && n > 2 {
+            for k in 1..n - 1 {
+                if !is_lone_currency(u.words[k].text) || !is_unit_number(to_chars(u.words[k - 1].text))
+                    || !is_unit_number(to_chars(u.words[k + 1].text)) { continue }
+                if k + 2 < n && is_lone_currency(u.words[k + 2].text) { continue }
+                let x = u.words[k].x0
+                if (signs.any { s => s.q == u.q && (s.y - cy).abs() > 0.5 * h && (s.x - x).abs() <= tol }) { cuts.push(k) }
+            }
+        }
+        if cuts.len() == 1 {
+            out.push(CutUnit { from: i, unit: u.clone() })
+        } else {
+            cuts.push(n)
+            cut_at(u, i, cuts, mut out)
+        }
+    }
+    out
+}
+
+/// Cuts units made from an OCR engine's boxes as those of a text layer are. An engine can bridge
+/// two columns with one box. Its gaps between words are loose, so another row must show the gutter
+/// with boxes of its own: "Not Detected" in each row would confirm its own space.
+priv fn split_ocr_units(units: Vec<Unit>) -> Vec<CutUnit> {
+    let wide: Vec<CutUnit> = []
+    for i in 0..units.len() {
+        let u = units[i]
+        let cuts: Vec<u64> = [0]
+        for k in 1..std.num.max(u.words.len(), 1) {
+            if u.words[k].x0 - u.words[k - 1].x1 > CELL_GAP * u.h.max(1.0) { cuts.push(k) }
+        }
+        if cuts.len() == 1 {
+            wide.push(CutUnit { from: i, unit: u.clone() })
+        } else {
+            cuts.push(u.words.len())
+            cut_at(u, i, cuts, mut wide)
+        }
+    }
+    split_again(wide) { u => split_gutters(u, false) }
+}
+
+/// The nearest edges of separate units on both sides of a probe, on one row.
+priv struct RowSides { row: i64, left: f64, right: f64 }
+
+/// Cuts runs over several columns at narrow gaps between words that line up with a row nearby.
+/// The unit must share its line with another, or "7.7  Hybrid Securities" would be cut.
+priv fn split_stacked_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<CutUnit> {
+    let mated: Vec<bool> = Vec.from_fn(units.len()) { i => !units[i].minor && has_line_mate(units, i) }
+    let out: Vec<CutUnit> = []
+    for i in 0..units.len() {
+        let u = units[i]
+        let n = u.words.len()
+        let cuts: Vec<u64> = [0]
+        if mated[i] && n >= 2 && n <= 12 {
+            for k in 1..n {
+                if is_stacked_gutter(units, mated, i, u.words[k - 1].x1, u.words[k].x0, self_evidence) { cuts.push(k) }
+            }
+        }
+        if cuts.len() == 1 {
+            out.push(CutUnit { from: i, unit: u.clone() })
+        } else {
+            cuts.push(n)
+            cut_at(u, i, cuts, mut out)
+        }
+    }
+    out
+}
+
+/// Whether another unit is centred on the line of unit `i`.
+priv fn has_line_mate(units: Vec<Unit>, i: u64) -> bool {
+    let near = 0.5 * units[i].h.max(1.0)
+    let cu = middle_of(units[i])
+    for j in 0..units.len() {
+        if j != i && !units[j].minor && units[j].q == units[i].q && (middle_of(units[j]) - cu).abs() <= near { return true }
+    }
+    false
+}
+
+/// Whether the gap of unit `i` from `l_edge` to `r_edge` is a gutter that a nearby row shares.
+priv fn is_stacked_gutter(units: Vec<Unit>, mated: Vec<bool>, i: u64, l_edge: f64, r_edge: f64, self_evidence: bool) -> bool {
+    let h = units[i].h.max(1.0)
+    if r_edge - l_edge < TIGHT_GUTTER * h { return false }
+    // near the right column's left edge, then near the left column's right edge
+    confirms_gutter(units, mated, i, r_edge, true, r_edge - 0.5 * TIGHT_GUTTER * h, self_evidence)
+        || confirms_gutter(units, mated, i, l_edge, false, l_edge + 0.5 * TIGHT_GUTTER * h, self_evidence)
+}
+
+/// Whether no unit nearby crosses `probe`, and some row leaves a gap there with the same `edge`: the
+/// left one of what follows the gap (`after`), or the right one of what comes before.
+priv fn confirms_gutter(units: Vec<Unit>, mated: Vec<bool>, i: u64, edge: f64, after: bool, probe: f64, self_evidence: bool) -> bool {
+    let u = units[i]
+    let h = u.h.max(1.0)
+    let tol = (0.25 * h).max(1.5)
+    let cu = middle_of(u)
+    let confirmed = false
+    let rows: Vec<RowSides> = []
+    for j in 0..units.len() {
+        let v = units[j]
+        if j == i || v.minor || v.q != u.q || !mated[j] { continue }
+        let dy = (middle_of(v) - cu).abs()
+        if dy <= 0.5 * h || dy > 6.0 * h { continue }
+        if v.bx[2] < u.bx[0] - 2.0 * h || v.bx[0] > u.bx[2] + 2.0 * h { continue }
+        let crosses = if v.words.is_empty() { v.bx[0] < probe && probe < v.bx[2] } else { v.words.any { w => w.x0 < probe && probe < w.x1 } }
+        if crosses { return false }
+        if self_evidence && !confirmed {
+            for k in 1..std.num.max(v.words.len(), 1) {
+                let (left, right) = (v.words[k - 1].x1, v.words[k].x0)
+                if left < probe && probe < right && right - left >= TIGHT_GUTTER * v.h.max(1.0)
+                    && ((if after { right } else { left }) - edge).abs() <= tol { confirmed = true }
+            }
+        }
+        let row = round_even(middle_of(v) / h)
+        let at = rows.find_index { r => r.row == row } ?? rows.len()
+        if at == rows.len() { rows.push(RowSides { row, left: 0.0 - std.f64.INFINITY, right: std.f64.INFINITY }) }
+        if v.bx[2] <= probe { rows[at].left = rows[at].left.max(v.bx[2]) }
+        if v.bx[0] >= probe { rows[at].right = rows[at].right.min(v.bx[0]) }
+    }
+    confirmed || (rows.any { r =>
+        r.left.is_finite() && r.right.is_finite() && r.right - r.left >= TIGHT_GUTTER * h
+            && ((if after { r.right } else { r.left }) - edge).abs() <= tol
+    })
+}
+
+/// Cuts a header row that came as one run where its words line up with the table below: at each
+/// gap that no cell nearby crosses, then joining again each piece that lines up with no column.
+priv fn split_aligned(units: Vec<Unit>) -> Vec<CutUnit> {
+    let out: Vec<CutUnit> = []
+    for i in 0..units.len() {
+        let u = units[i]
+        if !u.minor && u.words.len() >= 2 && u.words.len() <= 16 && aligned_cuts(units, i) is .Some(at) {
+            cut_at(u, i, at, mut out)
+        } else {
+            out.push(CutUnit { from: i, unit: u.clone() })
+        }
+    }
+    out
+}
+
+/// The edges of the table's cells that a header can line up with, and how close is close enough.
+priv struct ColumnEdges { lefts: Vec<f64>, rights: Vec<f64>, mids: Vec<f64>, tol: f64 }
+
+/// Whether the words `a..b` line up with a column at the left, right or middle.
+priv fn ColumnEdges.fits(e: ColumnEdges, words: Vec<UnitWord>, a: u64, b: u64) -> bool {
+    let (l, r) = (words[a].x0, words[b - 1].x1)
+    (e.lefts.any { x => (l - x).abs() <= e.tol }) || (e.rights.any { x => (r - x).abs() <= e.tol })
+        || (e.mids.any { x => ((l + r) / 2.0 - x).abs() <= e.tol })
+}
+
+/// The edges that cells of two rows share; all when there is only one row.
+priv fn shared_edges(edges: Vec<(f64, f64)>, single_row: bool, tol: f64, h: f64) -> Vec<f64> {
+    let kept = if single_row { edges.clone() } else {
+        edges.filter { a => edges.any { b => (a.0 - b.0).abs() <= tol && (a.1 - b.1).abs() > 0.5 * h } }
+    }
+    kept.map { e => e.0 }
+}
+
+/// Where to cut unit `i`: the first word of each piece, and the number of words.
+priv fn aligned_cuts(units: Vec<Unit>, i: u64) -> Option<Vec<u64>> {
+    let u = units[i]
+    let b = u.bx
+    let h = u.h.max(1.0)
+    let tol = (0.25 * h).max(1.5)
+    // cells are short units within the run's width: at least two rows of two, or one of three. A
+    // page header, a caption or a line of the next column is no cell
+    let rows: Vec<(i64, Vec<u64>)> = []
+    for j in 0..units.len() {
+        let v = units[j]
+        if j == i || v.q != u.q || v.minor || v.words.len() > 4 { continue }
+        let c = v.bx
+        if !(c[0] < b[2] + 2.0 * h && c[2] > b[0] - 2.0 * h) { continue }
+        let below = b[3] - 0.2 * h <= c[1] && c[1] <= b[3] + 6.0 * h
+        let above = b[1] - 6.0 * h <= c[3] && c[3] <= b[1] + 0.2 * h
+        if !(below || above) || !(c[2] - c[0] < 0.6 * (b[2] - b[0]) && c[0] >= b[0] - tol && c[2] <= b[2] + 2.0 * h) { continue }
+        let key = round_even(middle_of(v) / h)
+        if (rows.find_index { r => r.0 == key }) is .Some(at) { rows[at].1.push(j) } else { rows.push((key, [j])) }
+    }
+    let table = rows.filter { r => r.1.len() >= 2 }
+    if table.is_empty() { return .None }
+    if table.len() == 1 {
+        // a lone row must be mostly numbers or short marks ("N/A", "-")
+        let row = table[0].1.clone()
+        let data = row.count { j =>
+            let cs = to_chars(units[j].text)
+            cs.len() <= 3 || (cs.any { c => is_numeric(c) })
+        }
+        if row.len() < 3 || 2 * data <= row.len() { return .None }
+    }
+    let cells: Vec<u64> = []
+    for r in table { cells.append_copy(r.1) }
+    let single = table.len() == 1
+    let edges = ColumnEdges {
+        lefts: shared_edges(cells.map { j => (units[j].bx[0], middle_of(units[j])) }, single, tol, h)
+        rights: shared_edges(cells.map { j => (units[j].bx[2], middle_of(units[j])) }, single, tol, h)
+        mids: shared_edges(cells.map { j => ((units[j].bx[0] + units[j].bx[2]) / 2.0, middle_of(units[j])) }, single, tol, h)
+        tol
+    }
+    let words = u.words.clone()
+    let cuts: Vec<u64> = [0]
+    for k in 1..words.len() {
+        let (l, r) = (words[k - 1].x1, words[k].x0)
+        if is_table_gutter(units, table, (l + r) / 2.0, if r - l >= 0.8 * h { TIGHT_GUTTER * h } else { 2.0 * h }) { cuts.push(k) }
+    }
+    cuts.push(words.len())
+    while cuts.len() >= 3 {
+        let n = cuts.len() - 1
+        let bad: u64 = 0
+        while bad < n && edges.fits(words, cuts[bad], cuts[bad + 1]) { bad += 1 }
+        if bad == n { break }
+        if bad > 0 && edges.fits(words, cuts[bad - 1], cuts[bad + 1]) {
+            let _ = cuts.remove_copy(bad) ?? 0
+        } else if bad + 1 < n && edges.fits(words, cuts[bad], cuts[bad + 2]) {
+            let _ = cuts.remove_copy(bad + 1) ?? 0
+        } else {
+            return .None
+        }
+    }
+    let n = cuts.len() - 1
+    if n < 2 { return .None }
+    for p in 0..n {
+        if cuts[p + 1] - cuts[p] > 5 { return .None }
+        // a piece in lower case goes on with a sentence ("kind of information | than we do")
+        if p > 0 && starts_lowercase(words[cuts[p]].text) { return .None }
+    }
+    for j in cells {
+        let c = units[j].bx
+        let over: u64 = 0
+        for p in 0..n {
+            if c[2].min(words[cuts[p + 1] - 1].x1) > c[0].max(words[cuts[p]].x0) { over += 1 }
+        }
+        if over > 1 { return .None }
+    }
+    .Some(cuts)
+}
+
+/// Whether no cell crosses `mid`, and the rows with cells on both sides leave at least `least`
+/// between them, in two rows if there are two. Justified text has its wide gaps strewn instead.
+priv fn is_table_gutter(units: Vec<Unit>, table: Vec<(i64, Vec<u64>)>, mid: f64, least: f64) -> bool {
+    let spans: u64 = 0
+    for r in table {
+        let (left, right) = (0.0 - std.f64.INFINITY, std.f64.INFINITY)
+        for j in r.1 {
+            let b = units[j].bx
+            if b[0] < mid && mid < b[2] { return false }
+            if b[2] <= mid { left = left.max(b[2]) }
+            if b[0] >= mid { right = right.min(b[0]) }
+        }
+        if left.is_finite() && right.is_finite() {
+            if right - left < least { return false }
+            spans += 1
+        }
+    }
+    spans >= std.num.min(table.len(), 2)
+}
+
+/// Letters under each other, one to a run, are text set upright and take no part in tables, unless
+/// most of them share their line with another unit: then they are a column of one-letter cells.
+priv fn flag_letter_stacks(mut units: Vec<Unit>) {
+    let singles: Vec<u64> = []
+    for i in 0..units.len() {
+        if !units[i].minor && to_chars(units[i].text).len() == 1 { singles.push(i) }
+    }
+    singles.sort_by { a, b =>
+        let (ax, bx) = (round_even(across_middle(units[a])), round_even(across_middle(units[b])))
+        if ax != bx { ax.cmp(bx) } else { order_f64(units[a].pbox[1], units[b].pbox[1]) }
+    }
+    let used = Vec.filled(units.len(), false)
+    for s in 0..singles.len() {
+        if used[singles[s]] { continue }
+        let chain: Vec<u64> = [singles[s]]
+        let last = singles[s]
+        for v in singles[s + 1..] {
+            let b = units[last].pbox
+            let hh = (b[3] - b[1]).max(b[2] - b[0]).max(1.0)
+            let dy = units[v].pbox[1] - b[3]
+            if (across_middle(units[v]) - across_middle(units[last])).abs() < 0.6 * hh && 0.0 <= dy && dy < 1.5 * hh {
+                chain.push(v)
+                last = v
+            }
+        }
+        if chain.len() < 3 || has_row_mates(units, chain) { continue }
+        for v in chain {
+            units[v].minor = true
+            used[v] = true
+        }
+    }
+}
+
+priv fn across_middle(u: Unit) -> f64 { (u.pbox[0] + u.pbox[2]) / 2.0 }
+
+/// Whether four fifths of `chain` have another unit centred on their line.
+priv fn has_row_mates(units: Vec<Unit>, chain: Vec<u64>) -> bool {
+    let mated = chain.count { v =>
+        let b = units[v].pbox
+        let tol = 0.3 * (b[3] - b[1]).max(1.0)
+        let found = false
+        for w in 0..units.len() {
+            let p = units[w].pbox
+            if !units[w].minor && ((p[1] + p[3]) / 2.0 - (b[1] + b[3]) / 2.0).abs() < tol && !chain.contains(w) { found = true }
+        }
+        found
+    }
+    mated * 5 >= chain.len() * 4
+}
+
+/// Votes for a reading direction, in the order they first came.
+priv struct DirectionVotes { votes: Vec<(u8, u64)> = [] }
+
+priv fn DirectionVotes.add(mut d: DirectionVotes, q: u8, n: u64) {
+    if (d.votes.find_index { v => v.0 == q }) is .Some(at) { d.votes[at].1 += n } else { d.votes.push((q, n)) }
+}
+
+/// The direction with the most votes, the first of equals.
+priv fn DirectionVotes.winner(d: DirectionVotes) -> Option<u8> {
+    let best: Option<(u8, u64)> = .None
+    for v in d.votes {
+        if best is .Some(b) && v.1 <= b.1 { continue }
+        best = .Some(v)
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+/// How the glyphs of a run follow each other on the page.
+priv fn run_direction(run: [UnitChar]) -> DirectionVotes {
+    let out = DirectionVotes {}
+    let prev: Option<[f64; 4]> = .None
+    for c in run {
+        if c.is_space() { continue }
+        let b = c.box
+        if prev is .Some(p) {
+            let dx = (b[0] + b[2] - p[0] - p[2]) / 2.0
+            let dy = (b[1] + b[3] - p[1] - p[3]) / 2.0
+            let d = dx.abs() + dy.abs()
+            if 0.0 < d && d < 3.0 * (b[2] - b[0]).max(b[3] - b[1]).max(1.0) {
+                out.add(if dx.abs() >= dy.abs() { if dx > 0.0 { 0 } else { 2 } } else if dy < 0.0 { 1 } else { 3 }, 1)
+            }
+        }
+        prev = .Some(b)
+    }
+    out
+}
+
+/// The units of a page's text, and the page's size as shown.
+pub struct PageUnits { units: Vec<Unit> = [], width: f64 = 0.0, height: f64 = 0.0 }
+
+pub fn read_units(page: PageH) -> PageUnits needs { Pdfium } {
+    let view = RectF {}
+    if Pdfium.bounding_box(page, mut view) == 0 { return PageUnits {} }
+    let (left, top) = (view.left.to_f64(), view.top.to_f64())
+    let (w0, h0) = (view.right.to_f64() - left, top - view.bottom.to_f64())
+    let rotation = ((Pdfium.rotation(page) % 4 + 4) % 4).to_u8()
+    let (w, h) = if rotation % 2 == 1 { (h0, w0) } else { (w0, h0) }
+    let .Some(text) = Pdfium.load_text(page) else { return PageUnits { width: w, height: h } }
+    defer Pdfium.close_text(text)
+    let chars = read_unit_chars(page, text, [left, top, w0, h0], rotation)
+    let runs = chars.runs
+    let dirs = runs.map { r => run_direction(r) }
+    let page_votes = DirectionVotes {}
+    for d in dirs {
+        for v in d.votes { page_votes.add(v.0, v.1) }
+    }
+    let main = page_votes.winner() ?? 0
+    let units: Vec<Unit> = []
+    for i in 0..runs.len() {
+        let total: u64 = 0
+        for v in dirs[i].votes { total += v.1 }
+        let q = if total >= 2 { dirs[i].winner() ?? main } else { main }
+        units.append_move(move units_of_run(runs[i], q, w, h, q != main))
+    }
+    let cut = split_gutters(join_touching(units), true).map { p => p.unit.clone() }
+    for u in mut cut { u.pbox = from_reading_frame(u.bx, u.q, w, h) }
+    flag_letter_stacks(mut cut)
+    PageUnits { units: cut, width: w, height: h }
+}
+
+/// From the page's own box, from its top left, to the page as shown after its quarter turns.
+priv fn turned_box(b: [f64; 4], turns: u8, w0: f64, h0: f64) -> [f64; 4] {
+    match turns {
+        1 => [h0 - b[3], b[0], h0 - b[1], b[2]]
+        2 => [w0 - b[2], h0 - b[3], w0 - b[0], h0 - b[1]]
+        3 => [b[1], w0 - b[2], b[3], w0 - b[0]]
+        _ => b
+    }
+}
+
+/// Whether characters come from a bold font, by text object.
+@derive(Default)
+priv struct BoldFonts { by_object: Map<u64, Option<bool>> = Map.new() }
+
+priv fn BoldFonts.of_char(mut f: BoldFonts, text: TextH, i: i32, object: u64) -> Option<bool> needs { Pdfium } {
+    if object != 0 && f.by_object.lookup(object) is .Some(known) { return known }
+    let weight = Pdfium.char_font_weight(text, i)
+    let name = read_font_info(text, i).name
+    let bold: Option<bool> = .None
+    if weight >= 0 || name.is_some() {
+        let n = name ?? ""
+        bold = .Some(weight >= 600 || n.contains("Bold") || n.contains("Black") || n.contains("Heavy") || n.contains("Semibold") || n.contains(",B"))
+    }
+    if object != 0 { f.by_object.insert(object, bold) }
+    bold
+}
+
+/// The characters between PDFium's line breaks.
+priv struct UnitRuns { runs: Vec<Vec<UnitChar>> = [] }
+
+/// A page's characters. `view` is the left, top, width and height of its own box.
+priv fn read_unit_chars(page: PageH, text: TextH, view: [f64; 4], turns: u8) -> UnitRuns needs { Pdfium } {
+    let raw = read_chars(text)
+    let glyphs = GlyphOrder {}
+    let actual = ActualTextOrder {}
+    let fonts = BoldFonts {}
+    let out = UnitRuns {}
+    let run: Vec<UnitChar> = []
+    // for each character of `run`, the object of the right-to-left /ActualText span it is from
+    let spans: Vec<u64> = []
+    for i in 0..raw.len() {
+        let c = raw[i]
+        let from_span = actual.unicode(page, raw, i)
+        let u = if from_span is .Some(s) { s } else { glyphs.unicode(raw, i) }
+        let line_break = u == 0x0D || u == 0x0A
+        if c.is_generated() && line_break {
+            turn_spans(mut run, spans)
+            spans.clear()
+            if !run.is_empty() { out.runs.push(std.mem.take(mut run)) }
+            continue
+        }
+        if u == 0 || line_break || u == 0xFFFE { continue }
+        // PDFium gives U+0002 for a hyphen at a line's end, which is kept as a soft one, and for a
+        // drawn "-" that the font codes as 2 without a Unicode mapping
+        if u == 2 { u = if c.kind == 3 { 0xAD } else { '-' } }
+        let b = [c.left, c.top, c.right, c.bottom]
+        if actual.cluster_box(i) is .Some(r) { b = [r.left.to_f64(), r.top.to_f64(), r.right.to_f64(), r.bottom.to_f64()] }
+        let box = turned_box([b[0] - view[0], view[1] - b[1], b[2] - view[0], view[1] - b[3]], turns, view[2], view[3])
+        if box[2] <= box[0] && box[3] <= box[1] && !is_whitespace(u) { continue }
+        run.push(UnitChar { c: u, box, size: c.font_size.to_f64(), bold: fonts.of_char(text, i.to_i32(), c.object) })
+        spans.push(if from_span.is_some() { c.object } else { 0 })
+    }
+    turn_spans(mut run, spans)
+    if !run.is_empty() { out.runs.push(run) }
+    out
+}
+
+/// Turns around the characters of each right-to-left /ActualText span that PDFium gave from left to
+/// right.
+priv fn turn_spans(mut run: Vec<UnitChar>, spans: Vec<u64>) {
+    let k: u64 = 0
+    while k < run.len() {
+        let end = k + 1
+        while end < run.len() && spans[end] == spans[k] { end += 1 }
+        if spans[k] != 0 && end - k >= 2 {
+            let rising = true
+            for j in k + 1..end {
+                let (a, b) = (run[j - 1].box, run[j].box)
+                if !((b[0] + b[2]) / 2.0 > (a[0] + a[2]) / 2.0) { rising = false }
+            }
+            if rising {
+                for j in 0..(end - k) / 2 { run.swap(k + j, end - 1 - j) }
+            }
+        }
+        k = end
+    }
+}

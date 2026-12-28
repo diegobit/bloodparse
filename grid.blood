@@ -56,6 +56,11 @@ priv struct GridItem {
     rendered: bool = false
     /// The column of its first character.
     column: u64 = 0
+    /// Its block, whether that is flowing text, and how many items share each of its edges. Only
+    /// the table model reads these.
+    block: u64 = 0
+    flowing: bool = false
+    sharing: [u64; 3] = [0, 0, 0]
 }
 
 /// A line of the grid. `len` counts characters.
@@ -123,10 +128,11 @@ priv struct Grid {
     forward: Vec<Map<i32, u64>>
 }
 
-/// The laid out items of a page, in line order, and its text.
-pub struct GridPage { items: Vec<ProjectedTextItem>, text: str }
+/// The laid out items of a page, in line order, its text and, when asked for, what the table model
+/// reads of each item.
+pub struct GridPage { items: Vec<ProjectedTextItem>, text: str, signals: Vec<SignalItem> = [] }
 
-pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, style_runs: bool) -> GridPage {
+pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, style_runs: bool, with_signals: bool = false) -> GridPage {
     if boxes.is_empty() { return GridPage { items: [], text: "" } }
     // Forms with leaders lose the dots. A lone "•" is a list's bullet, not what is left of one.
     let dots = boxes.count { p => is_all_dots(p.item.text) }
@@ -151,7 +157,12 @@ pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page
     }
     g.lines = lines
     let blocks = segment_blocks(g.lines)
-    for block in blocks { render_block(mut g, block) }
+    for k in 0..blocks.len() {
+        for li in blocks[k].start..blocks[k].end {
+            for m in mut g.items[li] { m.block = k }
+        }
+        render_block(mut g, blocks[k])
+    }
     for block in blocks { align_turned_items(mut g, block) }
     for block in blocks { fix_sparse_block(mut g.raw, block) }
 
@@ -161,6 +172,7 @@ pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page
         let (end, _) = trailing_space(g.raw[i].text)
         text.push(g.raw[i].text[0..end])
     }
+    let signals = if with_signals { signal_items(g) } else { [] }
     let out: Vec<ProjectedTextItem> = []
     let li: u64 = 0
     for line in move g.lines {
@@ -180,7 +192,34 @@ pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page
         li += 1
     }
     clean_projected_items(mut out, page_width, page_height)
-    GridPage { items: out, text: clean_rendered_text(text) }
+    GridPage { items: out, text: clean_rendered_text(text), signals }
+}
+
+priv fn signal_items(g: Grid) -> Vec<SignalItem> {
+    let out: Vec<SignalItem> = []
+    for li in 0..g.lines.len() {
+        for bi in 0..g.lines[li].len() {
+            let p: view ProjectedTextItem = g.lines[li][bi]
+            let m = g.items[li][bi]
+            out.push(SignalItem {
+                text: p.item.text.clone()
+                bx: [p.orig_x, p.orig_y, p.orig_width, p.orig_height]
+                flowing: m.flowing
+                lefts: m.sharing[LEFT]
+                rights: m.sharing[RIGHT]
+                centers: m.sharing[CENTER]
+                snap: match m.snap {
+                    .Some(kind) => if kind == LEFT { 'L' } else if kind == RIGHT { 'R' } else { 'C' }
+                    .None => ' '
+                }
+                block: m.block
+                faint: p.item.ocr_faint
+                words: p.item.words.map { w => UnitWord { x0: w.x.to_f64(), x1: (w.x + w.width).to_f64(), text: w.text.clone() } }
+                is_ocr: p.item.confidence.is_some()
+            })
+        }
+    }
+    out
 }
 
 priv fn is_all_dots(s: str) -> bool {
@@ -497,6 +536,7 @@ priv fn assign_anchors(mut g: Grid, block: LineRange, anchors: Vec<Map<i32, Vec<
             for kind in 0..3u64 {
                 if m.anchors[kind] is .Some(key) { counts[kind] = member_count(anchors[kind], key) }
             }
+            m.sharing = counts
             m.snap = strongest_edge(counts[LEFT], counts[RIGHT], counts[CENTER])
         }
     }
@@ -589,6 +629,9 @@ priv fn render_block(mut g: Grid, block: LineRange) {
     let anchors: Vec<Map<i32, Vec<Spot>>> = []
     for kind in 0..3u64 { anchors.push(block_anchors(g, block, kind)) }
     if is_flowing_block(g, block, anchors) {
+        for li in block.start..block.end {
+            for m in mut g.items[li] { m.flowing = true }
+        }
         let left = block_left(g, block)
         for li in block.start..block.end { render_flowing_line(mut g, li, left) }
         return

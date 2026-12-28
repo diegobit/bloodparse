@@ -1,0 +1,144 @@
+/// The table model's part of a parse: its file, what it reads of each page, and where its answers
+/// go. Ported from LiteParse crates/liteparse/src/stages.rs, with `load_from_path` from
+/// table_model/mod.rs.
+namespace bloodparse;
+
+/// The model that the configuration names. One that can't be read is left out with a warning, and
+/// the rules find tables alone, as in LiteParse, which says nothing.
+pub fn configured_table_model(c: LiteParseConfig) -> Option<TableNet> needs { OnnxRuntime, std.sys.Fs, std.sys.Stdio } {
+    let path = c.effective_table_model()?
+    let net: Option<TableNet> = .None
+    let reason = ""
+    match (try load_table_model(path)) {
+        .Ok(n) => { net = .Some(move n) }
+        .Err(e) => { reason = e.message.clone() }
+    }
+    if net.is_none() && !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX warning: the table model $path is not used: $reason") }
+    net
+}
+
+/// The key of an ONNX file's metadata with the header that a weight file has.
+const ONNX_HEADER_KEY: std.ffi.CStr = c"liteparse.tablenet"
+
+/// Reads the model in a weight file (`.bin`) or an ONNX file (`.onnx`). An ONNX file that can't be
+/// used, or has no header, gives way to the weight file beside it. The other way round, a model
+/// that looks at pages runs from the ONNX file beside its weights when it can, as that is faster.
+pub fn load_table_model(path: str) -> TableNet needs { OnnxRuntime, std.sys.Fs } fails { BadTableModel } {
+    let is_onnx = path.ends_with(".onnx")
+    let stem = without_extension(path)
+    let why = ""
+    if is_onnx {
+        match (try load_onnx_model(path)) {
+            .Ok(n) => { return n }
+            .Err(e) => { why = e.message.clone() }
+        }
+    }
+    let weights = if is_onnx { "$stem.bin" } else { path.clone() }
+    let bytes = try { std.sys.Fs.read(weights)? } catch { std.sys.IoError { .. } => fail BadTableModel { message: if why.is_empty() { "the file can't be read" } else { why.clone() } } }
+    let net = TableNet.from_bytes(bytes)?
+    if net.wants_image() && file_is_there("$stem.onnx") {
+        net.onnx = try OnnxRuntime.open("$stem.onnx")
+    }
+    net
+}
+
+priv fn load_onnx_model(path: str) -> TableNet needs { OnnxRuntime, std.sys.Fs } fails { BadTableModel } {
+    let m = OnnxRuntime.open(path)?
+    let header = OnnxRuntime.metadata(m, ONNX_HEADER_KEY)? ?? fail BadTableModel { message: "it doesn't say how it is made" }
+    let grid: Option<Vec<u8>> = try std.sys.Fs.read("${folder_of(path)}tablenet_axial.bin")
+    let net = TableNet.from_header(header, grid)?
+    net.onnx = .Some(move m)
+    net
+}
+
+priv fn file_is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+/// The part of a path before its file name, with the slash.
+priv fn folder_of(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0 && b[end - 1] != '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// A path without what follows the last dot of its file name.
+priv fn without_extension(path: str) -> str {
+    let b: [u8] = path
+    let start = folder_of(path).len()
+    let end = b.len()
+    while end > start && b[end - 1] != '.' { end -= 1 }
+    if end <= start + 1 { path.clone() } else { path[0..end - 1].clone() }
+}
+
+/// What the model needs of `pages`, which were read from `doc` before. Without `pictures`, those are left to
+/// `add_pictures`.
+pub fn table_inputs(doc: Doc, pages: [Page], pictures: bool) -> Vec<TableInput> needs { Pdfium } {
+    let out: Vec<TableInput> = []
+    for p in pages {
+        let .Some(page) = Pdfium.load_page(doc, (p.page_number - 1).to_i32()) else { continue }
+        defer Pdfium.close_page(page)
+        if table_input(page, p.page_number) is .Some(found) {
+            let input = found
+            if pictures { input.add_picture(page) }
+            out.push(input)
+        }
+    }
+    out
+}
+
+/// Adds the pictures of the pages up to number `last` that lack one, from `doc`, which was opened anew.
+pub fn add_pictures(doc: Doc, mut inputs: Vec<TableInput>, last: u64) needs { Pdfium } {
+    for input in mut inputs {
+        if input.page_number > last || !input.wants_picture { continue }
+        input.wants_picture = false
+        let .Some(page) = Pdfium.load_page(doc, (input.page_number - 1).to_i32()) else { continue }
+        defer Pdfium.close_page(page)
+        input.add_picture(page)
+    }
+}
+
+/// Has pages read by their OCR text when that is now most of their text, 80% or more. Old text
+/// under a scan that OCR replaced would mislead the model.
+pub fn mark_ocr_inputs(mut inputs: Vec<TableInput>, pages: [Page]) {
+    for input in mut inputs {
+        for p in pages {
+            if p.page_number != input.page_number || input.is_ocr { continue }
+            let (from_ocr, all) = (0u64, 0u64)
+            for it in p.text_items {
+                let n = ink_count(it.text)
+                all += n
+                if it.confidence.is_some() { from_ocr += n }
+            }
+            if all > 0 && from_ocr * 5 >= all * 4 {
+                input.is_ocr = true
+                input.units = []
+            }
+        }
+    }
+}
+
+/// Runs the model on each page that has an input, `workers` at a time, and puts what it finds into
+/// the page. Then the page's lines follow the model's blocks. `signals` are those of `pages`. Returns why the model
+/// failed on the first page where it did, if it did.
+pub fn run_table_model(net: TableNet, mut pages: Vec<ParsedPage>, inputs: Vec<TableInput>, signals: Vec<ProjectionSignals>, workers: u64) -> Option<str> needs { OnnxRuntime, std.tasks.Tasks } {
+    // the place of each input's page
+    let places: Vec<u64> = []
+    for input in inputs { places.push((pages.find_index { p => p.page_number == input.page_number }) ?? pages.len()) }
+    let found: Vec<PageModel> = std.tasks.for_n_bounded(inputs.len(), std.num.max(workers, 1)) { i =>
+        if places[i] < signals.len() { net.read_page(inputs[i], .Some(signals[places[i]].clone())) } else { PageModel {} }
+    }
+    let failure: Option<str> = .None
+    let i: u64 = 0
+    for m in move found {
+        let at = places[i]
+        i += 1
+        if at >= pages.len() { continue }
+        if failure.is_none() && m.failure is .Some(why) { failure = .Some("page ${pages[at].page_number}: $why") }
+        pages[at].model_tables = m.tables
+        pages[at].model_classes = m.classes
+        pages[at].model_blocks = m.blocks
+        split_model_columns(mut pages[at])
+        order_by_model(mut pages[at])
+    }
+    failure
+}

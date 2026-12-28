@@ -36,9 +36,9 @@ priv fn picture(i: u64, dpi: f32) -> OcrPage {
 /// Reads `count` pictures, two at a time, and merges the outcomes into `pages`.
 priv fn read_and_merge(mut pages: Vec<Page>, count: u64, fail_fatal: bool) needs { OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
     let sent: u64 = 0
-    let outcomes = run_ocr(2, || {
-        sent += 1
-        if sent > count { .Ok(.None) } else { .Ok(.Some(picture(sent - 1, 72.0))) }
+    let outcomes = run_ocr(2, { can_send =>
+        if can_send { sent += 1 }
+        if !can_send || sent > count { .Ok(.None) } else { .Ok(.Some(picture(sent - 1, 72.0))) }
     })?
     merge_ocr_results(mut pages, outcomes, fail_fatal, false)?
 }
@@ -76,9 +76,9 @@ test "a failure of OCR leaves the text of the pages" {
 test "outcomes come in the order that pages were sent" {
     provide { std.sys.Host, std.tasks.PoolTasks, OcrEngine.ReverseLatency } {
         let sent: u64 = 0
-        let outcomes = run_ocr(2, || {
-            sent += 1
-            if sent > 5 { .Ok(.None) } else { .Ok(.Some(picture(sent - 1, 72.0 + (sent - 1).to_f32() * 4.0))) }
+        let outcomes = run_ocr(2, { can_send =>
+            if can_send { sent += 1 }
+            if !can_send || sent > 5 { .Ok(.None) } else { .Ok(.Some(picture(sent - 1, 72.0 + (sent - 1).to_f32() * 4.0))) }
         })?
         assert outcomes.len() == 5
         for i in 0..5u64 {
@@ -92,8 +92,8 @@ test "a page that can't be rendered stops the others" {
     provide { std.sys.Host, std.tasks.PoolTasks, OcrEngine.ReverseLatency } {
         let sent: u64 = 0
         let start = std.sys.Clock.now()
-        let result = try run_ocr(4, || {
-            sent += 1
+        let result = try run_ocr(4, { can_send =>
+            if can_send { sent += 1 }
             // the first page would take over 8 minutes
             if sent > 1 { .Err(ParseError.Pdf(.PageNotFound)) } else { .Ok(.Some(picture(0, -100000.0))) }
         })
@@ -138,13 +138,14 @@ test "a scan is read, and a page with text isn't sent" {
         ])
         Pdfium.init()
         let pages = [Page { page_number: 1, page_width: 600.0, page_height: 800.0, text_items: [] }]
-        let outcomes = ocr_document(.Bytes(data), pages, Set.new(), config)?
+        let inputs: Vec<TableInput> = []
+        let outcomes = ocr_document(.Bytes(data), pages, Set.new(), config, mut inputs)?
         assert outcomes.len() == 1
         assert !outcomes[0].has_native_text && outcomes[0].dpi == 72.0
         assert outcomes[0].results[0].text == "deu600x800"
         let sample = std.sys.Fs.read("fixtures/pdf/sample.pdf")?
         let read = extracted_pages(sample)?
-        assert ocr_document(.Bytes(sample), read, Set.new(), config)?.is_empty()
+        assert ocr_document(.Bytes(sample), read, Set.new(), config, mut inputs)?.is_empty()
     }
 }
 

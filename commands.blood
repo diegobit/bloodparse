@@ -67,7 +67,7 @@ struct ParseCommand {
     no_links: bool
     /// Keep running headers/footers in markdown output
     keep_headers_footers: bool
-    /// Learned table-structure model, a weights file (not ported yet)
+    /// Learned table-structure model: a weights file (.bin) in LiteParse's format, or an ONNX model (.onnx)
     table_model: Option<str>
     /// Keep text hidden by rectangular clips (e.g. overflow from a fixed-height table cell)
     keep_clipped_text: bool
@@ -137,7 +137,7 @@ struct BatchParseCommand {
     extract_images: bool
     /// Include vector shapes and lines in JSON output
     extract_vector_graphics: bool
-    /// Learned table-structure model, a weights file (not ported yet)
+    /// Learned table-structure model: a weights file (.bin) in LiteParse's format, or an ONNX model (.onnx)
     table_model: Option<str>
     /// Include document annotations in JSON output
     extract_annotations: bool
@@ -205,6 +205,8 @@ struct DumpCommand {
     ocr_merge: bool
     /// The screenshots of a parse with form fields, then each page as OCR reads it
     screenshots: bool
+    /// What the table model in this file reads of each page, and what it finds
+    table_model: Option<str>
 }
 
 /// What `dump --screenshots` says of a screenshot, and of a page rendered for OCR.
@@ -335,7 +337,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
 }
 
 /// Runs the command in `args` and answers the exit code.
-pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Tesseract, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let command = try { cli.parse_versioned<Command>(NAME, VERSION, args)? } catch { u => { return cli.report(move u) } }
     try {
         provide { GlyphShapes.Folder(font_db_dir()) } {
@@ -359,7 +361,7 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, Tesseract, http.Client, std.tas
     }
 }
 
-fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     let result = if c.file == "-" {
         let data = read_stdin()?
@@ -414,7 +416,7 @@ priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CommandE
     } catch { e => fail io_failed(e) }
 }
 
-fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     // this would fail for every file in the same way
     try { check_ported(config)? } catch { e => fail failed(e) }
@@ -439,12 +441,13 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Tesseract, GlyphShapes,
     for dir in found.unlisted {
         std.sys.Stdio.eprintln("$LOG_PREFIX error reading directory $dir: its name isn't valid UTF-8")
     }
+    let net = configured_table_model(config)
     for i in 0..files.len() {
         let start = std.sys.Clock.now()
         if std.path.parent_view_in(.Posix, outputs[i]) is .Some(dir) && !dir.is_empty() {
             try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_failed(e) }
         }
-        match (try parse_file(files[i], config)) {
+        match (try parse_file_with(files[i], config, net)) {
             .Ok(result) => {
                 warn_page_errors(result, files[i])
                 write_file(outputs[i], format_result(result, config))?
@@ -489,7 +492,7 @@ priv fn screenshot_path(dir: str, page: u32) -> str { if dir.is_empty() { "page_
 /// The resolution at which `dump --screenshots` reads pages for OCR: one that specks need.
 priv const DUMP_OCR_DPI: f32 = 300.0
 
-priv fn dump_screenshots(path: str) needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+priv fn dump_screenshots(path: str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { quiet: true, ocr_enabled: false, extract_form_fields: true, extract_screenshots: true, detect_screenshot_rects: true, render_form_fields: true }
     let result = try { parse_file(path, config)? } catch { e => fail failed(e) }
     for s in result.screenshots {
@@ -555,7 +558,30 @@ fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sy
 }
 
 /// What most of the `scripts/compare_*.py` read.
-fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Tesseract, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn dump_table_model(net: TableNet, doc: Doc, options: PageOptions) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Stdio } fails { CommandError } {
+    let pages: Vec<Page> = []
+    for p in 0..Pdfium.page_count(doc) { pages.push(move (try { extract_page(doc, p, options)?.page } catch { e => fail failed(e) })) }
+    let inputs = table_inputs(doc, pages, true)
+    let read = inputs.map { i => read_facts(i) }
+    let numbers = inputs.map { i => i.page_number }
+    mark_ocr_inputs(mut inputs, pages)
+    let parsed: Vec<ParsedPage> = []
+    let signals: Vec<ProjectionSignals> = []
+    for p in move pages {
+        let (page, seen) = project_with_signals(move p, true, true)
+        parsed.push(page)
+        signals.push(seen)
+    }
+    if (run_table_model(net, mut parsed, inputs, signals, 1)) is .Some(why) { std.sys.Stdio.eprintln("$LOG_PREFIX warning: the table model failed, first on $why") }
+    for p in parsed {
+        let facts: Option<ReadFacts> = .None
+        if (numbers.find_index { n => n == p.page_number }) is .Some(i) { facts = .Some(read[i].clone()) }
+        let line = model_page_line(p, move facts)
+        try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+    }
+}
+
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     if c.metadata {
         let config = LiteParseConfig { quiet: true, ocr_enabled: false, extract_document_metadata: true, extract_form_fields: true }
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }
@@ -579,13 +605,18 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Tesseract, GlyphShapes, http.C
         return 0
     }
     let config = LiteParseConfig {}
-    if c.markdown || c.signals || c.text_tables || c.ruled_tables {
+    if c.markdown || c.signals || c.text_tables || c.ruled_tables || c.table_model.is_some() {
         config = LiteParseConfig { output_format: .Markdown, emit_word_boxes: true, extract_text_metadata: true, extract_content_bounds: true }
     }
     let options = PageOptions.from_config(config)
     Pdfium.init()
     let doc = try { open_document(.File(c.file.clone()), config)? } catch { e => fail failed(e) }
     defer Pdfium.close(doc)
+    if c.table_model is .Some(path) {
+        let net = try { load_table_model(path)? } catch { e => fail .Failed(e.message.clone()) }
+        dump_table_model(net, doc, options)?
+        return 0
+    }
     let pages: Vec<ParsedPage> = []
     let geometries: Map<u64, PageGeometry> = Map.new()
     for p in 0..Pdfium.page_count(doc) {

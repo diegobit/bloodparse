@@ -1,0 +1,398 @@
+/// The table model: for each unit whether it is in a table, for each two whether they share a
+/// table, row, column, cell and block, and the kind of block each is in. Ported from LiteParse
+/// crates/liteparse/src/table_model/net.rs.
+///
+/// Weights in a `.bin` file run here. A model in ONNX format runs in ONNX Runtime, except for the
+/// grid head, which always runs here.
+namespace bloodparse;
+
+@derive(std.Json)
+pub struct ImageNetConfig {
+    c: u64 = 64
+    /// How many of the last layers read the map of the page.
+    xattn: u64 = 0
+    fpn: bool = false
+    side: u64 = 1024
+}
+
+@derive(std.Json)
+pub struct TableNetConfig {
+    d: u64
+    layers: u64
+    heads: u64
+    pair_d: u64
+    stack_feats: bool
+    rule_feats: bool
+    layout: bool = false
+    n_cls: u64 = 0
+    img: Option<ImageNetConfig> = .None
+    pair_bias: bool = false
+    pair_ref: bool = false
+    pair_bi: bool = false
+    text_feats: bool = false
+}
+
+/// No size in a header may be larger, so that no sum of them overflows. LlamaIndex's are far below it.
+const MODEL_SIZE_LIMIT: u64 = 1048576
+/// The largest side of a picture that an ONNX model may ask for, in pixels.
+const LARGEST_IMAGE_SIDE: u64 = 4096
+
+/// Refuses sizes that no model can have. LiteParse crashes on most, or reads numbers that aren't there.
+fn TableNetConfig.check_sizes(c: TableNetConfig) fails { BadTableModel } {
+    for v in [c.d, c.layers, c.heads, c.pair_d] {
+        if v > MODEL_SIZE_LIMIT { fail BadTableModel { message: "its header has a size of $v" } }
+    }
+    if c.d == 0 || c.heads == 0 || c.d % c.heads != 0 { fail BadTableModel { message: "${c.heads} heads can't share ${c.d} numbers" } }
+}
+
+/// How many scores each two units get.
+fn TableNetConfig.pair_heads(c: TableNetConfig) -> u64 { if c.layout { 5 } else { 4 } }
+
+/// How many numbers `compare_units` gives.
+fn TableNetConfig.geometry_size(c: TableNetConfig) -> u64 { 8 + (if c.stack_feats { 5 } else { 0 }) + (if c.rule_feats { 2 } else { 0 }) }
+
+/// A model without kinds of block has none, and others at least those up to tables.
+priv fn check_class_count(n: u64) fails { BadTableModel } {
+    if n != 0 && n <= CLASS_TABLE { fail BadTableModel { message: "it knows only $n kinds of block" } }
+}
+
+@derive(std.Json)
+struct TableNetHeader { cfg: TableNetConfig, feat_dim: u64, tensors: Vec<WeightEntry> = [] }
+
+/// The layers of a model that runs here.
+struct TableNetLayers {
+    input1: LinearLayer
+    input2: LinearLayer
+    encoder: Vec<EncoderLayer>
+    node: LinearLayer
+    pairs: LinearLayer
+    pair_geometry: LinearLayer
+    classes: Option<LinearLayer>
+    order: Option<LinearLayer>
+    order_geometry: Option<LinearLayer>
+    /// Makes numbers to add to the scores of attention from where two units are.
+    bias1: Option<LinearLayer>
+    bias2: Option<LinearLayer>
+    refiner: Option<PairRefiner>
+    image: Option<ImageNet>
+}
+
+/// The layers here run a model from a weight file, and `onnx` one from an ONNX file. With both, the
+/// second goes first.
+pub struct TableNet { cfg: TableNetConfig, feat_dim: u64, layers: Option<TableNetLayers>, grid: Option<GridHead>, onnx: Option<OnnxModel> }
+
+/// What the model says of `n` units.
+pub struct Logits {
+    n: u64
+    /// Two a unit: in a table, and in its header.
+    node: Vec<f32>
+    /// `heads` matrices of `n` by `n`: same table, row, column, cell and, in some models, block.
+    pair: Vec<f32>
+    heads: u64
+    /// `class_count` a unit, or none.
+    classes: Vec<f32>
+    class_count: u64
+    /// Whether a unit is read before another, `n` by `n`, or none.
+    order: Vec<f32>
+    /// What the grid head reads of each unit, or none.
+    units: Vec<f32>
+    /// Why the model could say nothing.
+    failure: Option<str> = .None
+}
+
+@inline
+pub fn Logits.of_unit(l: Logits, i: u64, k: u64) -> f32 { l.node[i * 2 + k] }
+
+@inline
+pub fn Logits.of_pair(l: Logits, head: u64, i: u64, j: u64) -> f32 { l.pair[(head * l.n + i) * l.n + j] }
+
+pub fn Logits.before(l: Logits, i: u64, j: u64) -> f32 { if l.order.is_empty() { 0.0 } else { l.order[i * l.n + j] } }
+
+/// Splits a weight file into its header and its weights.
+priv fn weight_file(bytes: [u8]) -> (TableNetHeader, u64) fails { BadTableModel } {
+    if bytes.len() < 8 || bytes[0] != 'T' || bytes[1] != 'N' || bytes[2] != 'E' || bytes[3] != 'T' {
+        fail BadTableModel { message: "not a TableNet weight file" }
+    }
+    let end = 8 + (bytes[4].to_u64() | (bytes[5].to_u64() << 8) | (bytes[6].to_u64() << 16) | (bytes[7].to_u64() << 24))
+    if end > bytes.len() { fail BadTableModel { message: "weight header out of range" } }
+    (table_net_header(std.text.from_utf8_lossy(bytes[8..end]))?, end)
+}
+
+priv fn table_net_header(text: str) -> TableNetHeader fails { BadTableModel } {
+    try { std.json.decode<TableNetHeader>(text)? } catch { _ => fail BadTableModel { message: "weight header" } }
+}
+
+pub fn TableNet.from_bytes(bytes: [u8]) -> TableNet fails { BadTableModel } {
+    let (header, at) = weight_file(bytes)?
+    let s = WeightSet.of(header.tensors, bytes[at..], false)?
+    let cfg = header.cfg.clone()
+    cfg.check_sizes()?
+    if header.feat_dim < 2 || header.feat_dim > MODEL_SIZE_LIMIT { fail BadTableModel { message: "it reads ${header.feat_dim} numbers a unit" } }
+    let (d, heads, geometry) = (cfg.d, cfg.pair_heads(), cfg.geometry_size())
+    let input1 = s.linear_from("inp.0", header.feat_dim - 2)?
+    let input2 = s.linear("inp.2", input1.outs, d)?
+    let node = s.linear("node", d, 2)?
+    let pairs = s.linear("qk", d, 2 * heads * cfg.pair_d)?
+    let pair_geometry = s.linear("pair_geo", geometry, heads)?
+    let classes: Option<LinearLayer> = .None
+    if cfg.layout {
+        let c = s.linear_from("cls", d)?
+        check_class_count(c.outs)?
+        classes = .Some(move c)
+    }
+    let order: Option<LinearLayer> = .None
+    let order_geometry: Option<LinearLayer> = .None
+    if s.has("ord_qk.weight") && s.has("ord_qk.bias") && s.has("ord_geo.weight") && s.has("ord_geo.bias") {
+        order = .Some(s.linear("ord_qk", d, 2 * cfg.pair_d)?)
+        order_geometry = .Some(s.linear("ord_geo", geometry, 1)?)
+    }
+    let bias1: Option<LinearLayer> = .None
+    let bias2: Option<LinearLayer> = .None
+    if cfg.pair_bias {
+        let first = s.linear_from("attn_geo.0", geometry)?
+        bias2 = .Some(s.linear("attn_geo.2", first.outs, cfg.layers * cfg.heads)?)
+        bias1 = .Some(move first)
+    }
+    let refiner: Option<PairRefiner> = .None
+    if cfg.pair_ref { refiner = .Some(s.pair_refiner(heads, geometry)?) }
+    let grid = s.grid_head(d)?
+    let encoder: Vec<EncoderLayer> = []
+    for i in 0..cfg.layers { encoder.push(s.encoder_layer("enc.layers.$i", d)?) }
+    // without layers it isn't run
+    let read = UNIT_FEATURES + if cfg.text_feats { TEXT_FEATURES } else { 0 }
+    if cfg.layers > 0 && header.feat_dim != read { fail BadTableModel { message: "it reads ${header.feat_dim} numbers a unit, not $read" } }
+    let image: Option<ImageNet> = .None
+    if cfg.img is .Some(c) {
+        // LiteParse stops with a panic at the first page
+        if c.side != MODEL_IMAGE_SIDE { fail BadTableModel { message: "it reads pages of ${c.side} pixels, not $MODEL_IMAGE_SIDE" } }
+        image = .Some(s.image_net(c, d)?)
+    }
+    TableNet {
+        cfg: move cfg
+        feat_dim: header.feat_dim
+        layers: .Some(TableNetLayers {
+            input1: move input1
+            input2: move input2
+            encoder: move encoder
+            node: move node
+            pairs: move pairs
+            pair_geometry: move pair_geometry
+            classes: move classes
+            order: move order
+            order_geometry: move order_geometry
+            bias1: move bias1
+            bias2: move bias2
+            refiner: move refiner
+            image: move image
+        })
+        grid: move grid
+        onnx: .None
+    }
+}
+
+/// A model whose layers run elsewhere. `header` is the text of a weight file's header, and `grid`
+/// the file with the grid head, whose offsets count bytes.
+pub fn TableNet.from_header(header: str, grid: Option<Vec<u8>>) -> TableNet fails { BadTableModel } {
+    let h = table_net_header(header)?
+    let .Some(image) = h.cfg.img else { fail BadTableModel { message: "tablenet ONNX export without an image branch" } }
+    if image.side == 0 || image.side > LARGEST_IMAGE_SIDE { fail BadTableModel { message: "it reads pages of ${image.side} pixels" } }
+    h.cfg.check_sizes()?
+    let head: Option<GridHead> = .None
+    if grid is .Some(b) { head = try { grid_head_of(b, h.cfg.d)? } catch { BadTableModel { .. } => .None } }
+    TableNet { cfg: h.cfg.clone(), feat_dim: h.feat_dim, layers: .None, grid: move head, onnx: .None }
+}
+
+priv fn grid_head_of(bytes: [u8], unit_width: u64) -> Option<GridHead> fails { BadTableModel } {
+    let (header, at) = weight_file(bytes)?
+    let s = WeightSet.of(header.tensors, bytes[at..], true)?
+    s.grid_head(unit_width)?
+}
+
+pub fn TableNet.wants_image(t: TableNet) -> bool { t.cfg.img.is_some() }
+pub fn TableNet.image_side(t: TableNet) -> u64 { if t.cfg.img is .Some(c) { c.side } else { MODEL_IMAGE_SIDE } }
+
+/// What a model says that can't look at a page: no tables and no blocks.
+pub fn no_answer(n: u64) -> Logits {
+    Logits { n, node: Vec.filled(n * 2, -1f32), pair: Vec.filled(4 * n * n, -1f32), heads: 4, classes: [], class_count: 0, order: [], units: [] }
+}
+
+/// Runs the model on `n` units. `features` has `feat_dim` numbers a unit, `lines` two numbers for
+/// each two units.
+pub fn TableNet.answer(t: TableNet, features: [f32], lines: [f32], n: u64, image: Option<ModelImageInput>) -> Logits needs { OnnxRuntime } {
+    let failure: Option<str> = .None
+    if t.onnx is .Some(m) && image is .Some(im) {
+        match (try m.logits(features, lines, n, im)) {
+            .Ok(l) => { return l }
+            .Err(e) => { failure = .Some(e.message.clone()) }
+        }
+    }
+    let .Some(l) = t.layers else {
+        let none = no_answer(n)
+        none.failure = failure
+        return none
+    }
+    if l.encoder.is_empty() { return no_answer(n) }
+    let (d, heads, nn) = (t.cfg.d, t.cfg.heads, n * n)
+    // the last two numbers name the block and leaf, which only pairs use
+    let width = t.feat_dim - 2
+    let own = Vec.with_capacity<f32>(n * width)
+    for i in 0..n { push_numbers(mut own, features[i * t.feat_dim..i * t.feat_dim + width]) }
+    let hidden = l.input1.apply(own, n)
+    drop_negatives(mut hidden)
+    let x = l.input2.apply(hidden, n)
+    let seen: Option<ImageReading> = .None
+    if l.image is .Some(net) && image is .Some(im) {
+        let r = net.read(im, n, d)
+        add_all(mut x, r.units)
+        if net.places.is_some() { seen = .Some(move r) }
+    }
+    let gw = l.pair_geometry.ins
+    let geometry = Vec.filled(nn * gw, 0f32)
+    for i in 0..n {
+        for j in 0..n { t.cfg.compare_units(features, t.feat_dim, lines, n, i, j, mut geometry, (i * n + j) * gw) }
+    }
+    let bias: Vec<f32> = []
+    if l.bias1 is .Some(first) && l.bias2 is .Some(second) {
+        let h = first.apply(geometry, nn)
+        drop_negatives(mut h)
+        let rows = second.apply(h, nn)
+        let count = l.encoder.len() * heads
+        bias = Vec.filled(count * nn, 0f32)
+        for i in 0..nn {
+            for c in 0..count { bias[c * nn + i] = rows[i * count + c] }
+        }
+    }
+    for i in 0..l.encoder.len() {
+        l.encoder[i].apply(mut x, n, d, heads, if bias.is_empty() { .None } else { .Some(bias[i * heads * nn..(i + 1) * heads * nn]) })
+        if l.image is .Some(net) && seen is .Some(r) && i + net.attention.len() >= l.encoder.len() {
+            net.attention[i + net.attention.len() - l.encoder.len()].apply(mut x, r, n, d, heads)
+        }
+    }
+    let pair_heads = t.cfg.pair_heads()
+    let pd = t.cfg.pair_d
+    let scale = 1.0 / pd.to_f32().sqrt()
+    let qk = l.pairs.apply(x, n)
+    let row = 2 * pair_heads * pd
+    let pair = Vec.filled(pair_heads * nn, 0f32)
+    for h in 0..pair_heads {
+        multiply(n, pd, n, scale, qk, Strides { at: h * pd, row, col: 1 }, qk, Strides { at: (pair_heads + h) * pd, row: 1, col: row }, false, mut pair, Strides { at: h * nn, row: n, col: 1 })
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = ((h * n + i) * n + j, (h * n + j) * n + i)
+                let m = (pair[a] + pair[b]) / 2.0
+                pair[a] = m
+                pair[b] = m
+            }
+        }
+        for i in 0..nn { pair[h * nn + i] += dot_product(geometry, i * gw, l.pair_geometry.w, h * gw, gw) + l.pair_geometry.b[h] }
+    }
+    let order: Vec<f32> = []
+    if l.order is .Some(o) && l.order_geometry is .Some(g) {
+        let oqk = o.apply(x, n)
+        order = Vec.filled(nn, 0f32)
+        multiply(n, pd, n, scale, oqk, Strides { row: 2 * pd, col: 1 }, oqk, Strides { at: pd, row: 1, col: 2 * pd }, false, mut order, Strides { row: n, col: 1 })
+        for i in 0..nn { order[i] += dot_product(geometry, i * gw, g.w, 0, gw) + g.b[0] }
+    }
+    if l.refiner is .Some(r) { r.apply(mut pair, geometry, n, pair_heads, gw) }
+    let classes: Vec<f32> = []
+    let class_count: u64 = 0
+    if l.classes is .Some(c) {
+        classes = c.apply(x, n)
+        class_count = c.outs
+    }
+    Logits {
+        n
+        node: l.node.apply(x, n)
+        pair: move pair
+        heads: pair_heads
+        classes: move classes
+        class_count
+        order: move order
+        units: if t.grid.is_some() { move x } else { [] }
+    }
+}
+
+/// What a model in an ONNX file says. As in LiteParse, only `node`, `pair` and `cls` must be there.
+priv fn OnnxModel.logits(m: OnnxModel, features: [f32], lines: [f32], n: u64, image: ModelImageInput) -> Logits needs { OnnxRuntime } fails { BadTableModel } {
+    let found = OnnxRuntime.run(m, features, lines, n, image)?
+    let l = no_answer(n)
+    let missing: u64 = 3
+    for i in 0..found.len() {
+        let .Some(t) = found[i] else { continue }
+        let count = t.data.len()
+        let fits = true
+        match m.outputs[i] {
+            "node" => {
+                fits = count >= n * 2
+                l.node = t.data.clone()
+                missing -= 1
+            }
+            "pair" => {
+                fits = t.shape.len() == 4 && t.shape[1] >= 4 && count / t.shape[1] >= n * n
+                if fits { l.heads = t.shape[1] }
+                l.pair = t.data.clone()
+                missing -= 1
+            }
+            "cls" => {
+                fits = t.shape.len() == 3 && (t.shape[2] == 0 || count / t.shape[2] >= n)
+                if fits { l.class_count = t.shape[2] }
+                check_class_count(l.class_count)?
+                l.classes = t.data.clone()
+                missing -= 1
+            }
+            "order" => {
+                fits = count == 0 || count >= n * n
+                l.order = t.data.clone()
+            }
+            "x" => { l.units = t.data.clone() }
+            _ => {}
+        }
+        if !fits { fail BadTableModel { message: "the output ${m.outputs[i]} has a shape that doesn't fit" } }
+    }
+    if missing != 0 { fail BadTableModel { message: "the model lacks an output" } }
+    l
+}
+
+/// The sum of the products of `n` numbers, eight sums side by side.
+priv fn dot_product(a: [f32], at_a: u64, b: [f32], at_b: u64, n: u64) -> f32 {
+    let sums: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let whole = n / 8 * 8
+    for k in 0..whole { sums[k % 8] += a[at_a + k] * b[at_b + k] }
+    let s = (sums[0] + sums[4]) + (sums[1] + sums[5]) + (sums[2] + sums[6]) + (sums[3] + sums[7])
+    for k in whole..n { s += a[at_a + k] * b[at_b + k] }
+    s
+}
+
+/// Puts how two units lie to each other into `g` from `at` on.
+fn TableNetConfig.compare_units(cfg: TableNetConfig, f: [f32], width: u64, lines: [f32], n: u64, i: u64, j: u64, mut g: Vec<f32>, at: u64) {
+    let (a, b) = (i * width, j * width)
+    let (cxi, cyi, x0i, x1i, y0i, y1i) = (f[a], f[a + 1], f[a + 4], f[a + 5], f[a + 6], f[a + 7])
+    let (cxj, cyj, x0j, x1j, y0j, y1j) = (f[b], f[b + 1], f[b + 4], f[b + 5], f[b + 6], f[b + 7])
+    let hi = (y1i - y0i).max(0.0001)
+    let hj = (y1j - y0j).max(0.0001)
+    let (block_i, block_j, leaf_i, leaf_j) = (f[a + width - 2], f[b + width - 2], f[a + width - 1], f[b + width - 1])
+    g[at] = ((cyi - cyj).abs() / hi).min(20.0) / 20.0
+    g[at + 1] = ((cxi - cxj).abs() * 10.0).min(20.0) / 20.0
+    g[at + 2] = ((x1i.min(x1j) - x0i.max(x0j)) * 20.0).max(-5.0).min(5.0) / 5.0
+    g[at + 3] = ((y1i.min(y1j) - y0i.max(y0j)) / hi).max(-5.0).min(2.0) / 5.0
+    g[at + 4] = (cxi - cxj) * 5.0
+    g[at + 5] = (cyi - cyj) * 5.0
+    g[at + 6] = as_flag(block_i == block_j && block_i >= 0.0)
+    g[at + 7] = as_flag(leaf_i == leaf_j && leaf_i >= 0.0)
+    let k = at + 8
+    if cfg.stack_feats {
+        let h = hi.min(hj)
+        let gap = (y0j - y1i).max(y0i - y1j) / h
+        let shared = (x1i.min(x1j) - x0i.max(x0j)) / (x1i - x0i).max(0.0001).min((x1j - x0j).max(0.0001))
+        g[k] = gap.max(-3.0).min(5.0) / 5.0
+        g[k + 1] = shared.max(-2.0).min(1.0)
+        g[k + 2] = ((x0i - x0j).abs() / h).min(10.0) / 10.0
+        g[k + 3] = ((x1i - x1j).abs() / h).min(10.0) / 10.0
+        g[k + 4] = (((x0i + x1i) - (x0j + x1j)).abs() / 2.0 / h).min(10.0) / 10.0
+        k += 5
+    }
+    if cfg.rule_feats {
+        g[k] = lines[(i * n + j) * 2]
+        g[k + 1] = lines[(i * n + j) * 2 + 1]
+    }
+}
