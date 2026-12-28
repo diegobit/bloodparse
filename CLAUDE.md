@@ -1,0 +1,29 @@
+# Working in this repo
+
+A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked against saved outputs.
+
+## Commands
+- `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`
+- Loop: `blood check`, `blood test` once tests exist, `blood build -o ./bp`, `scripts/compare.py`
+- Finish: also `blood lint`
+
+## Blood
+- Pinned to 0.0.25 in `package.blood`. The language changes often; don't bump it as part of other work.
+- It is newer than most training data. Read `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md` before
+  writing Blood, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
+
+## PDFium safety
+- The ownership checker does not catch C code holding a pointer. PDFium keeps pointing at the PDF bytes
+  after `FPDF_LoadMemDocument64`, so `main.blood` holds them with `defer keep(data)`. Without it, pages came
+  back empty or failed, once with exit code 0. Check the PDFium header for lifetime rules on every new call.
+- Pair every open with a `defer` close, in order: text page, page, document.
+- PDFium is not thread-safe. Keep calls on one thread.
+- Keep PDFium types out of the layout code, so a pure-Blood reader could replace PDFium later.
+
+## Porting
+- Reference: https://github.com/run-llama/liteparse at commit 4ba3c654a1177ed95095e466ad752c1296e0540b.
+- Port behaviour, including odd cases, and port the matching Rust unit tests with it.
+- Start each ported file with a comment naming its Rust source file.
+- `fixtures/expected` is LiteParse's own output (`--no-ocr`). Never edit it to make a check pass.
+- The reference builds with `cargo build --release -p liteparse --no-default-features`, with
+  `PDFIUM_LIB_PATH` and `PDFIUM_INCLUDE_PATH` set to the full paths of `vendor/lib` and `vendor/include`.

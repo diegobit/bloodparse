@@ -1,0 +1,58 @@
+namespace bloodparse;
+
+pub enum ParseError { BadPdf, BadPage }
+
+/// One word with its box, origin top left like LiteParse.
+pub struct Word { text: str, x: f32, y: f32, w: f32, h: f32 }
+
+pub fn page_words(doc: Doc, index: i32) -> Vec<Word> needs { Pdfium } fails { ParseError } {
+    let .Some(page) = Pdfium.load_page(doc, index) else { fail .BadPage }
+    defer Pdfium.close_page(page)
+    let .Some(text) = Pdfium.load_text(page) else { fail .BadPage }
+    defer Pdfium.close_text(text)
+    let height = Pdfium.height(page)
+    let words: Vec<Word> = []
+    let cur = ""
+    let b = RectF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    for i in 0..Pdfium.count_chars(text) {
+        let c = Pdfium.unicode(text, i)
+        if c <= 32 {
+            if !cur.is_empty() { words.push(word(cur, b, height)); cur = "" }
+            continue
+        }
+        let r = RectF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        let _ = Pdfium.loose_box(text, i, mut r)
+        if cur.is_empty() { b = r } else {
+            b.left = std.num.min(b.left, r.left)
+            b.right = std.num.max(b.right, r.right)
+            b.top = std.num.max(b.top, r.top)
+            b.bottom = std.num.min(b.bottom, r.bottom)
+        }
+        cur.push_char(std.text.Char.check(c) ?? std.text.Char(0xFFFD))
+    }
+    if !cur.is_empty() { words.push(word(cur, b, height)) }
+    words
+}
+
+fn word(text: str, b: RectF, height: f32) -> Word {
+    Word { text: text.clone(), x: b.left, y: height - b.top, w: b.right - b.left, h: b.top - b.bottom }
+}
+
+fn keep<T>(_v: T) {}
+
+pub fn main() fails { std.sys.IoError, ParseError } {
+    provide { std.sys.Host, Pdfium } {
+        let args = std.os.args()
+        let data = std.sys.Fs.read(args[0])?
+        // PDFium keeps pointing at `data` after load; Blood would free it after its last use.
+        defer keep(data)
+        Pdfium.init()
+        let .Some(doc) = Pdfium.load(data, .None) else { fail .BadPdf }
+        defer Pdfium.close(doc)
+        for p in 0..Pdfium.page_count(doc) {
+            for w in page_words(doc, p)? {
+                std.sys.Stdio.write_out("${p + 1}\t${w.x}\t${w.y}\t${w.w}\t${w.h}\t${w.text}\n")?
+            }
+        }
+    }
+}
