@@ -127,6 +127,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] The tags of a PDF are read only for Markdown and `--extract-blocks`, which use them (`--extract-structure-tree` reads its own).
+      PDFium goes through most of the document's tags again on each page. Text of the first 1,000 pages of Microsoft's MS-XLSB
+      took 10.1 s of processor time and takes 4.3 s; 2,000 made-up pages with all tags in one list took 24.6 s and take
+      4.1 s. Untagged files gain nothing, and Markdown still pays for its tags
 - [x] White lines over colored shapes, as in maps and heatmaps, are looked up among the shapes near them, and no longer
       among all on the page. Without OCR, in processor time: a page of county maps in a paper (arXiv 2506.02303, 12,900
       shapes) took 17 s as text in place of 185, made-up maps of 16,000 and 32,000 regions 0.3 and 0.8 s as Markdown in

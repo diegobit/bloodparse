@@ -124,6 +124,39 @@ test "a structure tree on a page of its own keeps plain numbers" {
     }
 }
 
+test "tags are read where something uses them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        // only its tag makes the first line a heading
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /StructParents 0 >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            stream_of("/H3 << /MCID 0 >> BDC BT /F1 12 Tf 50 713 Td (Some words) Tj ET EMC\nBT /F1 12 Tf 50 600 Td (and others) Tj ET")
+            "<< /Type /StructTreeRoot /K 7 0 R /ParentTree 8 0 R /ParentTreeNextKey 1 >>"
+            "<< /Type /StructElem /S /H3 /P 6 0 R /Pg 3 0 R /K 0 >>"
+            "<< /Nums [0 [7 0 R]] >>"
+        ])
+        let c = LiteParseConfig { ocr_enabled: false, quiet: true, extract_structure_tree: true }
+        for format in [OutputFormat.Text, OutputFormat.Json] {
+            c.output_format = format
+            let page = parse_bytes(data, c)?.pages[0].clone()
+            assert page.struct_nodes.is_empty() && page.structure_tree.clone().get()?.roots[0].element_type == "H3"
+        }
+        // blocks take headings from tags too, in every format
+        c.extract_blocks = true
+        for format in [OutputFormat.Text, OutputFormat.Json] {
+            c.output_format = format
+            let block = parse_bytes(data, c)?.pages[0].blocks.clone().get()?[0].clone()
+            assert block.kind == "heading" && block.text == .Some("Some words")
+        }
+        c.extract_blocks = false
+        c.output_format = .Markdown
+        let r = parse_bytes(data, c)?
+        assert r.pages[0].struct_nodes.len() == 1 && r.markdown.contains("### Some words") && !r.markdown.contains("# and others")
+    }
+}
+
 test "a structure tree has only the numbers of its own page" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
         let data = pdf_of([

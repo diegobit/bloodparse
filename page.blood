@@ -7,6 +7,8 @@ namespace bloodparse;
 pub struct PageOptions {
     text: ExtractOptions = ExtractOptions {}
     links: bool = false
+    /// PDFium goes through most of a long document's tags again for each page, so only where something reads them.
+    struct_nodes: bool = true
     extras: ExtraOptions = ExtraOptions {}
     /// Shares of the page to cut off each side.
     crop_box: Option<CropBox> = .None
@@ -35,6 +37,7 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
             preserve_punctuation: !c.normalize_punctuation
         }
         links: markdown && c.extract_links
+        struct_nodes: c.style_runs()
         extras: ExtraOptions {
             content_bounds: c.extract_content_bounds
             vector_graphics: c.extract_vector_graphics
@@ -77,7 +80,7 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
     let links = if options.links { page_links(doc, page, g) } else { [] }
     let paths = page_paths(page, g)
     let graphics = paths.graphics
-    let struct_nodes = page_struct_nodes(doc, page, g.view)
+    let struct_nodes = if options.struct_nodes { page_struct_nodes(doc, page, g.view) } else { [] }
     let number = index.to_u64() + 1
     let image_refs = page_image_refs(page, g, number)
     let extras = read_page_extras(doc, page, g, number, turns, options.extras, form, mut image_refs, mut cache)
