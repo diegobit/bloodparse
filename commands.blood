@@ -201,6 +201,8 @@ struct DumpCommand {
     text_tables: bool
     /// The tables with drawn lines on each page
     ruled_tables: bool
+    /// What merging makes of the pages and OCR results in the file, a case in JSON on each line
+    ocr_merge: bool
     /// The screenshots of a parse with form fields, then each page as OCR reads it
     screenshots: bool
 }
@@ -552,6 +554,17 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.s
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }
         let line = std.json.encode(DocumentFacts { creator: r.creator.clone(), producer: r.producer.clone(), meta: r.doc_meta.clone() })
         try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+        return 0
+    }
+    if c.ocr_merge {
+        let text = try { std.sys.Fs.read_text(c.file)? } catch {
+            std.sys.IoError { path, kind } => fail io_failed(std.sys.IoError { path, kind })
+            _ => fail .Failed("${c.file} isn't UTF-8")
+        }
+        for line in text.lines() {
+            let out = try { ocr_merge_line(line)? } catch { e => fail .Failed("a case is not as expected: $e") }
+            try { std.sys.Stdio.write_out("$out\n")? } catch { e => fail io_failed(e) }
+        }
         return 0
     }
     if c.screenshots {

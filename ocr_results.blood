@@ -1,0 +1,238 @@
+/// What an OCR engine read on a page, and the rules for which of it to keep beside the page's own text. Ported
+/// from LiteParse crates/liteparse/src/ocr/mod.rs and crates/liteparse/src/ocr_merge.rs.
+namespace bloodparse;
+
+/// One word an engine measured within a line. `bbox` is left, top, right and bottom, in pixels.
+pub struct OcrWord { text: str, bbox: [f32; 4] }
+
+/// A word or a line that an engine read. Places are in pixels of the page's picture.
+pub struct OcrResult {
+    text: str
+    /// Left, top, right, bottom.
+    bbox: [f32; 4]
+    /// From 0 to 1.
+    confidence: f32
+    /// The corners of text that may be turned: top left, top right, bottom right and bottom left, as the text
+    /// reads. Some engines begin at the corner that is top left on the page instead.
+    polygon: Option<[[f32; 2]; 4]> = .None
+    /// The boxes of the words, in the order they are read. They count only when there are as many as in the text.
+    words: Vec<OcrWord> = []
+    /// The angle the engine measured, in degrees, counter-clockwise.
+    rotation: Option<f32> = .None
+    /// A short text from a place where the engine hardly saw any.
+    faint: bool = false
+}
+
+/// What came of the OCR of one page.
+pub struct PageOcrOutcome {
+    /// Counted from 1.
+    page_number: u64
+    /// The resolution of the picture the engine got.
+    dpi: f32
+    /// The page has text of its own that is worth keeping, so OCR only adds to it.
+    has_native_text: bool = false
+    /// The page's pictures, for callers; merging doesn't look at them.
+    image_rects: Vec<Rect> = []
+    /// The page's own text is an invisible layer from an earlier OCR, which this one replaces.
+    replace_native: bool = false
+    results: Vec<OcrResult> = []
+    /// Why the engine failed. There are no results then.
+    error: Option<str> = .None
+}
+
+/// A single character narrower than this share of its height is a drawn line. Real narrow letters are at 0.3 to 0.5.
+const RULE_ARTIFACT_MAX_ASPECT: f32 = 0.35
+/// The most letters of a reading that is judged by its script.
+const FOREIGN_MAX_LETTERS: u64 = 12
+const FOREIGN_MAX_SHORT: u64 = 8
+
+/// How far the text of a quad is turned: 0, 90, 180 or 270 degrees, counter-clockwise. Text runs along the longer
+/// side, whichever corner comes first. A quad that is nearly square, such as that of one character, tells nothing.
+priv fn polygon_rotation(p: [[f32; 2]; 4]) -> f32 {
+    let top = (p[1][0] - p[0][0], p[1][1] - p[0][1])
+    let side = (p[2][0] - p[1][0], p[2][1] - p[1][1])
+    let top_len = (top.0 * top.0 + top.1 * top.1).sqrt()
+    let side_len = (side.0 * side.0 + side.1 * side.1).sqrt()
+    if top_len.max(side_len) < 1.0 { return 0.0 }
+    let (longer, shorter) = if top_len >= side_len { (top_len, side_len) } else { (side_len, top_len) }
+    if shorter > 0.0 && longer / shorter < 1.3 { return 0.0 }
+    let along = if top_len >= side_len { top } else { side }
+    nearest_quarter(-to_degrees(along.1.atan2(along.0)))
+}
+
+/// 0, 90, 180 or 270, whichever is nearest to an angle in degrees.
+priv fn nearest_quarter(deg: f32) -> f32 { (quarter_index(deg) * 90).to_f32() }
+
+priv fn quarter_index(deg: f32) -> u64 { (deg.rem_euclid(360.0) / 90.0).round().to_u64() % 4 }
+
+/// Han, kana or Hangul.
+priv fn is_cjk_letter(c: u32) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+        || (c >= 0xF900 && c <= 0xFAFF)
+}
+
+/// One or two such characters and nothing else, as which icons are often read.
+priv fn is_lone_cjk(cs: [u32]) -> bool {
+    let n: u64 = 0
+    for c in cs {
+        if is_whitespace(c) { continue }
+        if !is_cjk_letter(c) { return false }
+        n += 1
+    }
+    n == 1 || n == 2
+}
+
+/// Counts by script; a page has few.
+priv struct ScriptCounts { counts: Vec<(u32, u64)> = [] }
+
+priv fn ScriptCounts.add(mut s: ScriptCounts, script: u32) {
+    for e in mut s.counts {
+        if e.0 == script {
+            e.1 += 1
+            return
+        }
+    }
+    s.counts.push((script, 1))
+}
+
+priv fn ScriptCounts.of(s: ScriptCounts, script: u32) -> u64 {
+    for e in s.counts { if e.0 == script { return e.1 } }
+    0
+}
+
+/// The scripts a page is written in: those with three letters of its own text, and those that OCR reads more than
+/// by chance, in three results or 20 letters.
+priv fn page_scripts(items: Vec<TextItem>, results: Vec<OcrResult>) -> Vec<u32> {
+    let own = ScriptCounts {}
+    for it in items {
+        for c in to_chars(it.text) { if is_alphabetic(c) { own.add(script_of(c)) } }
+    }
+    let letters = ScriptCounts {}
+    let readings = ScriptCounts {}
+    for r in results {
+        let seen: Vec<u32> = []
+        for c in to_chars(r.text) {
+            if !is_alphabetic(c) { continue }
+            let s = script_of(c)
+            letters.add(s)
+            if !seen.contains(s) { seen.push(s) }
+        }
+        for s in seen { readings.add(s) }
+    }
+    let out: Vec<u32> = []
+    for e in own.counts { if e.1 >= 3 { out.push(e.0) } }
+    for e in letters.counts {
+        if (e.1 >= 20 || readings.of(e.0) >= 3) && !out.contains(e.0) { out.push(e.0) }
+    }
+    out
+}
+
+/// Whether a short reading is a picture taken for text: it is mostly in a script the page doesn't use, and is very
+/// short or mixes scripts within a word. Latin letters are at home on every page.
+priv fn is_foreign_fragment(cs: [u32], scripts: Vec<u32>) -> bool {
+    let counts = ScriptCounts {}
+    let letters: u64 = 0
+    for c in cs {
+        if !is_alphabetic(c) { continue }
+        letters += 1
+        if letters > FOREIGN_MAX_LETTERS { return false }
+        counts.add(script_of(c))
+    }
+    if letters == 0 { return false }
+    let most = counts.counts[0]
+    for e in counts.counts { if e.1 > most.1 || (e.1 == most.1 && e.0 > most.0) { most = e } }
+    if most.0 == SCRIPT_LATIN || most.0 == SCRIPT_OTHER || scripts.contains(most.0) { return false }
+    if letters <= FOREIGN_MAX_SHORT && most.1 * 2 >= letters && !scripts.is_empty() { return true }
+    for (from, to) in word_spans(cs) {
+        let seen: Vec<u32> = []
+        for c in cs[from..to] {
+            if !is_alphabetic(c) { continue }
+            let s = script_of(c)
+            if s != SCRIPT_LATIN && s != SCRIPT_OTHER && !seen.contains(s) { seen.push(s) }
+        }
+        if seen.len() > 2 || (seen.len() == 2 && !seen.contains(SCRIPT_CJK)) { return true }
+    }
+    false
+}
+
+/// Whether a reading is a drawn line or decoration: it has no letter or digit, or is one upright stroke in a box
+/// that is far too narrow for a letter.
+priv fn is_rule_artifact(cs: [u32], width: f32, height: f32) -> bool {
+    if !(cs.any { c => is_alphanumeric(c) }) { return true }
+    let text = trim_chars(cs)
+    text.len() == 1 && is_upright_stroke(text[0]) && height > 0.0 && width < RULE_ARTIFACT_MAX_ASPECT * height
+}
+
+priv fn is_upright_stroke(c: u32) -> bool {
+    match c {
+        '|' | 'I' | 'l' | '1' | '!' | 'i' | 'j' | '[' | ']' | '(' | ')' | '{' | '}' | '/' | '\\' => true
+        _ => false
+    }
+}
+
+/// `cs` without the whitespace around it.
+priv fn trim_chars(cs: [u32]) -> [u32] from { cs } {
+    let from: u64 = 0
+    let to = cs.len()
+    while from < to && is_whitespace(cs[from]) { from += 1 }
+    while to > from && is_whitespace(cs[to - 1]) { to -= 1 }
+    cs[from..to]
+}
+
+/// The share of a box's width that the page's own text covers on the same line.
+priv fn native_width_coverage(items: [TextItem], box: Rect) -> f32 {
+    if box.width <= 0.0 { return 1.0 }
+    let spans: Vec<(f32, f32)> = []
+    for it in items {
+        if is_oblique(it) { continue }
+        let shared = (box.y + box.height).min(it.y + it.height) - box.y.max(it.y)
+        if !(shared > 0.5 * box.height.min(it.height)) { continue }
+        let (from, to) = (it.x.max(box.x), (it.x + it.width).min(box.x + box.width))
+        if to > from { spans.push((from, to)) }
+    }
+    spans.sort_by { a, b => total_cmp(a.0, b.0) }
+    let covered: f32 = 0.0
+    let end = -std.f32.INFINITY
+    for (from, to) in spans {
+        if to > end {
+            covered += to - from.max(end)
+            end = to
+        }
+    }
+    covered / box.width
+}
+
+/// Whether a box touches the page's own text, or nearly. Slanted text doesn't count: its box spans much that it
+/// doesn't cover.
+priv fn overlaps_existing_text(items: [TextItem], box: Rect, tolerance: f32) -> bool {
+    for it in items {
+        if box.x < it.x + it.width + tolerance && box.x + box.width > it.x - tolerance && box.y < it.y + it.height + tolerance
+            && box.y + box.height > it.y - tolerance && !is_oblique(it) {
+            return true
+        }
+    }
+    false
+}
+
+/// A reading without what the lines of a table left around a number: `|`, or a bracket. Parentheses right around
+/// it stay, as they make it negative. Other text is only trimmed.
+priv fn clean_ocr_text(text: str) -> str {
+    let cs = to_chars(text)
+    let whole = trim_chars(cs)
+    let (from, to) = (0u64, whole.len())
+    while from < to && is_border_misread(whole[from]) { from += 1 }
+    while to > from && is_border_misread(whole[to - 1]) { to -= 1 }
+    while from < to && is_whitespace(whole[from]) { from += 1 }
+    while to > from && is_whitespace(whole[to - 1]) { to -= 1 }
+    let core = whole[from..to]
+    let is_number = !core.is_empty() && (core.all { c => is_number_char(c) })
+    if !is_number && from_chars(core) != "N/A" && from_chars(core) != "Z" { return from_chars(whole) }
+    if from > 0 && whole[from - 1] == '(' && to < whole.len() && whole[to] == ')' { return "(${from_chars(core)})" }
+    from_chars(core)
+}
+
+priv fn is_border_misread(c: u32) -> bool { c == '|' || c == '[' || c == ']' || c == '(' || c == ')' || c == '{' || c == '}' }
+
+priv fn is_number_char(c: u32) -> bool {
+    is_ascii_digit(c) || c == ',' || c == '.' || c == ' ' || c == '%' || c == '-' || c == '+' || c == '*' || c == '/'
+}

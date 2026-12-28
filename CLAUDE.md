@@ -17,6 +17,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `scripts/compare_screenshots.py` compares the pictures of pages (`bp screenshot`, `bp dump FILE --screenshots`), and
   with `--with LITEPARSE DUMP_SCREENSHOTS PDF...` those of any PDF with a LiteParse build
 - `scripts/compare_complexity.py` compares which pages need OCR and why (`is-complex` and `--complexity`)
+- `scripts/compare_ocr_merge.py -v` compares what merging made-up OCR results into pages gives
+  (`bp dump FILE --ocr-merge`)
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`
@@ -52,6 +54,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   is its output for fonts it doesn't trust, with a made-up glyph database (from `scripts/dump_shapes.rs`).
   `fixtures/complexity` is its `is-complex` output for every PDF here, with generated PDFs that have every reason for
   OCR (saved with `scripts/compare_complexity.py --save`).
+  `fixtures/ocr_merge` is made-up pages and OCR results with what LiteParse makes of them (from
+  `scripts/dump_ocr_merge.rs`), and an invoice from its tests.
   Never edit any of them to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.

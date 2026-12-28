@@ -1,0 +1,255 @@
+/// Puts what OCR read into the pages. Ported from `merge_ocr_results` and what it uses in LiteParse
+/// crates/liteparse/src/ocr_merge.rs. Its debug output (`LITEPARSE_DEBUG_OCR`) is left out.
+namespace bloodparse;
+
+/// On a page that lost some fonts, a reading is dropped when the text that stayed covers this share of its width.
+const PARTIAL_NATIVE_COVERAGE: f32 = 0.5
+/// The share of a page's text that has to run one way for the page to count as a scan put in sideways.
+const ROTATED_SCAN_MIN_SHARE: f32 = 0.7
+const ROTATED_SCAN_MIN_CHARS: u64 = 20
+
+/// Counts failures over several calls of `merge`, to tell a broken engine from a page that failed.
+pub struct OcrMergeState {
+    total: u64 = 0
+    failed: u64 = 0
+    /// A page with hardly any text of its own was among them.
+    failed_sparse_page: bool = false
+    first_error: Option<str> = .None
+}
+
+/// Puts each outcome into the page with its number. `emit_words` gives each item the boxes of its words. When all
+/// pages failed, one of them had hardly any other text and `fail_fatal` is set, the merge fails.
+pub fn merge_ocr_results(mut pages: Vec<Page>, outcomes: Vec<PageOcrOutcome>, fail_fatal: bool, emit_words: bool) needs { std.sys.Stdio } fails { ParseError } {
+    let state = OcrMergeState {}
+    state.merge(mut pages, outcomes, emit_words)?
+    state.finish(fail_fatal)?
+}
+
+/// Puts in some of the outcomes; give each one once, and call `finish` after the last.
+pub fn OcrMergeState.merge(mut s: OcrMergeState, mut pages: Vec<Page>, outcomes: Vec<PageOcrOutcome>, emit_words: bool) needs { std.sys.Stdio } fails { ParseError } {
+    s.total += outcomes.len()
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..pages.len() { places.insert(pages[i].page_number, i) }
+    for o in outcomes {
+        let .Some(at) = places.lookup(o.page_number) else {
+            fail .Other("OCR outcome for page ${o.page_number} has no matching page among the ${pages.len()} page(s) being merged")
+        }
+        if o.error is .Some(message) {
+            s.failed += 1
+            if has_sparse_native_text(pages[at]) { s.failed_sparse_page = true }
+            if s.first_error.is_none() {
+                std.sys.Stdio.eprintln("[ocr] failed for page ${o.page_number}: $message")
+                s.first_error = .Some(message.clone())
+            }
+            continue
+        }
+        if !o.results.is_empty() { merge_page(mut pages[at], o, emit_words) }
+    }
+}
+
+/// Fails or warns when pages failed. A broken engine is no reason to fail when every page has enough text of its own.
+pub fn OcrMergeState.finish(s: OcrMergeState, fail_fatal: bool) needs { std.sys.Stdio } fails { ParseError } {
+    if s.failed == 0 { return }
+    if s.failed == s.total && s.failed_sparse_page {
+        let what = "OCR failed for all ${s.total} page(s): ${s.first_error ?? "unknown error"}"
+        if fail_fatal { fail .Ocr(what) }
+        std.sys.Stdio.eprintln("[ocr] $what — continuing with partial (native-text) results (ocr_failure_fatal=false)")
+    }
+    std.sys.Stdio.eprintln("[ocr] ${s.failed}/${s.total} page(s) failed OCR; continuing with partial results")
+}
+
+/// Whether the page has so little text of its own that OCR would be its main source.
+priv fn has_sparse_native_text(page: Page) -> bool {
+    let (length, coverage) = usable_text(page)
+    length < MIN_NATIVE_TEXT_LEN || coverage < SPARSE_TEXT_COVERAGE
+}
+
+/// How the pixels of the picture lie on the page.
+@derive(Copy)
+priv struct PixelFrame {
+    /// Points per pixel.
+    scale: f32
+    /// The slant to take out, in degrees, and the point the page turns about.
+    deskew: Option<f32>
+    center: (f32, f32)
+}
+
+/// A box of pixels in points. To set it straight it moves with its middle and keeps its size.
+priv fn PixelFrame.to_page(f: PixelFrame, b: [f32; 4]) -> Rect {
+    let (width, height) = ((b[2] - b[0]) * f.scale, (b[3] - b[1]) * f.scale)
+    let .Some(deg) = f.deskew else { return Rect { x: b[0] * f.scale, y: b[1] * f.scale, width, height } }
+    let (x, y) = rotate_about((b[0] + b[2]) / 2.0 * f.scale, (b[1] + b[3]) / 2.0 * f.scale, f.center, -deg)
+    Rect { x: x - width / 2.0, y: y - height / 2.0, width, height }
+}
+
+/// The box of a reading in points: around its corners, when the engine gave them.
+priv fn PixelFrame.box_of(f: PixelFrame, r: OcrResult) -> Rect {
+    let .Some(p) = r.polygon else { return f.to_page(r.bbox) }
+    if f.deskew is .Some(deg) {
+        return bounds_of(Vec.from_fn(4) { i => rotate_about(p[i][0] * f.scale, p[i][1] * f.scale, f.center, -deg) })
+    }
+    let b = bounds_of(Vec.from_fn(4) { i => (p[i][0], p[i][1]) })
+    Rect { x: b.x * f.scale, y: b.y * f.scale, width: b.width * f.scale, height: b.height * f.scale }
+}
+
+priv fn merge_page(mut page: Page, o: PageOcrOutcome, emit_words: bool) {
+    let partial = drop_unusable_text(mut page, o.replace_native)
+    // Readings are compared with the page's own text only. Lines of a scan touch each other, and would push each
+    // other out.
+    let native = page.text_items.len()
+    let native_cjk = page.text_items.any { it => to_chars(it.text).any { c => is_cjk_letter(c) } }
+    let scripts = page_scripts(page.text_items, o.results)
+    page.ocr_deskew = if is_mostly_ocr(page, o.results) { page_skew(o.results) } else { .None }
+    let frame = PixelFrame { scale: 72.0 / o.dpi, deskew: page.ocr_deskew, center: (page.page_width / 2.0, page.page_height / 2.0) }
+    if frame.deskew is .Some(deg) {
+        for it in mut page.text_items {
+            it.set_box(turn_middle(item_box(it), frame.center, -deg))
+            for w in mut it.words { w.set_box(turn_middle(w.box(), frame.center, -deg)) }
+        }
+    }
+    let superseded = Vec.filled(native, false)
+    for r in o.results {
+        if r.confidence <= 0.1 { continue }
+        let cs = to_chars(r.text)
+        if o.has_native_text && !partial && (r.confidence < 0.6 || (!native_cjk && is_lone_cjk(cs))) { continue }
+        if is_foreign_fragment(cs, scripts) { continue }
+        let box = frame.box_of(r)
+        if o.has_native_text && is_rule_artifact(cs, box.width, box.height) { continue }
+        let own = page.text_items.view_of()[..native]
+        if partial {
+            if native_width_coverage(own, box) >= PARTIAL_NATIVE_COVERAGE { continue }
+        } else if overlaps_existing_text(own, box, 2.0) { continue }
+        let text = clean_ocr_text(r.text)
+        if text.is_empty() { continue }
+        if partial {
+            // what is left of the page's own text in this line, such as a bullet, gives way to it
+            for i in 0..native {
+                if !is_oblique(page.text_items[i]) && holds_middle(box, page.text_items[i]) { superseded[i] = true }
+            }
+        }
+        page.text_items.push(ocr_item(r, move text, box, frame, emit_words))
+    }
+    if superseded.contains(true) {
+        let i: u64 = 0
+        page.text_items.retain { _ =>
+            i += 1
+            i > native || !superseded[i - 1]
+        }
+    }
+    if !o.has_native_text { set_upright(mut page) }
+}
+
+/// Drops text that decodes to garbage, so that it doesn't keep out what OCR reads in its place. Answers whether only
+/// some fonts went.
+priv fn drop_unusable_text(mut page: Page, all: bool) -> bool {
+    let scope = if all { GarbledScope.WholePage } else { garbled_scope(page) }
+    match scope {
+        .WholePage => {
+            page.text_items = []
+            false
+        }
+        .None => {
+            page.text_items.retain { it => !is_unusable_native(it) }
+            false
+        }
+        .Fonts(fonts) => {
+            page.text_items.retain { it => !fonts.contains(it.font_name) && !is_unusable_native(it) }
+            true
+        }
+    }
+}
+
+/// Whether the page has no text of its own, or hardly any beside what OCR read, such as a stamped page number.
+priv fn is_mostly_ocr(page: Page, results: Vec<OcrResult>) -> bool {
+    if page.text_items.is_empty() { return true }
+    if results.len() < 5 { return false }
+    let (own, read) = (0u64, 0u64)
+    for it in page.text_items { own += count_visible(to_chars(it.text)) }
+    for r in results { read += count_visible(to_chars(r.text)) }
+    own * 10 <= read
+}
+
+priv fn holds_middle(box: Rect, it: TextItem) -> bool {
+    let (x, y) = (it.x + it.width / 2.0, it.y + it.height / 2.0)
+    x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height
+}
+
+/// A reading as an item of the page.
+priv fn ocr_item(r: OcrResult, move text: str, box: Rect, frame: PixelFrame, emit_words: bool) -> TextItem {
+    let rotation: f32 = 0.0
+    if r.rotation is .Some(deg) { rotation = nearest_quarter(deg) } else if r.polygon is .Some(p) { rotation = polygon_rotation(p) }
+    // The height of the line stands for the font's. The box of a slanted line is higher than its letters, but not
+    // the side of its quad.
+    let size = box.height
+    if rotation == 90.0 || rotation == 270.0 {
+        size = box.width.max(1.0)
+    } else if r.polygon is .Some(p) {
+        let side = (p[3][0] - p[0][0]).hypot(p[3][1] - p[0][1]) * frame.scale
+        if side > 0.0 { size = side.min(box.height) }
+    }
+    let confidence: Option<f32> = .Some((r.confidence * 1000.0).round() / 1000.0)
+    let words: Vec<WordBox> = []
+    if emit_words {
+        let texts = words_of(text)
+        if texts.len() == r.words.len() {
+            for i in 0..texts.len() { words.push(ocr_word_box(texts[i].clone(), frame.to_page(r.words[i].bbox), confidence)) }
+        } else { words.push(ocr_word_box(text.clone(), frame.to_page(r.bbox), confidence)) }
+    }
+    TextItem {
+        text, x: box.x, y: box.y, width: box.width, height: box.height, rotation
+        font_name: .Some("OCR"), font_size: .Some(size), confidence, words, ocr_faint: r.faint
+    }
+}
+
+priv fn ocr_word_box(move text: str, b: Rect, confidence: Option<f32>) -> WordBox {
+    WordBox { text, x: b.x, y: b.y, width: b.width, height: b.height, confidence }
+}
+
+/// Turns a page whose text nearly all runs one other way, as a sheet put in sideways or upside down, so that layout
+/// sees it as it is read. Layout itself only handles a few turned labels.
+priv fn set_upright(mut page: Page) {
+    let chars: [u64; 4] = [0, 0, 0, 0]
+    let total: u64 = 0
+    for it in page.text_items {
+        let n = it.text.char_count()
+        chars[quarter_index(it.rotation)] += n
+        total += n
+    }
+    // of two alike, the last
+    let turns: u64 = 0
+    for i in 1u64..4 { if chars[i] >= chars[turns] { turns = i } }
+    if turns == 0 || total < ROTATED_SCAN_MIN_CHARS || chars[turns].to_f32() < total.to_f32() * ROTATED_SCAN_MIN_SHARE { return }
+    let size = (page.page_width, page.page_height)
+    for it in mut page.text_items {
+        it.set_box(turned_upright(turns, size, item_box(it)))
+        it.rotation = 0.0
+        for w in mut it.words { w.set_box(turned_upright(turns, size, w.box())) }
+    }
+    for i in mut page.image_refs { i.bbox = turned_upright(turns, size, i.bbox) }
+    for g in mut page.graphics { g = turned_graphic(turns, size, g) }
+    if turns != 2 {
+        page.page_width = size.1
+        page.page_height = size.0
+    }
+    page.auto_upright_turns = turns.to_u8()
+}
+
+/// Where `r` lies once the page of this size is turned clockwise by `turns` quarters, 1 to 3. `turned_back` undoes it.
+priv fn turned_upright(turns: u64, size: (f32, f32), r: Rect) -> Rect {
+    match turns {
+        1 => Rect { x: size.1 - (r.y + r.height), y: r.x, width: r.height, height: r.width }
+        2 => Rect { x: size.0 - (r.x + r.width), y: size.1 - (r.y + r.height), width: r.width, height: r.height }
+        _ => Rect { x: r.y, y: size.0 - (r.x + r.width), width: r.height, height: r.width }
+    }
+}
+
+priv fn turned_graphic(turns: u64, size: (f32, f32), g: GraphicPrimitive) -> GraphicPrimitive {
+    match g {
+        .Stroke { x1, y1, x2, y2, color, width } => {
+            let a = turned_upright(turns, size, Rect { x: x1, y: y1 })
+            let b = turned_upright(turns, size, Rect { x: x2, y: y2 })
+            .Stroke { x1: a.x, y1: a.y, x2: b.x, y2: b.y, color: color.clone(), width }
+        }
+        .Rect { bbox, fill, stroke } => .Rect { bbox: turned_upright(turns, size, bbox), fill: fill.clone(), stroke: stroke.clone() }
+    }
+}

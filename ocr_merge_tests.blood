@@ -1,0 +1,406 @@
+/// Ported from the tests of merging in LiteParse crates/liteparse/src/ocr_merge.rs, src/parser.rs and
+/// src/markdown_layout/tables.rs. Those that run an OCR engine are left for when there is one.
+namespace bloodparse;
+
+priv fn reading(text: str, bbox: [f32; 4]) -> OcrResult { OcrResult { text: text.clone(), bbox, confidence: 0.9 } }
+
+priv fn measured(text: str, bbox: [f32; 4]) -> OcrWord { OcrWord { text: text.clone(), bbox } }
+
+priv fn outcome_of(page_number: u64, dpi: f32, move results: Vec<OcrResult>) -> PageOcrOutcome { PageOcrOutcome { page_number, dpi, results } }
+
+/// The OCR of a page that worked, or failed with `error`.
+priv fn simple_outcome(page_number: u64, error: Option<str>) -> PageOcrOutcome {
+    let o = outcome_of(page_number, 144.0, [reading("page $page_number", [10.0, 120.0, 60.0, 140.0])])
+    if error.is_some() { o.results = [] }
+    o.error = error.clone()
+    o
+}
+
+priv fn empty_page(page_number: u64) -> Page { Page { page_number, page_width: 100.0, page_height: 100.0, text_items: [] } }
+
+/// Text that covers a quarter of the page.
+priv fn full_page(page_number: u64) -> Page {
+    let p = empty_page(page_number)
+    p.text_items = [TextItem { text: "this page already has real native text content", width: 50.0, height: 50.0 }]
+    p
+}
+
+/// More than 20 bytes of text, on very little of the page.
+priv fn header_page(page_number: u64) -> Page {
+    let p = empty_page(page_number)
+    p.text_items = [TextItem { text: "small native header that is not enough", width: 10.0, height: 5.0 }]
+    p
+}
+
+/// An empty page after merging `results` into it, with word boxes.
+priv fn merged_page(move results: Vec<OcrResult>, dpi: f32) -> Page needs { std.sys.Stdio } fails { ParseError } {
+    let pages: Vec<Page> = [empty_page(1)]
+    merge_ocr_results(mut pages, [outcome_of(1, dpi, results)], false, true)?
+    pages[0].clone()
+}
+
+priv fn word_boxes(it: TextItem) -> Vec<(str, Rect)> { it.words.map { w => (w.text.clone(), w.box()) } }
+
+priv fn at(x: f32, y: f32, width: f32, height: f32) -> Rect { Rect { x, y, width, height } }
+
+priv fn error_message(r: Result<(), ParseError>) -> str { if r is .Err(e) { e.message() } else { "" } }
+
+test "merging page by page gives the same as all at once" {
+    provide { std.sys.Stdio.Null } {
+        let all: Vec<Page> = [full_page(1), empty_page(2)]
+        merge_ocr_results(mut all, [simple_outcome(2, .None), simple_outcome(1, .None)], true, true)?
+        let (first, second): (Vec<Page>, Vec<Page>) = ([full_page(1)], [empty_page(2)])
+        let state = OcrMergeState {}
+        state.merge(mut second, [simple_outcome(2, .None)], true)?
+        let it = second[0].text_items[0].clone()
+        assert it.text == "page 2" && it.y == 60.0 && it.words.len() == 1
+        state.merge(mut first, [simple_outcome(1, .None)], true)?
+        state.finish(true)?
+        assert std.json.encode([first[0].clone(), second[0].clone()].to_vec()) == std.json.encode(all)
+    }
+}
+
+test "the first error in the order of merging is the one named" {
+    provide { std.sys.Stdio.Null } {
+        for order in [[1u64, 2], [2, 1]] {
+            let outcomes: Vec<PageOcrOutcome> = []
+            for n in order { outcomes.push(simple_outcome(n, .Some("failure of page $n"))) }
+            let want = "OCR failed: OCR failed for all 2 page(s): failure of page ${order[0]}"
+            let pages: Vec<Page> = [empty_page(1), empty_page(2)]
+            assert error_message(try merge_ocr_results(mut pages, outcomes, true, false)) == want
+            let state = OcrMergeState {}
+            for o in outcomes { state.merge(mut pages, [o.clone()], false)? }
+            assert error_message(try state.finish(true)) == want
+        }
+    }
+}
+
+test "only when all pages fail does the merge" {
+    provide { std.sys.Stdio.Null } {
+        for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+            for fatal in [true, false] {
+                let pages: Vec<Page> = [empty_page(1), empty_page(2)]
+                let state = OcrMergeState {}
+                state.merge(mut pages, [simple_outcome(1, if first { .Some("no engine") } else { .None })], false)?
+                state.merge(mut pages, [simple_outcome(2, if second { .Some("no engine") } else { .None })], false)?
+                let message = error_message(try state.finish(fatal))
+                assert message == if fatal && first && second { "OCR failed: OCR failed for all 2 page(s): no engine" } else { "" }
+            }
+        }
+    }
+}
+
+test "finding nothing is no failure" {
+    provide { std.sys.Stdio.Null } {
+        let pages: Vec<Page> = [empty_page(1), empty_page(2)]
+        let state = OcrMergeState {}
+        state.merge(mut pages, [simple_outcome(1, .Some("failed")), outcome_of(2, 72.0, [])], false)?
+        state.finish(true)?
+        OcrMergeState {}.finish(true)?
+    }
+}
+
+test "a page with enough text of its own does without OCR" {
+    provide { std.sys.Stdio.Null } {
+        let pages: Vec<Page> = [full_page(1), full_page(2)]
+        let before = std.json.encode(pages)
+        merge_ocr_results(mut pages, [simple_outcome(1, .Some("failed")), simple_outcome(2, .Some("failed"))], true, false)?
+        assert std.json.encode(pages) == before
+    }
+}
+
+test "a page with little text that loses its OCR counts as a failure" {
+    provide { std.sys.Stdio.Null } {
+        let pages: Vec<Page> = [full_page(1), empty_page(2)]
+        let outcomes: Vec<PageOcrOutcome> = [simple_outcome(1, .Some("failed")), simple_outcome(2, .Some("failed"))]
+        assert error_message(try merge_ocr_results(mut pages, outcomes, true, false)).contains("OCR failed for all 2 page(s)")
+        // unless the caller prefers what there is
+        merge_ocr_results(mut pages, outcomes, false, false)?
+        assert pages[0].text_items.len() == 1
+        let header: Vec<Page> = [header_page(1)]
+        assert error_message(try merge_ocr_results(mut header, [simple_outcome(1, .Some("failed"))], true, false)).contains("for all 1 page(s)")
+    }
+}
+
+test "an outcome needs its page" {
+    provide { std.sys.Stdio.Null } {
+        let pages: Vec<Page> = [empty_page(1)]
+        assert error_message(try merge_ocr_results(mut pages, [simple_outcome(2, .None)], false, false)).contains("no matching page")
+    }
+}
+
+test "items from OCR have word boxes when asked for" {
+    provide { std.sys.Stdio.Null } {
+        let results: Vec<OcrResult> = [reading("hello", [10.0, 20.0, 60.0, 30.0]), reading("world", [62.0, 20.0, 110.0, 30.0])]
+        for wanted in [true, false] {
+            let pages: Vec<Page> = [empty_page(1)]
+            merge_ocr_results(mut pages, [outcome_of(1, 72.0, results.clone())], false, wanted)?
+            assert pages[0].text_items.len() == 2
+            for it in pages[0].text_items {
+                if wanted { assert word_boxes(it) == [(it.text.clone(), item_box(it))] } else { assert it.words.is_empty() }
+            }
+        }
+    }
+}
+
+test "measured words count when there is one for each word of the text" {
+    provide { std.sys.Stdio.Null } {
+        let words: Vec<OcrWord> = [
+            measured("Invoice", [11.0, 21.0, 60.0, 29.0]), measured("total", [70.0, 21.0, 100.0, 29.0]), measured("42.50", [160.0, 22.0, 199.0, 29.0])
+        ]
+        let line = reading("Invoice total 42.50", [10.0, 20.0, 200.0, 30.0])
+        line.words = words.clone()
+        assert word_boxes(merged_page([line.clone()], 144.0)?.text_items[0]) == [
+            ("Invoice", at(5.5, 10.5, 24.5, 4.0)), ("total", at(35.0, 10.5, 15.0, 4.0)), ("42.50", at(80.0, 11.0, 19.5, 3.5))
+        ]
+        let whole: Vec<OcrWord> = [measured("Invoice total 42.50", [10.0, 20.0, 200.0, 30.0])]
+        for n in 0..3 {
+            let w = if n == 0 { words.slice(0, 0) } else if n == 1 { words.slice(0, 2) } else { whole.clone() }
+            line.words = w
+            assert word_boxes(merged_page([line.clone()], 144.0)?.text_items[0]) == [("Invoice total 42.50", at(5.0, 10.0, 95.0, 5.0))]
+        }
+        // cleaning took a border off the text, so its words are fewer
+        let bordered = reading("| 1 9999999", [10.0, 20.0, 200.0, 30.0])
+        bordered.words = [measured("|", [10.0, 20.0, 14.0, 30.0]), measured("1", [40.0, 20.0, 50.0, 30.0]), measured("9999999", [120.0, 20.0, 200.0, 30.0])]
+        assert word_boxes(merged_page([bordered], 144.0)?.text_items[0]) == [("1 9999999", at(5.0, 10.0, 95.0, 5.0))]
+    }
+}
+
+test "words take the confidence of their line" {
+    provide { std.sys.Stdio.Null } {
+        let line = reading("Invoice total", [10.0, 20.0, 100.0, 30.0])
+        line.confidence = 0.87654
+        let one = merged_page([line.clone()], 72.0)?.text_items[0].clone()
+        line.words = [measured("Invoice", [11.0, 21.0, 60.0, 29.0]), measured("total", [70.0, 21.0, 99.0, 29.0])]
+        let two = merged_page([line], 72.0)?.text_items[0].clone()
+        assert one.words.len() == 1 && two.words.len() == 2 && two.confidence == .Some(0.877)
+        for w in one.words { assert w.confidence == .Some(0.877) }
+        for w in two.words { assert w.confidence == .Some(0.877) }
+    }
+}
+
+test "words keep their own confidence when layout joins items" {
+    provide { std.sys.Stdio.Null } {
+        let results: Vec<OcrResult> = [reading("Total", [10.0, 20.0, 60.0, 30.0]), reading("243", [64.0, 20.0, 94.0, 30.0]), reading("EUR", [98.0, 20.0, 128.0, 30.0])]
+        results[0].confidence = 0.958
+        results[1].confidence = 0.412
+        results[2].confidence = 0.871
+        let page = project_page(merged_page(results, 72.0)?, false)
+        let joined = page.text_items.filter { it => it.text == "Total 243 EUR" }
+        assert joined.len() == 1 && joined[0].confidence == .Some(0.958)
+        assert joined[0].words.map { w => (w.text.clone(), w.confidence) } == [("Total", .Some(0.958)), ("243", .Some(0.412)), ("EUR", .Some(0.871))]
+    }
+}
+
+test "a sheet put in sideways is turned upright with its words" {
+    provide { std.sys.Stdio.Null } {
+        let line = reading("Invoice total amount", [10.0, 5.0, 20.0, 95.0])
+        // reads upwards
+        line.polygon = .Some([[10.0, 95.0], [10.0, 5.0], [20.0, 5.0], [20.0, 95.0]])
+        line.words = [measured("Invoice", [10.0, 60.0, 20.0, 95.0]), measured("total", [10.0, 35.0, 20.0, 55.0]), measured("amount", [10.0, 5.0, 20.0, 30.0])]
+        let page = merged_page([line], 72.0)?
+        let it = page.text_items[0].clone()
+        assert page.auto_upright_turns == 1 && it.rotation == 0.0 && item_box(it) == at(5.0, 10.0, 90.0, 10.0)
+        assert word_boxes(it) == [("Invoice", at(5.0, 10.0, 35.0, 10.0)), ("total", at(45.0, 10.0, 20.0, 10.0)), ("amount", at(70.0, 10.0, 25.0, 10.0))]
+    }
+}
+
+test "pictures and drawings turn with their page, and back" {
+    let size: (f32, f32) = (600.0, 800.0)
+    let r = at(10.0, 20.0, 30.0, 40.0)
+    for turns in [1u64, 2, 3] {
+        let upright = if turns == 2 { size } else { (size.1, size.0) }
+        assert turned_back(turns.to_u8(), upright, turned_upright(turns, size, r)) == r
+        assert turned_graphic(turns, size, .Rect { bbox: r, fill: .None, stroke: .None }).bbox() == turned_upright(turns, size, r)
+        let line: GraphicPrimitive = .Stroke { x1: 10.0, y1: 20.0, x2: 40.0, y2: 60.0, color: .None, width: 1.0 }
+        assert turned_graphic(turns, size, line).bbox() == turned_upright(turns, size, r)
+    }
+}
+
+/// A reading of a quad, at 144 dots per inch.
+priv fn merged_quad(quad: [[f32; 2]; 4], move words: Vec<OcrWord>, rotation: Option<f32>) -> TextItem needs { std.sys.Stdio } fails { ParseError } {
+    let line = reading("Invoice total", bbox_of(quad))
+    line.polygon = .Some(quad)
+    line.words = words
+    line.rotation = rotation
+    merged_page([line], 144.0)?.text_items[0].clone()
+}
+
+priv fn bbox_of(quad: [[f32; 2]; 4]) -> [f32; 4] {
+    let b = quad[0]
+    let e = quad[0]
+    for p in quad {
+        b = [b[0].min(p[0]), b[1].min(p[1])]
+        e = [e[0].max(p[0]), e[1].max(p[1])]
+    }
+    [b[0], b[1], e[0], e[1]]
+}
+
+test "the angle an engine gives goes before the order of corners" {
+    provide { std.sys.Stdio.Null } {
+        let flat: [[f32; 2]; 4] = [[10.0, 20.0], [210.0, 20.0], [210.0, 40.0], [10.0, 40.0]]
+        let up: [[f32; 2]; 4] = [[10.0, 200.0], [10.0, 20.0], [20.0, 20.0], [20.0, 200.0]]
+        let down: [[f32; 2]; 4] = [[20.0, 20.0], [20.0, 200.0], [10.0, 200.0], [10.0, 20.0]]
+        let turned = merged_quad(flat, [measured("Invoice", [110.0, 20.0, 210.0, 40.0]), measured("total", [10.0, 20.0, 100.0, 40.0])], .Some(180.0))?
+        assert turned.rotation == 180.0 && item_box(turned) == at(5.0, 10.0, 100.0, 10.0)
+        // as read, from right to left
+        assert word_boxes(turned) == [("Invoice", at(55.0, 10.0, 50.0, 10.0)), ("total", at(5.0, 10.0, 45.0, 10.0))]
+        assert merged_quad(up, [], .Some(270.0))?.rotation == 270.0
+        assert merged_quad(down, [], .Some(90.0))?.rotation == 90.0
+        assert merged_quad(up, [], .None)?.rotation == 90.0
+    }
+}
+
+test "short words read in a picture stay" {
+    provide { std.sys.Stdio.Null } {
+        let page = empty_page(1)
+        page.text_items = [TextItem { text: "Guide de Performance", x: 10.0, y: 92.0, width: 60.0, height: 4.0 }]
+        let results: Vec<OcrResult> = []
+        let words: [(str, f32, f32); 7] = [
+            ("Logement", 10.0, 10.0), ("et", 20.0, 10.0), ("de", 30.0, 10.0), ("la", 40.0, 10.0), ("ES", 10.0, 20.0), ("à", 20.0, 20.0), ("Abordable", 30.0, 20.0)
+        ]
+        for (text, x, y) in words { results.push(reading(text, [x, y, x + 8.0, y + 4.0])) }
+        let o = outcome_of(1, 72.0, results)
+        o.has_native_text = true
+        let pages: Vec<Page> = [page]
+        merge_ocr_results(mut pages, [o], false, false)?
+        assert pages[0].text_items.map { it => it.text.clone() } == ["Guide de Performance", "Logement", "et", "de", "la", "ES", "à", "Abordable"]
+    }
+}
+
+/// The corners of a box, turned by `deg` degrees about a point.
+priv fn slanted(r: Rect, about: (f32, f32), deg: f32) -> [[f32; 2]; 4] {
+    let a = rotate_about(r.x, r.y, about, deg)
+    let b = rotate_about(r.x + r.width, r.y, about, deg)
+    let c = rotate_about(r.x + r.width, r.y + r.height, about, deg)
+    let d = rotate_about(r.x, r.y + r.height, about, deg)
+    [[a.0, a.1], [b.0, b.1], [c.0, c.1], [d.0, d.1]]
+}
+
+test "a stamped page number doesn't keep a slanted scan from being set straight" {
+    provide { std.sys.Stdio.Null } {
+        let page = Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: [TextItem { text: "Page 3 of 28", x: 495.0, y: 75.0, width: 55.0, height: 12.0 }] }
+        let results: Vec<OcrResult> = []
+        for i in 0..6 {
+            let y = 400.0 + i.to_f32() * 50.0
+            let quad = slanted(at(200.0, y, 800.0, 24.0), (200.0, y), 3.0)
+            let r = reading("Line $i of a skewed scanned document with plenty of text", bbox_of(quad))
+            r.polygon = .Some(quad)
+            r.rotation = .Some(0.0)
+            results.push(r)
+        }
+        let o = outcome_of(1, 250.0, results)
+        o.has_native_text = true
+        let pages: Vec<Page> = [page]
+        merge_ocr_results(mut pages, [o], true, false)?
+        assert pages[0].ocr_deskew is .Some(deg) && (deg - 3.0).abs() < 0.2
+    }
+}
+
+/// A line of a scan at 144 dots per inch, slanted by 5 degrees.
+priv fn slanted_line(y: f32, text: str) -> OcrResult {
+    let quad = slanted(at(100.0, y, 800.0, 30.0), (100.0, y), 5.0)
+    let r = reading(text, bbox_of(quad))
+    r.polygon = .Some(quad)
+    r
+}
+
+test "after layout the words of a slanted scan are where they were measured" {
+    provide { std.sys.Stdio.Null } {
+        let first = slanted_line(200.0, "Invoice total")
+        let words: Vec<OcrWord> = [
+            measured("Invoice", bbox_of(slanted(at(100.0, 200.0, 300.0, 30.0), (100.0, 200.0), 5.0)))
+            measured("total", bbox_of(slanted(at(500.0, 200.0, 300.0, 30.0), (100.0, 200.0), 5.0)))
+        ]
+        first.words = words.clone()
+        let pages: Vec<Page> = [Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: [] }]
+        merge_ocr_results(mut pages, [outcome_of(1, 144.0, [first, slanted_line(400.0, "Second line of text"), slanted_line(600.0, "Third line of text")])], false, true)?
+        assert pages[0].ocr_deskew.is_some()
+        let page = project_page(pages[0].clone(), false)
+        undo_deskew(mut page)
+        assert page.ocr_deskew.is_none()
+        let found: u64 = 0
+        for it in page.text_items {
+            // the only box of a line without words comes back with the line
+            if it.text.ends_with("of text") { assert is_close(it.words[0].box(), item_box(it)) }
+            for w in it.words {
+                for m in words {
+                    if w.text != m.text { continue }
+                    found += 1
+                    assert is_close(w.box(), at(m.bbox[0] / 2.0, m.bbox[1] / 2.0, (m.bbox[2] - m.bbox[0]) / 2.0, (m.bbox[3] - m.bbox[1]) / 2.0))
+                }
+            }
+        }
+        assert found == 2
+    }
+}
+
+priv fn is_close(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() < 0.001 && (a.y - b.y).abs() < 0.001 && (a.width - b.width).abs() < 0.001 && (a.height - b.height).abs() < 0.001
+}
+
+/// The Markdown of a page.
+priv fn markdown_of_page(page: Page) -> str {
+    let pages: Vec<ParsedPage> = [project_page(page.clone(), true)]
+    write_markdown(mut pages, [], LiteParseConfig {})
+}
+
+test "the amounts of a slanted invoice stay in their tables" {
+    provide { std.sys.Host } {
+        let read: Vec<OcrResultJson> = std.json.decode(std.sys.Fs.read_text("fixtures/ocr_merge/skewed_invoice_ocr.json")?)?
+        let pages: Vec<Page> = [Page { page_number: 1, page_width: 595.68, page_height: 841.92, text_items: [] }]
+        merge_ocr_results(mut pages, [outcome_of(1, 150.0, read.map { r => r.result() })], false, true)?
+        assert pages[0].ocr_deskew.is_some()
+        let text = markdown_of_page(pages[0])
+        for row in [
+            "| Pos | Our item code | Description | Qty Unit | Unit price | Amount |"
+            "| 10 | NW-DESK-120 | Office desk 120x80, flat packed | 3 pcs | 100,00 | 300,00 |"
+            "| Net amount | 300,00 EUR |"
+            "| VAT 21% | 63,00 EUR |"
+            "| Total to pay | 363,00 EUR |"
+        ] { assert text.contains(row) }
+    }
+}
+
+/// A box 30 points high, on a page slanted about its middle.
+priv fn cell(x: f32, y: f32, width: f32, skew: f32) -> [[f32; 2]; 4] { slanted(at(x, y, width, 30.0), (306.0, 396.0), skew) }
+
+test "measured words keep the three columns of a slanted table" {
+    provide { std.sys.Stdio.Null } {
+        for skew in [0.0f32, 5.0, 10.0] {
+            let results: Vec<OcrResult> = []
+            for row in 0..4 {
+                let y = 260.0 + row.to_f32() * 45.0
+                let texts = if row == 0 { ["Item", "name", "Qty", "Price"] } else { ["Widget", "large", "2", "$$40"] }
+                let line = reading(std.text.join(texts.to_vec(), " "), bbox_of(cell(100.0, y, 400.0, skew)))
+                line.polygon = .Some(cell(100.0, y, 400.0, skew))
+                line.rotation = .Some(0.0)
+                let places: [(f32, f32); 4] = [(100.0, 40.0), (145.0, 60.0), (340.0, 40.0), (430.0, 70.0)]
+                for i in 0..4 { line.words.push(measured(texts[i], bbox_of(cell(places[i].0, y, places[i].1, skew)))) }
+                results.push(line)
+            }
+            let pages: Vec<Page> = [Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: [] }]
+            merge_ocr_results(mut pages, [outcome_of(1, 72.0, results)], false, true)?
+            let text = markdown_of_page(pages[0])
+            assert text.contains("|---|---|---|") && text.contains("| Item name | Qty | Price |")
+            assert text.split("| Widget large | 2 | $$40 |").len() == 4
+        }
+    }
+}
+
+test "20 characters are enough text, and a tenth of what OCR read is hardly any" {
+    let p = empty_page(1)
+    for (n, is_sparse) in [(19u64, true), (20, false)] {
+        p.text_items = [TextItem { text: "a".repeat(n), width: 50.0, height: 50.0 }]
+        assert has_sparse_native_text(p) == is_sparse
+    }
+    let line = reading("1234567890", [0.0, 0.0, 9.0, 9.0])
+    let results = Vec.filled(6, line.clone())
+    for (n, is_mostly) in [(6u64, true), (7, false)] {
+        p.text_items = [TextItem { text: "a".repeat(n) }]
+        assert is_mostly_ocr(p, results) == is_mostly
+    }
+    // with fewer than five readings, any text of its own counts
+    p.text_items = [TextItem { text: "a" }]
+    assert is_mostly_ocr(p, Vec.filled(5, line.clone())) && !is_mostly_ocr(p, Vec.filled(4, line.clone()))
+}

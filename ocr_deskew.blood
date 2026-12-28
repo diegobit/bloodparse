@@ -1,0 +1,119 @@
+/// A scan put on the glass at a slant: finds the slant in what OCR read, and turns boxes back once the page is laid
+/// out. Ported from `ocr_page_skew` in LiteParse crates/liteparse/src/ocr_merge.rs and `rotate_back_ocr_deskew` in
+/// crates/liteparse/src/stages.rs, whose part for layout blocks is left out until those are ported.
+namespace bloodparse;
+
+/// With less of a slant, lines group well as they are; with more, the text is rather turned or curved.
+const DESKEW_MIN_DEG: f32 = 0.3
+const DESKEW_MAX_DEG: f32 = 10.0
+
+/// The slant of a page in degrees, positive when lines run down to the right: the median angle of its long lines,
+/// weighted by length, as the angle of a short piece is often 0 or chance. `.None` when it is outside the range
+/// above, or there are fewer than three such lines.
+priv fn page_skew(results: Vec<OcrResult>) -> Option<f32> {
+    // angle and length
+    let lines: Vec<(f32, f32)> = []
+    for r in results {
+        let .Some(p) = r.polygon else { continue }
+        let (dx, dy) = (p[1][0] - p[0][0], p[1][1] - p[0][1])
+        // steeper lines are left out below, and `line_angle` doesn't know them
+        if !(dx > 0.0 && dy.abs() <= dx * 1.1) { continue }
+        let length = dx.hypot(dy)
+        let height = (p[3][0] - p[0][0]).hypot(p[3][1] - p[0][1])
+        let deg = line_angle(dx, dy)
+        if length >= 4.0 * height && length > 0.0 && deg.abs() <= 45.0 { lines.push((deg, length)) }
+    }
+    if lines.len() < 3 { return .None }
+    lines.sort_by { a, b => total_cmp(a.0, b.0) }
+    let total: f32 = 0.0
+    for l in lines { total += l.1 }
+    let median: f32 = 0.0
+    let sum: f32 = 0.0
+    for l in lines {
+        sum += l.1
+        if sum >= total / 2.0 {
+            median = l.0
+            break
+        }
+    }
+    if median.abs() >= DESKEW_MIN_DEG && median.abs() <= DESKEW_MAX_DEG { .Some(median) } else { .None }
+}
+
+/// The angle in degrees of a line that goes right by `dx` and down by `dy`, which is at most 1.1 times as much.
+///
+/// This and `small_sin_cos` work as glibc 2.39 does (musl is much the same), since Rust calls the C library: with
+/// Blood's own functions, one box in a few hundred differed from LiteParse's in the last digit. The method and the
+/// numbers are those of fdlibm's `atanf` (Sun Microsystems).
+priv fn line_angle(dx: f32, dy: f32) -> f32 {
+    let x = (dy / dx).abs()
+    let (base, rest) = (0f32, 0f32)
+    if x >= 0.6875 {
+        base = 0.78539812565
+        rest = 0.000000037748947079
+        x = (x - 1.0) / (x + 1.0)
+    } else if x >= 0.4375 {
+        base = 0.46364760399
+        rest = 0.0000000050121582440
+        x = (2.0 * x - 1.0) / (2.0 + x)
+    }
+    let z = x * x
+    let w = z * z
+    let odd = z * (0.33333334327 + w * (0.14285714924 + w * (0.090908870101 + w * (0.066610731184 + w * (0.049768779427 + w * 0.016285819933)))))
+    let even = w * (-0.20000000298 + w * (-0.11111110449 + w * (-0.076918758452 + w * (-0.058335702866 + w * -0.036531571299))))
+    let a = base - ((x * (odd + even) - rest) - x)
+    to_degrees(if dy < 0.0 { -a } else { a })
+}
+
+/// Sine and cosine of an angle in radians below 45 degrees. The method and the numbers are those of `sinf` and `cosf`
+/// in Arm's Optimized Routines, which glibc took over.
+priv fn small_sin_cos(angle: f32) -> (f32, f32) {
+    let x = angle.to_f64()
+    let z = x * x
+    let sine = x + x * z * -0.16666654943701084 + x * z * z * (0.008332178146138854 + z * -0.00019517298981385725)
+    let cosine = 1.0 + z * -0.49999999725108224 + z * z * 0.041666623324344516 + z * z * z * (-0.001388676379437604 + z * 0.000024390450703564542)
+    (sine.to_f32(), cosine.to_f32())
+}
+
+/// The point `(x, y)` turned about `center` by `deg` degrees, clockwise on the page.
+priv fn rotate_about(x: f32, y: f32, center: (f32, f32), deg: f32) -> (f32, f32) {
+    let (s, c) = small_sin_cos(deg * (std.f32.PI / 180.0))
+    let (dx, dy) = (x - center.0, y - center.1)
+    (center.0 + dx * c - dy * s, center.1 + dx * s + dy * c)
+}
+
+/// `r` moved so that its middle turns about `center`. Turning the middle back restores it.
+priv fn turn_middle(r: Rect, center: (f32, f32), deg: f32) -> Rect {
+    let (x, y) = rotate_about(r.x + r.width / 2.0, r.y + r.height / 2.0, center, deg)
+    Rect { x: x - r.width / 2.0, y: y - r.height / 2.0, ..r }
+}
+
+/// The upright box around `points`.
+priv fn bounds_of(points: [(f32, f32)]) -> Rect {
+    let (left, top) = points[0]
+    let (right, bottom) = points[0]
+    for (x, y) in points {
+        left = left.min(x)
+        right = right.max(x)
+        top = top.min(y)
+        bottom = bottom.max(y)
+    }
+    Rect { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+/// Moves the boxes of a page that merging OCR set straight back to where the picture shows them. The box of an item
+/// becomes the one around its turned corners; that of a word is again the one the engine measured.
+priv fn undo_deskew(mut page: ParsedPage) {
+    let .Some(deg) = page.ocr_deskew else { return }
+    page.ocr_deskew = .None
+    let center = (page.page_width / 2.0, page.page_height / 2.0)
+    for it in mut page.text_items {
+        // the page's own text stays where merging moved it, as in LiteParse
+        if it.confidence.is_none() { continue }
+        let (right, bottom) = (it.x + it.width, it.y + it.height)
+        it.set_box(bounds_of([
+            rotate_about(it.x, it.y, center, deg), rotate_about(right, it.y, center, deg)
+            rotate_about(right, bottom, center, deg), rotate_about(it.x, bottom, center, deg)
+        ]))
+        for w in mut it.words { w.set_box(turn_middle(w.box(), center, deg)) }
+    }
+}

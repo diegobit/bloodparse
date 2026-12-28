@@ -1,0 +1,71 @@
+/// Merges made-up OCR results into made-up pages, for `scripts/compare_ocr_merge.py`, which compares it with what
+/// `scripts/dump_ocr_merge.rs` writes. OCR itself doesn't use this.
+namespace bloodparse;
+
+@derive(std.Json)
+struct OcrWordJson { text: str, bbox: Vec<f32> }
+
+/// A reading as LiteParse writes it.
+@derive(std.Json)
+struct OcrResultJson {
+    text: str
+    bbox: Vec<f32>
+    confidence: f32
+    polygon: Option<Vec<Vec<f32>>> = .None
+    words: Vec<OcrWordJson> = []
+    rotation: Option<f32> = .None
+    faint: bool = false
+}
+
+@derive(std.Json)
+struct OcrOutcomeJson {
+    page_number: u64
+    dpi: f32
+    has_native_text: bool
+    replace_native: bool = false
+    results: Vec<OcrResultJson> = []
+    error: Option<str> = .None
+}
+
+/// One line of the input.
+@derive(std.Json)
+struct OcrMergeCase { pages: Vec<Page>, outcomes: Vec<OcrOutcomeJson>, fatal: bool, words: bool }
+
+/// The pages after merging, which of their items came from a faint place, the pages after layout with their boxes turned back, and the Markdown.
+@derive(std.Json)
+struct OcrMergeDump { error: Option<str>, merged: Vec<Page>, faint: Vec<Vec<bool>>, parsed: Vec<ParsedPage>, markdown: str }
+
+fn OcrResultJson.result(r: OcrResultJson) -> OcrResult {
+    let polygon: Option<[[f32; 2]; 4]> = .None
+    if r.polygon is .Some(p) { polygon = .Some([[p[0][0], p[0][1]], [p[1][0], p[1][1]], [p[2][0], p[2][1]], [p[3][0], p[3][1]]]) }
+    OcrResult {
+        text: r.text.clone(), bbox: four(r.bbox), confidence: r.confidence, polygon
+        words: r.words.map { w => OcrWord { text: w.text.clone(), bbox: four(w.bbox) } }
+        rotation: r.rotation, faint: r.faint
+    }
+}
+
+priv fn four(v: Vec<f32>) -> [f32; 4] { [v[0], v[1], v[2], v[3]] }
+
+/// What becomes of one case, as a line of JSON.
+fn ocr_merge_line(line: str) -> str needs { std.sys.Stdio } fails { std.json.Bad } {
+    let c: OcrMergeCase = std.json.decode(line)?
+    let outcomes = c.outcomes.map { o =>
+        PageOcrOutcome {
+            page_number: o.page_number, dpi: o.dpi, has_native_text: o.has_native_text, replace_native: o.replace_native
+            results: o.results.map { r => r.result() }, error: o.error.clone()
+        }
+    }
+    let pages = c.pages.clone()
+    let error = (try merge_ocr_results(mut pages, outcomes, c.fatal, c.words)).err()
+    let parsed: Vec<ParsedPage> = []
+    for p in pages { parsed.push(project_page(p.clone(), true)) }
+    let faint = pages.map { p => p.text_items.map { it => it.ocr_faint } }
+    let markdown = write_markdown(mut parsed, [], LiteParseConfig { image_mode: .Off, keep_headers_footers: true })
+    for p in mut parsed {
+        p.markdown = ""
+        turn_page_back(mut p)
+        undo_deskew(mut p)
+    }
+    std.json.encode(OcrMergeDump { error: if error is .Some(e) { .Some(e.message()) } else { .None }, merged: pages, faint, parsed, markdown })
+}

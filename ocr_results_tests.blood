@@ -1,0 +1,92 @@
+/// Ported from the tests of the same functions in LiteParse crates/liteparse/src/ocr_merge.rs. LiteParse has none for
+/// the readings in a script the page doesn't use.
+namespace bloodparse;
+
+test "a quad says how its text is turned" {
+    assert polygon_rotation([[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [0.0, 20.0]]) == 0.0
+    // read upwards, downwards and upside down
+    assert polygon_rotation([[10.0, 100.0], [10.0, 0.0], [30.0, 0.0], [30.0, 100.0]]) == 90.0
+    assert polygon_rotation([[10.0, 0.0], [10.0, 100.0], [30.0, 100.0], [30.0, 0.0]]) == 270.0
+    assert polygon_rotation([[100.0, 20.0], [0.0, 20.0], [0.0, 0.0], [100.0, 0.0]]) == 180.0
+    // the corners of a narrow box from the top left on: the longer side is the line
+    assert polygon_rotation([[20.0, 50.0], [50.0, 50.0], [50.0, 750.0], [20.0, 750.0]]) == 270.0
+    // one character
+    assert polygon_rotation([[0.0, 0.0], [20.0, 0.0], [20.0, 22.0], [0.0, 22.0]]) == 0.0
+}
+
+priv fn is_artifact(text: str, w: f32, h: f32) -> bool { is_rule_artifact(to_chars(text), w, h) }
+
+test "bars and decoration are no text" {
+    assert is_artifact("|", 4.3, 12.5) && is_artifact("I", 1.0, 7.2) && is_artifact("|  |", 3.0, 12.0)
+    assert is_artifact("—", 20.0, 3.0) && is_artifact("  ", 1.0, 1.0)
+    // real narrow letters, and more than one
+    assert !is_artifact("1", 5.0, 12.0) && !is_artifact("I", 4.0, 10.0)
+    assert !is_artifact("If", 1.0, 12.0) && !is_artifact("N/A", 12.0, 8.0)
+}
+
+test "table borders are taken off numbers" {
+    for (text, want) in [
+        ("44520]", "44520"), ("|123", "123"), ("0.3|", "0.3"), ("(note)", "(note)"), ("|hello|", "|hello|"), ("N/A", "N/A")
+        ("", ""), ("|||", "|||"), (" text ", "text")
+    ] { assert clean_ocr_text(text) == want }
+}
+
+test "parentheses that make a number negative stay" {
+    for (text, want) in [
+        ("(78,939)", "(78,939)"), ("(12.5%)", "(12.5%)"), ("(78,939)|", "(78,939)"), ("|(78,939)]", "(78,939)")
+        ("78,939)", "78,939"), ("(78,939", "78,939")
+    ] { assert clean_ocr_text(text) == want }
+}
+
+priv fn sized_item(x: f32, y: f32, width: f32, height: f32) -> TextItem { TextItem { text: "x", x, y, width, height } }
+
+priv fn overlaps(items: [TextItem], x: f32, y: f32, width: f32, height: f32) -> bool {
+    overlaps_existing_text(items, Rect { x, y, width, height }, 2.0)
+}
+
+test "a reading on the page's own text overlaps it" {
+    let items = [sized_item(10.0, 10.0, 20.0, 5.0)]
+    assert overlaps(items, 12.0, 11.0, 5.0, 2.0)
+    assert !overlaps(items, 100.0, 100.0, 5.0, 5.0)
+    // beside it, within the tolerance and beyond
+    assert overlaps(items, 31.0, 10.0, 5.0, 5.0)
+    assert !overlaps(items, 35.0, 10.0, 5.0, 5.0)
+    assert !overlaps([], 0.0, 0.0, 1.0, 1.0)
+}
+
+test "coverage counts overlapping text once" {
+    let items = [sized_item(0.0, 0.0, 10.0, 10.0), sized_item(5.0, 0.0, 10.0, 10.0)]
+    assert (native_width_coverage(items, Rect { width: 100.0, height: 10.0 }) - 0.15).abs() < 0.0001
+    // the next line
+    assert native_width_coverage(items, Rect { y: 20.0, width: 100.0, height: 10.0 }) == 0.0
+}
+
+test "a slanted watermark neither blocks nor covers a line" {
+    let mark = TextItem { text: "WATERMARK", x: -100.0, width: 600.0, height: 600.0, rotation: 315.0 }
+    let line = Rect { x: 50.0, y: 200.0, width: 150.0, height: 12.0 }
+    assert !overlaps_existing_text([mark.clone()], line, 2.0) && native_width_coverage([mark.clone()], line) == 0.0
+    mark.rotation = 0.0
+    assert overlaps_existing_text([mark.clone()], line, 2.0)
+}
+
+priv fn is_foreign(text: str, scripts: [u32]) -> bool { is_foreign_fragment(to_chars(text), scripts.to_vec()) }
+
+test "a fragment in a foreign script is no text" {
+    assert is_foreign("ไทย", [SCRIPT_LATIN])
+    // the page uses it, or nothing is known of the page
+    assert !is_foreign("ไทย", [SCRIPT_LATIN, 0xE00]) && !is_foreign("ไทย", [])
+    // mixed within a word, which no writing does, but for Chinese or Japanese with one other
+    assert is_foreign("กขคखग", []) && !is_foreign("漢привет", [])
+    assert !is_foreign("Ab 12", [0xE00])
+    // too long for chance
+    assert !is_foreign("приветприветпривет", [SCRIPT_LATIN])
+}
+
+priv fn read(text: str) -> OcrResult { OcrResult { text: text.clone(), bbox: [0.0, 0.0, 1.0, 1.0], confidence: 0.2 } }
+
+test "a page's scripts are those of its text and what OCR reads again and again" {
+    let own = [TextItem { text: "abc" }, TextItem { text: "Ωμ" }].to_vec()
+    assert page_scripts(own, [read("ไ"), read("Щ"), read("Щ")].to_vec()) == [SCRIPT_LATIN]
+    assert page_scripts(own, [read("Щ"), read("Щ"), read("Щ")].to_vec()) == [SCRIPT_LATIN, SCRIPT_CYRILLIC]
+    assert page_scripts([], [read("приветприветприветпривет")].to_vec()) == [SCRIPT_CYRILLIC]
+}

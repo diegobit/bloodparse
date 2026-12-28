@@ -47,8 +47,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Tables without drawn lines (`tables.rs`, to line 4010). The tables equal LiteParse's on every fixture
       (`scripts/compare_text_tables.py`), and did on 34 papers from arXiv and thousands of generated pages
 - [x] Tables with drawn lines (the rest of `tables.rs`). The tables found equal LiteParse's on every fixture
-      (`scripts/compare_ruled_tables.py`), and did on 16 papers from arXiv and thousands of generated pages. Left out:
-      its test with OCR words, until OCR is in
+      (`scripts/compare_ruled_tables.py`), and did on 16 papers from arXiv and thousands of generated pages
 - [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Its output equalled
       LiteParse's for the blocks LiteParse finds in the fixtures and 32 papers from arXiv, and for thousands of
       generated ones. Left out: joining the header above a table that the table model found (`absorb_header_band`)
@@ -68,8 +67,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       Files and pixels equal LiteParse's on every fixture (`scripts/compare_screenshots.py`), and did on 750 generated
       PDFs. Left out: the hidden command `image-bounds`. The pinned PDFium is built without JavaScript, so a
       form whose scripts fill it in is drawn as the file has it, in LiteParse too
-- [ ] Merging what OCR read into the text of the page, with the two tests with skewed OCR words that layout and
-      Markdown left out
+- [x] Merging what OCR read into the text of the page, setting slanted scans straight and turning sideways ones, with
+      the two tests with skewed OCR words that layout and Markdown left out. The pages after merging and after layout,
+      and the Markdown, equal LiteParse's on made-up cases (`scripts/compare_ocr_merge.py`), and did on 12,500 more.
+      Nothing calls it in a parse until OCR is on. Left out: debug output, and turning layout blocks back (`stages.rs`)
 - [ ] Turning OCR on: the client for an OCR server, and which pages it reads. Needs the three above. LiteParse's
       built-in Tesseract is left out, so without `--no-ocr` or `--ocr-server-url` there is an error
 

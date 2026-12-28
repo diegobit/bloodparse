@@ -109,7 +109,10 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
         canonicalize_image_refs(mut parsed, mut markdown, images)
         log_time(config, "markdown", std.sys.Clock.now() - projected, "")
     }
-    for page in mut parsed { turn_page_back(mut page) }
+    for page in mut parsed {
+        turn_page_back(mut page)
+        undo_deskew(mut page)
+    }
     log_time(config, "total", std.sys.Clock.now() - start, "")
     ParseResult {
         total_pages
@@ -373,18 +376,8 @@ priv fn turn_page_back(mut page: ParsedPage) {
         page.vector_graphics = .Some(move turned)
     }
     for it in mut page.text_items {
-        let r = turned_back(turns, size, Rect { x: it.x, y: it.y, width: it.width, height: it.height })
-        it.x = r.x
-        it.y = r.y
-        it.width = r.width
-        it.height = r.height
-        for w in mut it.words {
-            let b = turned_back(turns, size, Rect { x: w.x, y: w.y, width: w.width, height: w.height })
-            w.x = b.x
-            w.y = b.y
-            w.width = b.width
-            w.height = b.height
-        }
+        it.set_box(turned_back(turns, size, item_box(it)))
+        for w in mut it.words { w.set_box(turned_back(turns, size, w.box())) }
     }
     if turns != 2 {
         page.page_width = size.1
