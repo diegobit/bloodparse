@@ -153,7 +153,8 @@ the short version.
 - `fixtures/ocria` is what LiteParse reads with the made-up models of `scripts/make_ocria_models.py` (saved with
   `scripts/compare_ocria.py --save`).
 - `tessdata_files.blood` is written by `scripts/gen_tessdata_files.py`. The settings in `scripts/build_tesseract.sh` are
-  those of the crate tesseract-rs; others can change what is read.
+  those of the crate tesseract-rs; others can change what is read. `scripts/tesseract_lines.patch` changes Tesseract itself,
+  with the same results, and bloodparse doesn't link against a Tesseract built without it.
 - `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
   six checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
   `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.

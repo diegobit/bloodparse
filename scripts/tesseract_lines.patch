@@ -1,0 +1,1124 @@
+diff --git a/include/tesseract/capi.h b/include/tesseract/capi.h
+index 589be0a..6c390c7 100644
+--- a/include/tesseract/capi.h
++++ b/include/tesseract/capi.h
+@@ -305,6 +305,9 @@ TESS_API int TessBaseAPIGetThresholdedImageScaleFactor(
+ TESS_API TessPageIterator *TessBaseAPIAnalyseLayout(TessBaseAPI *handle);
+ 
+ TESS_API int TessBaseAPIRecognize(TessBaseAPI *handle, ETEXT_DESC *monitor);
++// The same, with other threads helping while no more than threads are at work in
++// all calls of this function together.
++TESS_API int TessBaseAPIRecognizeWithThreads(TessBaseAPI *handle, ETEXT_DESC *monitor, int threads);
+ 
+ TESS_API BOOL TessBaseAPIProcessPages(TessBaseAPI *handle, const char *filename,
+                                       const char *retry_config,
+diff --git a/src/api/capi.cpp b/src/api/capi.cpp
+index 445f083..95cda1d 100644
+--- a/src/api/capi.cpp
++++ b/src/api/capi.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include <tesseract/capi.h>
+ 
++#include "linethreads.h"
++
+ const char *TessVersion() {
+   return TessBaseAPI::Version();
+ }
+@@ -396,6 +398,11 @@ int TessBaseAPIRecognize(TessBaseAPI *handle, ETEXT_DESC *monitor) {
+   return handle->Recognize(monitor);
+ }
+ 
++int TessBaseAPIRecognizeWithThreads(TessBaseAPI *handle, ETEXT_DESC *monitor, int threads) {
++  tesseract::LineThreads::Page page(threads);
++  return handle->Recognize(monitor);
++}
++
+ BOOL TessBaseAPIProcessPages(TessBaseAPI *handle, const char *filename, const char *retry_config,
+                              int timeout_millisec, TessResultRenderer *renderer) {
+   return static_cast<int>(handle->ProcessPages(filename, retry_config, timeout_millisec, renderer));
+diff --git a/src/arch/dotproduct.h b/src/arch/dotproduct.h
+index 47a2d93..5c35c99 100644
+--- a/src/arch/dotproduct.h
++++ b/src/arch/dotproduct.h
+@@ -39,6 +39,14 @@ TFloat DotProductSSE(const TFloat *u, const TFloat *v, int n);
+ // Use NEON intrinsics.
+ TFloat DotProductNEON(const TFloat *u, const TFloat *v, int n);
+ 
++// See MatrixProductsFunction in simddetect.h.
++void MatrixProductsAVX(const TFloat *w, int stride, int rows, int count, const TFloat *const *u, int n,
++                       TFloat *const *v);
++void MatrixProductsAVX512F(const TFloat *w, int stride, int rows, int count, const TFloat *const *u,
++                           int n, TFloat *const *v);
++void MatrixProductsNEON(const TFloat *w, int stride, int rows, int count, const TFloat *const *u, int n,
++                        TFloat *const *v);
++
+ } // namespace tesseract.
+ 
+ #endif // TESSERACT_ARCH_DOTPRODUCT_H_
+diff --git a/src/arch/dotproductavx.cpp b/src/arch/dotproductavx.cpp
+index 98e8299..5f06652 100644
+--- a/src/arch/dotproductavx.cpp
++++ b/src/arch/dotproductavx.cpp
+@@ -24,6 +24,7 @@
+ #  include <immintrin.h>
+ #  include <cstdint>
+ #  include "dotproduct.h"
++#  include "matrixproducts.h"
+ 
+ namespace tesseract {
+ 
+@@ -81,6 +82,32 @@ double DotProductAVX(const double *u, const double *v, int n) {
+ }
+ #endif
+ 
++#if defined(FAST_FLOAT)
++struct AVX {
++  using Vector = __m256;
++  static const int kWidth = 8;
++  static inline Vector Zero() {
++    return _mm256_setzero_ps();
++  }
++  static inline Vector Load(const float *from) {
++    return _mm256_loadu_ps(from);
++  }
++  static inline Vector AddProduct(Vector total, Vector a, Vector b) {
++    return _mm256_add_ps(total, _mm256_mul_ps(a, b));
++  }
++  static inline float Sum(Vector total) {
++    alignas(32) float tmp[8];
++    _mm256_store_ps(tmp, total);
++    return tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
++  }
++};
++
++void MatrixProductsAVX(const float *w, int stride, int rows, int count, const float *const *u, int n,
++                       float *const *v) {
++  Products<AVX>(w, stride, rows, count, u, n, v);
++}
++#endif
++
+ } // namespace tesseract.
+ 
+ #endif
+diff --git a/src/arch/dotproductavx512.cpp b/src/arch/dotproductavx512.cpp
+index e1795f6..5efa868 100644
+--- a/src/arch/dotproductavx512.cpp
++++ b/src/arch/dotproductavx512.cpp
+@@ -24,6 +24,7 @@
+ #  include <immintrin.h>
+ #  include <cstdint>
+ #  include "dotproduct.h"
++#  include "matrixproducts.h"
+ 
+ namespace tesseract {
+ 
+@@ -65,6 +66,30 @@ double DotProductAVX512F(const double *u, const double *v, int n) {
+ }
+ #  endif
+ 
++#if defined(FAST_FLOAT)
++struct AVX512F {
++  using Vector = __m512;
++  static const int kWidth = 16;
++  static inline Vector Zero() {
++    return _mm512_setzero_ps();
++  }
++  static inline Vector Load(const float *from) {
++    return _mm512_loadu_ps(from);
++  }
++  static inline Vector AddProduct(Vector total, Vector a, Vector b) {
++    return _mm512_fmadd_ps(a, b, total);
++  }
++  static inline float Sum(Vector total) {
++    return _mm512_reduce_add_ps(total);
++  }
++};
++
++void MatrixProductsAVX512F(const float *w, int stride, int rows, int count, const float *const *u, int n,
++                           float *const *v) {
++  Products<AVX512F>(w, stride, rows, count, u, n, v);
++}
++#endif
++
+ } // namespace tesseract.
+ 
+ #endif
+diff --git a/src/arch/dotproductneon.cpp b/src/arch/dotproductneon.cpp
+index af68b12..e85f790 100644
+--- a/src/arch/dotproductneon.cpp
++++ b/src/arch/dotproductneon.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <arm_neon.h>
+ #include "dotproduct.h"
++#include "matrixproducts.h"
+ 
+ namespace tesseract {
+ 
+@@ -50,6 +51,30 @@ float DotProductNEON(const float *u, const float *v, int n) {
+   return total;
+ }
+ 
++struct NEON {
++  using Vector = float32x4x2_t;
++  static const int kWidth = 8;
++  static inline Vector Zero() {
++    return {{vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)}};
++  }
++  static inline Vector Load(const float *from) {
++    return vld1q_f32_x2(from);
++  }
++  static inline Vector AddProduct(Vector total, Vector a, Vector b) {
++    return {{vfmaq_f32(total.val[0], a.val[0], b.val[0]), vfmaq_f32(total.val[1], a.val[1], b.val[1])}};
++  }
++  static inline float Sum(Vector total) {
++    float sum = vaddvq_f32(total.val[0]);
++    sum += vaddvq_f32(total.val[1]);
++    return sum;
++  }
++};
++
++void MatrixProductsNEON(const float *w, int stride, int rows, int count, const float *const *u, int n,
++                        float *const *v) {
++  Products<NEON>(w, stride, rows, count, u, n, v);
++}
++
+ #else
+ 
+ // Computes and returns the dot product of the two n-vectors u and v.
+diff --git a/src/arch/matrixproducts.h b/src/arch/matrixproducts.h
+new file mode 100644
+index 0000000..a61571f
+--- /dev/null
++++ b/src/arch/matrixproducts.h
+@@ -0,0 +1,81 @@
++///////////////////////////////////////////////////////////////////////
++// File:        matrixproducts.h
++// Description: Products of a matrix with several vectors at once.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++// http://www.apache.org/licenses/LICENSE-2.0
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++///////////////////////////////////////////////////////////////////////
++
++#ifndef TESSERACT_ARCH_MATRIXPRODUCTS_H_
++#define TESSERACT_ARCH_MATRIXPRODUCTS_H_
++
++namespace tesseract {
++
++// Only for files compiled for one instruction set, whose Simd gives a vector, its
++// width, and how DotProduct for that set starts, adds to and sums up its total.
++// Every product here has a total of its own that is treated just so, and
++// therefore the same bits.
++
++// kRows rows of w with kCount vectors.
++template <class Simd, int kRows, int kCount>
++static inline void ProductsBlock(const float *w, int stride, const float *const *u, int n,
++                                 float *const *v, int row) {
++  typename Simd::Vector totals[kRows][kCount];
++  for (int r = 0; r < kRows; ++r) {
++    for (int i = 0; i < kCount; ++i) {
++      totals[r][i] = Simd::Zero();
++    }
++  }
++  for (int k = 0; k < n; k += Simd::kWidth) {
++#pragma GCC unroll 8
++    for (int r = 0; r < kRows; ++r) {
++      const typename Simd::Vector weights = Simd::Load(w + r * stride + k);
++#pragma GCC unroll 8
++      for (int i = 0; i < kCount; ++i) {
++        totals[r][i] = Simd::AddProduct(totals[r][i], weights, Simd::Load(u[i] + k));
++      }
++    }
++  }
++  for (int r = 0; r < kRows; ++r) {
++    for (int i = 0; i < kCount; ++i) {
++      v[i][row + r] = Simd::Sum(totals[r][i]) + w[r * stride + n]; // The bias value.
++    }
++  }
++}
++
++template <class Simd, int kCount>
++static void ProductsOf(const float *w, int stride, int rows, const float *const *u, int n,
++                       float *const *v) {
++  // A sum can only start when the one before is done, so about 8 at a time keep
++  // the processor busy.
++  constexpr int kRows = kCount > 4 ? 1 : 8 / kCount;
++  int row = 0;
++  for (; row + kRows <= rows; row += kRows) {
++    ProductsBlock<Simd, kRows, kCount>(w + static_cast<long>(row) * stride, stride, u, n, v, row);
++  }
++  for (; row < rows; ++row) {
++    ProductsBlock<Simd, 1, kCount>(w + static_cast<long>(row) * stride, stride, u, n, v, row);
++  }
++}
++
++// See MatrixProductsFunction.
++template <class Simd, int kCount = 8>
++static void Products(const float *w, int stride, int rows, int count, const float *const *u, int n,
++                     float *const *v) {
++  if (count == kCount) {
++    ProductsOf<Simd, kCount>(w, stride, rows, u, n, v);
++  } else if constexpr (kCount > 1) {
++    Products<Simd, kCount - 1>(w, stride, rows, count, u, n, v);
++  }
++}
++
++} // namespace tesseract.
++
++#endif // TESSERACT_ARCH_MATRIXPRODUCTS_H_
+diff --git a/src/arch/simddetect.cpp b/src/arch/simddetect.cpp
+index 0031556..c0d2f20 100644
+--- a/src/arch/simddetect.cpp
++++ b/src/arch/simddetect.cpp
+@@ -84,6 +84,7 @@ namespace tesseract {
+ // bandwidth constrained and could benefit from holding the reused vector
+ // in AVX registers.
+ DotProductFunction DotProduct;
++MatrixProductsFunction MatrixProducts;
+ 
+ static STRING_VAR(dotproduct, "auto", "Function used for calculation of dot product");
+ 
+@@ -139,6 +140,22 @@ static TFloat DotProductStdInnerProduct(const TFloat *u, const TFloat *v, int n)
+ 
+ static void SetDotProduct(DotProductFunction f, const IntSimdMatrix *m = nullptr) {
+   DotProduct = f;
++  MatrixProducts = nullptr;
++#if defined(HAVE_AVX) && defined(FAST_FLOAT)
++  if (f == DotProductAVX) {
++    MatrixProducts = MatrixProductsAVX;
++  }
++#endif
++#if defined(HAVE_AVX512F) && defined(FAST_FLOAT)
++  if (f == DotProductAVX512F) {
++    MatrixProducts = MatrixProductsAVX512F;
++  }
++#endif
++#if defined(__aarch64__) && defined(FAST_FLOAT)
++  if (f == DotProductNEON) {
++    MatrixProducts = MatrixProductsNEON;
++  }
++#endif
+   IntSimdMatrix::intSimdMatrix = m;
+ }
+ 
+diff --git a/src/arch/simddetect.h b/src/arch/simddetect.h
+index 5d4eb33..de32288 100644
+--- a/src/arch/simddetect.h
++++ b/src/arch/simddetect.h
+@@ -25,6 +25,13 @@ namespace tesseract {
+ // Function pointer for best calculation of dot product.
+ using DotProductFunction = TFloat (*)(const TFloat *, const TFloat *, int);
+ extern DotProductFunction DotProduct;
++// Computes v[i] = W.u[i] for each i below count, which is 1 to 8. A row of W has n
++// weights, which must be a multiple of 16, and then the bias, and is stride from
++// the next. Gives the same bits as DotProduct does, or is nullptr if there is
++// nothing that adds up in the same order.
++using MatrixProductsFunction = void (*)(const TFloat *w, int stride, int rows, int count,
++                                        const TFloat *const *u, int n, TFloat *const *v);
++extern MatrixProductsFunction MatrixProducts;
+ 
+ // Architecture detector. Add code here to detect any other architectures for
+ // SIMD-based faster dot product functions. Intended to be a single static
+diff --git a/src/ccmain/control.cpp b/src/ccmain/control.cpp
+index 454aa94..9ad6515 100644
+--- a/src/ccmain/control.cpp
++++ b/src/ccmain/control.cpp
+@@ -252,7 +252,11 @@ bool Tesseract::RecogAllWordsPassN(int pass_n, ETEXT_DESC *monitor, PAGE_RES_IT
+     }
+ #endif // ndef DISABLED_LEGACY_ENGINE
+ 
++    if (pass_n == 1 && monitor == nullptr) {
++      RunLinesAhead(*words, w);
++    }
+     classify_word_and_language(pass_n, pr_it, word);
++    word->line.reset();
+     if (tessedit_dump_choices || debug_noise_removal) {
+       tprintf("Pass%d: %s [%s]\n", pass_n, word->word->best_choice->unichar_string().c_str(),
+               word->word->best_choice->debug_string().c_str());
+@@ -1396,7 +1400,7 @@ void Tesseract::classify_word_pass1(const WordData &word_data, WERD_RES **in_wor
+       tessedit_ocr_engine_mode == OEM_TESSERACT_LSTM_COMBINED) {
+ #endif // def DISABLED_LEGACY_ENGINE
+     if (!(*in_word)->odd_size || tessedit_ocr_engine_mode == OEM_LSTM_ONLY) {
+-      LSTMRecognizeWord(*block, row, *in_word, out_words);
++      LSTMRecognizeWord(*block, row, *in_word, out_words, word_data.line.get());
+       if (!out_words->empty()) {
+         return; // Successful lstm recognition.
+       }
+diff --git a/src/ccmain/linerec.cpp b/src/ccmain/linerec.cpp
+index 91146df..1b98d38 100644
+--- a/src/ccmain/linerec.cpp
++++ b/src/ccmain/linerec.cpp
+@@ -225,10 +225,8 @@ ImageData *Tesseract::GetRectImage(const TBOX &box, const BLOCK &block, int padd
+   return new ImageData(vertical_text, box_pix);
+ }
+ 
+-// Recognizes a word or group of words, converting to WERD_RES in *words.
+-// Analogous to classify_word_pass1, but can handle a group of words as well.
+-void Tesseract::LSTMRecognizeWord(const BLOCK &block, ROW *row, WERD_RES *word,
+-                                  PointerVector<WERD_RES> *words) {
++// The part of the page that the network is to see for a word or group of words.
++TBOX Tesseract::LSTMWordBox(ROW *row, const WERD_RES *word) const {
+   TBOX word_box = word->word->bounding_box();
+   // Get the word image - no frills.
+   if (tessedit_pageseg_mode == PSM_SINGLE_WORD || tessedit_pageseg_mode == PSM_RAW_LINE) {
+@@ -244,6 +242,25 @@ void Tesseract::LSTMRecognizeWord(const BLOCK &block, ROW *row, WERD_RES *word,
+       word_box.set_top(baseline + row->x_height() + row->ascenders());
+     }
+   }
++  return word_box;
++}
++
++// How many lines the network runs on at once. With more, fewer are left alone when
++// the others have ended, but each takes up to 2 MB.
++const size_t kLinesAhead = 12;
++
++// Recognizes a word or group of words, converting to WERD_RES in *words.
++// Analogous to classify_word_pass1, but can handle a group of words as well.
++void Tesseract::LSTMRecognizeWord(const BLOCK &block, ROW *row, WERD_RES *word,
++                                  PointerVector<WERD_RES> *words, LineOutput *line) {
++  if (line != nullptr) {
++    lstm_recognizer_->DecodeLine(line->outputs, line->scale_factor, classify_debug_level > 0,
++                                 kWorstDictCertainty / kCertaintyScale, line->box, words,
++                                 lstm_choice_mode, lstm_choice_iterations);
++    SearchWords(words);
++    return;
++  }
++  TBOX word_box = LSTMWordBox(row, word);
+   ImageData *im_data = GetRectImage(word_box, block, kImagePadding, &word_box);
+   if (im_data == nullptr) {
+     return;
+@@ -258,6 +275,29 @@ void Tesseract::LSTMRecognizeWord(const BLOCK &block, ROW *row, WERD_RES *word,
+   SearchWords(words);
+ }
+ 
++void Tesseract::RunLinesAhead(std::vector<WordData> &words, size_t start) {
++  // With several languages, which one reads a line depends on the lines before.
++  if (start % kLinesAhead != 0 || !sub_langs_.empty() || classify_debug_level > 0 ||
++      tessedit_ocr_engine_mode != OEM_LSTM_ONLY || lstm_recognizer_->IsIntMode()) {
++    return;
++  }
++  std::vector<std::unique_ptr<ImageData>> images;
++  std::vector<std::shared_ptr<LineOutput>> lines;
++  const size_t end = std::min(start + kLinesAhead, words.size());
++  for (size_t w = start; w < end; ++w) {
++    auto line = std::make_shared<LineOutput>();
++    line->box = LSTMWordBox(words[w].row, words[w].word);
++    images.emplace_back(words[w].word->done ? nullptr
++                                            : GetRectImage(line->box, *words[w].block, kImagePadding,
++                                                           &line->box));
++    lines.push_back(line);
++  }
++  lstm_recognizer_->RunLines(images, tessedit_do_invert ? double(invert_threshold) : 0.0f, lines);
++  for (size_t w = start; w < end; ++w) {
++    words[w].line = lines[w - start];
++  }
++}
++
+ // Apply segmentation search to the given set of words, within the constraints
+ // of the existing ratings matrix. If there is already a best_choice on a word
+ // leaves it untouched and just sets the done/accepted etc flags.
+diff --git a/src/ccmain/tesseractclass.h b/src/ccmain/tesseractclass.h
+index 42f8feb..20ac1ed 100644
+--- a/src/ccmain/tesseractclass.h
++++ b/src/ccmain/tesseractclass.h
+@@ -148,6 +148,8 @@ struct TesseractStats {
+ };
+ 
+ // Struct to hold all the pointers to relevant data for processing a word.
++struct LineOutput;
++
+ struct WordData {
+   WordData() : word(nullptr), row(nullptr), block(nullptr), prev_word(nullptr) {}
+   explicit WordData(const PAGE_RES_IT &page_res_it)
+@@ -163,6 +165,7 @@ struct WordData {
+   BLOCK *block;
+   WordData *prev_word;
+   PointerVector<WERD_RES> lang_words;
++  std::shared_ptr<LineOutput> line; // Set by RunLinesAhead.
+ };
+ 
+ // Definition of a Tesseract WordRecognizer. The WordData provides the context
+@@ -367,10 +370,15 @@ public:
+   // is also returned to enable calculation of output bounding boxes.
+   ImageData *GetRectImage(const TBOX &box, const BLOCK &block, int padding,
+                           TBOX *revised_box) const;
++  // Helper gets the box to recognize for a word or group of words.
++  TBOX LSTMWordBox(ROW *row, const WERD_RES *word) const;
+   // Recognizes a word or group of words, converting to WERD_RES in *words.
+   // Analogous to classify_word_pass1, but can handle a group of words as well.
++  // line is what the network made of it, if it was run already.
+   void LSTMRecognizeWord(const BLOCK &block, ROW *row, WERD_RES *word,
+-                         PointerVector<WERD_RES> *words);
++                         PointerVector<WERD_RES> *words, LineOutput *line = nullptr);
++  // Runs the network on the next lines from words[start] on, several at once.
++  void RunLinesAhead(std::vector<WordData> &words, size_t start);
+   // Apply segmentation search to the given set of words, within the constraints
+   // of the existing ratings matrix. If there is already a best_choice on a word
+   // leaves it untouched and just sets the done/accepted etc flags.
+diff --git a/src/lstm/fullyconnected.cpp b/src/lstm/fullyconnected.cpp
+index 85989f4..3a16509 100644
+--- a/src/lstm/fullyconnected.cpp
++++ b/src/lstm/fullyconnected.cpp
+@@ -186,6 +186,34 @@ void FullyConnected::Forward(bool debug, const NetworkIO &input,
+ #endif
+ }
+ 
++// Several timesteps at a time, as none needs another.
++void FullyConnected::ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                                  NetworkScratch *scratch, std::vector<NetworkIO> &outputs) {
++  if (IsTraining() || weights_.is_int_mode()) {
++    Network::ForwardLines(inputs, randomizers, scratch, outputs);
++    return;
++  }
++  const int most = WeightMatrix::kMaxVectors;
++  const TFloat *u[most];
++  TFloat *v[most];
++  for (size_t line = 0; line < inputs.size(); ++line) {
++    NetworkIO &input = inputs[line], &output = outputs[line];
++    output.Resize(input, no_);
++    for (int t = 0; t < input.Width(); t += most) {
++      const int count = std::min(most, input.Width() - t);
++      for (int k = 0; k < count; ++k) {
++        u[k] = input.f(t + k);
++        v[k] = output.f(t + k);
++      }
++      weights_.MatrixDotVectors(count, u, v);
++      for (int k = 0; k < count; ++k) {
++        ForwardTimeStep(t + k, v[k]);
++      }
++    }
++    input = NetworkIO();
++  }
++}
++
+ // Components of Forward so FullyConnected can be reused inside LSTM.
+ void FullyConnected::SetupForward(const NetworkIO &input, const TransposedArray *input_transpose) {
+   // Softmax output is always float, so save the input type.
+diff --git a/src/lstm/fullyconnected.h b/src/lstm/fullyconnected.h
+index 0dbd460..681b7e2 100644
+--- a/src/lstm/fullyconnected.h
++++ b/src/lstm/fullyconnected.h
+@@ -89,6 +89,8 @@ public:
+   // See Network for a detailed discussion of the arguments.
+   void Forward(bool debug, const NetworkIO &input, const TransposedArray *input_transpose,
+                NetworkScratch *scratch, NetworkIO *output) override;
++  void ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                    NetworkScratch *scratch, std::vector<NetworkIO> &outputs) override;
+   // Components of Forward so FullyConnected can be reused inside LSTM.
+   void SetupForward(const NetworkIO &input, const TransposedArray *input_transpose);
+   void ForwardTimeStep(int t, TFloat *output_line);
+diff --git a/src/lstm/input.cpp b/src/lstm/input.cpp
+index 4f0731f..6737994 100644
+--- a/src/lstm/input.cpp
++++ b/src/lstm/input.cpp
+@@ -79,7 +79,7 @@ bool Input::Backward(bool debug, const NetworkIO &fwd_deltas, NetworkScratch *sc
+ // Returns nullptr on error.
+ /* static */
+ Image Input::PrepareLSTMInputs(const ImageData &image_data, const Network *network, int min_width,
+-                              TRand *randomizer, float *image_scale) {
++                              TRand *randomizer, float *image_scale, bool quiet) {
+   // Note that NumInputs() is defined as input image height.
+   int target_height = network->NumInputs();
+   int width, height;
+@@ -90,7 +90,9 @@ Image Input::PrepareLSTMInputs(const ImageData &image_data, const Network *netwo
+     return nullptr;
+   }
+   if (width < min_width || height < min_width) {
+-    tprintf("Image too small to scale!! (%dx%d vs min width of %d)\n", width, height, min_width);
++    if (!quiet) {
++      tprintf("Image too small to scale!! (%dx%d vs min width of %d)\n", width, height, min_width);
++    }
+     pix.destroy();
+     return nullptr;
+   }
+diff --git a/src/lstm/input.h b/src/lstm/input.h
+index 4ec870d..474cdf5 100644
+--- a/src/lstm/input.h
++++ b/src/lstm/input.h
+@@ -83,7 +83,7 @@ public:
+   /* static */
+   static Image PrepareLSTMInputs(const ImageData &image_data,
+                                  const Network *network, int min_width,
+-                                 TRand *randomizer, float *image_scale);
++                                 TRand *randomizer, float *image_scale, bool quiet = false);
+   // Converts the given pix to a NetworkIO of height and depth appropriate to
+   // the given StaticShape:
+   // If depth == 3, convert to 24 bit color, otherwise normalized grey.
+diff --git a/src/lstm/linethreads.h b/src/lstm/linethreads.h
+new file mode 100644
+index 0000000..bf0f603
+--- /dev/null
++++ b/src/lstm/linethreads.h
+@@ -0,0 +1,86 @@
++///////////////////////////////////////////////////////////////////////
++// File:        linethreads.h
++// Description: Threads that share the lines of a page.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++// http://www.apache.org/licenses/LICENSE-2.0
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++///////////////////////////////////////////////////////////////////////
++
++#ifndef TESSERACT_LSTM_LINETHREADS_H_
++#define TESSERACT_LSTM_LINETHREADS_H_
++
++#include <atomic>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++namespace tesseract {
++
++// The threads that all pages read at the same time have together.
++class LineThreads {
++public:
++  // While it lives, the page read by this thread counts as one, and may have
++  // others help as long as no more than most are at work in the program.
++  class Page {
++  public:
++    explicit Page(int most) {
++      most_ = most;
++      ++working_;
++    }
++    ~Page() {
++      most_ = 0;
++      --working_;
++    }
++  };
++
++  // This thread and those of up to wanted - 1 others that are free now.
++  explicit LineThreads(int wanted) {
++    int working = working_;
++    while (count_ < wanted && working < most_) {
++      if (working_.compare_exchange_weak(working, working + 1)) {
++        ++count_;
++        ++working;
++      }
++    }
++  }
++  ~LineThreads() {
++    working_ -= count_ - 1;
++  }
++  int count() const {
++    return count_;
++  }
++
++  // Calls work with 0 to count() - 1, each on a thread of its own, and returns when
++  // all are done. If no thread can be had, there are fewer calls, but one at least.
++  template <class Work>
++  void Run(const Work &work) const {
++    std::vector<std::thread> others;
++    others.reserve(count_ - 1);
++    try {
++      for (int i = 1; i < count_; ++i) {
++        others.emplace_back([&work, i] { work(i); });
++      }
++    } catch (const std::system_error &) {
++    }
++    work(0);
++    for (auto &other : others) {
++      other.join();
++    }
++  }
++
++private:
++  int count_ = 1;
++  static inline std::atomic<int> working_{0};
++  static inline thread_local int most_ = 0;
++};
++
++} // namespace tesseract.
++
++#endif // TESSERACT_LSTM_LINETHREADS_H_
+diff --git a/src/lstm/lstm.cpp b/src/lstm/lstm.cpp
+index 11722d7..ca52cd5 100644
+--- a/src/lstm/lstm.cpp
++++ b/src/lstm/lstm.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "fullyconnected.h"
+ #include "functions.h"
++#include "linethreads.h"
+ #include "networkscratch.h"
+ #include "tprintf.h"
+ 
+@@ -502,6 +503,110 @@ void LSTM::Forward(bool debug, const NetworkIO &input, const TransposedArray *in
+ #endif
+ }
+ 
++// Forward for several lines, or for the many short rows of a summary, in step, so
++// that they share each read of the weights: those of the largest layer don't fit
++// in the cache. A row that ends makes room for the next one.
++void LSTM::ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                        NetworkScratch *scratch, std::vector<NetworkIO> &outputs) {
++  if (!RunsLinesTogether()) {
++    Network::ForwardLines(inputs, randomizers, scratch, outputs);
++    return;
++  }
++  // The timesteps [t, end) of a line, without what came before them.
++  struct Row {
++    const NetworkIO *input;
++    NetworkIO *output;
++    int t, end;
++  };
++  std::vector<Row> rows;
++  for (size_t i = 0; i < inputs.size(); ++i) {
++    if (type_ == NT_LSTM_SUMMARY) {
++      outputs[i].ResizeXTo1(inputs[i], no_);
++    } else {
++      outputs[i].Resize(inputs[i], no_);
++    }
++    const int width = inputs[i].stride_map().Size(FD_WIDTH);
++    for (int t = 0; t < inputs[i].Width(); t += width) {
++      rows.push_back({&inputs[i], &outputs[i], t, t + width});
++    }
++  }
++  // The longest first, so that few are left alone at the end.
++  std::stable_sort(rows.begin(), rows.end(),
++                   [](const Row &a, const Row &b) { return a.end - a.t > b.end - b.t; });
++  // What a row has at a timestep: its input with the last output behind it, the
++  // lines of the gates, and its state.
++  const int size = na_ + GFS * ns_ + ns_;
++  // Other threads help if there is work for more than about a millisecond, and for
++  // each of them enough lines to share the weights.
++  size_t steps = 0;
++  for (const Row &row : rows) {
++    steps += row.end - row.t;
++  }
++  LineThreads threads(steps * na_ * ns_ > 5000000 ? (rows.size() + 3) / 4 : 1);
++  const int most = std::min<int>(WeightMatrix::kMaxVectors,
++                                 (rows.size() + threads.count() - 1) / threads.count());
++  std::vector<TFloat> memory(threads.count() * most * size);
++  std::atomic<size_t> next{0};
++  // Allocates nothing, as a thread that fails would end the program.
++  threads.Run([&](int thread) {
++    TFloat *const lines = &memory[thread * most * size];
++    Row now[WeightMatrix::kMaxVectors];
++    int count = 0;
++    for (;;) {
++      for (size_t i; count < most && (i = next++) < rows.size(); ++count) {
++        ZeroVector<TFloat>(size, lines + count * size);
++        now[count] = rows[i];
++      }
++      if (count == 0) {
++        return;
++      }
++      const TFloat *u[WeightMatrix::kMaxVectors];
++      for (int k = 0; k < count; ++k) {
++        CopyVector(ni_, now[k].input->f(now[k].t), lines + k * size);
++        u[k] = lines + k * size;
++      }
++      for (int w = 0; w < GFS; ++w) {
++        TFloat *v[WeightMatrix::kMaxVectors];
++        for (int k = 0; k < count; ++k) {
++          v[k] = lines + k * size + na_ + w * ns_;
++        }
++        gate_weights_[w].MatrixDotVectors(count, u, v);
++      }
++      for (int k = count - 1; k >= 0; --k) {
++        TFloat *in = lines + k * size;
++        TFloat *gates = in + na_, *state = gates + GFS * ns_, *out = in + ni_;
++        // The same steps as in Forward.
++        FuncInplace<GFunc>(ns_, gates + CI * ns_);
++        FuncInplace<FFunc>(ns_, gates + GI * ns_);
++        FuncInplace<FFunc>(ns_, gates + GF1 * ns_);
++        FuncInplace<FFunc>(ns_, gates + GO * ns_);
++        MultiplyVectorsInPlace(ns_, gates + GF1 * ns_, state);
++        MultiplyAccumulate(ns_, gates + CI * ns_, gates + GI * ns_, state);
++        ClipVector<TFloat>(ns_, -kStateClip, kStateClip, state);
++        FuncMultiply<HFunc>(state, gates + GO * ns_, ns_, out);
++        Row &row = now[k];
++        ++row.t;
++        if (type_ != NT_LSTM_SUMMARY) {
++          row.output->WriteTimeStep(row.t - 1, out);
++        } else if (row.t == row.end) {
++          row.output->WriteTimeStep(row.end / row.input->stride_map().Size(FD_WIDTH) - 1, out);
++        }
++        if (row.t == row.end) {
++          // The last row, which is done with this step, takes its place.
++          --count;
++          if (k < count) {
++            CopyVector(size, lines + count * size, in);
++            row = now[count];
++          }
++        }
++      }
++    }
++  });
++  for (auto &input : inputs) {
++    input = NetworkIO();
++  }
++}
++
+ // Runs backward propagation of errors on the deltas line.
+ // See NetworkCpp for a detailed discussion of the arguments.
+ bool LSTM::Backward(bool debug, const NetworkIO &fwd_deltas, NetworkScratch *scratch,
+diff --git a/src/lstm/lstm.h b/src/lstm/lstm.h
+index 7f7cace..88b1158 100644
+--- a/src/lstm/lstm.h
++++ b/src/lstm/lstm.h
+@@ -98,6 +98,11 @@ public:
+   // See Network for a detailed discussion of the arguments.
+   void Forward(bool debug, const NetworkIO &input, const TransposedArray *input_transpose,
+                NetworkScratch *scratch, NetworkIO *output) override;
++  void ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                    NetworkScratch *scratch, std::vector<NetworkIO> &outputs) override;
++  bool RunsLinesTogether() const override {
++    return !IsTraining() && !Is2D() && softmax_ == nullptr && !gate_weights_[CI].is_int_mode();
++  }
+ 
+   // Runs backward propagation of errors on the deltas line.
+   // See Network for a detailed discussion of the arguments.
+diff --git a/src/lstm/lstmrecognizer.cpp b/src/lstm/lstmrecognizer.cpp
+index a693ec5..e59cf91 100644
+--- a/src/lstm/lstmrecognizer.cpp
++++ b/src/lstm/lstmrecognizer.cpp
+@@ -255,6 +255,14 @@ void LSTMRecognizer::RecognizeLine(const ImageData &image_data,
+   if (!RecognizeLine(image_data, invert_threshold, debug, false, false, &scale_factor, &inputs, &outputs)) {
+     return;
+   }
++  DecodeLine(outputs, scale_factor, debug, worst_dict_cert, line_box, words, lstm_choice_mode,
++             lstm_choice_amount);
++}
++
++void LSTMRecognizer::DecodeLine(const NetworkIO &outputs, float scale_factor, bool debug,
++                                double worst_dict_cert, const TBOX &line_box,
++                                PointerVector<WERD_RES> *words, int lstm_choice_mode,
++                                int lstm_choice_amount) {
+   if (search_ == nullptr) {
+     search_ = new RecodeBeamSearch(recoder_, null_char_, SimpleTextOutput(), dict_);
+   }
+@@ -389,6 +397,66 @@ bool LSTMRecognizer::RecognizeLine(const ImageData &image_data,
+   return true;
+ }
+ 
++// Does what RecognizeLine above does, but each step for all lines.
++void LSTMRecognizer::RunLines(const std::vector<std::unique_ptr<ImageData>> &images,
++                              float invert_threshold,
++                              std::vector<std::shared_ptr<LineOutput>> &lines) {
++  const int min_width = network_->XScaleFactor();
++  std::vector<Image> pixes;
++  std::vector<LineOutput *> found;
++  for (size_t i = 0; i < images.size(); ++i) {
++    float scale = 0.0f;
++    Image pix = images[i] == nullptr ? Image(nullptr)
++                                     : Input::PrepareLSTMInputs(*images[i], network_, min_width,
++                                                                &randomizer_, &scale, true);
++    if (pix == nullptr) {
++      lines[i].reset();
++      continue;
++    }
++    lines[i]->scale_factor = min_width / scale;
++    pixes.push_back(pix);
++    found.push_back(lines[i].get());
++  }
++  auto run = [this](const std::vector<Image> &pixes) {
++    std::vector<NetworkIO> inputs(pixes.size()), outputs(pixes.size());
++    std::vector<TRand> randomizers;
++    for (size_t i = 0; i < pixes.size(); ++i) {
++      SetRandomSeed();
++      Input::PreparePixInput(network_->InputShape(), pixes[i], &randomizer_, &inputs[i]);
++      randomizers.push_back(randomizer_);
++    }
++    network_->ForwardLines(inputs, randomizers, &scratch_space_, outputs);
++    return outputs;
++  };
++  std::vector<NetworkIO> outputs = run(pixes);
++  // Check for auto inversion.
++  std::vector<Image> inverted;
++  std::vector<std::pair<LineOutput *, float>> doubtful;
++  for (size_t i = 0; i < found.size(); ++i) {
++    found[i]->outputs = std::move(outputs[i]);
++    float pos_min, pos_mean, pos_sd;
++    if (invert_threshold > 0.0f) {
++      OutputStats(found[i]->outputs, &pos_min, &pos_mean, &pos_sd);
++      if (pos_mean < invert_threshold) {
++        pixInvert(pixes[i], pixes[i]);
++        inverted.push_back(pixes[i]);
++        doubtful.emplace_back(found[i], pos_mean);
++      }
++    }
++  }
++  outputs = run(inverted);
++  for (size_t i = 0; i < doubtful.size(); ++i) {
++    float inv_min, inv_mean, inv_sd;
++    OutputStats(outputs[i], &inv_min, &inv_mean, &inv_sd);
++    if (inv_mean > doubtful[i].second) {
++      doubtful[i].first->outputs = std::move(outputs[i]);
++    }
++  }
++  for (auto &pix : pixes) {
++    pix.destroy();
++  }
++}
++
+ // Converts an array of labels to utf-8, whether or not the labels are
+ // augmented with character boundaries.
+ std::string LSTMRecognizer::DecodeLabels(const std::vector<int> &labels) {
+diff --git a/src/lstm/lstmrecognizer.h b/src/lstm/lstmrecognizer.h
+index 4234cf3..0dd7c50 100644
+--- a/src/lstm/lstmrecognizer.h
++++ b/src/lstm/lstmrecognizer.h
+@@ -25,9 +25,12 @@
+ #include "networkscratch.h"
+ #include "params.h"
+ #include "recodebeam.h"
++#include "rect.h"
+ #include "series.h"
+ #include "unicharcompress.h"
+ 
++#include <memory>
++
+ class BLOB_CHOICE_IT;
+ struct Pix;
+ class ROW_RES;
+@@ -40,6 +43,13 @@ namespace tesseract {
+ class Dict;
+ class ImageData;
+ 
++// What the network makes of a line, before the search for its words.
++struct LineOutput {
++  TBOX box;
++  float scale_factor;
++  NetworkIO outputs;
++};
++
+ // Enum indicating training mode control flags.
+ enum TrainingFlags {
+   TF_INT_MODE = 1,
+@@ -253,6 +263,17 @@ public:
+                      const TBOX &line_box, PointerVector<WERD_RES> *words, int lstm_choice_mode = 0,
+                      int lstm_choice_amount = 5);
+ 
++  // The second half of RecognizeLine: finds the words in what the network made of
++  // the line.
++  void DecodeLine(const NetworkIO &outputs, float scale_factor, bool debug, double worst_dict_cert,
++                  const TBOX &line_box, PointerVector<WERD_RES> *words, int lstm_choice_mode,
++                  int lstm_choice_amount);
++  // The first half of it for several lines at once, which is faster than one by
++  // one and gives the same. Without a message, resets those of lines for which it
++  // can't be done. images may have nullptr for lines to leave out.
++  void RunLines(const std::vector<std::unique_ptr<ImageData>> &images, float invert_threshold,
++                std::vector<std::shared_ptr<LineOutput>> &lines);
++
+   // Helper computes min and mean best results in the output.
+   void OutputStats(const NetworkIO &outputs, float *min_output, float *mean_output, float *sd);
+   // Recognizes the image_data, returning the labels,
+diff --git a/src/lstm/network.cpp b/src/lstm/network.cpp
+index cfddbfd..493bd0d 100644
+--- a/src/lstm/network.cpp
++++ b/src/lstm/network.cpp
+@@ -143,6 +143,17 @@ void Network::SetRandomizer(TRand *randomizer) {
+   randomizer_ = randomizer;
+ }
+ 
++// Forward for several lines, here one after the other.
++void Network::ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                           NetworkScratch *scratch, std::vector<NetworkIO> &outputs) {
++  for (size_t i = 0; i < inputs.size(); ++i) {
++    std::swap(*randomizer_, randomizers[i]);
++    Forward(false, inputs[i], nullptr, scratch, &outputs[i]);
++    std::swap(*randomizer_, randomizers[i]);
++    inputs[i] = NetworkIO();
++  }
++}
++
+ // Sets needs_to_backprop_ to needs_backprop and returns true if
+ // needs_backprop || any weights in this network so the next layer forward
+ // can be told to produce backprop for this layer if needed.
+diff --git a/src/lstm/network.h b/src/lstm/network.h
+index 353b110..9e113aa 100644
+--- a/src/lstm/network.h
++++ b/src/lstm/network.h
+@@ -267,6 +267,16 @@ public:
+                        const TransposedArray *input_transpose,
+                        NetworkScratch *scratch, NetworkIO *output) = 0;
+ 
++  // Forward for several lines, with the results it has for each alone. Takes the
++  // memory of the inputs. randomizers holds the state of the random number
++  // generator for each line. Not for training.
++  virtual void ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                            NetworkScratch *scratch, std::vector<NetworkIO> &outputs);
++  // Whether that is faster than one line after the other.
++  virtual bool RunsLinesTogether() const {
++    return false;
++  }
++
+   // Runs backward propagation of errors on fwdX_deltas.
+   // Note that fwd_deltas and back_deltas are both 2-d arrays as with Forward.
+   // Returns false if back_deltas was not set, due to there being no point in
+diff --git a/src/lstm/plumbing.h b/src/lstm/plumbing.h
+index 0b3442b..0afc489 100644
+--- a/src/lstm/plumbing.h
++++ b/src/lstm/plumbing.h
+@@ -22,6 +22,8 @@
+ #include "matrix.h"
+ #include "network.h"
+ 
++#include <algorithm>
++
+ namespace tesseract {
+ 
+ // Holds a collection of other networks and forwards calls to each of them.
+@@ -98,6 +100,11 @@ public:
+   // Provides debug output on the weights.
+   void DebugWeights() override;
+ 
++  bool RunsLinesTogether() const override {
++    return std::any_of(stack_.begin(), stack_.end(),
++                       [](const Network *layer) { return layer->RunsLinesTogether(); });
++  }
++
+   // Returns the current stack.
+   const std::vector<Network *> &stack() const {
+     return stack_;
+diff --git a/src/lstm/reversed.cpp b/src/lstm/reversed.cpp
+index 1ba3169..e4d427d 100644
+--- a/src/lstm/reversed.cpp
++++ b/src/lstm/reversed.cpp
+@@ -58,6 +58,21 @@ void Reversed::Forward(bool debug, const NetworkIO &input, const TransposedArray
+   ReverseData(*rev_output, output);
+ }
+ 
++void Reversed::ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                            NetworkScratch *scratch, std::vector<NetworkIO> &outputs) {
++  for (auto &input : inputs) {
++    NetworkIO reversed;
++    ReverseData(input, &reversed);
++    input = std::move(reversed);
++  }
++  stack_[0]->ForwardLines(inputs, randomizers, scratch, outputs);
++  for (auto &output : outputs) {
++    NetworkIO reversed;
++    ReverseData(output, &reversed);
++    output = std::move(reversed);
++  }
++}
++
+ // Runs backward propagation of errors on the deltas line.
+ // See NetworkCpp for a detailed discussion of the arguments.
+ bool Reversed::Backward(bool debug, const NetworkIO &fwd_deltas, NetworkScratch *scratch,
+diff --git a/src/lstm/reversed.h b/src/lstm/reversed.h
+index 27857e8..cc3882c 100644
+--- a/src/lstm/reversed.h
++++ b/src/lstm/reversed.h
+@@ -74,6 +74,8 @@ public:
+   // See Network for a detailed discussion of the arguments.
+   void Forward(bool debug, const NetworkIO &input, const TransposedArray *input_transpose,
+                NetworkScratch *scratch, NetworkIO *output) override;
++  void ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                    NetworkScratch *scratch, std::vector<NetworkIO> &outputs) override;
+ 
+   // Runs backward propagation of errors on the deltas line.
+   // See Network for a detailed discussion of the arguments.
+diff --git a/src/lstm/series.cpp b/src/lstm/series.cpp
+index 25b0d27..1eda723 100644
+--- a/src/lstm/series.cpp
++++ b/src/lstm/series.cpp
+@@ -124,6 +124,36 @@ void Series::Forward(bool debug, const NetworkIO &input, const TransposedArray *
+   }
+ }
+ 
++void Series::ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                          NetworkScratch *scratch, std::vector<NetworkIO> &outputs) {
++  for (size_t from = 0, to; from < stack_.size(); from = to) {
++    if (from > 0) {
++      inputs.swap(outputs);
++    }
++    to = from + 1;
++    if (stack_[from]->RunsLinesTogether()) {
++      stack_[from]->ForwardLines(inputs, randomizers, scratch, outputs);
++      continue;
++    }
++    // The other layers take one line after the other, as the first ones need much
++    // more memory for a line than what they hand on.
++    while (to < stack_.size() && !stack_[to]->RunsLinesTogether()) {
++      ++to;
++    }
++    for (size_t i = 0; i < inputs.size(); ++i) {
++      std::vector<NetworkIO> input(1), output(1);
++      std::vector<TRand> randomizer(1, randomizers[i]);
++      output[0] = std::move(inputs[i]);
++      for (size_t layer = from; layer < to; ++layer) {
++        input.swap(output);
++        stack_[layer]->ForwardLines(input, randomizer, scratch, output);
++      }
++      outputs[i] = std::move(output[0]);
++      randomizers[i] = randomizer[0];
++    }
++  }
++}
++
+ // Runs backward propagation of errors on the deltas line.
+ // See NetworkCpp for a detailed discussion of the arguments.
+ bool Series::Backward(bool debug, const NetworkIO &fwd_deltas, NetworkScratch *scratch,
+diff --git a/src/lstm/series.h b/src/lstm/series.h
+index fc63f28..34058e2 100644
+--- a/src/lstm/series.h
++++ b/src/lstm/series.h
+@@ -72,6 +72,8 @@ public:
+   // See Network for a detailed discussion of the arguments.
+   void Forward(bool debug, const NetworkIO &input, const TransposedArray *input_transpose,
+                NetworkScratch *scratch, NetworkIO *output) override;
++  void ForwardLines(std::vector<NetworkIO> &inputs, std::vector<TRand> &randomizers,
++                    NetworkScratch *scratch, std::vector<NetworkIO> &outputs) override;
+ 
+   // Runs backward propagation of errors on the deltas line.
+   // See Network for a detailed discussion of the arguments.
+diff --git a/src/lstm/weightmatrix.cpp b/src/lstm/weightmatrix.cpp
+index 8625526..cc98fe3 100644
+--- a/src/lstm/weightmatrix.cpp
++++ b/src/lstm/weightmatrix.cpp
+@@ -390,6 +390,23 @@ void WeightMatrix::MatrixDotVector(const TFloat *u, TFloat *v) const {
+   MatrixDotVectorInternal(wf_, true, false, u, v);
+ }
+ 
++void WeightMatrix::MatrixDotVectors(int count, const TFloat *const *u, TFloat *const *v) const {
++  assert(!int_mode_ && count <= kMaxVectors);
++  const int extent = wf_.dim2() - 1;
++  if (MatrixProducts != nullptr && extent % 16 == 0) {
++    MatrixProducts(wf_[0], wf_.dim2(), wf_.dim1(), count, u, extent, v);
++    return;
++  }
++  for (int i = 0; i < wf_.dim1(); ++i) {
++    const TFloat *wi = wf_[i];
++    for (int k = 0; k < count; ++k) {
++      TFloat total = DotProduct(wi, u[k], extent);
++      total += wi[extent]; // The bias value.
++      v[k][i] = total;
++    }
++  }
++}
++
+ void WeightMatrix::MatrixDotVector(const int8_t *u, TFloat *v) const {
+   assert(int_mode_);
+   if (IntSimdMatrix::intSimdMatrix) {
+diff --git a/src/lstm/weightmatrix.h b/src/lstm/weightmatrix.h
+index a2cdaa5..fece62d 100644
+--- a/src/lstm/weightmatrix.h
++++ b/src/lstm/weightmatrix.h
+@@ -135,6 +135,10 @@ public:
+   // Asserts that the call matches what we have.
+   void MatrixDotVector(const TFloat *u, TFloat *v) const;
+   void MatrixDotVector(const int8_t *u, TFloat *v) const;
++  // MatrixDotVector for each of the first count (up to kMaxVectors) of u and v.
++  // They share each read of the weights, which may not fit in the cache.
++  static constexpr int kMaxVectors = 8;
++  void MatrixDotVectors(int count, const TFloat *const *u, TFloat *const *v) const;
+   // MatrixDotVector for peep weights, MultiplyAccumulate adds the
+   // component-wise products of *this[0] and v to inout.
+   void MultiplyAccumulate(const TFloat *v, TFloat *inout);

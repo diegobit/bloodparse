@@ -126,7 +126,7 @@ priv fn picture_of(name: str) -> OcrPixels needs { Pdfium, std.sys.Fs } fails { 
 }
 
 test "Tesseract reads a scan" {
-    provide { std.sys.Host, Pdfium, Resvg, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata") } {
+    provide { std.sys.Host, Pdfium, Resvg, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata", 1) } {
         assert OcrEngine.prefers_grayscale()
         let image = picture_of("receipt_scan.pdf")?
         let words = OcrEngine.recognize(image, OcrOptions { language: "en", dpi: 150.0 })?
@@ -138,8 +138,24 @@ test "Tesseract reads a scan" {
     }
 }
 
+test "threads that share the lines of a page change nothing" {
+    provide { std.sys.Host, Pdfium, Resvg, Tesseract } {
+        let image = picture_of("receipt_scan.pdf")?
+        let alone = read_words("vendor/tessdata", "eng", image, 150.0, 1)?
+        assert !alone.is_empty()
+        for workers in [0u64, 3, 100000] {
+            let shared = read_words("vendor/tessdata", "eng", image, 150.0, workers)?
+            assert shared.len() == alone.len()
+            for i in 0..alone.len() {
+                assert shared[i].text == alone[i].text && shared[i].bbox == alone[i].bbox
+                assert shared[i].confidence == alone[i].confidence
+            }
+        }
+    }
+}
+
 test "Tesseract's failures are errors" {
-    provide { std.sys.Host, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata") } {
+    provide { std.sys.Host, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata", 1) } {
         let options = OcrOptions { language: "eng", dpi: 150.0 }
         let empty = try OcrEngine.recognize(OcrPixels { data: [], width: 0, height: 0, grayscale: true, dpi: 150.0 }, options)
         assert empty is .Err(e) && e.message == "Invalid dimensions"
@@ -151,6 +167,6 @@ test "Tesseract's failures are errors" {
         defer std.r#test.TempDir.close(move dir)?
         std.sys.Fs.write(dir.join("eng.traineddata"), std.bytes.of_str("no data"))?
         let image = OcrPixels { data: Vec.filled(100, 255u8), width: 10, height: 10, grayscale: true, dpi: 150.0 }
-        assert (try read_words(dir.path(), "eng", image, 150.0)) is .Err(f) && f.message == "Failed to initialize Tesseract"
+        assert (try read_words(dir.path(), "eng", image, 150.0, 1)) is .Err(f) && f.message == "Failed to initialize Tesseract"
     }
 }

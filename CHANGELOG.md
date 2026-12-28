@@ -28,6 +28,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 ### Speed
 - PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
   timed on. That was on one machine
+- The built-in OCR takes about half the time, with the same words
 - A few pages of a long manual with thousands of bookmarks come up to 16 times sooner
 - Long tagged PDFs to text and JSON take up to half the time
 - A page with thousands of colored shapes with white borders is read faster: one of county maps went from 155 to 16 seconds

@@ -127,6 +127,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] The built-in OCR takes about half the processor time, with the same words, boxes and confidences to the last bit:
+      Tesseract reads 12 lines of a page at once, as its weights don't fit in the processor's cache and were read again
+      for each line (`scripts/tesseract_lines.patch`). Where there are fewer pages than workers, those left over help with
+      the lines. On 4 cores with AVX-512 and pages of 150 dpi, one scanned page went from 7.3 to 2.8 s, 6 pages from 6.2 to
+      3.5 s and 25 from 34 to 18 s. Not for several languages at once, nor for language data other than "best"
 - [x] Reading a few pages of a long manual no longer waits for its bookmarks. The first page of Intel's manual (5,364 pages,
       4,106 bookmarks) as text takes 0.12 s in place of 1.85 s, as text doesn't show them, and as JSON or Markdown 0.48 s.
       It needs a million bookmarks times pages, a file of at most 32 MB that isn't encrypted, and a page tree without
