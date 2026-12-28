@@ -31,7 +31,7 @@ if [ ! -f "vendor/lib/$lib" ]; then
 fi
 scripts/build_tesseract.sh # takes a few minutes the first time
 scripts/build_resvg.sh
-# For the tests and scripts/compare_tesseract.py. bp itself downloads what it needs; see README.md.
+# For the tests and scripts/compare_tesseract.py. bp itself downloads what it needs; see docs/usage.md.
 eng=vendor/tessdata/eng.traineddata
 if [ ! -f "$eng" ]; then
   mkdir -p vendor/tessdata
@@ -40,7 +40,7 @@ if [ ! -f "$eng" ]; then
   [ "${got%% *}" = 8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba ] || { echo "eng.traineddata checksum mismatch" >&2; exit 1; }
   mv "$eng.part" "$eng"
 fi
-# For scripts/compare_ocria.py. bp uses the one that ORT_DYLIB_PATH names; see README.md.
+# For scripts/compare_ocria.py. bp uses the one that ORT_DYLIB_PATH names; see docs/usage.md.
 if [ "$(uname -sm)" = "Linux x86_64" ] && [ ! -f vendor/onnxruntime/libonnxruntime.so ]; then
   ort=onnxruntime-linux-x64-1.31.1
   mkdir -p vendor/onnxruntime

@@ -173,6 +173,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       worker (`scripts/check_wasm_browser.mjs`); other browsers were not tried. Left out: the engine ocria-nano with its
       table model, SVG files, and layout blocks. Small differences are listed in
       [packages/wasm/README.md](packages/wasm/README.md). It isn't published
+- [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
+      What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
 
 ## Open decisions
 - Name: `bloodparse` is a placeholder

@@ -40,6 +40,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   compares with what LiteParse's WebAssembly package gave; with `--with DIR PDF...` with a build of it
 - `scripts/benchmark.py` measures speed, memory, size and build times against LiteParse and writes the table in
   `BENCHMARKS.md` (about 45 minutes, on an otherwise idle machine). Don't write numbers there by hand
+- `scripts/readme_images.py` draws the README's pictures in `docs/images`. Run it after the table in `BENCHMARKS.md`
+  changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf`. Don't edit the pictures by hand
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`

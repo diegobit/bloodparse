@@ -1,122 +1,125 @@
-# bloodparse
+<h1 align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+  <img src="docs/images/banner-light.svg" width="100%" alt="bloodparse. A PDF page hangs like a blood bag. A tube runs from it to three vials, which fill with text, JSON and Markdown.">
+</picture>
+</h1>
 
-A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's local document parser,
-to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
+<p align="center">
+  <b>Draws the text, tables and layout out of documents, on your own machine.</b><br>
+  A port of LlamaIndex's <a href="https://github.com/run-llama/liteparse">LiteParse</a> to the
+  <a href="https://github.com/anomalyco/blood">Blood</a> programming language, on top of PDFium.
+</p>
 
-**Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text,
-JSON or Markdown. Word, Excel, PowerPoint and similar files are read too, if LibreOffice is installed, and
-pictures such as PNG, JPEG, TIFF and SVG. Scans and other pages without usable text are read with OCR, by the built-in
-Tesseract or a server of yours.
-See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
-Blood is pre-alpha, so don't use this in production.
+<p align="center">
+  <a href="https://github.com/doug-andrade/bloodparse/actions/workflows/ci.yml"><img src="https://github.com/doug-andrade/bloodparse/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood_0.0.25-c8102e?labelColor=1b0f11" alt="Written in Blood 0.0.25"></a>
+  <a href="ROADMAP.md"><img src="https://img.shields.io/badge/ports-LiteParse_2.26.0-c8102e?labelColor=1b0f11" alt="Ports LiteParse 2.26.0"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/runs_on-Linux_x86--64-8a0c1f?labelColor=1b0f11" alt="Runs on Linux x86-64"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-8a0c1f?labelColor=1b0f11" alt="License: Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-goes-in-what-comes-out">Formats</a> ·
+  <a href="#blood-work">Benchmarks</a> ·
+  <a href="docs/usage.md">Guide</a> ·
+  <a href="ROADMAP.md">Roadmap</a>
+</p>
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/before-after-dark.svg">
+  <img src="docs/images/before-after-light.svg" width="100%" alt="On the left, a page of a made-up lab report, with a red box around each piece of text that bloodparse found. On the right, the Markdown it made: headings, a paragraph with bold text, a table of four blood tests and a numbered list.">
+</picture>
+</p>
+
+<p align="center"><sub>Real output, from <code>./bp parse docs/images/blood_count.pdf --no-ocr --format markdown</code></sub></p>
+
+> [!WARNING]
+> **Early work, on a pre-alpha language: don't use it in production.** It is tested on Linux x86-64 only. macOS on Apple
+> Silicon is untested, and so are real paper scans and photos, but for a few pages.
+
+## Quick start
+
+You need Clang 16 or later, CMake and Rust. The setup script gets the rest: Blood, PDFium, Tesseract and resvg.
 
 ```sh
-scripts/setup.sh                      # Blood 0.0.25, PDFium, Tesseract and resvg; needs Clang 16+, CMake and Rust
+scripts/setup.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
 export LD_LIBRARY_PATH=vendor/lib
-./bp parse fixtures/pdf/sample.pdf --no-ocr                  # text
-./bp parse fixtures/pdf/sample.pdf --no-ocr --format json    # text with boxes, fonts and bookmarks
-./bp parse fixtures/pdf/sample.pdf --no-ocr --format markdown  # headings, lists, tables and figures
-./bp parse report.docx --no-ocr                              # an Office file, with LibreOffice
-./bp batch-parse fixtures/pdf out --no-ocr                   # every document in a directory
-./bp screenshot fixtures/pdf/sample.pdf -o screenshots       # each page as a PNG file
-./bp is-complex fixtures/pdf/receipt_scan.pdf                # which pages need OCR, and why
-./bp parse fixtures/pdf/receipt_scan.pdf                     # a scan, read with OCR
 ```
 
-The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
-`-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
+Then draw some:
 
-It aims to give the output LiteParse gives, but for some bugs of LiteParse that are fixed here: see
-[DIFFERENCES.md](DIFFERENCES.md).
+```sh
+./bp parse report.pdf                      # text, laid out as on the page
+./bp parse report.pdf --format markdown    # headings, lists, tables and figures
+./bp parse report.pdf --format json        # text with boxes, fonts and bookmarks
+./bp batch-parse reports out               # every document in a directory
+./bp screenshot report.pdf -o pages        # each page as a PNG file
+./bp is-complex report.pdf                 # which pages need OCR, and why
+```
 
-## From Python and Node
-There are packages for both, with the interface of LiteParse's own: see [packages/README.md](packages/README.md). They aren't
-published, so build them with `scripts/build_packages.sh`. For now they are for Linux on x86-64.
+OCR is on by default, for the pages that need it. The first time, it downloads 15 MB for English. `--no-ocr` turns it off.
 
-## Office files
-LibreOffice makes a PDF of a Word, Excel, PowerPoint, OpenDocument, RTF or CSV file first, as in LiteParse. Install it with
-`apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
-one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
-other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.
+## What goes in, what comes out
 
-## Pictures
-PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files are read too, as a PDF of one page: the text comes from OCR, so
-`--no-ocr` finds none. Of a file with several pages or frames, only the first is read, as in LiteParse. A picture counts
-as 150 dpi if a PNG or JPEG file doesn't say otherwise. One whose pixels would take more than 512 MB is refused.
+| In | Read with |
+|:---|:---|
+| **PDF** | PDFium |
+| **Scans**, and pages without usable text | OCR: the built-in Tesseract, or [a server of yours](docs/usage.md#with-a-server) |
+| **PNG, JPEG, GIF, BMP, TIFF, WebP, SVG** | OCR, as a PDF of one page |
+| **Word, Excel, PowerPoint, OpenDocument, RTF, CSV** | LibreOffice, if it is [installed](docs/usage.md#office-files) |
 
-An SVG file can name pictures in other files on this computer. LiteParse shows them, but here they are left out, so that
-nobody can send an SVG file to see pictures they mustn't. `--svg-linked-pictures` shows them, for SVG files you trust.
-Pictures inside the SVG file itself are always shown.
+| Out | What you get |
+|:---|:---|
+| **Text** | Lines and columns where they are on the page |
+| **JSON** | Each piece of text with its box, font and size, and the bookmarks |
+| **Markdown** | Headings, lists, links, tables, figures, code, and math set by TeX as LaTeX |
+| **PNG** | Pictures of the pages |
+| **Extras** | [Annotations, form fields, images and more](docs/usage.md#more-options), if you ask |
 
-Some made-up SVG files fill the memory, never finish or end the program, and a `batch-parse` with it, as in LiteParse.
-Read those of strangers only one at a time, with a limit on memory and time that you set around `bp`.
+There are packages for [Python and Node](packages/README.md), and for [the browser](packages/wasm/README.md) with
+WebAssembly. They aren't published yet, so you build them yourself.
 
-## OCR
-OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract
-5.5.2, built by `scripts/setup.sh` with the settings LiteParse uses, so both read the same text.
+## Blood work
 
-Tesseract needs a file for each language, which is downloaded the first time it is used: 15 MB for English, 2 to 101 MB
-for others. The files are kept in `~/.tesseract-rs/tessdata`, which LiteParse uses too, or in the folder that
-`--tessdata-path` or the variable `TESSDATA_PREFIX` names. They come from
-[tessdata_best](https://github.com/tesseract-ocr/tessdata_best), and one whose hash isn't the expected one is refused.
-Without a direct connection, for example behind a proxy, save the file there yourself. `--ocr-language fra` reads French,
-and `--ocr-language fra+eng` both.
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/blood-work-dark.svg">
+  <img src="docs/images/blood-work-light.svg" width="100%" alt="Benchmarks against LiteParse, drawn as a lab report. LiteParse is faster on a 121-page document to text and Markdown. bloodparse is faster on a one-page PDF and at drawing pages, and it is smaller and builds faster. Every number is in the table in BENCHMARKS.md.">
+</picture>
+</p>
 
-### With ocria-nano
+Long documents are LiteParse's: it turns 121 pages into text or Markdown faster. bloodparse starts sooner, draws pages
+faster, and builds much faster. Program size and build times don't compare like with like, since LiteParse had parts that
+the version measured here lacked. [BENCHMARKS.md](BENCHMARKS.md) has every row, how each was measured, and the script to
+run it again.
 
-LiteParse's other engine, ocria-nano, finds and reads lines with small neural networks. It needs LlamaIndex's models,
-which don't come with this. **They aren't open source**: read
-[their licence](https://huggingface.co/llamaindex/OCRia-nano/blob/v1.5.2/LICENSE) first, which limits who may use them and
-for what. LiteParse's command `lit models pull ocria-nano` downloads them, with [ONNX Runtime](https://onnxruntime.ai), to
-`~/.cache/liteparse/models/ocria-nano`, and this program looks there too. The variable `LITEPARSE_MODEL_DIR` names
-another folder that has `ocria-nano` in it, and `ORT_DYLIB_PATH` another ONNX Runtime library. The program runs what is in
-that library.
+## Same blood type
 
-As in LiteParse, this engine is used once both are there, and so is the table model that comes with it.
-`--ocr-backend tesseract` goes back to Tesseract. `--with-tiling` reads large pages of small print in parts.
+The aim is the output that LiteParse gives, byte for byte. Its own saved results are in this repository, and every change is
+checked against them.
 
-### With a server
+- **510 real contracts, 9,348 pages.** Text, JSON and Markdown equalled LiteParse's on every one.
+- **Then better, on purpose.** Two faults that those contracts showed in both programs are fixed here since, along with other
+  bugs of LiteParse. [DIFFERENCES.md](DIFFERENCES.md) lists each one.
+- **Not all there yet.** Layout blocks are missing, and some small differences are left.
+  [ROADMAP.md](ROADMAP.md#small-differences-from-liteparse-that-are-left) has them.
 
-`--ocr-server-url URL` sends the pages to a server instead, one that works with LiteParse: it gets a POST with a form
-that has the page's picture (`file`, a PNG) and `language`, and answers with JSON.
-`--ocr-server-header "Name: Value"`, `--ocr-language`, `--num-workers` and
-`--dpi` work as in LiteParse. A request that fails is sent up to 10 times, which can take over a minute.
+## Before you let strangers' files in
 
-**Don't use an `https` server for documents that matter.** Such requests go through the TLS package that comes with
-Blood, whose authors call it unaudited and tell people not to use it in production. A flaw in it could let someone on
-the network read the pages, or answer in the server's place. It also needs a server with TLS 1.3 and a certificate from
-the system's own list (`SSL_CERT_FILE` is ignored), and doesn't check whether a certificate was revoked. The program
-prints a warning, but not when an `http` server redirects to an `https` one: no page goes there then, but the answer
-comes from there. Plain `http` isn't encrypted at all, so keep it to a server on the same machine or a network you
-trust. For a server elsewhere, use a tunnel, such as `ssh -L`, and the tunnel's local address.
+- **Don't send documents that matter to an `https` OCR server.** Blood's TLS package is unaudited.
+  [Use a tunnel instead](docs/usage.md#with-a-server).
+- **Limit time and memory for SVG files from strangers.** Some made-up ones never finish or fill the memory.
+  [More on pictures](docs/usage.md#pictures).
 
-Unlike in LiteParse, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, and the headers `Host`, `Content-Length` and
-`Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL. What else differs a
-little is listed in [ROADMAP.md](ROADMAP.md#small-differences-from-liteparse-that-are-left).
+## Donors
 
-## In the browser
-`scripts/build_wasm.sh` builds a WebAssembly package with the names of LiteParse's, for browsers and Node. See
-[packages/wasm/README.md](packages/wasm/README.md).
+bloodparse is a port, and [LiteParse](https://github.com/run-llama/liteparse) by LlamaIndex did the hard thinking.
+[PDFium](https://pdfium.googlesource.com/pdfium/) reads the PDFs, [Tesseract](https://github.com/tesseract-ocr/tesseract)
+the scans, and [resvg](https://github.com/linebender/resvg) draws the SVG files. [NOTICE](NOTICE) credits everyone.
 
-## More options
-
-Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,
-`--extract-vector-graphics`, `--extract-xfa-packets` and `--extract-images --image-output-dir DIR`.
-
-Markdown has options of its own: `--image-mode off|placeholder|embed`, `--no-links` and `--keep-headers-footers`.
-
-`--table-model FILE` has a neural network in LiteParse's format help to find tables and the parts of a page. No weights
-come with this. LlamaIndex publishes some for LiteParse, under a licence with limits on who may use them and for what,
-so read it first. A `.bin` file runs as it is. An `.onnx` file needs [ONNX Runtime](https://onnxruntime.ai): name its library in
-`ORT_DYLIB_PATH`, or put it at `runtime/libonnxruntime.so` beside the model. The program runs what is in that file, so only
-name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
-Without this option, the model of an installed ocria-nano is used.
-
-Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
-LiteParse's format, such glyphs are looked up there. No database comes with this.
-
-[BENCHMARKS.md](BENCHMARKS.md) compares speed, memory, size and build times with LiteParse's.
-
-Apache-2.0. See [NOTICE](NOTICE).
+Not affiliated with LlamaIndex or the Blood team. Licensed under [Apache-2.0](LICENSE).
