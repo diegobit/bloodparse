@@ -19,6 +19,8 @@ which the checks compare with instead.
 | Writes screenshots to the root directory | `screenshot -o ""` | They go to the current directory, which LiteParse prepares for them too |
 | Can leave LibreOffice running, and leaves temporary files | It is ended while an Office file is converted, by Ctrl-C, a signal or a closed terminal. LibreOffice's own files also stay after the time limit | LibreOffice is stopped and the directories are removed, also after `kill -9`. An empty socket of LibreOffice can stay in `/tmp` |
 | Fails to convert an Office file whose name starts with `-` | The path is relative, such as `-- -x.docx`: LibreOffice takes it for an option | The path gets `./` in front |
+| Doesn't open an Office file that is protected by a password | `--password` is given: it is passed on in a way LibreOffice doesn't take for a password | If the file doesn't open as in LiteParse, LibreOffice gets the password from a macro. It can't open every kind of protection, such as that of `.ppt` files |
+| Says "LibreOffice conversion succeeded but output PDF not found" | The Office file isn't there | "file not found" |
 | Misplaces all text, and squeezes or stretches it, also in the picture sent to OCR | A page with a filled in form field that takes its `/MediaBox` or `/CropBox` from `/Pages` and isn't US Letter (A4, say), or whose `/CropBox` reaches past its `/MediaBox` | The page keeps its boxes when its form fields are drawn into it |
 | Sends a page to OCR without need, or doesn't send it | Text drawn as shapes, on a page that is turned, starts elsewhere than at 0 or has a `/UserUnit`: the shapes are measured in the wrong place | They are measured where they are shown |
 | Leaves the page's own text, such as a stamped page number, up to some tens of points off | Slanted scans read by OCR: the text is moved to set the scan straight, and only OCR's text is moved back | The page's own text is moved back too |
@@ -39,3 +41,5 @@ These may look like bugs, but are choices or limits of LiteParse, and are the sa
 - Bold Fraktur and sans-serif letters of Unicode's math alphabets aren't turned into LaTeX.
 - The box of an image drawn as a rule is rounded once more than others, which can change its last digit.
 - An OCR request that fails is sent up to 10 times, which can take over a minute.
+- A Word, Excel or PowerPoint file of the newer kind (`.docx` and so on) that needs a password can't be read on stdin, only by
+  its name: its bytes don't tell which kind it is.

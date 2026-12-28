@@ -19,7 +19,7 @@ case "$(uname -sm)" in
   *) echo "unsupported platform: $(uname -sm)" >&2; exit 1 ;;
 esac
 if [ ! -f "vendor/lib/$lib" ]; then
-  curl -fsSL "https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8193/$a.tgz" -o vendor/pdfium.tgz
+  curl -fsSL --retry 5 "https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8193/$a.tgz" -o vendor/pdfium.tgz
   if command -v sha256sum >/dev/null; then got=$(sha256sum vendor/pdfium.tgz); else got=$(shasum -a 256 vendor/pdfium.tgz); fi
   [ "${got%% *}" = "$sum" ] || { echo "PDFium checksum mismatch" >&2; exit 1; }
   tar -xzf vendor/pdfium.tgz -C vendor
@@ -29,7 +29,7 @@ scripts/build_tesseract.sh # takes a few minutes the first time
 eng=vendor/tessdata/eng.traineddata
 if [ ! -f "$eng" ]; then
   mkdir -p vendor/tessdata
-  curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/eng.traineddata -o "$eng.part"
+  curl -fsSL --retry 5 https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/eng.traineddata -o "$eng.part"
   if command -v sha256sum >/dev/null; then got=$(sha256sum "$eng.part"); else got=$(shasum -a 256 "$eng.part"); fi
   [ "${got%% *}" = 8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba ] || { echo "eng.traineddata checksum mismatch" >&2; exit 1; }
   mv "$eng.part" "$eng"

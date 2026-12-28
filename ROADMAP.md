@@ -92,8 +92,8 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       LiteParse (`conversion.rs`). Files on stdin are told apart by their bytes, by the rules of the crate file-format
       that LiteParse uses. Checked by `scripts/compare_office.py`: with a stand-in for LibreOffice, the arguments, output,
       messages and exit codes are equal, and so is the type of about 1,060 made-up files. With LibreOffice 24.2, JSON
-      and Markdown equalled LiteParse's for 164 Word, Excel and PowerPoint files from Apache POI's tests. A `--password`
-      is passed on as in LiteParse, which opened none of the 3 protected Office files tried, there either. On stdin,
+      and Markdown equalled LiteParse's for 164 Word, Excel and PowerPoint files from Apache POI's tests. With
+      `--password`, 8 of 11 protected files there open, and none in LiteParse. On stdin,
       sound, video and programs can go by another type in the message that refuses them. What is better on purpose is in
       [DIFFERENCES.md](DIFFERENCES.md)
 - [ ] Pictures (`image_pdf.rs`, about 700 lines): PNG, JPEG, GIF, BMP, TIFF, WebP and SVG. Refused with a message for now

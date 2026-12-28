@@ -4,7 +4,8 @@
 A stand-in for LibreOffice (scripts/office_stand_in.sh) gives both the same PDF, as the PDFs of LibreOffice depend on its
 version and the fonts of the system. Compared are what it is asked, the output, the messages, the exit code, what
 is left in the directory for temporary files, and which type each of about 900 made-up files on stdin is taken for.
-Then bp gets signals while the stand-in works, after which nothing may run on or be left.
+Then bp gets signals while the stand-in works, after which nothing may run on or be left, and passwords for protected
+files, which LiteParse can't open.
 To save them again from a LiteParse build: compare_office.py --save LITEPARSE.
 To compare files with a LiteParse build and the LibreOffice of this system: compare_office.py --with LITEPARSE FILE..."""
 import concurrent.futures, difflib, gzip, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
@@ -143,7 +144,7 @@ def samples():
                 b"x" * 65535 + "é".encode(), b"x" * 65536 + b"\1", b"\n", b"\0", b"\x1c", b"#!/bin/sh\n", b"{}", b"id\tname\n1\ta\n")
 
 
-def stopped(how, sent, ignored=False):
+def stopped(how, sent, ignored=False, mode="slow"):
     """What stays when a signal comes while the stand-in works, which would take a minute and starts a program too."""
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d).resolve()
@@ -151,9 +152,9 @@ def stopped(how, sent, ignored=False):
             (d / sub).mkdir()
         (d / "bin/libreoffice").symlink_to(ROOT / "scripts/office_stand_in.sh")
         (d / "a.docx").write_text("made up")
-        more = {"PATH": f"{d / 'bin'}:{env['PATH']}", "TMPDIR": str(d / "tmp"), "STAND_IN": "quick" if ignored else "slow", "STAND_IN_PDF": str(PDF), "STAND_IN_LOG": str(d / "log")}
+        more = {"PATH": f"{d / 'bin'}:{env['PATH']}", "TMPDIR": str(d / "tmp"), "STAND_IN": "quick" if ignored else mode, "STAND_IN_PDF": str(PDF), "STAND_IN_LOG": str(d / "log")}
         stdin = open(d / "a.docx", "rb") if how != "stdin" else subprocess.PIPE
-        p = subprocess.Popen([str(ROOT / "bp"), "parse", "a.docx" if how != "stdin" else "-", "--no-ocr", "-q"], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        p = subprocess.Popen([str(ROOT / "bp"), "parse", "a.docx" if how != "stdin" else "-", "--no-ocr", "-q", "--password", "open sesame"], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=env | more, cwd=d, start_new_session=True, preexec_fn=(lambda: signal.signal(sent, signal.SIG_IGN)) if ignored else None)
         if how == "stdin":
             p.stdin.write(b"{\\rtf1 made up}")
@@ -166,12 +167,13 @@ def stopped(how, sent, ignored=False):
         out, err = p.communicate(timeout=30)
         time.sleep(0.1)
         alive = []
-        for pid in map(int, pids.read_text().split()):
+        for pid in map(int, pids.read_text().split() if pids.exists() else []):
             state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
             if state and state[0] != "Z":
                 alive.append(pid)
                 os.kill(pid, signal.SIGKILL)
         wrong = [f"exit {p.returncode}"] if p.returncode != (0 if ignored else -sent) else []
+        wrong += [] if pids.exists() else ["the stand-in never got to work"]
         wrong += [f"{len(alive)} programs run on"] if alive else []
         wrong += [f"left {f.name}" for f in (d / "tmp").iterdir()]
         wrong += [f"wrote {(out + err)[:99]}"] if not ignored and out + err else []
@@ -179,7 +181,28 @@ def stopped(how, sent, ignored=False):
 
 
 # LiteParse leaves its temporary directories in all of these, so they are not compared with it
-STOPS = [("group", signal.SIGINT), ("one", signal.SIGINT), ("one", signal.SIGTERM), ("one", signal.SIGHUP), ("one", signal.SIGKILL), ("stdin", signal.SIGTERM), ("one", signal.SIGHUP, True)]
+STOPS = [("group", signal.SIGINT), ("one", signal.SIGINT), ("one", signal.SIGTERM), ("one", signal.SIGHUP), ("one", signal.SIGKILL), ("stdin", signal.SIGTERM), ("one", signal.SIGHUP, True),
+         ("one", signal.SIGTERM, False, "protected_slow"), ("one", signal.SIGKILL, False, "protected_slow")]
+
+
+def protected(password):
+    """What is wrong when bp gets a file that opens only with the password "open sesame", in a directory with an odd name."""
+    with tempfile.TemporaryDirectory(prefix="a b") as d:
+        d = pathlib.Path(d).resolve()
+        for sub in ("tmp", "bin"):
+            (d / sub).mkdir()
+        (d / "bin/libreoffice").symlink_to(ROOT / "scripts/office_stand_in.sh")
+        (d / "a.docx").write_text("made up")
+        more = {"PATH": f"{d / 'bin'}:{env['PATH']}", "TMPDIR": tempfile.gettempdir(), "STAND_IN": "protected", "STAND_IN_PDF": str(PDF), "STAND_IN_LOG": str(d / "log")}
+        def bp(*args): return subprocess.run([str(ROOT / "bp"), "parse", *args, "--no-ocr", "-q"], capture_output=True, env=env | more, cwd=d, timeout=60)
+        p = bp("a.docx", *(["--password", password] if password else []))
+        if password == "open sesame":
+            want = (0, bp(str(PDF)).stdout, b"")
+        else:
+            why = "LibreOffice can't open the file with this password, or not with this kind of protection" if password else "LibreOffice conversion succeeded but output PDF not found"
+            want = (1, b"", f"Error: conversion error: {why}\n".encode())
+        got = (p.returncode, p.stdout, p.stderr)
+        return [] if got == want else [f"{got} not {want}"[:600]]
 
 
 def differences(want, got):
@@ -242,6 +265,10 @@ def main():
         if wrong:
             bad += 1
             print(f"WRONG after a signal {stop}: {', '.join(wrong)}")
+    for password in ("open sesame", "wrong", None):
+        if wrong := protected(password):
+            bad += 1
+            print(f"WRONG with the password {password}: {', '.join(wrong)}")
     return bad > 0
 
 

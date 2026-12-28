@@ -33,9 +33,9 @@ It aims to give the output LiteParse gives, but for some bugs of LiteParse that 
 ## Office files
 LibreOffice makes a PDF of a Word, Excel, PowerPoint, OpenDocument, RTF or CSV file first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
-one that takes over two minutes is given up. Files on stdin work too, but CSV and other plain text need a file name.
-Files with a password can't be read, in
-LiteParse either. Pictures such as PNG and JPEG are not ported yet.
+one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
+other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.
+Pictures such as PNG and JPEG are not ported yet.
 
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract

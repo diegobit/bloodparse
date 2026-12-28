@@ -20,13 +20,15 @@ fetch() {
 fetch leptonica https://github.com/DanBloomberg/leptonica 1.87.0 13275a278eb55b5746e33f95fbf5a2c8f604b3ab
 fetch tesseract https://github.com/tesseract-ocr/tesseract 5.5.2 6e1d56a847e697de07b38619356550e5cf4e8633
 
+# without a number, make starts every compiler at once, which takes 20 GB
+jobs=$(getconf _NPROCESSORS_ONLN)
 # name, more settings; one log for each, shown when it fails
 build() {
   local name=$1; shift
   { cmake -S "$work/$name" -B "$work/$name-out" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF -DBUILD_PROG=OFF -DSW_BUILD=OFF -DENABLE_LTO=OFF -DCMAKE_INSTALL_PREFIX="$root" \
       -DCMAKE_INSTALL_LIBDIR=lib "$@" &&
-    cmake --build "$work/$name-out" --parallel --target install; } >"$work/$name.log" 2>&1 ||
+    cmake --build "$work/$name-out" --parallel "$jobs" --target install; } >"$work/$name.log" 2>&1 ||
     { tail -40 "$work/$name.log" >&2; echo "building $name failed" >&2; exit 1; }
 }
 pic="-ffunction-sections -fdata-sections -fPIC"

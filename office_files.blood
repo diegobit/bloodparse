@@ -13,6 +13,7 @@ priv const IMAGE_EXTENSIONS: [str; 9] = ["jpg", "jpeg", "png", "gif", "bmp", "ti
 /// How long LibreOffice may take for a file, and `which` for a program, in milliseconds.
 priv const CONVERSION_TIMEOUT_MS: u64 = 120000
 priv const WHICH_TIMEOUT_MS: u64 = 5000
+priv const TIMED_OUT: str = "Command timed out after"
 
 /// The extension of a path's last part, in lower case and without its dot. A name with only a
 /// dot in front, such as ".pdf", has none.
@@ -48,6 +49,9 @@ pub fn check_input(path: str) fails { ParseError } {
 /// A PDF made from the file at `path`, which is none.
 pub fn convert_file(path: str, password: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
     check_input(path)?
+    // LiteParse only finds that LibreOffice made nothing
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found.is_none() { fail .Conversion("file not found") }
     convert(path, .None, password)?
 }
 
@@ -76,13 +80,13 @@ priv fn convert(path: str, data: Option<[u8]>, password: Option<str>) -> Vec<u8>
 }
 
 /// When bp ends early, by Ctrl-C or in any other way, its end of the pipe to this script closes. The script then stops
-/// LibreOffice, whose process group it was told, and removes the directory. A signal handler would not do: threads
+/// LibreOffice, whose process group it was told last, and removes the directory. A signal handler would not do: threads
 /// started for OCR get signals too, and nothing can handle SIGKILL.
 priv const GUARD: str = """
     trap '' INT TERM HUP QUIT
     PATH=/usr/bin:/bin
-    read -r group
-    while read -r _; do :; done
+    group=
+    while read -r next; do group=$$next; done
     [ -z "$$group" ] || kill -9 -"$$group" 2>/dev/null
     rm -rf "$$1" 2>/dev/null
     sleep 1
@@ -120,16 +124,120 @@ priv fn convert_office_file(path: str, dir: str, password: Option<str>, mut guar
     command.args = office_args(path, "$dir/out", "$dir/profile", password)
     // What LibreOffice leaves when it is stopped goes with the directory
     command.env = .Some(env_with_temp_dir("$dir/tmp"))
+    let made: Result<Vec<u8>, ParseError> = try {
+        let _ = run_command(command, CONVERSION_TIMEOUT_MS) { pid =>
+            let _: Option<()> = try guard.write_all(std.bytes.of_str("$pid\n"))
+        }?
+        read_pdf_in("$dir/out")?
+    }
+    match made {
+        .Ok(data) => data
+        .Err(e) => {
+            let .Some(p) = password else { fail e }
+            if e.message().contains(TIMED_OUT) { fail e }
+            open_with_password(program, path, dir, p, mut guard)?
+        }
+    }
+}
+
+/// `path` as a PDF, opened with a password. LiteParse passes the password as `--infilter=:PASSWORD`, which LibreOffice
+/// takes for a setting of a filter, so no protected file opens. No option of its command line is for passwords, but a
+/// macro can give one. It is in a profile of its own, and never runs what the file brings along.
+priv fn open_with_password(program: str, path: str, dir: str, password: str, mut guard: std.sys.IoChild) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ParseError } {
+    let profile = "$dir/profile2"
+    try {
+        for part in ["profile2", "profile2/user", "profile2/user/basic", "profile2/user/basic/Standard", "out2"] {
+            std.sys.Fs.create_dir_mode("$dir/$part", 0o700)?
+        }
+        std.sys.write_text("$profile/user/registrymodifications.xcu", SET_UP)?
+        std.sys.write_text("$profile/user/basic/script.xlc", LIBRARIES)?
+        std.sys.write_text("$profile/user/basic/Standard/script.xlb", LIBRARY)?
+        let macro = password_macro(std.sys.Fs.resolve(path)?, "$dir/out2/out.pdf", password)
+        std.sys.write_text("$profile/user/basic/Standard/Module1.xba", macro)?
+    } catch { e => fail ParseError.from_io(e) }
+    let command = std.sys.command(program)
+    command.args = ["-env:UserInstallation=${file_url(profile)}", "--headless", "--invisible", "macro:///Standard.Module1.Convert"]
+    command.env = .Some(env_with_temp_dir("$dir/tmp"))
     let _ = run_command(command, CONVERSION_TIMEOUT_MS) { pid =>
         let _: Option<()> = try guard.write_all(std.bytes.of_str("$pid\n"))
     }?
-    read_pdf_in("$dir/out")?
+    let pdf: Option<Vec<u8>> = try read_pdf_in("$dir/out2")
+    let .Some(data) = pdf else { fail .Conversion("LibreOffice can't open the file with this password, or not with this kind of protection") }
+    data
+}
+
+/// Without this LibreOffice sets up a new profile first, and replaces the macro.
+priv const SET_UP: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item oor:path="/org.openoffice.Setup/Office"><prop oor:name="ooSetupInstCompleted" oor:op="fuse"><value>true</value></prop></item></oor:items>
+    """
+priv const LIBRARIES: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE library:libraries PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "libraries.dtd">
+    <library:libraries xmlns:library="http://openoffice.org/2000/library" xmlns:xlink="http://www.w3.org/1999/xlink"><library:library library:name="Standard" library:link="false"/></library:libraries>
+    """
+priv const LIBRARY: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE library:library PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "library.dtd">
+    <library:library xmlns:library="http://openoffice.org/2000/library" library:name="Standard" library:readonly="false" library:passwordprotected="false"><library:element library:name="Module1"/></library:library>
+    """
+
+/// The macro as LibreOffice keeps it. It opens the file only for reading, or a lock would be written next to it, which
+/// stays if bp is stopped and keeps the file from being opened again. A file it can't open is no object, so the next line ends it without a PDF.
+priv fn password_macro(path: str, pdf: str, password: str) -> str {
+    let code = """
+        Sub Convert
+        On Error GoTo Ending
+        Dim how(3) As New com.sun.star.beans.PropertyValue
+        how(0).Name = "Hidden"
+        how(0).Value = True
+        how(1).Name = "MacroExecutionMode"
+        how(1).Value = 0
+        how(2).Name = "Password"
+        how(2).Value = ${basic_text(password)}
+        how(3).Name = "ReadOnly"
+        how(3).Value = True
+        Dim document As Object
+        document = StarDesktop.loadComponentFromURL(${basic_text(file_url(path))}, "_blank", 0, how())
+        Dim kind As String
+        kind = "writer_pdf_Export"
+        If document.supportsService("com.sun.star.sheet.SpreadsheetDocument") Then kind = "calc_pdf_Export"
+        If document.supportsService("com.sun.star.presentation.PresentationDocument") Then kind = "impress_pdf_Export"
+        Dim options(0) As New com.sun.star.beans.PropertyValue
+        options(0).Name = "FilterName"
+        options(0).Value = kind
+        document.storeToURL(${basic_text(file_url(pdf))}, options())
+        document.close(True)
+        Ending:
+        StarDesktop.terminate()
+        End Sub
+        """
+    let escaped = code.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE script:module PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "module.dtd">
+        <script:module xmlns:script="http://openoffice.org/2000/script" script:name="Module1" script:language="StarBasic">$escaped</script:module>
+        """
+}
+
+/// `s` as text in LibreOffice's Basic, on one line whatever it holds.
+priv fn basic_text(s: str) -> str {
+    let out = "\""
+    for c in to_chars(s) {
+        if c < 32 { out.push("\" & Chr($c) & \"") } else if c == '"' { out.push("\"\"") } else { out.push_char(as_char(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn file_url(path: str) -> str {
+    let url = "file://"
+    std.enc.push_percent(mut url, path, .Path)
+    url
 }
 
 priv fn office_args(path: str, out_dir: str, profile: str, password: Option<str>) -> Vec<str> {
-    let url = "file://"
-    std.enc.push_percent(mut url, profile, .Path)
-    let args: Vec<str> = ["-env:UserInstallation=$url", "--headless", "--invisible", "--convert-to", "pdf", "--outdir", out_dir.clone()]
+    let args: Vec<str> = ["-env:UserInstallation=${file_url(profile)}", "--headless", "--invisible", "--convert-to", "pdf", "--outdir", out_dir.clone()]
     if password is .Some(p) { args.push("--infilter=:$p") }
     // LiteParse passes the path as it is, so LibreOffice can take one like -x.doc for an option, or http://x/y.doc
     // for an address.
@@ -149,7 +257,7 @@ priv fn run_command(command: std.sys.Command, timeout_ms: u64, started: |u32|) -
     } }
     if ended.is_none() {
         child.abort()
-        fail .Conversion("Command timed out after ${timeout_ms}ms")
+        fail .Conversion("$TIMED_OUT ${timeout_ms}ms")
     }
     let output = try { child.close()? } catch { e => fail ParseError.from_io(e) }
     if output.status != .Code(0) { fail .Conversion("Command failed: ${output.stderr}") }

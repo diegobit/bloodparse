@@ -103,3 +103,29 @@ test "what LibreOffice is asked" {
         assert all.len() == 8 && all[7] == "./$path"
     }
 }
+
+/// Not from LiteParse's tests: there "LibreOffice conversion succeeded but output PDF not found".
+test "a file that isn't there is said to be missing" {
+    provide { std.sys.Host } {
+        match (try convert_file("no/such/file.docx", .None)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "conversion error: file not found"
+        }
+        // what can't be read at all is said first
+        match (try convert_file("no/such/file.xyz", .None)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "conversion error: unsupported file format: .xyz"
+        }
+    }
+}
+
+/// Not from LiteParse's tests, which opens no protected file.
+test "the macro that gives LibreOffice a password" {
+    let macro = password_macro("/in/a b\"ü.docx", "/out/out.pdf", "a\"b&<\n>ü")
+    assert macro.contains("how(2).Value = \"a\"\"b&amp;&lt;\" &amp; Chr(10) &amp; \"&gt;ü\"\n")
+    assert macro.contains("loadComponentFromURL(\"file:///in/a%20b%22%C3%BC.docx\", ")
+    assert macro.contains("storeToURL(\"file:///out/out.pdf\", ")
+    // or LibreOffice writes a lock next to the file
+    assert macro.contains("how(3).Name = \"ReadOnly\"\nhow(3).Value = True\n")
+    assert basic_text("") == "\"\""
+}
