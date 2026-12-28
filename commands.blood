@@ -162,6 +162,8 @@ struct DumpCommand {
     metadata: bool
     /// What the Markdown text rules say about the document, its pages and lines
     signals: bool
+    /// The tables without drawn lines on each page
+    text_tables: bool
 }
 
 @derive(std.Json)
@@ -405,7 +407,7 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs
     if failures > 0 { 1 } else { 0 }
 }
 
-/// What `scripts/compare_items.py`, `scripts/compare_layout.py` and `scripts/compare_signals.py` read.
+/// What most of the `scripts/compare_*.py` read.
 fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     if c.metadata {
         let config = LiteParseConfig { quiet: true, extract_document_metadata: true, extract_form_fields: true }
@@ -415,7 +417,7 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.s
         return 0
     }
     let config = LiteParseConfig {}
-    if c.markdown || c.signals {
+    if c.markdown || c.signals || c.text_tables {
         config = LiteParseConfig { output_format: .Markdown, emit_word_boxes: true, extract_text_metadata: true, extract_content_bounds: true }
     }
     let options = PageOptions.from_config(config)
@@ -432,7 +434,13 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.s
             pages.push(project_page(page, true))
             continue
         }
-        let line = if c.layout { std.json.encode(project_page(page, c.markdown)) } else { std.json.encode(page) }
+        let line = if c.text_tables {
+            text_tables_line(project_page(page, true))
+        } else if c.layout {
+            std.json.encode(project_page(page, c.markdown))
+        } else {
+            std.json.encode(page)
+        }
         try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
     }
     if c.signals {

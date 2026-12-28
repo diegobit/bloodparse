@@ -1,0 +1,79 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// A cell, with the edges of its items where they are given.
+priv fn cell_from(text: str, from: f32, to: f32, items: [u64], ranges: [(f32, f32)]) -> TableCell {
+    TableCell { start_x: from, end_x: to, text: text.clone(), bold: false, text_item_indices: items.to_vec(), item_x_ranges: ranges.to_vec() }
+}
+
+priv fn cell_texts_of(cells: Vec<TableCell>) -> Vec<str> { cells.map { c => c.text.clone() } }
+priv fn cell_items_of(cells: Vec<TableCell>) -> Vec<Vec<u64>> { cells.map { c => c.text_item_indices.clone() } }
+
+/// `split_merged_cells` on a line that has no word boxes.
+priv fn split_unboxed(cells: Vec<TableCell>, starts: Vec<f32>) -> Option<Vec<TableCell>> {
+    split_merged_cells(cells.clone(), starts, plain_line("", 0.0, 0.0, 10.0, 10.0))
+}
+
+test "a cell over two columns splits at the space between them" {
+    let row = [cell_from("MEMORYBANK 5.00", 50.0, 160.0, [], []), cell_from("4.77", 250.0, 280.0, [], [])].to_vec()
+    let out = split_unboxed(row, [50.0, 150.0, 250.0]).unwrap_or([])
+    assert cell_texts_of(out) == ["MEMORYBANK", "5.00", "4.77"]
+}
+
+test "a cell over three columns splits twice" {
+    let row = [cell_from("MEMORYBANK 13.18 10.03", 50.0, 260.0, [], []), cell_from("7.61", 350.0, 380.0, [], [])].to_vec()
+    let out = split_unboxed(row, [50.0, 150.0, 250.0, 350.0]).unwrap_or([])
+    assert cell_texts_of(out) == ["MEMORYBANK", "13.18", "10.03", "7.61"]
+}
+
+test "a cell without a space does not split" {
+    assert split_unboxed([cell_from("ABC-DEF-GHI", 50.0, 200.0, [], [])], [50.0, 150.0]).is_none()
+}
+
+test "each part of a split cell has its own items" {
+    let starts: Vec<f32> = [50.0, 150.0, 250.0]
+    let last = cell_from("4.77", 250.0, 280.0, [9], [(250.0, 280.0)])
+    let two = cell_from("MEMORYBANK 5.00", 50.0, 160.0, [7, 8], [(50.0, 110.0), (152.0, 160.0)])
+    assert cell_items_of(split_unboxed([two.clone(), last.clone()], starts).unwrap_or([])) == [[7], [8], [9]]
+    // a run over both columns is in both parts
+    let one = cell_from("MEMORYBANK 5.00", 50.0, 160.0, [7], [(50.0, 160.0)])
+    assert cell_items_of(split_unboxed([one, last.clone()], starts).unwrap_or([])) == [[7], [7], [9]]
+    // and so are all when their edges are not known
+    two.item_x_ranges.clear()
+    assert cell_items_of(split_unboxed([two, last], starts).unwrap_or([])) == [[7, 8], [7, 8], [9]]
+}
+
+test "no item is lost at a cut" {
+    let cell = cell_from("a b c", 50.0, 180.0, [1, 2, 3], [(50.0, 148.0), (149.5, 149.5), (150.0, 180.0)])
+    assert partition_items(cell, [150.0]).map { p => p.items.clone() } == [[1, 2], [3]]
+    // a run with a fifth of its width in each part goes to the one with its middle
+    let wide = cell_from("a b c", 50.0, 180.0, [7, 1, 2, 3, 4, 5], [(0.0, 100.0), (5.0, 10.0), (25.0, 30.0), (45.0, 50.0), (65.0, 70.0), (85.0, 90.0)])
+    assert partition_items(wide, [20.0, 40.0, 60.0, 80.0]).map { p => p.items.clone() } == [[1], [2], [7, 3], [4], [5]]
+}
+
+test "the items of a whole line follow its text" {
+    let line = line_with_spans([("עולם", 50.0), ("שלום", 100.0)], 100.0, 10.0)
+    line.rtl = true
+    line.text = "שלום עולם"
+    line.span_item_indices = [4, 5]
+    assert line_cell(line).text_item_indices == [5, 4]
+}
+
+test "a run over two columns feeds both cells" {
+    let line = line_with_spans([("aaaaaaaaaa bbbbbbbbbb", 50.0)], 100.0, 10.0)
+    let pieces = line_pieces(line)
+    assert pieces.len() == 1
+    assert pieces[0].item_index == .Some(0)
+    let cells = cells_from_pieces(line, pieces, [50.0, 150.0], true).unwrap_or([])
+    assert cell_texts_of(cells) == ["aaaaaaaaaa", "bbbbbbbbbb"]
+    assert cell_items_of(cells) == [[0], [0]]
+    assert cells_from_pieces(line, pieces, [50.0, 150.0], false).is_none()
+}
+
+test "a cell without text has no items" {
+    let line = line_with_spans([("alpha", 50.0), ("beta", 150.0)], 100.0, 10.0)
+    let cells = cells_from_pieces(line, line_pieces(line), [50.0, 150.0, 250.0], false).unwrap_or([])
+    assert cell_texts_of(cells) == ["alpha", "beta", ""]
+    assert cell_items_of(cells) == [[0], [1], []]
+}

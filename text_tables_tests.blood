@@ -1,0 +1,313 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+priv fn header_texts(run: TableRun) -> Vec<str> {
+    if run.block is .Table { header, .. } && header is .Some(cells) { cells.map { c => c.text.clone() } } else { [] }
+}
+
+priv fn body_texts(run: TableRun) -> Vec<Vec<str>> {
+    if run.block is .Table { rows, .. } { rows.map { r => r.map { c => c.text.clone() } } } else { [] }
+}
+
+priv fn between_texts(run: TableRun) -> Vec<str> { run.interstitials.map { c => c.text.clone() } }
+
+/// The only table on these lines.
+priv fn only_table(lines: Vec<ProjectedLine>) -> TableRun {
+    let runs = detect_tables(lines)
+    assert runs.len() == 1
+    runs[0].clone()
+}
+
+/// A row with cells at 50, 150 and so on.
+priv fn row_at(y: f32, cells: [str]) -> ProjectedLine {
+    line_with_spans(Vec.from_fn(cells.len()) { i => (cells[i].clone(), 50.0 + i.to_f32() * 100.0) }, y, 10.0)
+}
+
+/// The x of `text` in 10 pt that ends at `right`.
+priv fn ending_at(text: str, right: f32) -> (str, f32) { (text.clone(), right - text.char_count().to_f32() * 5.0) }
+
+/// A header and one item, whose last columns are right-aligned, with a note and the totals below.
+priv fn invoice_lines() -> Vec<ProjectedLine> {
+    [
+        line_with_spans([("Pos", 40.0), ("Item code", 70.0), ("Description", 160.0), ("Qty", 400.0), ending_at("Unit price", 520.0), ending_at("Amount", 580.0)], 100.0, 10.0)
+        line_with_spans([("10", 40.0), ("NW-1", 70.0), ("Office desk", 160.0), ("3 pcs", 400.0), ending_at("100,00", 520.0), ending_at("300,00", 580.0)], 114.0, 10.0)
+        line_with_spans([("Order line 10, delivery note DN-5512", 70.0)], 128.0, 10.0)
+        line_with_spans([("Net amount", 330.0), ending_at("300,00 EUR", 550.0)], 142.0, 10.0)
+        line_with_spans([("VAT 21%", 330.0), ending_at("63,00 EUR", 550.0)], 156.0, 10.0)
+    ]
+}
+
+priv fn gutter_table_at(lines: Vec<ProjectedLine>, start: u64) -> Option<TableRun> { gutter_table(lines, pieces_of_lines(lines), start, lines.len()) }
+
+test "a gutter table has right-aligned columns and stops at the note" {
+    let .Some(run) = gutter_table_at(invoice_lines(), 0) else { assert false; return }
+    assert run.start == 0 && run.end == 2
+    assert header_texts(run) == ["Pos", "Item code", "Description", "Qty", "Unit price", "Amount"]
+    assert body_texts(run) == [["10", "NW-1", "Office desk", "3 pcs", "100,00", "300,00"]]
+}
+
+test "a gutter table stops at rows across its columns" {
+    let all = invoice_lines()
+    let lines = [all[0].clone(), all[1].clone(), all[3].clone(), all[4].clone()].to_vec()
+    let .Some(run) = gutter_table_at(lines, 0) else { assert false; return }
+    assert run.end == 2
+}
+
+test "a gutter table needs a header of labels and rows of numbers" {
+    let words = Vec.from_fn(2) { i => line_with_spans([("Alpha", 40.0), ("Beta", 120.0), ("Gamma", 200.0), ("Delta", 280.0)], 100.0 + i.to_f32() * 14.0, 10.0) }
+    assert gutter_table_at(words, 0).is_none()
+    let all = invoice_lines()
+    assert gutter_table_at([all[1].clone(), all[0].clone(), all[2].clone(), all[3].clone(), all[4].clone()], 0).is_none()
+}
+
+test "a gutter table does not start at the second line of a header" {
+    let lines = [line_with_spans([("Item", 70.0), ("Unit", 490.0)], 100.0, 10.0)].to_vec()
+    for l in move invoice_lines() {
+        l.bbox.y += 14.0
+        lines.push(l)
+    }
+    assert gutter_table_at(lines, 1).is_none()
+}
+
+priv fn header_cell(text: str, from: f32, to: f32) -> TableCell {
+    let c = empty_cell(from, to)
+    c.text = text.clone()
+    c
+}
+
+test "a year over two columns names both" {
+    let tracks: Vec<Track> = [Track { from: 152.0, to: 167.0 }, Track { from: 179.0, to: 195.0 }]
+    let year = header_cell("2001", 170.0, 186.0)
+    assert columns_under(year, tracks) == [0, 1]
+    assert columns_under(header_cell("Mill.", 152.0, 167.0), tracks) == [0]
+    assert names_all(year, [0, 1], tracks, 2)
+    // but not in a header of one line
+    assert !names_all(year, [0, 1], tracks, 1)
+}
+
+test "a wide header stays in its column" {
+    let tracks: Vec<Track> = [Track { from: 100.0, to: 150.0 }, Track { from: 160.0, to: 200.0 }]
+    let word = header_cell("Revenue", 100.0, 165.0)
+    assert columns_under(word, tracks) == [0, 1]
+    assert !names_all(word, [0, 1], tracks, 2)
+    let text = header_cell("Clasificacion por grandes rubros", 95.0, 205.0)
+    assert !names_all(text, columns_under(text, tracks), tracks, 2)
+}
+
+priv fn black_rect(x: f32, y: f32, width: f32, height: f32) -> GraphicPrimitive {
+    .Rect { bbox: Rect { x, y, width, height }, stroke: .Some("#000"), fill: .None }
+}
+
+priv fn bands_of(graphics: Vec<GraphicPrimitive>) -> Vec<(f32, f32)> {
+    let (across, down) = page_rules(graphics)
+    rule_bands(merge_rules(across), down, 792.0)
+}
+
+test "two rules without others between them are a band" {
+    let (top, low) = (black_rect(56.7, 139.5, 225.9, 0.8), black_rect(56.7, 237.4, 225.9, 0.8))
+    assert bands_of([top.clone(), low.clone()]) == [(139.5, 237.4)]
+    // with a rule down between them it is a grid
+    assert bands_of([top, low, black_rect(150.0, 139.5, 0.8, 97.9)]).is_empty()
+    // these two underline a heading
+    assert bands_of([black_rect(56.7, 100.0, 225.9, 0.8), black_rect(56.7, 106.0, 225.9, 0.8)]).is_empty()
+}
+
+test "a table of two columns between two rules" {
+    let lines = [
+        line_with_spans([("System and the year it is from", 60.0), ("Score", 218.0)], 145.0, 10.0)
+        line_with_spans([("The 1998 baseline as published", 60.0), ("0.61", 218.0)], 160.0, 10.0)
+        line_with_spans([("Ours, not run", 60.0)], 175.0, 10.0)
+        line_with_spans([("Ours with all of the new data", 60.0), ("0.72", 218.0)], 190.0, 10.0)
+    ].to_vec()
+    let across: Vec<Rule> = [Rule { at: 140.0, from: 56.0, to: 300.0 }, Rule { at: 210.0, from: 56.0, to: 300.0 }]
+    let runs = detect_tables_banded(lines, across, [], 792.0)
+    assert runs.len() == 1
+    assert body_texts(runs[0]).len() == 4
+    assert body_texts(runs[0])[2] == ["Ours, not run", ""]
+    assert detect_tables_banded(lines, [], [], 792.0).is_empty()
+}
+
+test "a header above the table can have fewer cells" {
+    let run = only_table([row_at(100.0, ["Name", "Scores"]), row_at(115.0, ["A", "1", "2"]), row_at(130.0, ["B", "3", "4"]), row_at(145.0, ["C", "5", "6"])])
+    assert run.start == 0 && run.end == 4
+    assert header_texts(run) == ["Name", "Scores", ""]
+    assert body_texts(run).len() == 3
+}
+
+test "a header is found above a line of text" {
+    let run = only_table([
+        row_at(100.0, ["Name", "Score", "Ref"])
+        line_with_spans([("Shipment was delayed in transit.", 80.0)], 122.0, 10.0)
+        row_at(136.0, ["A", "1", "2"])
+        row_at(150.0, ["B", "3", "4"])
+        row_at(164.0, ["C", "5", "6"])
+    ])
+    assert run.start == 0 && run.end == 5
+    assert between_texts(run) == ["Shipment was delayed in transit."]
+    assert header_texts(run) == ["Name", "Score", "Ref"]
+    assert body_texts(run).len() == 3
+}
+
+test "a title is no header" {
+    let run = only_table([row_at(100.0, ["Results"]), row_at(115.0, ["A", "1", "2"]), row_at(130.0, ["B", "3", "4"]), row_at(145.0, ["C", "5", "6"])])
+    assert run.start == 1
+}
+
+test "the count of tables leaves out lists of labels" {
+    let lines = [
+        line_with_spans([("Name:", 50.0), ("Alice", 200.0)], 100.0, 10.0)
+        line_with_spans([("Role:", 50.0), ("Engineer", 200.0)], 115.0, 10.0)
+        line_with_spans([("Team:", 50.0), ("Platform", 200.0)], 130.0, 10.0)
+        line_with_spans([("Start:", 50.0), ("2020", 200.0)], 145.0, 10.0)
+    ].to_vec()
+    assert detect_tables(lines).len() == 1
+    assert count_text_table_runs(lines) == 0
+    assert count_text_table_runs([row_at(100.0, ["A", "1", "2"]), row_at(115.0, ["B", "3", "4"]), row_at(130.0, ["C", "5", "6"])]) == 1
+}
+
+test "one row or two short columns are no table" {
+    assert detect_tables([row_at(100.0, ["A", "B", "C"])]).is_empty()
+    assert detect_tables([line_with_spans([("A", 50.0), ("B", 200.0)], 100.0, 10.0), line_with_spans([("C", 50.0), ("D", 200.0)], 115.0, 10.0)]).is_empty()
+}
+
+test "cells are as wide as their text and know their items" {
+    let lines = [row_at(100.0, ["Name", "Qty", "Cost"]), row_at(115.0, ["Bolt", "12", "3.50"]), row_at(130.0, ["Nut", "40", "1.25"])].to_vec()
+    for i in 0..3u64 { lines[i].span_item_indices = [i * 3, i * 3 + 1, i * 3 + 2] }
+    let run = only_table(lines)
+    let .Table { header, rows } = run.block else { assert false; return }
+    assert header.is_none()
+    for r in 0..rows.len() {
+        for c in 0..3u64 {
+            assert rows[r][c].bbox.is_some()
+            assert rows[r][c].text_item_indices == [r * 3 + c]
+        }
+    }
+    assert rows[0][0].bbox == .Some(Rect { x: 50.0, y: 100.0, width: 20.0, height: 10.0 })
+}
+
+/// Lines whose runs have the items 0, 1 and so on.
+priv fn numbered_lines(move lines: Vec<ProjectedLine>) -> Vec<ProjectedLine> {
+    let next: u64 = 0
+    for l in mut lines {
+        let from = next
+        l.span_item_indices = Vec.from_fn(l.spans.len()) { i => from + i }
+        next += l.spans.len()
+    }
+    lines
+}
+
+test "a label that began above the first row keeps its items" {
+    let run = only_table(numbered_lines([
+        row_at(100.0, ["Rubro", "2001", "2002"])
+        row_at(118.0, ["Productos primarios"])
+        row_at(136.0, ["pesqueros", "663", "700"])
+        row_at(148.0, ["agricolas", "120", "130"])
+        row_at(160.0, ["mineros", "10", "20"])
+    ]))
+    assert run.interstitials.is_empty()
+    let .Table { rows, .. } = run.block else { assert false; return }
+    assert rows[0][0].text == "Productos primarios pesqueros"
+    assert rows[0][0].text_item_indices == [3, 4]
+}
+
+test "a label that began above its row keeps its items" {
+    let run = only_table(numbered_lines([
+        row_at(100.0, ["Rubro", "2001", "2002"])
+        row_at(112.0, ["agricolas", "120", "130"])
+        row_at(124.0, ["Exportaciones totales"])
+        row_at(136.0, ["pesqueras", "895", "900"])
+        row_at(148.0, ["mineros", "10", "20"])
+    ]))
+    let .Table { rows, .. } = run.block else { assert false; return }
+    assert rows[2][0].text == "Exportaciones totales pesqueras"
+    assert rows[2][0].text_item_indices == [6, 7]
+}
+
+/// Whether each word on the lines of a table is in it.
+priv fn keeps_text(run: TableRun, lines: Vec<ProjectedLine>) -> bool {
+    let parts = between_texts(run)
+    if run.block is .GridFallback { lines: plain } { for l in plain { parts.push(l.clone()) } }
+    parts.append_move(header_texts(run))
+    for row in move body_texts(run) { parts.append_move(row) }
+    let kept = std.text.join(parts, " ")
+    for i in run.start..run.end {
+        for w in words_of(lines[i].text) {
+            if !kept.contains(w) { return false }
+        }
+    }
+    true
+}
+
+priv fn phone_row(y: f32, name: str, phone: str, note: str) -> ProjectedLine { line_with_spans([(name.clone(), 50.0), (phone.clone(), 200.0), (note.clone(), 350.0)], y, 10.0) }
+
+test "rows too uneven for a table keep all lines" {
+    let lines = [phone_row(100.0, "Name", "Phone", "Notes"), phone_row(110.0, "Ann", "555-0100", "call first"), line_with_spans([("after noon", 350.0)], 120.0, 10.0), phone_row(145.0, "Bob", "555-0101", "none")].to_vec()
+    let .Some(run) = table_by_first_row(lines, 0, 0) else { assert false; return }
+    assert run.block is .GridFallback { .. }
+    assert run.start == 0 && run.end == 4
+    assert keeps_text(run, lines)
+}
+
+test "text right of the table is kept beside it" {
+    let fax = line_with_spans([("Ann", 50.0), ("555-0100", 200.0), ("none", 350.0), ("Fax 555-0199", 450.0)], 112.0, 10.0)
+    let lines = [phone_row(100.0, "Name", "Phone", "Notes"), fax, phone_row(124.0, "Bob", "555-0101", "none"), phone_row(136.0, "Cy", "555-0102", "none")].to_vec()
+    let .Some(run) = table_by_first_row(lines, 0, 0) else { assert false; return }
+    assert run.start == 0 && run.end == 4
+    assert between_texts(run) == ["Fax 555-0199"]
+    assert keeps_text(run, lines)
+}
+
+test "a line right of the table is kept beside it" {
+    let lines = [
+        phone_row(100.0, "Name", "Phone", "Notes")
+        phone_row(112.0, "Ann", "555-0100", "none")
+        line_with_spans([("Fax 555-0199", 450.0)], 118.0, 10.0)
+        phone_row(124.0, "Bob", "555-0101", "none")
+        phone_row(136.0, "Cy", "555-0102", "none")
+    ].to_vec()
+    let .Some(run) = table_by_first_row(lines, 0, 0) else { assert false; return }
+    assert run.start == 0 && run.end == 5
+    assert keeps_text(run, lines)
+}
+
+test "a line right of the table and below its last row is not part of it" {
+    let lines = [
+        phone_row(100.0, "Name", "Phone", "Notes")
+        phone_row(112.0, "Ann", "555-0100", "none")
+        phone_row(124.0, "Bob", "555-0101", "none")
+        line_with_spans([("Fax 555-0199", 450.0)], 136.0, 10.0)
+        plain_line("A paragraph well below the table.", 50.0, 300.0, 10.0, 10.0)
+    ].to_vec()
+    let .Some(run) = table_by_first_row(lines, 0, 0) else { assert false; return }
+    assert run.start == 0 && run.end == 3
+    assert run.interstitials.is_empty()
+}
+
+test "a line that does not fit after all is not kept twice" {
+    let lines = [
+        phone_row(100.0, "Medication description", "Route", "Dose")
+        phone_row(112.0, "Aspirin", "Oral", "81mg")
+        line_with_spans([("take", 50.0), ("daily", 120.0), ("oral", 200.0), ("Fax 555-0199", 450.0)], 124.0, 10.0)
+    ].to_vec()
+    let .Some(run) = table_by_first_row(lines, 0, 0) else { assert false; return }
+    assert run.end == 2
+    assert run.interstitials.is_empty()
+}
+
+test "the lines that no cell took" {
+    let lines = [plain_line("Model Order No.", 10.0, 10.0, 12.0, 10.0), plain_line("50D 659249", 10.0, 25.0, 12.0, 10.0), plain_line("Integral arms.", 10.0, 40.0, 12.0, 10.0)].to_vec()
+    let block: Block = .Table { header: .Some([Cell.of("Model"), Cell.of("Order No.")]), rows: [[Cell.of("50D"), Cell.of("659249")]] }
+    assert lines_left_out(TableRun { start: 0, end: 3, body_start: 0, block }, lines) == [2]
+}
+
+test "a lost row is told from its likes by its items" {
+    let lines = [plain_line("Active Yes", 10.0, 10.0, 12.0, 10.0), plain_line("Active Yes", 4.0, 25.0, 12.0, 10.0), plain_line("Active Yes", 10.0, 40.0, 12.0, 10.0)].to_vec()
+    for i in 0..3u64 { lines[i].span_item_indices = [i * 2, i * 2 + 1] }
+    let rows: Vec<Vec<Cell>> = [
+        [Cell { text: "Active", text_item_indices: [0] }, Cell { text: "Yes", text_item_indices: [1] }]
+        [Cell {}, Cell {}]
+        [Cell { text: "Active", text_item_indices: [4] }, Cell { text: "Yes", text_item_indices: [5] }]
+    ]
+    assert lines_left_out(TableRun { start: 0, end: 3, body_start: 0, block: .Table { header: .None, rows } }, lines) == [1]
+}

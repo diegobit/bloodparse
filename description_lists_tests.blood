@@ -1,0 +1,72 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+priv fn word_box_at(text: str, x: f32, width: f32) -> WordBox { WordBox { text: text.clone(), x, y: 0.0, width, height: 0.0 } }
+
+test "a label and its text split at a word where the column starts" {
+    let row = line_with_spans([("Mode automatic mode", 0.0)], 10.0, 10.0)
+    let cell = split_cells(row)[0].clone()
+    let by_place = split_label_text(cell.text, cell.start_x, cell.end_x, 45.0)
+    assert by_place.is_some()
+    // without word boxes
+    assert split_label_cell(row, cell, 45.0) == by_place
+
+    let words: Vec<WordBox> = [word_box_at("Mode", 0.0, 20.0), word_box_at("automatic", 45.0, 40.0), word_box_at("mode", 90.0, 10.0)]
+    row.spans[0].words = words.clone()
+    assert split_label_cell(row, cell, 45.0) == .Some(("Mode", "automatic mode"))
+    // no word starts there
+    row.spans[0].words[1].x = 70.0
+    assert split_label_cell(row, cell, 45.0).is_none()
+
+    // boxes that don't make up the text say nothing
+    row.spans[0].words.truncate(2)
+    assert split_label_cell(row, cell, 45.0) == by_place
+    row.spans[0].words.push(word_box_at("other", 90.0, 10.0))
+    assert split_label_cell(row, cell, 45.0) == by_place
+
+    // nor do those of turned text, text from the right, or words out of order
+    row.spans[0].words = words.clone()
+    row.spans[0].rotation = 90.0
+    assert split_label_cell(row, cell, 45.0) == by_place
+    row.spans[0].rotation = 0.0
+    row.rtl = true
+    assert split_label_cell(row, cell, 45.0) == by_place
+    row.rtl = false
+    row.spans[0].words[1].x = 90.0
+    row.spans[0].words[2].x = 70.0
+    assert split_label_cell(row, cell, 45.0) == by_place
+}
+
+test "a list marker is no label" {
+    for m in ["a.", "b.", "c.", "z.", "A.", "a)", "B)", "(a)", "(B)"] {
+        assert is_bullet_only(m)
+        assert !is_label_like(m)
+    }
+    for l in ["Name:", "Term", "Rate", "Fee.", "AB.", "ab."] { assert !is_bullet_only(l) }
+}
+
+test "each half of a split row has its own items" {
+    let lines = [
+        line_with_spans([("Name", 50.0), ("Alice Smith", 200.0)], 100.0, 10.0)
+        line_with_spans([("Role", 50.0), ("Engineer", 200.0)], 114.0, 10.0)
+        line_with_spans([("Department", 50.0), ("Platform engineering group", 104.0)], 128.0, 10.0)
+    ].to_vec()
+    for i in 0..3u64 { lines[i].span_item_indices = [i * 2, i * 2 + 1] }
+    let .Some(run) = label_list(lines, 0) else { assert false; return }
+    let .Table { rows, .. } = run.block else { assert false; return }
+    assert rows.len() == 3
+    assert rows[2][1].text == "group"
+    // the run over both columns is in both
+    assert rows[2][0].text_item_indices == [4, 5]
+    assert rows[2][1].text_item_indices == [5]
+}
+
+test "a list with letters is no table" {
+    let lines = [
+        line_with_spans([("a.", 80.0), ("The Committee may retain outside advisors.", 120.0)], 100.0, 10.0)
+        line_with_spans([("b.", 80.0), ("The Committee shall have sole authority.", 120.0)], 88.0, 10.0)
+        line_with_spans([("c.", 80.0), ("In retaining advice the Committee considers:", 120.0)], 76.0, 10.0)
+    ].to_vec()
+    assert label_list(lines, 0).is_none()
+}

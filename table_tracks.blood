@@ -1,0 +1,321 @@
+/// How the text of a line falls into the columns of a table that has no drawn lines. Ported from
+/// the first half of LiteParse crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// How far, in points, a cell can be from its column's edges.
+pub const TABLE_TRACK_TOLERANCE_PT: f32 = 6.0
+
+/// The same between two parts of a table, whose cells can differ much in width.
+pub const TABLE_SUBSET_TRACK_TOLERANCE_PT: f32 = 12.0
+
+/// Two columns start at least this many font sizes apart, and at least this many points.
+const TABLE_MIN_TRACK_GAP_FONT_MULT: f32 = 1.5
+const TABLE_MIN_TRACK_GAP_FLOOR_PT: f32 = 12.0
+
+/// The largest gap between two rows, in line heights. Rows have more space than lines of text.
+const TABLE_ROW_GAP_MULTIPLIER: f32 = 2.5
+
+/// The left and right edge of a column. The same x twice where only its start is known.
+@derive(Copy, Eq, Show)
+pub struct Track { from: f32, to: f32 }
+
+pub fn tracks_at(starts: Vec<f32>) -> Vec<Track> { starts.map { x => Track { from: x, to: x } } }
+
+/// The place in `0..n` with the smallest distance, the first of equals. `.None` leaves one out.
+pub fn nearest(n: u64, distance: u64 -> Option<f32>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f32 = 0.0
+    for i in 0..n {
+        let .Some(d) = distance(i) else { continue }
+        if best.is_some() && total_cmp(d, least) != .Less { continue }
+        best = .Some(i)
+        least = d
+    }
+    best
+}
+
+/// Whether text from `from` to `to` belongs to a column: its middle is in it, or they start or
+/// end at the same x. So centred and right-aligned cells fit too.
+pub fn aligns_to(from: f32, to: f32, t: Track) -> bool {
+    let tol = TABLE_TRACK_TOLERANCE_PT
+    let middle = (from + to) * 0.5
+    (middle >= t.from - tol && middle <= t.to + tol) || (from - t.from).abs() <= tol || (to - t.to).abs() <= tol
+}
+
+/// The column a cell belongs to: the closest that holds its middle, or else that starts where it
+/// does, or else that ends where it does.
+pub fn column_of(cell: TableCell, tracks: Vec<Track>) -> Option<u64> {
+    let tol = TABLE_TRACK_TOLERANCE_PT
+    let middle = (cell.start_x + cell.end_x) * 0.5
+    let holding = nearest(tracks.len()) { i =>
+        let t = tracks[i]
+        if middle >= t.from - tol && middle <= t.to + tol { .Some((middle - (t.from + t.to) * 0.5).abs()) } else { .None }
+    }
+    if holding.is_some() { return holding }
+    let starting = nearest(tracks.len()) { i => within((cell.start_x - tracks[i].from).abs(), tol) }
+    if starting.is_some() { return starting }
+    nearest(tracks.len()) { i => within((cell.end_x - tracks[i].to).abs(), tol) }
+}
+
+priv fn within(d: f32, most: f32) -> Option<f32> { if d <= most { .Some(d) } else { .None } }
+
+/// The columns of all cells that have one, in order.
+pub fn columns_of(cells: Vec<TableCell>, tracks: Vec<Track>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in cells {
+        if column_of(c, tracks) is .Some(k) { out.push(k) }
+    }
+    out
+}
+
+pub fn are_distinct(columns: Vec<u64>) -> bool {
+    for i in 1..columns.len() {
+        for k in 0..i {
+            if columns[k] == columns[i] { return false }
+        }
+    }
+    true
+}
+
+/// The size of a line's text.
+pub fn line_size(line: ProjectedLine) -> f32 {
+    if line.dominant_font_size > 0.0 { line.dominant_font_size } else { line.bbox.height.max(1.0) }
+}
+
+/// The least distance between the starts of two columns, in text of this size.
+pub fn least_track_gap(size: f32) -> f32 { (size * TABLE_MIN_TRACK_GAP_FONT_MULT).max(TABLE_MIN_TRACK_GAP_FLOOR_PT) }
+
+/// Whether two lines are as close as the rows of a table. They may lie in different regions, as
+/// layout can put an indented row in one of its own.
+pub fn are_adjacent_rows(prev: ProjectedLine, cur: ProjectedLine) -> bool {
+    let gap = gap_between(prev, cur)
+    let height = taller(prev, cur)
+    gap >= 0.0 - height && gap <= height * TABLE_ROW_GAP_MULTIPLIER
+}
+
+/// Where cells start, as the mean of `count` x that lie together.
+@derive(Copy)
+pub struct TrackStart { x: f32, count: u64 }
+
+pub fn cluster_starts(move xs: Vec<f32>, tolerance: f32) -> Vec<TrackStart> {
+    xs.sort_by { a, b => total_cmp(a, b) }
+    let out: Vec<TrackStart> = []
+    let sum: f32 = 0.0
+    let count: u64 = 0
+    for x in xs {
+        if count > 0 && !((x - sum / count.to_f32()).abs() <= tolerance) {
+            out.push(TrackStart { x: sum / count.to_f32(), count })
+            sum = 0.0
+            count = 0
+        }
+        sum += x
+        count += 1
+    }
+    if count > 0 { out.push(TrackStart { x: sum / count.to_f32(), count }) }
+    out
+}
+
+pub fn empty_cell(from: f32, to: f32) -> TableCell {
+    TableCell { start_x: from, end_x: to, text: "", bold: false, text_item_indices: [], item_x_ranges: [] }
+}
+
+/// The box around `lines[start..end]`.
+pub fn lines_bbox(lines: [ProjectedLine], start: u64, end: u64) -> Option<Rect> {
+    let out: Option<Rect> = .None
+    for i in start..std.num.min(end, lines.len()) { Rect.extend(mut out, lines[i].bbox) }
+    out
+}
+
+/// The box of a cell: as wide as its text, as high as its line.
+pub fn cell_rect(cell: TableCell, line: ProjectedLine) -> Rect {
+    Rect { x: cell.start_x, y: line.bbox.y, width: (cell.end_x - cell.start_x).max(0.0), height: line.bbox.height }
+}
+
+pub fn located_cell(cell: TableCell, line: ProjectedLine) -> Cell {
+    Cell.sourced(cell.text.clone(), cell_rect(cell, line), cell.text_item_indices.clone())
+}
+
+/// A whole line as one cell.
+pub fn line_cell(line: ProjectedLine) -> Cell {
+    Cell.sourced(trim_both(line.text).to_owned(), line.bbox, line_items_in_reading_order(line))
+}
+
+/// The items in one part of a cell, with their edges as in `TableCell`.
+pub struct ItemPart { items: Vec<u64>, ranges: Vec<(f32, f32)> }
+
+/// The items of each part when `cell` is cut at `cuts`, which ascend. An item goes to the part
+/// with its middle and to any other that has a quarter of its width. A part without any gets all,
+/// as does each when the edges are not known.
+pub fn partition_items(cell: TableCell, cuts: Vec<f32>) -> Vec<ItemPart> {
+    let is_known = cell.item_x_ranges.len() == cell.text_item_indices.len()
+    Vec.from_fn(cuts.len() + 1) { p =>
+        let part = ItemPart { items: [], ranges: [] }
+        let is_last = p == cuts.len()
+        let left = if p == 0 { std.f32.NEG_INFINITY } else { cuts[p - 1] }
+        let right = if is_last { std.f32.INFINITY } else { cuts[p] }
+        if is_known {
+            for k in 0..cell.text_item_indices.len() {
+                let (a, b) = cell.item_x_ranges[k]
+                let width = (b - a).max(0.0)
+                let middle = (a + b) / 2.0
+                let overlap = (b.min(right) - a.max(left)).max(0.0)
+                if (middle >= left && (middle < right || is_last)) || (width > 0.0 && overlap >= 0.25 * width) {
+                    part.items.push(cell.text_item_indices[k])
+                    part.ranges.push((a, b))
+                }
+            }
+        }
+        if part.items.is_empty() {
+            part = ItemPart { items: cell.text_item_indices.clone(), ranges: cell.item_x_ranges.clone() }
+        }
+        part
+    }
+}
+
+/// The word boxes of the runs of a line whose middle lies between `from` and `to`, left to right.
+/// `.None` when they can't tell where to split it: some run has none that fit its text, the line
+/// is turned or reads from the right, or they are out of order.
+pub fn line_words(line: ProjectedLine, from: f32, to: f32) -> Option<Vec<WordBox>> {
+    if line.rtl { return .None }
+    let order: Vec<u64> = []
+    for i in 0..line.spans.len() {
+        let it: view TextItem = line.spans[i]
+        let middle = it.x + it.width.max(0.0) / 2.0
+        if !is_blank(it.text) && middle >= from && middle <= to { order.push(i) }
+    }
+    order.sort_by { a, b => total_cmp(line.spans[a].x, line.spans[b].x) }
+    let words: Vec<WordBox> = []
+    for i in order {
+        // the boxes of turned text were not turned with it
+        let turn = line.spans[i].rotation.rem_euclid(360.0)
+        if !(turn <= 5.0 || turn >= 355.0) { return .None }
+        words.append_move(verified_words(line.spans[i])?)
+    }
+    for k in 1..words.len() {
+        if words[k - 1].x > words[k].x { return .None }
+    }
+    if words.is_empty() { .None } else { .Some(words) }
+}
+
+/// Splits the cells that lie over several columns until there is one for each, as PDFium can read
+/// neighbours as one run. `.None` when that can't be done, or nothing is missing.
+pub fn split_merged_cells(move cells: Vec<TableCell>, starts: Vec<f32>, line: ProjectedLine) -> Option<Vec<TableCell>> {
+    if cells.len() >= starts.len() { return .None }
+    let tol = TABLE_TRACK_TOLERANCE_PT
+    while cells.len() < starts.len() {
+        // the cell over the most columns
+        let at: Option<u64> = .None
+        let held: Vec<f32> = []
+        for i in 0..cells.len() {
+            let own = starts.filter { x => x >= cells[i].start_x - tol && x <= cells[i].end_x + tol }
+            if own.len() >= 2 && own.len() > held.len() {
+                at = .Some(i)
+                held = own
+            }
+        }
+        let i = at?
+        let parts = split_cell_at(cells[i], held, line)?
+        let next: Vec<TableCell> = []
+        for k in 0..cells.len() {
+            if k == i { next.append_move(std.mem.take(mut parts)) } else { next.push(cells[k].clone()) }
+        }
+        cells = next
+    }
+    if cells.len() == starts.len() { .Some(cells) } else { .None }
+}
+
+/// `cell` split where each column in `held` but the first starts.
+priv fn split_cell_at(cell: TableCell, held: Vec<f32>, line: ProjectedLine) -> Option<Vec<TableCell>> {
+    let tol = TABLE_TRACK_TOLERANCE_PT
+    let cuts = held.slice(1, held.len())
+    let texts = if line_words(line, cell.start_x - tol, cell.end_x + tol) is .Some(words) {
+        split_words_at_x_anchors(words, cuts, tol, true)?
+    } else {
+        split_text_at_x_anchors(trim_both(cell.text), cell.start_x, cell.end_x - cell.start_x, cuts)?
+    }
+    if (texts.any { t => t.is_empty() }) { return .None }
+    let parts = partition_items(cell, cuts)
+    .Some(Vec.from_fn(texts.len()) { p =>
+        let from = if p == 0 { cell.start_x } else { held[p] }
+        TableCell {
+            start_x: from
+            end_x: if p + 1 < held.len() { (held[p + 1] - 1.0).max(from) } else { cell.end_x }
+            text: texts[p].clone()
+            bold: cell.bold
+            text_item_indices: parts[p].items.clone()
+            item_x_ranges: parts[p].ranges.clone()
+        }
+    })
+}
+
+/// The places in `starts` that a piece reaches.
+priv fn starts_under(p: SpanPiece, starts: Vec<f32>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..starts.len() {
+        if starts[i] >= p.x - TABLE_TRACK_TOLERANCE_PT && starts[i] <= p.end_x + TABLE_TRACK_TOLERANCE_PT { out.push(i) }
+    }
+    out
+}
+
+/// Whether each piece reaches just one column, and there are enough for all.
+pub fn is_full_row(pieces: Vec<SpanPiece>, starts: Vec<f32>) -> bool {
+    pieces.len() >= starts.len() && (pieces.all { p => starts_under(p, starts).len() == 1 })
+}
+
+/// A cell for each column, from the pieces of `line`. Pieces over several columns are split.
+/// `.None` when one can't be, or is in no column. A line in one piece is most likely text that
+/// happens to lie over the columns, so it needs `may_be_single`.
+pub fn cells_from_pieces(line: ProjectedLine, pieces: Vec<SpanPiece>, starts: Vec<f32>, may_be_single: bool) -> Option<Vec<TableCell>> {
+    if pieces.is_empty() || (pieces.len() == 1 && !may_be_single) { return .None }
+    let cells = starts.map { x => empty_cell(x, x) }
+    for p in pieces {
+        let under = starts_under(p, starts)
+        if under.is_empty() { return .None }
+        let texts: Vec<str> = []
+        if under.len() == 1 {
+            texts.push(p.text.clone())
+            cells[under[0]].end_x = cells[under[0]].end_x.max(p.end_x)
+        } else {
+            // text that starts elsewhere is not part of the table
+            if (p.x - starts[under[0]]).abs() > TABLE_TRACK_TOLERANCE_PT { return .None }
+            let cuts = Vec.from_fn(under.len() - 1) { k => starts[under[k + 1]] }
+            texts = if p.words.is_empty() {
+                split_text_at_x_anchors(p.text, p.x, p.end_x - p.x, cuts)?
+            } else {
+                split_words_at_x_anchors(p.words, cuts, TABLE_TRACK_TOLERANCE_PT, false)?
+            }
+            if (texts.any { t => t.is_empty() }) { return .None }
+        }
+        let is_bold = is_bold_item(line.spans[p.span])
+        for k in 0..under.len() {
+            let i = under[k]
+            cells[i].text.push(" ")
+            cells[i].text.push(texts[k])
+            if p.item_index is .Some(index) { cells[i].text_item_indices.push(index) }
+            if is_bold { cells[i].bold = true }
+        }
+    }
+    for c in mut cells { c.text = collapse_whitespace(c.text) }
+    .Some(cells)
+}
+
+/// Whether `text` can be part of a row's label that goes on in the next line: short, in words,
+/// and no sentence.
+pub fn is_label_fragment(text: str) -> bool {
+    if text.is_empty() || text.char_count() > 60 { return false }
+    let end = last_char(text)
+    end != '.' && end != ':' && end != ';' && end != ',' && is_alpha_dominant(text) && !is_value_like(text)
+}
+
+pub fn has_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if is_whitespace(c) { return true }
+    }
+    false
+}
+
+/// Appends `more` to `text`, a space apart when both have some.
+pub fn append_words(mut text: str, more: str) {
+    if !text.is_empty() && !more.is_empty() { text.push(" ") }
+    text.push(more)
+}

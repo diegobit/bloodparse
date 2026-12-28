@@ -1,0 +1,99 @@
+/// The tables without drawn lines on a page, for `scripts/compare_text_tables.py`, which compares
+/// them with what `scripts/dump_text_tables.rs` writes. Nothing else uses them yet.
+namespace bloodparse;
+
+@derive(std.Json)
+struct DumpedCell { text: str, bbox: Option<Rect>, items: Vec<u64> }
+
+/// `plain` has the lines of a `Block.GridFallback`.
+@derive(std.Json)
+struct DumpedTable {
+    start: u64
+    end: u64
+    body_start: u64
+    header: Option<Vec<DumpedCell>>
+    rows: Vec<Vec<DumpedCell>>
+    plain: Option<Vec<str>>
+    between: Vec<DumpedCell>
+    bbox: Option<Rect>
+    items: Vec<u64>
+}
+
+/// What each way to find a table makes of the lines from one line on.
+@derive(std.Json)
+struct TablesFrom {
+    inferred: Option<DumpedTable>
+    two_rows: Option<DumpedTable>
+    two_columns: Option<DumpedTable>
+    by_first_row: Option<DumpedTable>
+    gutters: Option<DumpedTable>
+    labels: Option<DumpedTable>
+}
+
+@derive(std.Json)
+struct DumpedPage {
+    page_number: u64
+    bands: Vec<Vec<f32>>
+    tables: Vec<DumpedTable>
+    /// The lines that each of `tables` lost.
+    left_out: Vec<Vec<u64>>
+    /// The tables with headers from other regions of the page.
+    with_headers: Vec<DumpedTable>
+    count: u64
+    from: Vec<TablesFrom>
+}
+
+priv fn dumped_cells(cells: Vec<Cell>) -> Vec<DumpedCell> {
+    cells.map { c => DumpedCell { text: c.text.clone(), bbox: c.bbox, items: c.text_item_indices.clone() } }
+}
+
+priv fn dumped_table(run: TableRun) -> DumpedTable {
+    let out = DumpedTable {
+        start: run.start
+        end: run.end
+        body_start: run.body_start
+        header: .None
+        rows: []
+        plain: .None
+        between: dumped_cells(run.interstitials)
+        bbox: run.bbox
+        items: run.item_indices.clone()
+    }
+    if run.block is .Table { header, rows } {
+        if header is .Some(cells) { out.header = .Some(dumped_cells(cells)) }
+        out.rows = rows.map { r => dumped_cells(r) }
+    }
+    if run.block is .GridFallback { lines } { out.plain = .Some(lines.clone()) }
+    out
+}
+
+priv fn dumped(run: Option<TableRun>) -> Option<DumpedTable> { if run is .Some(r) { .Some(dumped_table(r)) } else { .None } }
+
+/// The tables of a page after layout, as a line of JSON.
+fn text_tables_line(page: ParsedPage) -> str {
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    let (across, down) = page_rules(page.graphics)
+    let merged = merge_rules(across)
+    let pieces = pieces_of_lines(lines)
+    let tables = detect_tables_banded(lines, merged, down, page.page_height)
+    let with_headers = detect_tables(lines)
+    absorb_cross_region_headers(lines, mut with_headers)
+    std.json.encode(DumpedPage {
+        page_number: page.page_number
+        bands: rule_bands(merged, down, page.page_height).map { b => [b.0, b.1] }
+        tables: tables.map { r => dumped_table(r) }
+        left_out: tables.map { r => lines_left_out(r, lines) }
+        with_headers: with_headers.map { r => dumped_table(r) }
+        count: count_text_table_runs(lines)
+        from: Vec.from_fn(lines.len()) { i =>
+            TablesFrom {
+                inferred: dumped(table_by_starts(page.projected_lines, pieces, i, 0, false, false))
+                two_rows: dumped(table_by_starts(page.projected_lines, pieces, i, 0, true, false))
+                two_columns: dumped(table_by_starts(page.projected_lines, pieces, i, 0, false, true))
+                by_first_row: dumped(table_by_first_row(page.projected_lines, i, 0))
+                gutters: dumped(gutter_table(lines, pieces, i, lines.len()))
+                labels: dumped(label_list(lines, i))
+            }
+        }
+    })
+}

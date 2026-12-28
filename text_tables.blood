@@ -1,0 +1,664 @@
+/// Finds tables that no drawn lines show, by the places of the text alone. Ported from the first
+/// half of LiteParse crates/liteparse/src/markdown_layout/tables.rs, without its debug output.
+///
+/// Each way to find a table starts at a line and goes down while the lines fit. The first way
+/// takes the columns from where the text of the next lines starts, the second from the first
+/// line. Then come lists of labels (`description_lists.blood`), and what is left gets two weaker
+/// tries: tables with one row, and tables of two columns between two rules.
+namespace bloodparse;
+
+const TABLE_MIN_ROWS: u64 = 2
+
+/// A line with fewer cells than there are columns is a row of its own, not the rest of the row
+/// above, when it lies at least this share of a line height below it.
+const TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC: f32 = 0.5
+
+/// The most that the distances between rows may vary: their standard deviation over their mean.
+const TABLE_ROW_SPACING_MAX_CV: f32 = 0.5
+
+/// How many lines are read to find the columns.
+const TABLE_TRACK_INFERENCE_MAX_ROWS: u64 = 12
+
+/// The longest label in a header that was read as one run and had to be split. Text split by
+/// mistake has longer parts.
+const HEADER_MAX_CELL_CHARS: u64 = 30
+
+/// Two rules closer than this, in points, are a heading's underline or a boxed caption.
+const RULE_BAND_MIN_HEIGHT_PT: f32 = 10.0
+
+/// Two rules with fewer lines between them are no table.
+const RULE_BAND_MIN_LINES: u64 = 3
+
+const GUTTER_TABLE_MIN_COLUMNS: u64 = 4
+
+/// The narrowest gap, in points, between the columns of a gutter table.
+const GUTTER_TABLE_MIN_GAP_PT: f32 = 6.0
+
+/// A row of a table that is being read, with a cell for each column.
+priv struct BodyRow { line: u64, cells: Vec<TableCell> }
+
+/// Text that a table goes past: a whole line, or a cell cut off a row.
+priv struct SteppedOver { line: u64, is_whole: bool, cell: Cell }
+
+pub fn detect_tables(lines: Vec<ProjectedLine>) -> Vec<TableRun> { detect_tables_in(lines, pieces_of_lines(lines), true) }
+
+/// The same, with the tables of two columns that lie between two of the page's rules: `across`
+/// merged by `merge_rules`, `down` as drawn.
+pub fn detect_tables_banded(lines: Vec<ProjectedLine>, across: Vec<Rule>, down: Vec<Rule>, page_height: f32) -> Vec<TableRun> {
+    let pieces = pieces_of_lines(lines)
+    let runs = detect_tables_in(lines, pieces, true)
+    let extra: Vec<TableRun> = []
+    for band in rule_bands(across, down, page_height) {
+        if table_in_band(lines, pieces, runs, band) is .Some(run) { extra.push(run.clone()) }
+    }
+    with_extra(move runs, move extra)
+}
+
+/// How many tables there are, without lists of labels, which read well as text.
+pub fn count_text_table_runs(lines: Vec<ProjectedLine>) -> u64 { detect_tables_in(lines, pieces_of_lines(lines), false).len() }
+
+pub fn pieces_of_lines(lines: Vec<ProjectedLine>) -> Vec<Vec<SpanPiece>> { lines.map { l => line_pieces(l) } }
+
+priv fn detect_tables_in(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, with_labels: bool) -> Vec<TableRun> {
+    let out: Vec<TableRun> = []
+    let i: u64 = 0
+    // where the table before ends, so that no header is taken from it
+    let floor: u64 = 0
+    while i < lines.len() {
+        let found = table_by_starts(lines, pieces, i, floor, false, false)
+        if found.is_none() { found = table_by_first_row(lines, i, floor) }
+        if found.is_none() && with_labels { found = label_list(lines, i) }
+        if found is .Some(run) {
+            floor = run.end
+            i = run.end
+            out.push(run.clone())
+        } else {
+            i += 1
+        }
+    }
+    let merged = merge_table_pairs(move out, lines)
+    // a merged table may lie next to another part
+    for _ in 0..4u64 {
+        let before = merged.len()
+        merged = merge_table_clusters(move merged, lines)
+        if merged.len() == before { break }
+    }
+    let extra = small_tables(lines, pieces, merged)
+    with_extra(move merged, move extra)
+}
+
+priv fn with_extra(move runs: Vec<TableRun>, move extra: Vec<TableRun>) -> Vec<TableRun> {
+    if extra.is_empty() { return runs }
+    runs.append_move(extra)
+    runs.sort_by { a, b => a.start.cmp(b.start) }
+    runs
+}
+
+/// Tables of a header and one row, and of right-aligned columns, where no other was found. Looking
+/// for them everywhere would take the header from a larger table.
+priv fn small_tables(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, runs: Vec<TableRun>) -> Vec<TableRun> {
+    let out: Vec<TableRun> = []
+    let from: u64 = 0
+    for k in 0..=runs.len() {
+        let to = if k < runs.len() { runs[k].start } else { lines.len() }
+        let i = from
+        let floor = from
+        while i < to {
+            let found = table_by_starts(lines, pieces, i, floor, true, false)
+            if found is .Some(run) && (run.end > to || run.start < from) { found = .None }
+            if found.is_none() { found = gutter_table(lines, pieces, i, to) }
+            if found is .Some(run) {
+                floor = run.end
+                i = run.end
+                out.push(run.clone())
+            } else {
+                i += 1
+            }
+        }
+        if k < runs.len() { from = std.num.max(from, runs[k].end) }
+    }
+    out
+}
+
+/// The y of each two rules that could be the top and bottom of a table: about as wide, with none
+/// between them. Where one stands between them it is a drawn grid.
+pub fn rule_bands(across: Vec<Rule>, down: Vec<Rule>, page_height: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for k in 1..across.len() {
+        let (top, low) = (across[k - 1], across[k])
+        let apart = low.at - top.at
+        if !(apart >= RULE_BAND_MIN_HEIGHT_PT && apart < page_height * 0.5) { continue }
+        let shared = (top.to.min(low.to) - top.from.max(low.from)).max(0.0)
+        if shared / (top.to - top.from).max(low.to - low.from).max(1.0) < 0.6 { continue }
+        if (down.any { v => v.from < low.at - 1.0 && v.to > top.at + 1.0 }) { continue }
+        out.push((top.at, low.at))
+    }
+    out
+}
+
+/// A table, of two columns or more, on the lines between two rules.
+priv fn table_in_band(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, runs: Vec<TableRun>, band: (f32, f32)) -> Option<TableRun> {
+    let inside: Vec<u64> = []
+    for i in 0..lines.len() {
+        let middle = lines[i].bbox.y + lines[i].bbox.height * 0.5
+        if middle > band.0 && middle < band.1 { inside.push(i) }
+    }
+    if inside.len() < RULE_BAND_MIN_LINES { return .None }
+    let from = inside[0]
+    let to = inside[inside.len() - 1] + 1
+    if to - from != inside.len() || (runs.any { r => r.start < to && from < r.end }) || pieces[from].len() != 2 { return .None }
+    // on these lines alone, as the rules are what makes it a table
+    let run = table_by_starts(lines.view_of()[from..to], pieces.view_of()[from..to], 0, 0, false, true)?
+    run.start += from
+    run.end += from
+    run.body_start += from
+    .Some(run)
+}
+
+/// Where the columns of the lines from `start` on begin, by the pieces in them.
+priv fn starts_below(lines: [ProjectedLine], pieces: [Vec<SpanPiece>], start: u64) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    for i in start..std.num.min(start + TABLE_TRACK_INFERENCE_MAX_ROWS, lines.len()) {
+        if i > start && !are_adjacent_rows(lines[i - 1], lines[i]) { break }
+        // a line in one piece says nothing about columns
+        if pieces[i].len() >= 2 {
+            for p in pieces[i] { xs.push(p.x) }
+        }
+    }
+    let found = cluster_starts(xs, TABLE_TRACK_TOLERANCE_PT)
+    // Next to columns with three rows or more, one that a single piece starts at is most likely a
+    // header that is centred over another.
+    let has_body = found.any { c => c.count >= 3 }
+    let out: Vec<f32> = []
+    for c in found {
+        if !has_body || c.count >= 2 { out.push(c.x) }
+    }
+    out
+}
+
+/// A table whose columns come from where the text of all its lines starts. It finds columns that
+/// lie too close for `split_cells`. With `two_rows`, a header and one row are enough, if they look
+/// like a table; with `two_columns`, that many columns are.
+priv fn table_by_starts(lines: [ProjectedLine], pieces: [Vec<SpanPiece>], start: u64, floor: u64, two_rows: bool, two_columns: bool) -> Option<TableRun> {
+    let least_columns = if two_columns { 2 } else { TABLE_MIN_COLUMNS }
+    let starts = starts_below(lines, pieces, start)
+    // no more columns than `table_by_first_row` finds
+    if starts.len() < least_columns || starts.len() <= split_cells(lines[start]).len() { return .None }
+    // the words of text start closer together than columns do
+    let closest = std.f32.INFINITY
+    for k in 1..starts.len() { closest = closest.min(starts[k] - starts[k - 1]) }
+    if closest < least_track_gap(line_size(lines[start])) { return .None }
+
+    // The body starts at the first line with a piece in each column; those above may be headers.
+    let body = start
+    while !is_full_row(pieces[body], starts) {
+        body += 1
+        if body >= lines.len() || body - start >= TABLE_TRACK_INFERENCE_MAX_ROWS || !are_adjacent_rows(lines[body - 1], lines[body]) {
+            return .None
+        }
+    }
+    let first = cells_from_pieces(lines[body], pieces[body], starts, two_columns)?
+    if (first.count { c => !c.text.is_empty() }) < least_columns { return .None }
+    let is_bold = first.all { c => c.bold && !c.text.is_empty() }
+    let rows: Vec<BodyRow> = [BodyRow { line: body, cells: first }]
+
+    let right_edge = starts[starts.len() - 1] + TABLE_TRACK_TOLERANCE_PT.max(8.0)
+    let stepped: Vec<SteppedOver> = []
+    let j = body + 1
+    while j < lines.len() {
+        if lines[j].bbox.x > right_edge {
+            stepped.push(SteppedOver { line: j, is_whole: true, cell: line_cell(lines[j]) })
+            j += 1
+            continue
+        }
+        if !are_adjacent_rows(lines[rows[rows.len() - 1].line], lines[j]) { break }
+        let .Some(cells) = cells_from_pieces(lines[j], pieces[j], starts, two_columns) else { break }
+        if (cells.all { c => c.text.is_empty() }) { break }
+        rows.push(BodyRow { line: j, cells })
+        j += 1
+    }
+    if rows.len() < (if two_rows { 1 } else { TABLE_MIN_ROWS }) { return .None }
+    // Two rows below lines that were passed over may be the header of a larger table further down.
+    if body > start && rows.len() < 3 && !two_rows { return .None }
+    if row_spacing_variation(lines, rows) > TABLE_ROW_SPACING_MAX_CV { return .None }
+    let end = end_before_stepped(j, body, mut stepped)
+
+    let run = finish_table(lines, body, floor, rows, tracks_at(starts), end, is_bold)?
+    if two_rows && rows.len() < TABLE_MIN_ROWS && !is_plausible_two_row_table(lines, run) { return .None }
+    for s in stepped { run.interstitials.push(s.cell.clone()) }
+    .Some(run)
+}
+
+/// How much the distances between the rows vary. 0 for fewer than three rows.
+priv fn row_spacing_variation(lines: [ProjectedLine], rows: Vec<BodyRow>) -> f32 {
+    if rows.len() < 3 { return 0.0 }
+    let gaps = Vec.from_fn(rows.len() - 1) { k => (lines[rows[k + 1].line].bbox.y - lines[rows[k].line].bbox.y).abs() }
+    let n = gaps.len().to_f32()
+    let sum: f32 = 0.0
+    for g in gaps { sum += g }
+    let mean = sum / n
+    if mean <= 0.0 { return std.f32.INFINITY }
+    let squares: f32 = 0.0
+    for g in gaps { squares += (g - mean) * (g - mean) }
+    (squares / n).sqrt() / mean
+}
+
+/// Where a table that was read up to line `j` ends: whole lines passed over at its end are not
+/// part of it, and are taken out of `stepped`.
+priv fn end_before_stepped(j: u64, start: u64, mut stepped: Vec<SteppedOver>) -> u64 {
+    let end = j
+    while end > start + 1 && !stepped.is_empty() {
+        let last: view SteppedOver = stepped[stepped.len() - 1]
+        if !last.is_whole || last.line != end - 1 { break }
+        stepped.truncate(stepped.len() - 1)
+        end -= 1
+    }
+    end
+}
+
+/// Whether a header and one row are more than two lines of justified text, whose wide spaces look
+/// like columns: they stand alone, and the header has labels.
+priv fn is_plausible_two_row_table(lines: [ProjectedLine], run: TableRun) -> bool {
+    let .Table { header: .Some(header), .. } = run.block else { return false }
+    if run.start > 0 && are_adjacent_rows(lines[run.start - 1], lines[run.start]) { return false }
+    if run.end < lines.len() && are_adjacent_rows(lines[run.end - 1], lines[run.end]) { return false }
+    let labels: u64 = 0
+    for c in header {
+        let t = trim_both(c.text)
+        if t.is_empty() { continue }
+        labels += 1
+        let first = first_char(t)
+        if !(is_uppercase(first) || is_ascii_digit(first)) || t.ends_with(",") || t.ends_with(";") { return false }
+    }
+    labels >= TABLE_MIN_COLUMNS
+}
+
+/// The table with these rows: finds its header, and joins a label that began above the first row.
+/// With `first_is_header`, the first row is the header when there is none above.
+priv fn finish_table(lines: [ProjectedLine], start: u64, floor: u64, rows: Vec<BodyRow>, tracks: Vec<Track>, end: u64, first_is_header: bool) -> Option<TableRun> {
+    let run_start = start
+    let header: Option<Vec<Cell>> = .None
+    let between: Vec<Cell> = []
+    let from: u64 = 0
+    if header_above(lines, start, tracks, floor) is .Some(above) {
+        run_start = above.start
+        header = .Some(above.cells.clone())
+        between = above.between.clone()
+    } else if first_is_header {
+        header = .Some(located_cells(rows[0], lines))
+        from = 1
+    }
+    if rows.len() <= from || (header.is_none() && rows.len() < TABLE_MIN_ROWS) { return .None }
+    let body = Vec.from_fn(rows.len() - from) { k => located_cells(rows[from + k], lines) }
+
+    if !between.is_empty() && is_start_of_label(between[0], tracks[0].from) {
+        let start_of_label = std.mem.take(mut between[0])
+        let text = trim_both(start_of_label.text).to_owned()
+        append_words(mut text, body[0][0].text)
+        body[0][0].text = text
+        if start_of_label.bbox is .Some(b) { Rect.extend(mut body[0][0].bbox, b) }
+        start_of_label.text_item_indices.append_copy(body[0][0].text_item_indices)
+        body[0][0].text_item_indices = std.mem.take(mut start_of_label.text_item_indices)
+        between.drop_front(1)
+    }
+    .Some(TableRun {
+        start: run_start
+        end
+        body_start: start
+        block: .Table { header, rows: body }
+        interstitials: between
+        bbox: lines_bbox(lines, run_start, end)
+    })
+}
+
+priv fn located_cells(row: BodyRow, lines: [ProjectedLine]) -> Vec<Cell> { row.cells.map { c => located_cell(c, lines[row.line]) } }
+
+/// Whether the line between header and body is the first half of the first row's label.
+priv fn is_start_of_label(c: Cell, x: f32) -> bool {
+    is_label_fragment(trim_both(c.text)) && c.bbox is .Some(b) && (b.x - x).abs() <= TABLE_TRACK_TOLERANCE_PT.max(8.0)
+}
+
+/// A header above a table, with the line between them if there was one.
+priv struct HeaderAbove { start: u64, cells: Vec<Cell>, between: Vec<Cell> }
+
+/// Takes the lines above `start` that fit the columns as one header, down to line `floor`. One line of
+/// text may lie between it and the table.
+priv fn header_above(lines: [ProjectedLine], start: u64, tracks: Vec<Track>, floor: u64) -> Option<HeaderAbove> {
+    let found: Vec<BodyRow> = []
+    let skipped: Option<u64> = .None
+    let j = start
+    while j > floor {
+        let at = j - 1
+        let cells = split_cells(lines[at])
+        // PDFium can read a header as one run. Only right above the table, or whole paragraphs
+        // would be split into headers.
+        if found.is_empty() && skipped.is_none() && cells.len() < tracks.len() {
+            let split = split_merged_cells(cells.clone(), tracks.map { t => t.from }, lines[at])
+            if split is .Some(s) && (s.all { c => c.text.char_count() <= HEADER_MAX_CELL_CHARS }) { cells = s.clone() }
+        }
+        if cells.len() == 1 && found.is_empty() && skipped.is_none() && at > floor && are_adjacent_rows(lines[at], lines[j]) {
+            skipped = .Some(at)
+            j = at
+            continue
+        }
+        if cells.len() < 2 || cells.len() > tracks.len() || !are_adjacent_rows(lines[at], lines[j]) { break }
+        if !(cells.all { c => tracks.any { t => aligns_to(c.start_x, c.end_x, t) } }) { break }
+        found.push(BodyRow { line: at, cells })
+        j = at
+    }
+    if found.is_empty() { return .None }
+    found.reverse()
+    let header: Vec<Cell> = Vec.from_fn(tracks.len()) { _ => Cell {} }
+    for row in found {
+        for c in row.cells {
+            let columns = columns_under(c, tracks)
+            if !names_all(c, columns, tracks, found.len()) {
+                columns.clear()
+                if column_of(c, tracks) is .Some(k) { columns.push(k) }
+            }
+            for k in columns {
+                append_words(mut header[k].text, c.text)
+                Rect.extend(mut header[k].bbox, cell_rect(c, lines[row.line]))
+                header[k].text_item_indices.append_copy(c.text_item_indices)
+            }
+        }
+    }
+    let between: Vec<Cell> = []
+    if skipped is .Some(k) {
+        // Few labels above a line of text are the first line of a larger header.
+        if (header.count { c => !c.text.is_empty() }) * 3 < tracks.len() { return .None }
+        between.push(line_cell(lines[k]))
+    }
+    .Some(HeaderAbove { start: j, cells: header, between })
+}
+
+/// The columns that a cell reaches.
+priv fn columns_under(cell: TableCell, tracks: Vec<Track>) -> Vec<u64> {
+    let tol = TABLE_TRACK_TOLERANCE_PT
+    let out: Vec<u64> = []
+    for i in 0..tracks.len() {
+        if cell.start_x <= tracks[i].to + tol && cell.end_x >= tracks[i].from - tol { out.push(i) }
+    }
+    out
+}
+
+/// Whether a header cell names all the `columns` that it reaches, as a year centred over two: a
+/// short word in the middle of them, in a header of more than one line. Another may only be wider
+/// than its column.
+priv fn names_all(cell: TableCell, columns: Vec<u64>, tracks: Vec<Track>, header_lines: u64) -> bool {
+    if columns.len() < 2 || header_lines < 2 { return false }
+    let text = trim_both(cell.text)
+    if text.is_empty() || text.char_count() > 10 || has_whitespace(text) { return false }
+    let middle = (tracks[columns[0]].from + tracks[columns[columns.len() - 1]].to) * 0.5
+    ((cell.start_x + cell.end_x) * 0.5 - middle).abs() <= TABLE_TRACK_TOLERANCE_PT.max(8.0)
+}
+
+/// A table whose columns are the cells of its first line. Rows too uneven for a table give a
+/// `Block.GridFallback`.
+pub fn table_by_first_row(lines: [ProjectedLine], start: u64, floor: u64) -> Option<TableRun> {
+    let first = split_cells(lines[start])
+    if first.len() < TABLE_MIN_COLUMNS { return .None }
+    let tracks = first.map { c => Track { from: c.start_x, to: c.end_x } }
+    let right_edge = std.f32.NEG_INFINITY
+    for t in tracks { right_edge = right_edge.max(t.to.max(t.from)) }
+    right_edge += TABLE_TRACK_TOLERANCE_PT.max(8.0)
+    let rows: Vec<BodyRow> = [BodyRow { line: start, cells: first }]
+
+    let stepped: Vec<SteppedOver> = []
+    // the lines that began the next row's label
+    let label: Vec<TableCell> = []
+    let j = start + 1
+    while j < lines.len() {
+        // text right of the table is in another column of the page
+        if lines[j].bbox.x > right_edge {
+            stepped.push(SteppedOver { line: j, is_whole: true, cell: line_cell(lines[j]) })
+            j += 1
+            continue
+        }
+        let last = rows.len() - 1
+        let above = rows[last].line
+        if !are_adjacent_rows(lines[above], lines[j]) { break }
+        let cells = split_cells(lines[j])
+        if cells.len() < tracks.len() && cells.len() >= TABLE_MIN_COLUMNS {
+            if split_merged_cells(cells.clone(), tracks.map { t => t.from }, lines[j]) is .Some(split) { cells = split.clone() }
+        }
+        if cells.len() < tracks.len() && !cells.is_empty() {
+            let columns = columns_of(cells, tracks)
+            if columns.len() == cells.len() {
+                let height = taller(lines[above], lines[j])
+                let is_apart = gap_between(lines[above], lines[j]) >= height * TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC
+                if cells.len() >= 2 && are_distinct(columns) && (is_apart || is_labelled_row(cells, columns, rows[last], tracks.len())) {
+                    // a row with some cells empty
+                    let row = tracks.map { t => empty_cell(t.from, t.from) }
+                    for k in 0..cells.len() { row[columns[k]] = cells[k].clone() }
+                    rows.push(BodyRow { line: j, cells: row })
+                    j += 1
+                    continue
+                }
+                if lines[j].bbox.y - lines[above].bbox.y <= height * 1.5 {
+                    if label.len() < 2 && columns[0] == 0 && starts_next_label(lines, j, cells, tracks.len()) {
+                        label.push(cells[0].clone())
+                    } else {
+                        // the rest of the row above
+                        for k in 0..cells.len() {
+                            append_words(mut rows[last].cells[columns[k]].text, cells[k].text)
+                            rows[last].cells[columns[k]].text_item_indices.append_copy(cells[k].text_item_indices)
+                        }
+                    }
+                    j += 1
+                    continue
+                }
+            }
+        }
+        let cut: Vec<Cell> = []
+        if cells.len() > tracks.len() {
+            // Cells left or right of the table are from another column of the page. One within it
+            // belongs to a table with other columns.
+            let kept: Vec<TableCell> = []
+            let are_outside = true
+            for c in cells {
+                if column_of(c, tracks).is_some() {
+                    kept.push(c.clone())
+                    continue
+                }
+                if !(c.end_x < tracks[0].from || c.start_x > right_edge) { are_outside = false }
+                cut.push(located_cell(c, lines[j]))
+            }
+            if !are_outside { break }
+            cells = kept
+        }
+        if cells.len() != tracks.len() { break }
+        // one cell may be off, such as an indented label
+        let off: u64 = 0
+        for k in 0..cells.len() {
+            if !aligns_to(cells[k].start_x, cells[k].end_x, tracks[k]) { off += 1 }
+        }
+        if off > 1 { break }
+        if !label.is_empty() {
+            let text = ""
+            let items: Vec<u64> = []
+            for c in label {
+                append_words(mut text, trim_both(c.text))
+                items.append_copy(c.text_item_indices)
+            }
+            append_words(mut text, cells[0].text)
+            items.append_copy(cells[0].text_item_indices)
+            cells[0].text = text
+            cells[0].text_item_indices = items
+            label.clear()
+        }
+        rows.push(BodyRow { line: j, cells })
+        for c in move cut { stepped.push(SteppedOver { line: j, is_whole: false, cell: c }) }
+        j += 1
+    }
+    if rows.len() < TABLE_MIN_ROWS { return .None }
+
+    let variation = row_spacing_variation(lines, rows)
+    let end = end_before_stepped(j, start, mut stepped)
+    if variation > TABLE_ROW_SPACING_MAX_CV {
+        let plain: Vec<str> = []
+        let items: Vec<u64> = []
+        for i in start..end {
+            plain.push(trim_back(lines[i].text).to_owned())
+            items.append_copy(lines[i].span_item_indices)
+        }
+        return .Some(TableRun {
+            start
+            end
+            body_start: start
+            block: .GridFallback { lines: plain }
+            bbox: lines_bbox(lines, start, end)
+            item_indices: items
+        })
+    }
+    let is_bold = rows[0].cells.all { c => c.bold }
+    let run = finish_table(lines, start, floor, rows, tracks, end, is_bold)?
+    for s in stepped { run.interstitials.push(s.cell.clone()) }
+    .Some(run)
+}
+
+/// Whether a line with too few cells, close below the row `above`, is a row of its own: it has a
+/// label, and a value or all columns but one. Values don't wrap, so the rest of a row has none.
+priv fn is_labelled_row(cells: Vec<TableCell>, columns: Vec<u64>, above: BodyRow, column_count: u64) -> bool {
+    if columns[0] != 0 || is_blank(cells[0].text) || is_blank(above.cells[0].text) { return false }
+    if cells.len() >= 3 && cells.len() + 1 >= column_count { return true }
+    for k in 1..cells.len() {
+        let t = trim_both(cells[k].text)
+        if is_value_like(t) || (!t.is_empty() && !has_whitespace(t) && t.char_count() <= 3) { return true }
+    }
+    false
+}
+
+/// Whether line `j`, a single cell, is the first half of the next row's label: that row has one
+/// short word as its label.
+priv fn starts_next_label(lines: [ProjectedLine], j: u64, cells: Vec<TableCell>, column_count: u64) -> bool {
+    if cells.len() != 1 || j + 1 >= lines.len() || !are_adjacent_rows(lines[j], lines[j + 1]) { return false }
+    let next = split_cells(lines[j + 1])
+    if next.len() != column_count { return false }
+    let text = trim_both(cells[0].text)
+    let rest = trim_both(next[0].text)
+    !has_whitespace(rest) && rest.char_count() <= 12 && text.char_count() > rest.char_count() && is_label_fragment(text)
+        && is_label_fragment(rest)
+}
+
+/// What the pieces of `rows` cover, each a column unless they overlap or nearly touch.
+priv fn covered_tracks(pieces: Vec<Vec<SpanPiece>>, rows: Vec<u64>) -> Vec<Track> {
+    let all: Vec<Track> = []
+    for i in rows {
+        for p in pieces[i] { all.push(Track { from: p.x, to: p.end_x.max(p.x) }) }
+    }
+    all.sort_by { a, b => total_cmp(a.from, b.from) }
+    let out: Vec<Track> = []
+    for t in all {
+        if !out.is_empty() && t.from < out[out.len() - 1].to + GUTTER_TABLE_MIN_GAP_PT {
+            let k = out.len() - 1
+            out[k].to = out[k].to.max(t.to)
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn track_at(tracks: Vec<Track>, x: f32) -> Option<u64> { tracks.find_index { t => x >= t.from && x <= t.to } }
+
+/// Whether each row has at most one piece in a column.
+priv fn are_separate(pieces: Vec<Vec<SpanPiece>>, rows: Vec<u64>, tracks: Vec<Track>) -> bool {
+    for i in rows {
+        let columns: Vec<u64> = []
+        for p in pieces[i] {
+            if track_at(tracks, p.x) is .Some(k) { columns.push(k) } else { return false }
+        }
+        if !are_distinct(columns) { return false }
+    }
+    true
+}
+
+/// A header of labels over rows of numbers, whose columns are what their cells cover, so that a
+/// right-aligned column is one. Such as an invoice with one or two items. It ends before a line
+/// that crosses the columns, and before line `end`.
+pub fn gutter_table(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, start: u64, end: u64) -> Option<TableRun> {
+    if pieces[start].len() < TABLE_MIN_COLUMNS { return .None }
+    // below another line of cells, this one is only the last of a header
+    if start > 0 && pieces[start - 1].len() >= 2 && are_adjacent_rows(lines[start - 1], lines[start]) { return .None }
+    let rows: Vec<u64> = [start]
+    for i in start + 1..end {
+        if pieces[i].len() < TABLE_MIN_COLUMNS || !are_adjacent_rows(lines[i - 1], lines[i]) { break }
+        rows.push(i)
+        if !are_separate(pieces, rows, covered_tracks(pieces, rows)) {
+            rows.truncate(rows.len() - 1)
+            break
+        }
+    }
+    if rows.len() < TABLE_MIN_ROWS { return .None }
+    let tracks = covered_tracks(pieces, rows)
+    if tracks.len() < GUTTER_TABLE_MIN_COLUMNS || !are_separate(pieces, rows, tracks) { return .None }
+    for p in pieces[start] {
+        let t = trim_both(p.text)
+        if !is_uppercase(first_char(t)) || t.ends_with(",") || t.ends_with(";") || !is_alpha_dominant(t) { return .None }
+    }
+    let body: Vec<Vec<Cell>> = []
+    for k in 1..rows.len() {
+        let numbers = pieces[rows[k]].count { p => has_digit(p.text) }
+        if numbers * 2 < pieces[rows[k]].len() { return .None }
+        body.push(gutter_row(lines[rows[k]], pieces[rows[k]], tracks))
+    }
+    let last = rows[rows.len() - 1]
+    .Some(TableRun {
+        start
+        end: last + 1
+        body_start: start + 1
+        block: .Table { header: .Some(gutter_row(lines[start], pieces[start], tracks)), rows: body }
+        bbox: lines_bbox(lines, start, last + 1)
+    })
+}
+
+priv fn gutter_row(line: ProjectedLine, pieces: Vec<SpanPiece>, tracks: Vec<Track>) -> Vec<Cell> {
+    let cells = tracks.map { t => empty_cell(t.from, t.to) }
+    for p in pieces {
+        let .Some(k) = track_at(tracks, p.x) else { continue }
+        cells[k].start_x = p.x
+        cells[k].end_x = p.end_x
+        cells[k].text = p.text.clone()
+        if p.item_index is .Some(i) { cells[k].text_item_indices.push(i) }
+    }
+    cells.map { c => located_cell(c, line) }
+}
+
+/// The lines of a table that none of its cells took anything from, and that would be lost. By
+/// their items where those are known, or else by words: a line that shares one with the table
+/// stays with it.
+pub fn lines_left_out(run: TableRun, lines: Vec<ProjectedLine>) -> Vec<u64> {
+    let .Table { header, rows } = run.block else { return [] }
+    let words: Map<str, u64> = Map.new()
+    let items: Set<u64> = Set.new()
+    if header is .Some(cells) { count_words(cells, mut words, mut items) }
+    for row in rows { count_words(row, mut words, mut items) }
+    count_words(run.interstitials, mut words, mut items)
+    let out: Vec<u64> = []
+    for i in run.start..std.num.min(run.end, lines.len()) {
+        let line: view ProjectedLine = lines[i]
+        if is_blank(line.text) { continue }
+        if items.len() > 0 && !line.span_item_indices.is_empty() && !(line.span_item_indices.any { k => items.contains(k) }) {
+            out.push(i)
+            continue
+        }
+        let is_taken = false
+        for w in words_of(line.text) {
+            let n = words.lookup(w) ?? 0
+            if n > 0 {
+                words.insert(w.clone(), n - 1)
+                is_taken = true
+            }
+        }
+        if !is_taken { out.push(i) }
+    }
+    out
+}
+
+priv fn count_words(cells: Vec<Cell>, mut words: Map<str, u64>, mut items: Set<u64>) {
+    for c in cells {
+        for w in words_of(c.text) { words.insert(w.clone(), (words.lookup(w) ?? 0) + 1) }
+        for i in c.text_item_indices { items.insert(i) }
+    }
+}

@@ -45,7 +45,9 @@ Refused with a message until all of its parts are in (`markdown_layout/`, about 
       the types of blocks and the parts of `tables.rs` that every search for tables shares. What each rule says about
       each page and line equals LiteParse's on every fixture (`scripts/compare_signals.py`), and did on 20 papers from
       arXiv and thousands of generated PDFs and pages. Left out: running lines found by the layout model
-- [ ] Tables without drawn lines (`tables.rs`, to line 4010)
+- [x] Tables without drawn lines (`tables.rs`, to line 4010). The tables equal LiteParse's on every fixture
+      (`scripts/compare_text_tables.py`), and did on 34 papers from arXiv and thousands of generated pages.
+      `validated_ruled_table_rects` is left for the next part, as it needs drawn lines
 - [ ] Tables with drawn lines (the rest of `tables.rs`)
 - [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Nothing calls it yet. Its output equalled
       LiteParse's for the blocks LiteParse finds in the fixtures and 32 papers from arXiv, and for thousands of

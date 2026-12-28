@@ -1,0 +1,445 @@
+/// Joins the parts of a table that was found in pieces, and finds headers that lie in another
+/// region of the page than their table. Ported from the merge steps of LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// A part with at most this many rows can be the header of the next.
+const TABLE_HEADER_MAX_ABSORB_ROWS: u64 = 3
+
+/// The largest gap between two parts, in line heights.
+const TABLE_MERGE_MAX_Y_GAP_LINES: f32 = 2.0
+
+/// A pair may have this many lines between them, each a label of at most so many bytes.
+const TABLE_MERGE_MAX_INTERSTITIAL: u64 = 1
+const TABLE_MERGE_MAX_INTERSTITIAL_BYTES: u64 = 60
+
+/// The same for more than two parts.
+const TABLE_CLUSTER_MAX_INTERSTITIAL_LINES: u64 = 2
+
+/// The most of its lines that a table read again may not fit in its columns.
+const TABLE_CLUSTER_MAX_FAILED_ROW_FRAC: f32 = 0.3
+
+const TABLE_CLUSTER_MAX_HEADER_LINES: u64 = 4
+
+/// Joins each run with the one before where they have the same columns, or the first is a header
+/// without the column of row labels.
+pub fn merge_table_pairs(move runs: Vec<TableRun>, lines: Vec<ProjectedLine>) -> Vec<TableRun> {
+    let out: Vec<TableRun> = []
+    for run in move runs {
+        if !out.is_empty() && merged_pair(out[out.len() - 1], run, lines) is .Some(both) {
+            let last = out.len() - 1
+            out[last] = both.clone()
+        } else {
+            out.push(run)
+        }
+    }
+    out
+}
+
+priv fn merged_pair(a: TableRun, b: TableRun, lines: Vec<ProjectedLine>) -> Option<TableRun> {
+    let .Table { header: a_header, rows: a_rows } = a.block else { return .None }
+    let .Table { header: b_header, rows: b_rows } = b.block else { return .None }
+    if b.start.saturating_sub(a.end) > TABLE_MERGE_MAX_INTERSTITIAL { return .None }
+    let is_apart = are_parted(a, b, lines)?
+    let a_columns = column_count(a)?
+    let columns = column_count(b)?
+    let a_tracks = body_tracks(a, lines)?
+    let b_tracks = body_tracks(b, lines)?
+    // a line between them becomes a row
+    let labels: Vec<Vec<Cell>> = []
+    for i in a.end..b.start {
+        if !is_group_label(lines[i]) { return .None }
+        let row = Vec.from_fn(columns) { _ => Cell {} }
+        row[0] = line_cell(lines[i])
+        labels.push(row)
+    }
+
+    let header: Option<Vec<Cell>> = .None
+    let rows: Vec<Vec<Cell>> = []
+    let body_start = a.body_start
+    if a_columns == columns && are_same_tracks(a_tracks, b_tracks) {
+        if is_apart && is_complete(a) && is_complete(b) { return .None }
+        header = if a_header.is_some() { a_header.clone() } else { b_header.clone() }
+        rows = a_rows.clone()
+        rows.append_move(labels)
+        if a_header.is_some() && b_header is .Some(second) { rows.push(second.clone()) }
+    } else if a_columns + 1 == columns && a_rows.len() <= TABLE_HEADER_MAX_ABSORB_ROWS {
+        let places = places_without_one(a_tracks, b_tracks)?
+        let layers: Vec<Vec<Cell>> = []
+        if a_header is .Some(cells) { layers.push(placed_row(cells, places, columns)) }
+        for row in a_rows { layers.push(placed_row(row, places, columns)) }
+        if b_header is .Some(cells) { layers.push(cells.clone()) }
+        if layers.is_empty() { return .None }
+        header = .Some(stacked_header(layers, columns))
+        rows = labels
+        body_start = b.body_start
+    } else {
+        return .None
+    }
+    for row in b_rows { rows.push(row.clone()) }
+    let between = a.interstitials.clone()
+    for c in b.interstitials { between.push(c.clone()) }
+    .Some(TableRun {
+        start: a.start
+        end: b.end
+        body_start
+        block: .Table { header, rows }
+        interstitials: between
+        bbox: lines_bbox(lines, a.start, b.end)
+    })
+}
+
+/// Whether there is room for a line between two runs. `.None` when they are too far apart to be one.
+priv fn are_parted(a: TableRun, b: TableRun, lines: Vec<ProjectedLine>) -> Option<bool> {
+    if a.end == 0 || a.end > lines.len() || b.start >= lines.len() { return .None }
+    let height = taller(lines[a.end - 1], lines[b.start])
+    let gap = gap_between(lines[a.end - 1], lines[b.start])
+    if gap > height * TABLE_MERGE_MAX_Y_GAP_LINES || gap < 0.0 - height { return .None }
+    .Some(gap > height)
+}
+
+/// Whether a run has a header and rows enough to be a table of its own.
+priv fn is_complete(run: TableRun) -> bool { run.block is .Table { header, rows } && header.is_some() && rows.len() >= 3 }
+
+/// Whether a line can name the group of rows below it.
+priv fn is_group_label(line: ProjectedLine) -> bool {
+    let text = trim_both(line.text)
+    if split_cells(line).len() > 1 || text.len() > TABLE_MERGE_MAX_INTERSTITIAL_BYTES { return false }
+    let end = last_char(text)
+    !((end == '.' || end == '!' || end == '?') && text.len() > 6)
+}
+
+/// How many columns a table has. `.None` when it has no row.
+priv fn column_count(run: TableRun) -> Option<u64> {
+    let .Table { header, rows } = run.block else { return .None }
+    if header is .Some(cells) { return .Some(cells.len()) }
+    if rows.is_empty() { .None } else { .Some(rows[0].len()) }
+}
+
+priv fn widen(mut t: Option<Track>, from: f32, to: f32) {
+    t = .Some(if t is .Some(was) { Track { from: was.from.min(from), to: was.to.max(to) } } else { Track { from, to } })
+}
+
+/// What the cells of each column cover, from the lines that have one in each.
+priv fn body_tracks(run: TableRun, lines: Vec<ProjectedLine>) -> Option<Vec<Track>> {
+    let out: Vec<Option<Track>> = Vec.from_fn(column_count(run)?) { _ => .None }
+    let is_found = false
+    for i in run.start..std.num.min(run.end, lines.len()) {
+        let cells = split_cells(lines[i])
+        if cells.len() != out.len() { continue }
+        is_found = true
+        for k in 0..cells.len() { widen(mut out[k], cells[k].start_x, cells[k].end_x) }
+    }
+    if is_found { .Some(known_tracks(out)) } else { .None }
+}
+
+/// The same for finding a header, also from the boxes of the cells and without the header's lines.
+priv fn header_tracks(run: TableRun, lines: Vec<ProjectedLine>) -> Option<Vec<Track>> {
+    let .Table { rows, .. } = run.block else { return .None }
+    let out: Vec<Option<Track>> = Vec.from_fn(column_count(run)?) { _ => .None }
+    for row in rows {
+        if row.len() != out.len() { continue }
+        for k in 0..row.len() {
+            if !is_blank(row[k].text) && row[k].bbox is .Some(b) { widen(mut out[k], b.x, b.x + b.width) }
+        }
+    }
+    for i in run.body_start..std.num.min(run.end, lines.len()) {
+        let cells = split_cells(lines[i])
+        if cells.len() != out.len() { continue }
+        for k in 0..cells.len() { widen(mut out[k], cells[k].start_x, cells[k].end_x) }
+    }
+    if (out.any { t => t.is_some() }) { .Some(known_tracks(out)) } else { .None }
+}
+
+/// The tracks, with one that nothing fits for each that is missing.
+priv fn known_tracks(tracks: Vec<Option<Track>>) -> Vec<Track> {
+    tracks.map { t => t.unwrap_or(Track { from: std.f32.INFINITY, to: std.f32.NEG_INFINITY }) }
+}
+
+priv fn is_known(t: Track) -> bool { t.from.is_finite() && t.to.is_finite() && t.from <= t.to }
+
+priv fn are_same_tracks(a: Vec<Track>, b: Vec<Track>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(((a[i].from + a[i].to) * 0.5 - (b[i].from + b[i].to) * 0.5).abs() <= TABLE_TRACK_TOLERANCE_PT) { return false }
+    }
+    true
+}
+
+/// How far a column of one part is from that of another, or `.None` when they don't fit. The
+/// middle of the first may also lie in the inner half of the second.
+priv fn track_distance(a: Track, b: Track) -> Option<f32> {
+    let middle = (a.from + a.to) * 0.5
+    let quarter = (b.to - b.from) * 0.25
+    if middle >= b.from + quarter && middle <= b.to - quarter { return .Some(0.0) }
+    let d = (a.from - b.from).abs().min((a.to - b.to).abs())
+    if d <= TABLE_SUBSET_TRACK_TOLERANCE_PT { .Some(d) } else { .None }
+}
+
+/// How many columns of the narrower table fit one of the other's, and how many it has.
+pub fn matching_track_count(a: Vec<Track>, b: Vec<Track>) -> (u64, u64) {
+    if a.len() > b.len() { return matching_track_count(b, a) }
+    (a.count { t => b.any { other => track_distance(t, other).is_some() } }, a.len())
+}
+
+/// The place among `b` of each of `a`, which has one column less: the closest fit.
+priv fn places_without_one(a: Vec<Track>, b: Vec<Track>) -> Option<Vec<u64>> {
+    if a.len() + 1 != b.len() { return .None }
+    let skipped = nearest(b.len()) { skip =>
+        let sum: Option<f32> = .Some(0.0)
+        for i in 0..a.len() {
+            let d = track_distance(a[i], b[if i < skip { i } else { i + 1 }])
+            sum = if sum is .Some(s) && d is .Some(more) { .Some(s + more) } else { .None }
+        }
+        sum
+    }?
+    .Some(Vec.from_fn(a.len()) { i => if i < skipped { i } else { i + 1 } })
+}
+
+/// A row with its cells moved to `places`, in a table with `columns`.
+priv fn placed_row(row: Vec<Cell>, places: Vec<u64>, columns: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.from_fn(columns) { _ => Cell {} }
+    for i in 0..std.num.min(places.len(), row.len()) {
+        if places[i] < columns { out[places[i]] = row[i].clone() }
+    }
+    out
+}
+
+/// One header from the rows of a header, top to bottom. A text that comes twice in a column, as
+/// that of a cell over several rows, is kept once.
+priv fn stacked_header(layers: Vec<Vec<Cell>>, columns: u64) -> Vec<Cell> {
+    Vec.from_fn(columns) { col =>
+        let out = Cell {}
+        let last = ""
+        for layer in layers {
+            if col >= layer.len() { continue }
+            if layer[col].bbox is .Some(b) { Rect.extend(mut out.bbox, b) }
+            out.text_item_indices.append_copy(layer[col].text_item_indices)
+            if layer[col].text.is_empty() || layer[col].text == last { continue }
+            last = layer[col].text.clone()
+            append_words(mut out.text, last)
+        }
+        out
+    }
+}
+
+/// Reads runs that lie close together again as one table, with the columns of all of them. A table
+/// with empty cells falls apart where the number of cells changes.
+pub fn merge_table_clusters(move runs: Vec<TableRun>, lines: Vec<ProjectedLine>) -> Vec<TableRun> {
+    let out: Vec<TableRun> = []
+    let i: u64 = 0
+    while i < runs.len() {
+        let j = i + 1
+        while j < runs.len() && are_parts_of_one(runs[j - 1], runs[j], lines) { j += 1 }
+        let floor = if out.is_empty() { 0 } else { out[out.len() - 1].end }
+        if j - i >= 2 && united_table(runs[i..j], lines, floor) is .Some(run) {
+            out.push(run.clone())
+            i = j
+        } else {
+            out.push(runs[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn are_parts_of_one(a: TableRun, b: TableRun, lines: Vec<ProjectedLine>) -> bool {
+    if !(a.block is .Table { .. }) || !(b.block is .Table { .. }) { return false }
+    if b.start.saturating_sub(a.end) > TABLE_CLUSTER_MAX_INTERSTITIAL_LINES { return false }
+    let .Some(is_apart) = are_parted(a, b, lines) else { return false }
+    if is_apart && is_complete(a) && is_complete(b) { return false }
+    // Two tables that are not one have other columns. Where they are not known, `united_table`
+    // decides.
+    let .Some(a_tracks) = body_tracks(a, lines) else { return true }
+    let .Some(b_tracks) = body_tracks(b, lines) else { return true }
+    let (matched, all) = matching_track_count(a_tracks, b_tracks)
+    matched.to_f32() >= all.to_f32() * 0.75
+}
+
+/// The lines of `parts` as one table. `.None` when too many don't fit its columns.
+priv fn united_table(parts: [TableRun], lines: Vec<ProjectedLine>, floor: u64) -> Option<TableRun> {
+    let from = parts[0].body_start
+    let to = std.num.min(parts[parts.len() - 1].end, lines.len())
+    if from >= to { return .None }
+    let starts = united_starts(lines, from, to)
+    if starts.len() < TABLE_MIN_COLUMNS { return .None }
+    let most: Option<u64> = .None
+    for p in parts {
+        if column_count(p) is .Some(n) { most = .Some(std.num.max(most ?? 0, n)) }
+    }
+    if starts.len() < most? { return .None }
+
+    let rows: Vec<Vec<Cell>> = []
+    let failed: u64 = 0
+    for i in from..to {
+        if cells_from_pieces(lines[i], line_pieces(lines[i]), starts, false) is .Some(cells) {
+            if (cells.any { c => !c.text.is_empty() }) { rows.push(cells.map { c => located_cell(c, lines[i]) }) }
+            continue
+        }
+        if sparse_row(lines[i], starts) is .Some(row) {
+            rows.push(row.clone())
+            continue
+        }
+        // kept whole, so that no text is lost
+        failed += 1
+        let text = collapse_whitespace(lines[i].text)
+        if !text.is_empty() {
+            let row: Vec<Cell> = Vec.from_fn(starts.len()) { _ => Cell {} }
+            row[0] = Cell.sourced(text, lines[i].bbox, line_items_in_reading_order(lines[i]))
+            rows.push(row)
+        }
+    }
+    if failed.to_f32() > (to - from).to_f32() * TABLE_CLUSTER_MAX_FAILED_ROW_FRAC || rows.len() < TABLE_MIN_ROWS { return .None }
+
+    let start = from
+    let header: Option<Vec<Cell>> = .None
+    if stacked_header_above(lines, from, floor, tracks_at(starts), false) is .Some(above) {
+        start = above.start
+        header = .Some(above.cells.clone())
+    }
+    // The lines that the parts went past are outside of this one, or in its rows.
+    .Some(TableRun { start, end: to, body_start: from, block: .Table { header, rows }, bbox: lines_bbox(lines, start, to) })
+}
+
+/// Where the columns of these lines start, by their cells. Runs are no measure here, as each word
+/// in a cell can be one.
+priv fn united_starts(lines: Vec<ProjectedLine>, from: u64, to: u64) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    let sizes: Vec<f32> = []
+    for i in from..to {
+        sizes.push(line_size(lines[i]))
+        let cells = split_cells(lines[i])
+        if cells.len() >= 2 {
+            for c in cells { xs.push(c.start_x) }
+        }
+    }
+    sizes.sort_by { a, b => total_cmp(a, b) }
+    let least_gap = least_track_gap(sizes[sizes.len() / 2])
+    // centred cells start at different x, so with more tolerance and joined again after
+    let out: Vec<TrackStart> = []
+    for c in cluster_starts(xs, TABLE_SUBSET_TRACK_TOLERANCE_PT) {
+        if c.count < std.num.max(2, (to - from) / 10) { continue }
+        let k = out.len()
+        if k > 0 && c.x - out[k - 1].x < least_gap {
+            let was = out[k - 1]
+            let count = was.count + c.count
+            out[k - 1] = TrackStart { x: (was.x * was.count.to_f32() + c.x * c.count.to_f32()) / count.to_f32(), count }
+        } else {
+            out.push(c)
+        }
+    }
+    out.map { c => c.x }
+}
+
+/// The cells of a line, each in the column that starts closest. One cell is enough, as in a table
+/// it is a label without values.
+priv fn sparse_row(line: ProjectedLine, starts: Vec<f32>) -> Option<Vec<Cell>> {
+    let cells = split_cells(line)
+    if cells.is_empty() { return .None }
+    let row: Vec<Cell> = Vec.from_fn(starts.len()) { _ => Cell {} }
+    let columns: Vec<u64> = []
+    for c in cells {
+        let k = nearest(starts.len()) { i => .Some((c.start_x - starts[i]).abs()) }?
+        if (c.start_x - starts[k]).abs() > TABLE_SUBSET_TRACK_TOLERANCE_PT { return .None }
+        columns.push(k)
+        row[k] = located_cell(c, line)
+    }
+    if are_distinct(columns) { .Some(row) } else { .None }
+}
+
+/// Takes the lines above `start` whose runs all lie over columns as one header. A run over
+/// several names each of them. With `is_apart` the header comes from another region of the page:
+/// one line of text may lie between, and centred runs may be a little farther off.
+priv fn stacked_header_above(lines: Vec<ProjectedLine>, start: u64, floor: u64, tracks: Vec<Track>, is_apart: bool) -> Option<HeaderAbove> {
+    let layers: Vec<Vec<Cell>> = []
+    let skipped: Option<u64> = .None
+    let j = start
+    while j > floor && layers.len() < TABLE_CLUSTER_MAX_HEADER_LINES {
+        let at = j - 1
+        if !are_adjacent_rows(lines[at], lines[j]) { break }
+        let count = lines[at].spans.count { s => !is_blank(s.text) }
+        if is_apart && count == 1 && layers.is_empty() && skipped.is_none() {
+            skipped = .Some(at)
+            j = at
+            continue
+        }
+        if count < 2 { break }
+        let .Some(layer) = header_layer(lines[at], tracks, is_apart) else { break }
+        if (layer.count { c => !c.text.is_empty() }) < 2 { break }
+        layers.push(layer)
+        j = at
+    }
+    if layers.is_empty() { return .None }
+    layers.reverse()
+    let cells = stacked_header(layers, tracks.len())
+    let between: Vec<Cell> = []
+    if skipped is .Some(k) {
+        if (cells.count { c => !c.text.is_empty() }) * 3 < tracks.len() { return .None }
+        between.push(line_cell(lines[k]))
+    }
+    .Some(HeaderAbove { start: j, cells, between })
+}
+
+/// One line of a header, each run in all columns that it lies over. `.None` when one is over none.
+priv fn header_layer(line: ProjectedLine, tracks: Vec<Track>, is_apart: bool) -> Option<Vec<Cell>> {
+    let out: Vec<Cell> = Vec.from_fn(tracks.len()) { _ => Cell {} }
+    for i in 0..line.spans.len() {
+        let it: view TextItem = line.spans[i]
+        if is_blank(it.text) { continue }
+        let (from, to) = (it.x, it.x + it.width.max(0.0))
+        let columns: Vec<u64> = []
+        for k in 0..tracks.len() {
+            if is_known(tracks[k]) && is_over(from, to, tracks[k]) { columns.push(k) }
+        }
+        if columns.is_empty() { columns.push(track_near((from + to) * 0.5, tracks, is_apart)?) }
+        for k in columns {
+            append_words(mut out[k].text, trim_both(it.text))
+            Rect.extend(mut out[k].bbox, Rect { x: it.x, y: it.y, width: it.width.max(0.0), height: it.height.max(0.0) })
+            if i < line.span_item_indices.len() { out[k].text_item_indices.push(line.span_item_indices[i]) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn is_over(from: f32, to: f32, t: Track) -> bool {
+    if (t.to - t.from).abs() > std.f32.EPSILON { return aligns_to(from, to, t) }
+    t.from >= from - TABLE_TRACK_TOLERANCE_PT && t.from <= to + TABLE_TRACK_TOLERANCE_PT
+}
+
+/// The column whose middle is closest to `x`, if it is less than half a column away.
+priv fn track_near(x: f32, tracks: Vec<Track>, is_apart: bool) -> Option<u64> {
+    let places: Vec<u64> = []
+    let middles: Vec<f32> = []
+    for i in 0..tracks.len() {
+        if is_known(tracks[i]) {
+            places.push(i)
+            middles.push((tracks[i].from + tracks[i].to) * 0.5)
+        }
+    }
+    let k = nearest(places.len()) { i => .Some((x - middles[i]).abs()) }?
+    let apart = if k + 1 < places.len() {
+        middles[k + 1] - middles[k]
+    } else if k > 0 {
+        middles[k] - middles[k - 1]
+    } else {
+        std.f32.INFINITY
+    }
+    let most = (apart * 0.5 + (if is_apart { TABLE_TRACK_TOLERANCE_PT } else { 0.0 })).max(TABLE_SUBSET_TRACK_TOLERANCE_PT)
+    if (x - middles[k]).abs() <= most { .Some(places[k]) } else { .None }
+}
+
+/// Gives each table without a header the one above it, where layout put that in another region.
+pub fn absorb_cross_region_headers(lines: Vec<ProjectedLine>, mut runs: Vec<TableRun>) {
+    let floor: u64 = 0
+    for run in mut runs {
+        if run.block is .Table { header, rows } && header.is_none() && !rows.is_empty() && header_tracks(run, lines) is .Some(tracks)
+            && stacked_header_above(lines, run.body_start, floor, tracks, true) is .Some(above) {
+            let body = rows.clone()
+            run.start = above.start
+            run.bbox = lines_bbox(lines, above.start, run.end)
+            run.interstitials = above.between.clone()
+            run.block = .Table { header: .Some(above.cells.clone()), rows: body }
+        }
+        floor = run.end
+    }
+}

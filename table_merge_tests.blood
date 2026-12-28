@@ -1,0 +1,109 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// A row with `text` in columns `from..to`, 100 points apart.
+priv fn filled_line(text: str, from: u64, to: u64, y: f32) -> ProjectedLine {
+    line_with_spans(Vec.from_fn(to - from) { i => (text.clone(), 50.0 + (from + i).to_f32() * 100.0) }, y, 10.0)
+}
+
+priv fn plain_cells(texts: [str]) -> Vec<Cell> { texts.to_vec().map { t => Cell.of(t) } }
+
+/// A table on `lines[start..end]`, without a header when `header` is empty.
+priv fn table_run(start: u64, end: u64, header: [str], rows: Vec<Vec<str>>) -> TableRun {
+    let top: Option<Vec<Cell>> = if header.len() == 0 { .None } else { .Some(plain_cells(header)) }
+    TableRun { start, end, body_start: start, block: .Table { header: top, rows: rows.map { r => plain_cells(r) } } }
+}
+
+test "two parts with the same columns are one table" {
+    let lines = Vec.from_fn(5) { i => filled_line("h", 0, 3, 10.0 + i.to_f32() * 15.0) }
+    let a = table_run(0, 2, ["A", "B", "C"], [["1", "2", "3"]])
+    let b = table_run(2, 5, [], [["x", "y", "z"], ["p", "q", "r"], ["m", "n", "o"]])
+    let merged = merge_table_pairs([a, b], lines)
+    assert merged.len() == 1
+    assert header_texts(merged[0]) == ["A", "B", "C"]
+    assert body_texts(merged[0]) == [["1", "2", "3"], ["x", "y", "z"], ["p", "q", "r"], ["m", "n", "o"]]
+}
+
+priv fn header_part() -> TableRun { table_run(0, 2, [], [["2011", "2010", "Avg"], ["(pct)", "(pct)", "(pct)"]]) }
+priv fn body_part(start: u64) -> TableRun { table_run(start, start + 3, [], [["Q3", "10", "20", "30"], ["Q4", "11", "21", "31"], ["YR", "12", "22", "32"]]) }
+
+test "a part without the first column is the header of the next" {
+    let lines = Vec.from_fn(5) { i => filled_line("body", if i < 2 { 1 } else { 0 }, 4, 10.0 + i.to_f32() * 15.0) }
+    let merged = merge_table_pairs([header_part(), body_part(2)], lines)
+    assert merged.len() == 1
+    assert header_texts(merged[0]) == ["", "2011 (pct)", "2010 (pct)", "Avg (pct)"]
+    assert body_texts(merged[0]).len() == 3
+    assert body_texts(merged[0])[0] == ["Q3", "10", "20", "30"]
+}
+
+test "a line between two parts becomes a row" {
+    let lines = [
+        filled_line("h", 1, 4, 10.0)
+        filled_line("h", 1, 4, 25.0)
+        filled_line("Topsoil", 0, 1, 40.0)
+        filled_line("body", 0, 4, 55.0)
+        filled_line("body", 0, 4, 70.0)
+        filled_line("body", 0, 4, 85.0)
+    ].to_vec()
+    let merged = merge_table_pairs([header_part(), body_part(3)], lines)
+    assert merged.len() == 1
+    assert header_texts(merged[0]).len() == 4
+    assert body_texts(merged[0]).len() == 4
+    assert body_texts(merged[0])[0] == ["Topsoil", "", "", ""]
+    assert body_texts(merged[0])[1] == ["Q3", "10", "20", "30"]
+}
+
+test "two parts far apart are two tables" {
+    let lines = [filled_line("h", 0, 3, 10.0), filled_line("h", 0, 3, 25.0), filled_line("b", 0, 3, 200.0), filled_line("b", 0, 3, 215.0)].to_vec()
+    let a = table_run(0, 2, ["A", "B", "C"], [["1", "2", "3"]])
+    let b = table_run(2, 4, [], [["x", "y", "z"], ["p", "q", "r"]])
+    assert merge_table_pairs([a, b], lines).len() == 2
+}
+
+test "a part with many rows is no header" {
+    let lines = Vec.from_fn(13) { i => filled_line("x", if i < 10 { 1 } else { 0 }, 4, 10.0 + i.to_f32() * 15.0) }
+    let a = table_run(0, 10, [], Vec.from_fn(10) { _ => ["a", "b", "c"] })
+    let b = table_run(10, 13, [], Vec.from_fn(3) { _ => ["1", "2", "3", "4"] })
+    assert merge_table_pairs([a, b], lines).len() == 2
+}
+
+test "a part with two columns less is no header" {
+    let lines = Vec.from_fn(4) { i => filled_line("x", if i < 2 { 1 } else { 0 }, if i < 2 { 4 } else { 5 }, 10.0 + i.to_f32() * 15.0) }
+    let a = table_run(0, 2, [], [["x", "y", "z"], ["x", "y", "z"]])
+    let b = table_run(2, 4, [], [["1", "2", "3", "4", "5"], ["1", "2", "3", "4", "5"]])
+    assert merge_table_pairs([a, b], lines).len() == 2
+}
+
+test "plain lines are not merged" {
+    let lines = Vec.from_fn(3) { i => filled_line("a", 0, 3, 10.0 + i.to_f32() * 15.0) }
+    let a = table_run(0, 2, [], [["a", "b", "c"], ["a", "b", "c"]])
+    let b = TableRun { start: 2, end: 3, body_start: 2, block: .GridFallback { lines: ["fallback"] } }
+    assert merge_table_pairs([a, b], lines).len() == 2
+}
+
+test "a line with cells between two parts keeps them apart" {
+    let lines = Vec.from_fn(5) { i => filled_line("h", 0, if i == 2 { 4 } else { 3 }, 10.0 + i.to_f32() * 15.0) }
+    let a = table_run(0, 2, ["A", "B", "C"], [["1", "2", "3"]])
+    let b = table_run(3, 5, [], [["x", "y", "z"], ["p", "q", "r"]])
+    assert merge_table_pairs([a, b], lines).len() == 2
+}
+
+test "a header over two columns gives both its item" {
+    let top = line_with_spans([("Region", 50.0), ("GroupGroupGroup", 145.0)], 100.0, 20.0)
+    top.span_item_indices = [7, 8]
+    let body = filled_line("1", 0, 3, 125.0)
+    let .Some(above) = stacked_header_above([top, body], 1, 0, tracks_at([50.0, 150.0, 250.0]), false) else { assert false; return }
+    assert above.start == 0
+    assert above.cells.map { c => c.text_item_indices.clone() } == [[7], [8], [8]]
+}
+
+test "a text that a header repeats is kept once, with both items" {
+    let top = line_with_spans([("Rated", 50.0), ("Voltage", 150.0)], 100.0, 10.0)
+    top.span_item_indices = [1, 2]
+    let low = line_with_spans([("Rated", 50.0), ("(VDC)", 150.0)], 115.0, 10.0)
+    low.span_item_indices = [3, 4]
+    let .Some(above) = stacked_header_above([top, low, filled_line("x", 0, 2, 130.0)], 2, 0, tracks_at([50.0, 150.0]), false) else { assert false; return }
+    assert above.cells.map { c => c.text.clone() } == ["Rated", "Voltage (VDC)"]
+    assert above.cells.map { c => c.text_item_indices.clone() } == [[1, 3], [2, 4]]
+}
