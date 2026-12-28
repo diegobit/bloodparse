@@ -28,3 +28,4 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 ### Speed
 - PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
   timed on. That was on one machine
+- Topographic maps, and other pages with thousands of drawn lines, take a third to two thirds less time

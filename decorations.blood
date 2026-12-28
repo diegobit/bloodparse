@@ -30,27 +30,55 @@ priv fn covers_middle(r: RectF, x: f32, y: f32, w: f32, h: f32) -> bool {
     cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom
 }
 
+/// The middle of a word, or of an item without words.
+@derive(Copy)
+priv struct Middle { x: f32, y: f32, height: f32, item: u64, word: Option<u64> }
+
+/// The middles from the top of the page down, so that a link looks only at those at its height.
+priv fn sorted_middles(items: [TextItem]) -> Vec<Middle> {
+    let out: Vec<Middle> = []
+    for i in 0..items.len() {
+        let (x, y, height) = (items[i].x + items[i].width / 2.0, items[i].y + items[i].height / 2.0, items[i].height)
+        if items[i].words.is_empty() { out.push(Middle { x, y, height, item: i, word: .None }) }
+        for w in 0..items[i].words.len() {
+            let box: view WordBox = items[i].words[w]
+            let (bx, by) = (box.x + box.width / 2.0, box.y + box.height / 2.0)
+            out.push(Middle { x: bx, y: by, height: box.height, item: i, word: .Some(w) })
+        }
+    }
+    // one that is no number is in no rectangle, and would break the order
+    out.retain { m => !m.y.is_nan() }
+    out.sort_by { a, b => total_cmp(a.y, b.y) }
+    out
+}
+
+/// The place of the first middle that is not above `top`.
+priv fn first_from(middles: [Middle], top: f32) -> u64 {
+    let (from, to) = (0u64, middles.len())
+    while from < to {
+        let half = from + (to - from) / 2
+        if middles[half].y >= top { to = half } else { from = half + 1 }
+    }
+    from
+}
+
 /// Gives each word the first link whose rectangle holds its middle. An item takes the link its
 /// words share, and one without words is matched as a whole.
 pub fn assign_links(mut items: Vec<TextItem>, links: [PdfLink]) -> Vec<ItemStyles> {
     let styles: Vec<ItemStyles> = []
     for it in items { styles.push(ItemStyles { words: Vec.filled(it.words.len(), WordStyle {}) }) }
+    let middles = if links.is_empty() { [] } else { sorted_middles(items) }
     for link in links {
         let r = link.rect
         // the item and word of each match; `.None` for an item without words
         let covered: Vec<(u64, Option<u64>)> = []
         let heights: Vec<f32> = []
-        for i in 0..items.len() {
-            if items[i].words.is_empty() && covers_middle(r, items[i].x, items[i].y, items[i].width, items[i].height) {
-                covered.push((i, .None))
-                heights.push(items[i].height)
-            }
-            for w in 0..items[i].words.len() {
-                let (x, y) = (items[i].words[w].x, items[i].words[w].y)
-                if covers_middle(r, x, y, items[i].words[w].width, items[i].words[w].height) {
-                    covered.push((i, .Some(w)))
-                    heights.push(items[i].words[w].height)
-                }
+        for k in first_from(middles, r.top)..middles.len() {
+            let m = middles[k]
+            if !(m.y <= r.bottom) { break }
+            if m.x >= r.left && m.x <= r.right {
+                covered.push((m.item, m.word))
+                heights.push(m.height)
             }
         }
         if covered.is_empty() { continue }
@@ -159,50 +187,128 @@ priv fn can_be_decorated(it: TextItem) -> bool {
 
 priv fn overlap(x: f32, w: f32, l: TextLine) -> f32 { ((x + w).min(l.x1) - x.max(l.x0)).max(0.0) }
 
+/// The heights at which a line decorates an item, with what else the lines ask about it.
+@derive(Copy)
+priv struct Band { item: u64, top: f32, bottom: f32, x: f32, width: f32, white: bool }
+
+/// Finds the bands at the height of each line, for lines from the top of the page down. Maps have
+/// thousands of lines and texts, of which few are at the same height.
+priv struct BandSweep {
+    /// All bands, by their top.
+    all: Vec<Band>
+    /// How many of them began above the last line.
+    begun: u64 = 0
+    /// Those that the last line is in.
+    here: Vec<Band> = []
+    /// Where the first of those ends.
+    first_end: f32 = std.f32.INFINITY
+}
+
+priv fn sweep_bands(move bands: Vec<Band>) -> BandSweep {
+    // an edge that is no number leaves out no line
+    for b in mut bands {
+        if b.top.is_nan() { b.top = std.f32.NEG_INFINITY }
+        if b.bottom.is_nan() { b.bottom = std.f32.INFINITY }
+    }
+    bands.sort_by { a, b => total_cmp(a.top, b.top) }
+    BandSweep { all: bands }
+}
+
+/// Goes on to the height `y`. One that is no number is in every band, and comes after all others.
+priv fn move_to(mut s: BandSweep, y: f32) {
+    if y.is_nan() {
+        s.here = s.all.clone()
+        s.first_end = std.f32.NEG_INFINITY
+        s.begun = s.all.len()
+        return
+    }
+    if s.first_end < y {
+        s.here.retain { b => b.bottom >= y }
+        s.first_end = std.f32.INFINITY
+        for b in s.here { s.first_end = s.first_end.min(b.bottom) }
+    }
+    while s.begun < s.all.len() && s.all[s.begun].top <= y {
+        let b = s.all[s.begun]
+        if b.bottom >= y {
+            s.here.push(b)
+            s.first_end = s.first_end.min(b.bottom)
+        }
+        s.begun += 1
+    }
+}
+
+/// The lines in the order that `move_to` needs.
+priv fn from_top(move lines: Vec<TextLine>) -> Vec<TextLine> {
+    lines.sort_by { a, b =>
+        if a.y.is_nan() || b.y.is_nan() { a.y.is_nan().cmp(b.y.is_nan()) } else { total_cmp(a.y, b.y) }
+    }
+    lines
+}
+
 /// Marks what the page's lines strike through or underline. An item whose words differ, in that
 /// or in their links, gets `style_pieces`, one for each stretch of the same style.
 pub fn assign_text_decorations(mut items: Vec<TextItem>, graphics: [GraphicPrimitive], move styles: Vec<ItemStyles>) {
     let strikes = collect_lines(graphics, 1.0, 0.0)
     let underlines = collect_lines(graphics, 4.0, 0.1)
     if strikes.is_empty() && underlines.is_empty() && !(styles.any { s => s.mixed_links }) { return }
+    let strike_bands: Vec<Band> = []
+    let underline_bands: Vec<Band> = []
     for i in 0..items.len() {
         if !can_be_decorated(items[i]) { continue }
-        // a strikethrough crosses the middle; lines above and below are something else
-        let top = items[i].y + items[i].height * 0.2
-        let bottom = items[i].y + items[i].height * 0.65
+        let (x, y, width, h) = (items[i].x, items[i].y, items[i].width, items[i].height)
         let white = !is_visible_color(items[i].fill_color)
-        for l in strikes {
-            if !(l.visible || white) || l.y < top || l.y > bottom { continue }
-            let o = overlap(items[i].x, items[i].width, l)
-            if o <= 0.0 { continue }
-            let whole = o >= items[i].width * STRIKE_MIN_COVER
-            if whole { items[i].strike = true }
-            for w in 0..items[i].words.len() {
-                let (x, width) = (items[i].words[w].x, items[i].words[w].width)
-                if whole || (width > 0.0 && overlap(x, width, l) >= width * STRIKE_MIN_COVER) { styles[i].words[w].strike = true }
-            }
+        // a strikethrough crosses the middle; lines above and below are something else
+        strike_bands.push(Band { item: i, top: y + h * 0.2, bottom: y + h * 0.65, x, width, white })
+        if items[i].rotation.rem_euclid(360.0) >= 1.0 { continue }
+        underline_bands.push(Band { item: i, top: y + h * 0.8, bottom: y + h + (h * 0.25).max(2.0), x, width, white })
+    }
+    // a line only ever adds a mark, so their order doesn't matter
+    let near = sweep_bands(move strike_bands)
+    for l in from_top(move strikes) {
+        move_to(mut near, l.y)
+        for k in 0..near.here.len() {
+            // the usual answer on a crowded row, so it comes first
+            if near.here[k].x >= l.x1 || near.here[k].x + near.here[k].width <= l.x0 { continue }
+            let b = near.here[k]
+            strike_item(mut items[b.item], mut styles[b.item], b, l)
         }
     }
-    for l in underlines { underline_items(mut items, mut styles, l) }
+    near = sweep_bands(move underline_bands)
+    for l in from_top(move underlines) {
+        move_to(mut near, l.y)
+        underline_items(mut items, mut styles, near.here, l)
+    }
     for i in 0..items.len() { split_by_style(mut items[i], mut styles[i]) }
 }
 
-/// Underlines what stands on the line `l`, if text covers 70% of it: a rule under a table has
+/// Strikes through what the line `l`, which is at the height of `b`, crosses of an item.
+priv fn strike_item(mut item: TextItem, mut s: ItemStyles, b: Band, l: TextLine) {
+    if !(l.visible || b.white) { return }
+    let o = overlap(b.x, b.width, l)
+    if o <= 0.0 { return }
+    let whole = o >= b.width * STRIKE_MIN_COVER
+    if whole { item.strike = true }
+    for w in 0..item.words.len() {
+        let (x, width) = (item.words[w].x, item.words[w].width)
+        if whole || (width > 0.0 && overlap(x, width, l) >= width * STRIKE_MIN_COVER) { s.words[w].strike = true }
+    }
+}
+
+/// Underlines what of `near` stands on the line `l`, if text covers 70% of it: a rule under a table has
 /// little on it.
-priv fn underline_items(mut items: Vec<TextItem>, mut styles: Vec<ItemStyles>, l: TextLine) {
+priv fn underline_items(mut items: Vec<TextItem>, mut styles: Vec<ItemStyles>, near: [Band], l: TextLine) {
     let len = l.x1 - l.x0
     if len < 2.0 { return }
-    let on: Vec<u64> = []
-    let spans: Vec<(f32, f32)> = []
-    for i in 0..items.len() {
-        let (x, y, w, h) = (items[i].x, items[i].y, items[i].width, items[i].height)
-        if l.y < y + h * 0.8 || l.y > y + h + (h * 0.25).max(2.0) || x >= l.x1 || x + w <= l.x0 { continue }
-        if !can_be_decorated(items[i]) || items[i].rotation.rem_euclid(360.0) >= 1.0 { continue }
-        if !l.visible && is_visible_color(items[i].fill_color) { continue }
-        on.push(i)
-        spans.push((x.max(l.x0), (x + w).min(l.x1)))
+    let on: Vec<Band> = []
+    for k in 0..near.len() {
+        if near[k].x >= l.x1 || near[k].x + near[k].width <= l.x0 { continue }
+        if l.visible || near[k].white { on.push(near[k]) }
     }
     if on.is_empty() { return }
+    // in the order of the items, as rounding makes the sum below depend on it
+    on.sort_by { a, b => a.item.cmp(b.item) }
+    let spans: Vec<(f32, f32)> = []
+    for b in on { spans.push((b.x.max(l.x0), (b.x + b.width).min(l.x1))) }
     spans.sort_by { a, b => total_cmp(a.0, b.0) }
     let covered: f32 = 0.0
     let reach = std.f32.NEG_INFINITY
@@ -211,8 +317,9 @@ priv fn underline_items(mut items: Vec<TextItem>, mut styles: Vec<ItemStyles>, l
         reach = reach.max(s.1)
     }
     if covered < len * 0.7 { return }
-    for i in on {
-        let whole = overlap(items[i].x, items[i].width, l) >= items[i].width * 0.5
+    for b in on {
+        let i = b.item
+        let whole = overlap(b.x, b.width, l) >= b.width * 0.5
         if whole { items[i].underline = true }
         for w in 0..items[i].words.len() {
             let (x, width) = (items[i].words[w].x, items[i].words[w].width)
