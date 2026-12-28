@@ -4,7 +4,7 @@ A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's loca
 to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
 
 **Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text,
-JSON or Markdown. Scans and other pages without usable text can be read by an OCR server of yours.
+JSON or Markdown. Word, Excel, PowerPoint and similar files are read too, if LibreOffice is installed. Scans and other pages without usable text can be read by an OCR server of yours.
 See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
 Blood is pre-alpha, so don't use this in production.
 
@@ -16,7 +16,8 @@ export LD_LIBRARY_PATH=vendor/lib
 ./bp parse fixtures/pdf/sample.pdf --no-ocr                  # text
 ./bp parse fixtures/pdf/sample.pdf --no-ocr --format json    # text with boxes, fonts and bookmarks
 ./bp parse fixtures/pdf/sample.pdf --no-ocr --format markdown  # headings, lists, tables and figures
-./bp batch-parse fixtures/pdf out --no-ocr                   # every PDF in a directory
+./bp parse report.docx --no-ocr                              # an Office file, with LibreOffice
+./bp batch-parse fixtures/pdf out --no-ocr                   # every document in a directory
 ./bp screenshot fixtures/pdf/sample.pdf -o screenshots       # each page as a PNG file
 ./bp is-complex fixtures/pdf/receipt_scan.pdf                # which pages need OCR, and why
 ./bp parse fixtures/pdf/receipt_scan.pdf --ocr-server-url http://localhost:8080/ocr  # with OCR
@@ -27,6 +28,13 @@ The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password
 
 It aims to give the output LiteParse gives, but for some bugs of LiteParse that are fixed here: see
 [DIFFERENCES.md](DIFFERENCES.md).
+
+## Office files
+LibreOffice makes a PDF of a Word, Excel, PowerPoint, OpenDocument, RTF or CSV file first, as in LiteParse. Install it with
+`apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
+one that takes over two minutes is given up. Files on stdin work too, but CSV and other plain text need a file name.
+Files with a password can't be read, in
+LiteParse either. Pictures such as PNG and JPEG are not ported yet.
 
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse. LiteParse has an OCR engine built in; this has none, so a parse

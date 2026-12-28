@@ -21,6 +21,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   (`bp dump FILE --ocr-merge`)
 - `scripts/compare_ocr.py` compares parses with OCR on, and what they send, against a stand-in for an OCR server
   (`scripts/ocr_stand_in.py`); with `--with LITEPARSE PDF...` those of any PDF with a LiteParse build
+- `scripts/compare_office.py` compares how files other than PDFs are read, with a stand-in for LibreOffice
+  (`scripts/office_stand_in.sh`); with `--with LITEPARSE FILE...` those of any file with a LiteParse build and the real one
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`
@@ -65,11 +67,14 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `scripts/dump_ocr_merge.rs`), and an invoice from its tests.
   `fixtures/ocr` is what LiteParse sends to the stand-in OCR server and what it makes of the answers (saved with
   `scripts/compare_ocr.py --save`).
+  `fixtures/office` is what LiteParse asks the stand-in for LibreOffice, what it makes of the answers, and the types it
+  takes made-up files for (saved with `scripts/compare_office.py --save`).
   Never edit any of them to make a check pass.
 - `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
   three checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
   `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.
-- `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
+- `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`, and `file_signatures.blood` by
+  `scripts/gen_signatures.py`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.
 - The reference builds with `cargo build --release -p liteparse --no-default-features`, with
   `PDFIUM_LIB_PATH` and `PDFIUM_INCLUDE_PATH` set to the full paths of `vendor/lib` and `vendor/include`.

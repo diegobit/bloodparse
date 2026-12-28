@@ -2,8 +2,8 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// Other file types, table models and layout blocks are not ported yet, nor an OCR engine of its own;
-/// `check_ported` refuses a configuration that asks for them.
+/// Table models and layout blocks are not ported yet, nor an OCR engine of its own; `check_ported` refuses a
+/// configuration that asks for them. office_files.blood reads files other than PDFs.
 namespace bloodparse;
 
 pub struct ParseResult {
@@ -58,11 +58,37 @@ pub fn ocr_server(c: LiteParseConfig) -> Option<OcrServer> fails { ParseError } 
     .Some(OcrServer { url: url.clone(), headers: c.ocr_server_headers.clone(), retry: OcrRetryConfig { hedge_delays_ms: c.ocr_hedge_delays_ms.clone() } })
 }
 
-/// Parses the PDF at `path`, and writes its images if the configuration names a directory.
-pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+/// Parses the file at `path`, and writes its images if the configuration names a directory. LibreOffice makes a PDF
+/// of a file that is none.
+pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
+    if is_pdf(path) { return parse_input(.File(path.clone()), config)? }
     check_input(path)?
-    parse_input(.File(path.clone()), config)?
+    check_can_parse(config)?
+    parse_converted(convert_file(path, config.password)?, config)?
+}
+
+/// Parses a file held in memory, whose type shows in its bytes.
+pub fn parse_data(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    check_output_config(config)?
+    let name = name_of_data(data)
+    if is_pdf(name) { return parse_bytes(data, config)? }
+    check_input(name)?
+    check_can_parse(config)?
+    parse_converted(convert_data(data, name, config.password)?, config)?
+}
+
+/// Refuses what no parse with this configuration can do. Making a PDF takes seconds, so this comes before.
+priv fn check_can_parse(config: LiteParseConfig) fails { ParseError } {
+    check_ported(config)?
+    let _ = ocr_server(config)?
+}
+
+/// Parses a PDF that was made from another file. The facts about the document would be about this PDF, so it has none.
+priv fn parse_converted(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let c = config.clone()
+    c.extract_document_metadata = false
+    parse_bytes(data, c)?
 }
 
 /// Parses a PDF held in memory.

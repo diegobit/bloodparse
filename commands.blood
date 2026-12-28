@@ -5,13 +5,13 @@ priv const NAME: str = "bloodparse"
 priv const VERSION: str = "0.1.0"
 
 @derive(cli.Command)
-@cli.Command(name: "bloodparse", about: "Reads the text of PDF files, with its layout", version: "0.1.0")
+@cli.Command(name: "bloodparse", about: "Reads the text of PDF and Office files, with its layout", version: "0.1.0")
 enum Command {
-    /// Parse a PDF file
+    /// Parse a document file
     Parse(ParseCommand)
     /// Parse every document in a directory
     BatchParse(BatchParseCommand)
-    /// Save pages of a PDF file as images
+    /// Save pages of a document as images
     Screenshot(ScreenshotCommand)
     /// Say as JSON which pages need OCR or have a difficult layout; exits with 1 if any needs OCR
     IsComplex(IsComplexCommand)
@@ -21,7 +21,7 @@ enum Command {
 
 @derive(cli.Command)
 struct ParseCommand {
-    /// Input file path, or - for a PDF on stdin
+    /// Input file path, or - for a document on stdin
     @cli.Command(positional: true) file: str
     /// Output file path
     @cli.Command(short: "o") output: Option<str>
@@ -171,7 +171,7 @@ struct ScreenshotCommand {
 
 @derive(cli.Command)
 struct IsComplexCommand {
-    /// Input file path, or - for a PDF on stdin
+    /// Input file path, or - for a document on stdin
     @cli.Command(positional: true) file: str
     /// Print the JSON on one line
     compact: bool
@@ -335,7 +335,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
 }
 
 /// Runs the command in `args` and answers the exit code.
-pub fn run(args: Vec<str>) -> u8 needs { Pdfium, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { Pdfium, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let command = try { cli.parse_versioned<Command>(NAME, VERSION, args)? } catch { u => { return cli.report(move u) } }
     try {
         provide { GlyphShapes.Folder(font_db_dir()) } {
@@ -359,11 +359,11 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, http.Client, std.tasks.Tasks, s
     }
 }
 
-fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     let result = if c.file == "-" {
         let data = read_stdin()?
-        try { parse_bytes(data, config)? } catch { e => fail failed(e) }
+        try { parse_data(data, config)? } catch { e => fail failed(e) }
     } else {
         try { parse_file(c.file, config)? } catch { e => fail failed(e) }
     }
@@ -383,10 +383,6 @@ priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { CommandError } {
     let data = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail io_failed(e) }
     if data.is_empty() {
         fail .Failed("no data on stdin (input `-` expects a document piped in, e.g. `curl … | $NAME parse -`)")
-    }
-    // LiteParse looks at the first bytes of anything that comes without a name
-    if !data.view_of().starts_with(std.bytes.of_str("%PDF-")) {
-        fail failed(.Conversion("only PDF is supported on stdin so far, and this doesn't start as one"))
     }
     std.bytes.Bytes.into_vec(move data)
 }
@@ -418,7 +414,7 @@ priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CommandE
     } catch { e => fail io_failed(e) }
 }
 
-fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
     // these would fail for every file in the same way
     try {
@@ -470,7 +466,7 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, http.Clien
 }
 
 /// Nothing is written unless every page could be rendered.
-fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CommandError } {
     let numbers: Option<Vec<u32>> = .None
     if c.target_pages is .Some(s) {
         numbers = .Some(try { parse_target_pages(s)? } catch { e => fail .Failed("invalid --target-pages: ${e.message}") })
@@ -496,7 +492,7 @@ priv fn screenshot_path(dir: str, page: u32) -> str { if dir.is_empty() { "page_
 /// The resolution at which `dump --screenshots` reads pages for OCR: one that specks need.
 priv const DUMP_OCR_DPI: f32 = 300.0
 
-priv fn dump_screenshots(path: str) needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+priv fn dump_screenshots(path: str) needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { quiet: true, extract_form_fields: true, extract_screenshots: true, detect_screenshot_rects: true, render_form_fields: true }
     let result = try { parse_file(path, config)? } catch { e => fail failed(e) }
     for s in result.screenshots {
@@ -522,15 +518,21 @@ priv fn hex_digest(data: [u8]) -> str {
     out
 }
 
-fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
     let pages = if c.file == "-" {
         let data = read_stdin()?
-        try { document_complexity(.Bytes(data), config)? } catch { e => fail failed(e) }
+        let name = name_of_data(data)
+        try {
+            if is_pdf(name) { document_complexity(.Bytes(data), config)? } else {
+                document_complexity(.Bytes(convert_data(data, name, c.password)?), config)?
+            }
+        } catch { e => fail failed(e) }
     } else {
         try {
-            check_input(c.file)?
-            document_complexity(.File(c.file.clone()), config)?
+            if is_pdf(c.file) { document_complexity(.File(c.file.clone()), config)? } else {
+                document_complexity(.Bytes(convert_file(c.file, c.password)?), config)?
+            }
         } catch { e => fail failed(e) }
     }
     let out = format_complexity(pages, c.compact)
@@ -556,7 +558,7 @@ fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sy
 }
 
 /// What most of the `scripts/compare_*.py` read.
-fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     if c.metadata {
         let config = LiteParseConfig { quiet: true, extract_document_metadata: true, extract_form_fields: true }
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }

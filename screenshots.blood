@@ -83,14 +83,14 @@ priv fn take_screenshot(doc: Doc, number: u32, count: u32, options: ScreenshotOp
 
 priv fn whole(v: f32) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f64(), 0) }
 
-/// Renders pages of the PDF at `path`, which doesn't read their text. Any page that fails ends it.
-pub fn screenshot_file(path: str, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+/// Renders pages of the file at `path`, which doesn't read their text. Any page that fails ends it.
+pub fn screenshot_file(path: str, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { ParseError } {
     let ext = file_extension(path)
     if ext == "txt" || ext == "md" || ext == "markdown" || ext == "log" {
         fail .Conversion("Cannot screenshot text-based format (.$ext). Convert to PDF first.")
     }
-    check_input(path)?
-    screenshot_input(.File(path.clone()), numbers, config)?
+    if is_pdf(path) { return screenshot_input(.File(path.clone()), numbers, config)? }
+    screenshot_input(.Bytes(convert_file(path, config.password)?), numbers, config)?
 }
 
 pub fn screenshot_input(input: PdfInput, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Stdio } fails { ParseError } {

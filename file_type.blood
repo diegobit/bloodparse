@@ -1,0 +1,204 @@
+/// What type of file some bytes are. Ported from `guess_extension_from_data` in LiteParse
+/// crates/liteparse/src/conversion.rs and from the Rust crate file-format 0.29.0 (src/lib.rs, src/readers.rs), which it
+/// asks. Files that hold sound, video, programs or SQLite databases are not looked into further, so some of
+/// them get a more general name here. None of those can be read either way.
+namespace bloodparse;
+
+/// The usual extension of a file with these bytes, or `.None` for bytes that say nothing.
+pub fn guess_extension(data: [u8]) -> Option<str> {
+    if data.is_empty() { return .Some("empty") }
+    let found: Option<str> = match signature_of(data) {
+        .None => .None
+        .Some(name) => {
+            if name == "cfb*" { compound_file_type(data) }
+            else if name == "zip*" { zip_type(data) }
+            else if name == "pdf*" { .Some(pdf_type(data)) }
+            else if name == "xml*" { .Some(xml_type(data)) }
+            else { .Some(name) }
+        }
+    }
+    if found.is_some() { return found }
+    if is_plain_text(data) { .Some("txt") } else { .None }
+}
+
+/// The first type in `FILE_SIGNATURES` that the bytes match.
+priv fn signature_of(data: [u8]) -> Option<str> {
+    for line in FILE_SIGNATURES.lines() {
+        let words = line.trim().split(" ")
+        for value in words[1..] {
+            if (value.split("+").all { part => matches_at(data, part) }) { return .Some(words[0].clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether `data` has the bytes that `part` names, such as "8:57454250", at that place.
+priv fn matches_at(data: [u8], part: str) -> bool {
+    let sides = part.splitn(":", 2)
+    let at = std.num.parse_u64(sides[0]) ?? std.u64.MAX
+    let hex = sides[1]
+    let len = hex.len() / 2
+    if at > data.len() || len > data.len() - at { return false }
+    for i in 0..len {
+        if data[at + i] != hex_digit(hex.byte(2 * i)) * 16 + hex_digit(hex.byte(2 * i + 1)) { return false }
+    }
+    true
+}
+
+priv fn hex_digit(b: u8) -> u8 { if b >= 'a' { b - 'a' + 10 } else { b - '0' } }
+
+/// `len` bytes from `at` on, or `.None` where the file is shorter.
+priv fn bytes_at(data: [u8], at: u64, len: u64) -> Option<Vec<u8>> {
+    if len == 0 { return .Some([]) }
+    if at > data.len() || len > data.len() - at { return .None }
+    .Some(data[at..at + len].to_vec())
+}
+
+/// The number in `len` bytes from `at` on, the lowest byte first.
+priv fn number_at(data: [u8], at: u64, len: u64) -> Option<u64> {
+    let bytes = bytes_at(data, at, len)?
+    let out: u64 = 0
+    for i in 0..len { out = out * 256 + bytes[len - 1 - i].to_u64() }
+    .Some(out)
+}
+
+/// The value after `key=` in a table of such lines.
+priv fn line_value(table: str, key: str) -> Option<str> {
+    for line in table.lines() {
+        let l = line.trim()
+        // a key has no "=", a value neither
+        let sides = l.split("=")
+        if sides.len() == 2 && sides[0] == key { return .Some(sides[1].clone()) }
+    }
+    .None
+}
+
+/// Looks at the class of the root entry, which Office before 2007 sets. `.None` for a file that is cut off.
+priv fn compound_file_type(data: [u8]) -> Option<str> {
+    let sector: u64 = if number_at(data, 26, 2)? == 3 { 512 } else { 4096 }
+    let at = sector * (1 + number_at(data, 48, 4)?) + 80
+    let id = bytes_at(data, at, 16)?
+    let class = ""
+    for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if i == 5 || i == 7 || i == 8 || i == 10 { class.push("-") }
+        class.push(std.text.fmt_hex_u64(id[i].to_u64(), 2))
+    }
+    if line_value(CFB_CLASSES, class) is .Some(ext) { return .Some(ext) }
+    // the names of the two entries after the root, in UTF-16
+    if bytes_at(data, at + 48, 64)?.view_of().starts_with(wide("MatOST")) { return .Some("wps") }
+    if bytes_at(data, at + 176, 64)?.view_of().starts_with(wide("WksSSWorkBook")) { return .Some("xlr") }
+    .Some("cfb")
+}
+
+priv fn wide(ascii: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(ascii) {
+        out.push(b)
+        out.push(0)
+    }
+    out
+}
+
+/// Whether a PDF is one that Illustrator can open again as its own, which has a type of its own.
+priv fn pdf_type(data: [u8]) -> str {
+    let to = std.num.min(data.len(), 5 + 32 * 1024 * 1024)
+    if std.bytes.find(data, 5, to, std.bytes.of_str("AIPrivateData")) < to { "ai" } else { "pdf" }
+}
+
+/// What an XML file with one of these in it is; the first counts. LiteParse can read only the svg of them.
+priv const XML_MARKS: [(str, str); 31] = [
+    ("<abiword template=\"false\"", "abw"), ("<abiword template=\"true\"", "awt"), ("<amf", "amf"), ("<ASX", "asx")
+    ("<asx", "asx"), ("<feed", "atom"), ("<COLLADA", "dae"), ("<mxfile", "drawio"), ("<X3D", "x3d"), ("<xsl", "xsl")
+    ("<FictionBook", "fb2"), ("<gml", "gml"), ("<gpx", "gpx"), ("<kml", "kml"), ("<math", "mathml"), ("<MPD", "mpd")
+    ("<score-partwise", "musicxml"), ("<rss", "rss"), ("<SVG", "svg"), ("<svg", "svg"), ("<soap", "soap")
+    ("<map", "tmx"), ("<tileset", "tsx"), ("<tt", "ttml"), ("<TrainingCenterDatabase", "tcx")
+    ("uof:mimetype=\"vnd.uof.presentation\"", "uop"), ("uof:mimetype=\"vnd.uof.spreadsheet\"", "uos")
+    ("uof:mimetype=\"vnd.uof.text\"", "uot"), ("<USFSubtitles", "usf"), ("<xliff", "xlf"), ("<playlist", "xspf")
+]
+
+priv fn xml_type(data: [u8]) -> str {
+    let to = std.num.min(data.len(), 5 + 8192)
+    for mark in XML_MARKS {
+        if !has_bytes(data, 5, to, mark.0) { continue }
+        if mark.1 == "ttml" && !has_bytes(data, 5, to, "xmlns=\"http://www.w3.org/ns/ttml\"") { continue }
+        if mark.0.starts_with("uof:") && !has_bytes(data, 5, to, "<uof:UOF") { continue }
+        return mark.1.clone()
+    }
+    "xml"
+}
+
+priv fn has_bytes(data: [u8], from: u64, to: u64, what: str) -> bool { std.bytes.find(data, from, to, std.bytes.of_str(what)) < to }
+
+/// The most files of a zip archive to look at.
+priv const ZIP_LIMIT: u64 = 1024
+
+/// Looks at the names of the files in the archive. `.None` for an archive that is cut off or has no list of files.
+priv fn zip_type(data: [u8]) -> Option<str> {
+    // The list ends with a record of 22 bytes and a comment of up to 65,535.
+    let from = std.num.max(data.len(), 65557u64) - 65557
+    if data.len() < 22 { return .None }
+    let end = from + std.bytes.rfind(data[from..], [80, 75, 5, 6])?
+    let zip64 = end >= 20 && bytes_at(data, end - 20, 4)? == [80, 75, 6, 7]
+    let (count, at) = if zip64 {
+        let record = number_at(data, end - 12, 8)?
+        // numbers past the end of the file only have to be past it here too
+        if record > data.len() { return .None }
+        (number_at(data, record + 32, 8)?, number_at(data, record + 48, 8)?)
+    } else {
+        (number_at(data, end + 10, 2)?, number_at(data, end + 16, 4)?)
+    }
+    if count > 0 && at > data.len() { return .None }
+    let kind = "zip"
+    for _ in 0..std.num.min(count, ZIP_LIMIT) {
+        let packed = number_at(data, at + 20, 4)?
+        let size = number_at(data, at + 24, 4)?
+        let name_len = number_at(data, at + 28, 2)?
+        let more = number_at(data, at + 30, 2)? + number_at(data, at + 32, 2)?
+        let local = number_at(data, at + 42, 4)?
+        let name = std.text.from_utf8_lossy(bytes_at(data, at + 46, name_len)?)
+        if name == "META-INF/MANIFEST.MF" { kind = "jar" }
+        else if name == "mimetype" && packed == size {
+            let skip = number_at(data, local + 26, 2)? + number_at(data, local + 28, 2)?
+            let text = std.text.from_utf8_lossy(bytes_at(data, local + 30 + skip, size)?)
+            return .Some(line_value(ZIP_MIMETYPES, trim_both(text)) ?? "zip")
+        } else if line_value(ZIP_ENTRIES, name) is .Some(ext) { return .Some(ext) }
+        else if zip_entry_type(name) is .Some(ext) { return .Some(ext) }
+        at += 46 + name_len + more
+    }
+    .Some(kind)
+}
+
+/// What a file says of its archive by where it is or how its name ends.
+priv fn zip_entry_type(name: str) -> Option<str> {
+    let top = !name.contains("/")
+    if name.starts_with("Fusion[Active]/") { return .Some("123dx") }
+    if name.starts_with("circuitdiagram/") { return .Some("cddx") }
+    if name.starts_with("dwf/") { return .Some("dwfx") }
+    if name.ends_with(".fb2") && top { return .Some("fbz") }
+    if name.starts_with("FusionAssetName[Active]/") { return .Some("f3d") }
+    if name.starts_with("Payload/") && name.contains(".app/") { return .Some("ipa") }
+    if name.starts_with("word/") { return .Some("docx") }
+    if name.starts_with("visio/") { return .Some("vsdx") }
+    if name.starts_with("ppt/") { return .Some("pptx") }
+    if name.starts_with("xl/") { return .Some("xlsx") }
+    if name.starts_with("Documents/") && name.ends_with(".fpage") { return .Some("oxps") }
+    if name.starts_with("SpaceClaim/") { return .Some("scdoc") }
+    if name.starts_with("3D/") && name.ends_with(".model") { return .Some("3mf") }
+    if (name.ends_with(".usd") || name.ends_with(".usda") || name.ends_with(".usdc")) && top { return .Some("usdz") }
+    .None
+}
+
+/// Whether the first 16 lines, or 64 KiB, are UTF-8 without control characters.
+priv fn is_plain_text(data: [u8]) -> bool {
+    let to = std.num.min(data.len(), 65536u64)
+    let end: u64 = 0
+    for _ in 0..16 {
+        if end >= to { break }
+        end = std.num.min(std.bytes.find_byte(data, end, to, '\n') + 1, to)
+    }
+    let text = std.text.from_utf8_slice(data[0..end]) catch { std.Malformed { .. } => return false }
+    for c in text.chars() {
+        if (c < 32 && !(c >= 9 && c <= 13)) || (c >= 127 && c < 160 && c != 0x85) { return false }
+    }
+    true
+}

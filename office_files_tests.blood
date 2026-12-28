@@ -1,0 +1,105 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/conversion.rs, with some of its odd cases. LibreOffice
+/// itself is tried by scripts/compare_office.py.
+namespace bloodparse;
+
+test "is pdf" {
+    for yes in ["foo.pdf", "foo.PDF", "/abs/dir/Bar.Pdf"] { assert is_pdf(yes) }
+    for no in ["foo.docx", "foo", "", ".pdf", "a.pdf/b"] { assert !is_pdf(no) }
+}
+
+test "is supported extension" {
+    for yes in ["a.pdf", "A.DOCX", "a.pptx", "a.xlsx", "a.png", "a.svg"] { assert is_supported_extension(yes) }
+    for no in ["a.exe", "noext"] { assert !is_supported_extension(no) }
+}
+
+priv fn refusal(path: str) -> str {
+    match (try check_input(path)) {
+        .Ok(_) => "none"
+        .Err(e) => e.message()
+    }
+}
+
+test "other files are refused, each with its reason" {
+    assert refusal("/some/file.xyz") == "conversion error: unsupported file format: .xyz"
+    assert refusal("noext") == "conversion error: unsupported file format: ."
+    assert refusal("a.png").contains("not ported yet")
+    assert refusal("a.docx") == "none" && refusal("a.pdf") == "none"
+}
+
+/// What `run_command` gives, or its error.
+priv fn outcome(program: str, args: Vec<str>, timeout_ms: u64) -> str needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let result: Result<str, ParseError> = try run_command(command, timeout_ms) { _ => }
+    match result {
+        .Ok(out) => out
+        .Err(e) => "error: ${e.message()}"
+    }
+}
+
+test "running a command" {
+    provide { std.sys.Host } {
+        assert outcome("echo", ["a"], 5000) == "a\n"
+        assert outcome("sh", ["-c", "echo why >&2; exit 3"], 5000) == "error: conversion error: Command failed: why\n"
+        assert outcome("sleep", ["5"], 50) == "error: conversion error: Command timed out after 50ms"
+        assert outcome("definitely_not_a_real_command_xyz123", [], 1000).starts_with("error: IO error: ")
+        // no input, so a program can't wait for some
+        assert outcome("cat", [], 5000) == ""
+    }
+}
+
+test "a command that takes too long is stopped with the programs it started" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bloodparse-")?
+        defer remove_dir(dir)
+        assert outcome("sh", ["-c", "(sleep 1; touch $dir/late) & wait"], 100).contains("timed out")
+        assert outcome("sleep", ["1.5"], 5000) == ""
+        assert !std.sys.Fs.exists("$dir/late")?
+    }
+}
+
+test "is executable" {
+    provide { std.sys.Host } {
+        assert is_executable("/bin/sh")
+        assert !is_executable("/no/such/path/zzz") && !is_executable("/tmp")
+    }
+}
+
+test "a temporary directory is the user's own, and new" {
+    provide { std.sys.Host } {
+        let a = make_temp_dir("bloodparse-")?
+        let b = make_temp_dir("bloodparse-")?
+        assert a != b && a.starts_with("/") && std.sys.Fs.stat(a)?.mode & 0o777 == 0o700
+        std.sys.write_text("$a/file", "x")?
+        remove_dir(a)
+        remove_dir(b)
+        assert !std.sys.Fs.exists(a)? && !std.sys.Fs.exists(b)?
+    }
+}
+
+test "the PDF is found by its extension, whatever its name" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bloodparse-")?
+        defer remove_dir(dir)
+        match (try read_pdf_in(dir)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "conversion error: LibreOffice conversion succeeded but output PDF not found"
+        }
+        std.sys.write_text("$dir/notes.txt", "no")?
+        std.sys.write_text("$dir/JordanSample_E2_1_.pdf", "%PDF-1.4")?
+        assert read_pdf_in(dir)? == std.bytes.of_str("%PDF-1.4")
+    }
+}
+
+test "what LibreOffice is asked" {
+    let args = office_args("/in/a b.docx", "/tmp/out", "/tmp/pro file", .Some("s p"))
+    assert args == [
+        "-env:UserInstallation=file:///tmp/pro%20file", "--headless", "--invisible", "--convert-to", "pdf"
+        "--outdir", "/tmp/out", "--infilter=:s p", "/in/a b.docx"
+    ]
+    // never an option or an address
+    for path in ["-x.doc", "http://localhost/x.doc", "sub/x.doc"] {
+        let all = office_args(path, "o", "/p", .None)
+        assert all.len() == 8 && all[7] == "./$path"
+    }
+}

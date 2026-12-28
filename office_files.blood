@@ -1,0 +1,202 @@
+/// Files other than PDFs: which can be read, and making PDFs of them with LibreOffice. Ported from LiteParse
+/// crates/liteparse/src/conversion.rs, but for pictures, which are not ported yet, and what is only for Windows.
+namespace bloodparse;
+
+/// What LibreOffice turns into a PDF first: text, presentations and tables.
+priv const OFFICE_EXTENSIONS: [str; 28] = [
+    "doc", "docx", "docm", "dot", "dotm", "dotx", "odt", "ott", "rtf", "pages"
+    "ppt", "pptx", "pptm", "pot", "potm", "potx", "odp", "otp", "key"
+    "xls", "xlsx", "xlsm", "xlsb", "ods", "ots", "csv", "tsv", "numbers"
+]
+priv const IMAGE_EXTENSIONS: [str; 9] = ["jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "webp", "svg"]
+
+/// How long LibreOffice may take for a file, and `which` for a program, in milliseconds.
+priv const CONVERSION_TIMEOUT_MS: u64 = 120000
+priv const WHICH_TIMEOUT_MS: u64 = 5000
+
+/// The extension of a path's last part, in lower case and without its dot. A name with only a
+/// dot in front, such as ".pdf", has none.
+priv fn file_extension(path: str) -> str {
+    let name = ""
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { name = part.clone() }
+    }
+    if name == ".." { return "" }
+    let dot: u64 = 0
+    for i in 1..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == 0 { return "" }
+    std.text.ascii_lower_str(name[dot + 1..].clone())
+}
+
+pub fn is_pdf(path: str) -> bool { file_extension(path) == "pdf" }
+
+pub fn is_supported_extension(path: str) -> bool {
+    let ext = file_extension(path)
+    ext == "pdf" || (OFFICE_EXTENSIONS.any { e => e == ext }) || (IMAGE_EXTENSIONS.any { e => e == ext })
+}
+
+/// Refuses a file that can't be read, by its extension.
+pub fn check_input(path: str) fails { ParseError } {
+    let ext = file_extension(path)
+    if ext == "pdf" || (OFFICE_EXTENSIONS.any { e => e == ext }) { return }
+    if (IMAGE_EXTENSIONS.any { e => e == ext }) { fail .Conversion("reading .$ext files is not ported yet; convert the file to PDF first") }
+    fail .Conversion("unsupported file format: .$ext")
+}
+
+/// A PDF made from the file at `path`, which is none.
+pub fn convert_file(path: str, password: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+    check_input(path)?
+    convert(path, .None, password)?
+}
+
+/// A made-up name for a file that came without one, with the extension its bytes speak for.
+pub fn name_of_data(data: [u8]) -> str { "input.${guess_extension(data) ?? "bin"}" }
+
+/// A PDF made from the bytes of another file, which `name_of_data` gave `name`.
+pub fn convert_data(data: [u8], name: str, password: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+    check_input(name)?
+    convert(name, .Some(data), password)?
+}
+
+/// A PDF made from the file at `path`, or from `data` when that is its name. LiteParse makes several directories for
+/// this, and leaves them when a signal ends it. Here it is one, which goes however bp ends.
+priv fn convert(path: str, data: Option<[u8]>, password: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+    let dir = make_temp_dir("bloodparse-")?
+    defer remove_dir(dir)
+    // It ends after LibreOffice, and the directory goes before it
+    let guard = try { start_guard(dir)? } catch { e => fail ParseError.from_io(e) }
+    defer guard.abort()
+    try {
+        for part in ["in", "out", "profile", "tmp"] { std.sys.Fs.create_dir_mode("$dir/$part", 0o700)? }
+        if data is .Some(bytes) { std.sys.Fs.write_atomic("$dir/in/$path", bytes)? }
+    } catch { e => fail ParseError.from_io(e) }
+    convert_office_file(if data.is_some() { "$dir/in/$path" } else { path.clone() }, dir, password, mut guard)?
+}
+
+/// When bp ends early, by Ctrl-C or in any other way, its end of the pipe to this script closes. The script then stops
+/// LibreOffice, whose process group it was told, and removes the directory. A signal handler would not do: threads
+/// started for OCR get signals too, and nothing can handle SIGKILL.
+priv const GUARD: str = """
+    trap '' INT TERM HUP QUIT
+    PATH=/usr/bin:/bin
+    read -r group
+    while read -r _; do :; done
+    [ -z "$$group" ] || kill -9 -"$$group" 2>/dev/null
+    rm -rf "$$1" 2>/dev/null
+    sleep 1
+    rm -rf "$$1" 2>/dev/null
+    """
+
+priv fn start_guard(dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", GUARD, "sh", dir.clone()]
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// A new directory that only this user can look into.
+priv fn make_temp_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { ParseError } {
+    // LibreOffice needs a full path for its profile
+    let root = try { std.sys.Fs.resolve(std.sys.temp_dir())? } catch { e => fail ParseError.from_io(e) }
+    let id = prefix.clone()
+    let random = std.sys.Random.bytes(8) catch { _ => fail .Io("no random numbers for the name of a temporary directory") }
+    for b in random { id.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    let path = join_path(root, id)
+    // fails if it exists, so nobody else can have made it
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch { e => fail ParseError.from_io(e) }
+    path
+}
+
+/// What can't be removed stays, as in LiteParse.
+priv fn remove_dir(dir: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+
+priv fn convert_office_file(path: str, dir: str, password: Option<str>, mut guard: std.sys.IoChild) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ParseError } {
+    let .Some(program) = find_libre_office() else {
+        fail .Conversion("LibreOffice is not installed. Please install LibreOffice to convert office documents. On macOS: brew install --cask libreoffice, On Ubuntu: apt-get install libreoffice, On Windows: choco install libreoffice-fresh")
+    }
+    let command = std.sys.command(program)
+    // Runs that share a profile fail or make nothing, so each has its own.
+    command.args = office_args(path, "$dir/out", "$dir/profile", password)
+    // What LibreOffice leaves when it is stopped goes with the directory
+    command.env = .Some(env_with_temp_dir("$dir/tmp"))
+    let _ = run_command(command, CONVERSION_TIMEOUT_MS) { pid =>
+        let _: Option<()> = try guard.write_all(std.bytes.of_str("$pid\n"))
+    }?
+    read_pdf_in("$dir/out")?
+}
+
+priv fn office_args(path: str, out_dir: str, profile: str, password: Option<str>) -> Vec<str> {
+    let url = "file://"
+    std.enc.push_percent(mut url, profile, .Path)
+    let args: Vec<str> = ["-env:UserInstallation=$url", "--headless", "--invisible", "--convert-to", "pdf", "--outdir", out_dir.clone()]
+    if password is .Some(p) { args.push("--infilter=:$p") }
+    // LiteParse passes the path as it is, so LibreOffice can take one like -x.doc for an option, or http://x/y.doc
+    // for an address.
+    args.push(if path.starts_with("/") { path.clone() } else { "./$path" })
+    args
+}
+
+/// Runs a program without input and gives what it wrote. It is stopped, with all it started, after `timeout_ms`.
+/// `started` is given its process group.
+priv fn run_command(command: std.sys.Command, timeout_ms: u64, started: |u32|) -> str needs { std.sys.Process } fails { ParseError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch { e => fail ParseError.from_io(e) }
+    started(child.pid())
+    let ended = try { child.wait_within(timeout_ms * 1000000)? } catch { e => {
+        child.abort()
+        fail ParseError.from_io(e)
+    } }
+    if ended.is_none() {
+        child.abort()
+        fail .Conversion("Command timed out after ${timeout_ms}ms")
+    }
+    let output = try { child.close()? } catch { e => fail ParseError.from_io(e) }
+    if output.status != .Code(0) { fail .Conversion("Command failed: ${output.stderr}") }
+    output.stdout
+}
+
+/// The environment of bp, but with another directory for temporary files.
+priv fn env_with_temp_dir(dir: str) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if name != "TMPDIR" { vars.push("$name=${std.text.from_utf8_lossy(e.value)}") }
+    }
+    vars.push("TMPDIR=$dir")
+    vars
+}
+
+/// The name or path to start LibreOffice with.
+priv fn find_libre_office() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for name in ["libreoffice", "soffice"] {
+        let command = std.sys.command("which")
+        command.args = [name.clone()]
+        let found: Option<str> = try run_command(command, WHICH_TIMEOUT_MS) { _ => }
+        if found.is_some() { return .Some(name.clone()) }
+    }
+    for path in ["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/Applications/LibreOffice.app/Contents/MacOS/libreoffice"] {
+        if is_executable(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let .Some(stat) = found else { return false }
+    stat.kind == .File && stat.mode & 0o111 != 0
+}
+
+/// The PDF in a directory. LibreOffice leaves some characters out of the names of its files, so the name isn't known.
+priv fn read_pdf_in(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { ParseError } {
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch { e => fail .Conversion("cannot read output dir: ${e.kind.message()}") }
+    let names: Vec<Vec<u8>> = listing.entries.map { e => std.bytes.of_str(e.name) }
+    names.append_move(move listing.invalid)
+    for name in names {
+        if !is_pdf(std.text.from_utf8_lossy(name)) { continue }
+        let data = std.bytes.Bytes.new()
+        try { std.sys.Fs.read_into_os(std.path.OsPath.from_str(dir).join(name), mut data)? } catch { _ => fail .Pdf(.FileNotFound) }
+        return std.bytes.Bytes.into_vec(move data)
+    }
+    fail .Conversion("LibreOffice conversion succeeded but output PDF not found")
+}

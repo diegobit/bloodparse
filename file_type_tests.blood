@@ -1,0 +1,83 @@
+/// Ported from the tests of `guess_extension_from_data` in LiteParse crates/liteparse/src/conversion.rs, with more
+/// cases. scripts/compare_office.py compares many more with LiteParse.
+namespace bloodparse;
+
+priv fn push_le(mut out: Vec<u8>, v: u64, len: u64) {
+    let rest = v
+    for _ in 0..len {
+        out.push((rest % 256).to_u8())
+        rest = rest / 256
+    }
+}
+
+/// A zip archive of these files, not packed.
+priv fn zip_of(files: [(str, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let list: Vec<u8> = []
+    for f in files {
+        let (name, text) = (std.bytes.of_str(f.0), std.bytes.of_str(f.1))
+        let at = out.len()
+        push_le(mut out, 0x04034b50, 4)
+        push_le(mut out, 20, 2)
+        push_le(mut out, 0, 12)
+        push_le(mut out, text.len(), 4)
+        push_le(mut out, text.len(), 4)
+        push_le(mut out, name.len(), 2)
+        push_le(mut out, 0, 2)
+        out.append_cloned(name)
+        out.append_cloned(text)
+        push_le(mut list, 0x02014b50, 4)
+        push_le(mut list, 0, 16)
+        push_le(mut list, text.len(), 4)
+        push_le(mut list, text.len(), 4)
+        push_le(mut list, name.len(), 2)
+        push_le(mut list, 0, 12)
+        push_le(mut list, at, 4)
+        list.append_cloned(name)
+    }
+    let start = out.len()
+    out.append_cloned(list)
+    push_le(mut out, 0x06054b50, 4)
+    push_le(mut out, 0, 4)
+    push_le(mut out, files.len(), 2)
+    push_le(mut out, files.len(), 2)
+    push_le(mut out, list.len(), 4)
+    push_le(mut out, start, 4)
+    push_le(mut out, 0, 2)
+    out
+}
+
+test "Office files are told from other zip archives" {
+    let types = [("word/document.xml", "docx"), ("xl/workbook.xml", "xlsx"), ("ppt/presentation.xml", "pptx"), ("random/file.txt", "zip")]
+    for t in types {
+        assert guess_extension(zip_of([("[Content_Types].xml", ""), (t.0.clone(), "")])) == .Some(t.1.clone())
+    }
+    assert guess_extension(zip_of([("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", "x")])) == .Some("odt")
+    assert guess_extension(zip_of([("mimetype", "something/else"), ("word/document.xml", "x")])) == .Some("zip")
+}
+
+test "a zip archive that is cut off counts as unknown" {
+    let data = zip_of([("word/document.xml", "")])
+    // the last two bytes are the length of a comment, which nothing reads
+    for len in 4..data.len() - 2 { assert guess_extension(data[0..len]).is_none() }
+}
+
+test "types by their first bytes" {
+    assert guess_extension([0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]) == .Some("png")
+    assert guess_extension(std.bytes.of_str("%PDF-1.4\n")) == .Some("pdf")
+    assert guess_extension(std.bytes.of_str("%PDF-1.4\n/AIPrivateData1")) == .Some("ai")
+    assert guess_extension(std.bytes.of_str(r"{\rtf1 Hello}")) == .Some("rtf")
+    assert guess_extension(std.bytes.of_str("<?xml version=\"1.0\"?><svg/>")) == .Some("svg")
+    assert guess_extension([0u8, 1, 2, 3]).is_none()
+}
+
+test "text without a type of its own" {
+    assert guess_extension(std.bytes.of_str("a,b\n1,2\n")) == .Some("txt")
+    assert guess_extension(std.bytes.of_str("a\u{1b}[0m")).is_none()
+    // only the first 16 lines count
+    let lines = ""
+    for _ in 0..16 { lines.push("line\n") }
+    lines.push("\u{1}")
+    assert guess_extension(std.bytes.of_str(lines)) == .Some("txt")
+    assert name_of_data(std.bytes.of_str("hello")) == "input.txt" && name_of_data([0u8, 1]) == "input.bin"
+}

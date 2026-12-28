@@ -33,8 +33,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       (`scripts/compare_layout.py`). The signals for the table models are left out, like the models
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
-      Left out until their parts are ported, and refused with a message:
-      files other than PDF, and layout blocks. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
+      Left out until its part is ported, and refused with a message: layout blocks. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 
 ## 2. Markdown
@@ -83,6 +82,17 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       `Content-Length` and `Transfer-Encoding` can't be set, an address with characters such as `|` or `[` in its path is
       refused, and a redirect is followed without a `Referer`
 
+## 4. Other files
+- [x] Office files: Word, Excel, PowerPoint, OpenDocument, RTF, CSV and more, which LibreOffice makes a PDF of first, as in
+      LiteParse (`conversion.rs`). Files on stdin are told apart by their bytes, by the rules of the crate file-format
+      that LiteParse uses. Checked by `scripts/compare_office.py`: with a stand-in for LibreOffice, the arguments, output,
+      messages and exit codes are equal, and so is the type of about 1,060 made-up files. With LibreOffice 24.2, JSON
+      and Markdown equalled LiteParse's for 164 Word, Excel and PowerPoint files from Apache POI's tests. A `--password`
+      is passed on as in LiteParse, which opened none of the 3 protected Office files tried, there either. On stdin,
+      sound, video and programs can go by another type in the message that refuses them. What is better on purpose is in
+      [DIFFERENCES.md](DIFFERENCES.md)
+- [ ] Pictures (`image_pdf.rs`, about 700 lines): PNG, JPEG, GIF, BMP, TIFF, WebP and SVG. Refused with a message for now
+
 ## Speed and memory
 - [x] Less memory and faster pictures, with the output unchanged. PDFium reads a file from the disk as it needs it, where
       the whole file was held in memory; it is still read whole for form fields (as in LiteParse) and for the document
@@ -94,7 +104,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       LiteParse for five made-up inputs, which are checked against results of our own in `fixtures/fixed`
 
 ## Later
-- [ ] Table models, Office files, Node and Python packages, WebAssembly
+- [ ] Table models, Node and Python packages, WebAssembly
 - [ ] Speed comparison with LiteParse (none has been run)
 
 ## Open decisions
