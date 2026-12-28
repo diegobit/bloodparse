@@ -1,0 +1,929 @@
+/// The page's lines drawn on a grid of characters. Ported from LiteParse
+/// crates/liteparse/src/projection.rs (`project_to_grid` and the functions it calls).
+///
+/// Edges that items of a block share, left, right or center, become columns. An item snaps to
+/// its strongest one. The columns are drawn from left to right, each as far right as its
+/// longest line needs, and items without one are placed after what stands before them.
+/// `forward` carries the drawn columns on to the lines and blocks below.
+namespace bloodparse;
+
+const FLOATING_SPACES: u64 = 2
+const COLUMN_SPACES: u64 = 4
+
+/// The kinds of edge, as indices.
+const LEFT: u64 = 0
+const RIGHT: u64 = 1
+const CENTER: u64 = 2
+/// The natural places of items without a column, kept beside the three kinds of edge.
+const FLOATING: u64 = 3
+
+/// Edges are compared as counts of a quarter point; two within 8 of them are one.
+const ANCHOR_TOLERANCE: i32 = 8
+
+const FLOWING_MAX_TOTAL_ANCHORS: u64 = 4
+const FLOWING_MAX_LEFT_ANCHORS: u64 = 3
+const FLOWING_MIN_LINES: u64 = 3
+const FLOWING_WIDE_LINE_RATIO: f32 = 0.5
+const FLOWING_WIDE_LINE_THRESHOLD: f32 = 0.6
+const FLOWING_COLUMN_GAP_MULTIPLIER: f32 = 4.0
+const FLOWING_MIN_LINE_ITEMS: u64 = 3
+const FLOWING_SPACE_HEIGHT_RATIO: f32 = 0.15
+const FLOWING_SPACE_MIN_THRESHOLD: f32 = 0.3
+/// A space also has to be this share of the line's middle character width. Tall display type
+/// has boxes so high that the share of the height alone would swallow its word spaces.
+const FLOWING_SPACE_ADV_RATIO: f32 = 0.30
+const FLOWING_MAX_INDENT: f32 = 8.0
+
+/// Where an item stands: its line, and its place in it.
+@derive(Copy, Eq, Hash)
+priv struct Spot { li: u64, bi: u64 }
+
+/// Lines `start..end`.
+@derive(Copy)
+priv struct LineRange { start: u64, end: u64 }
+
+/// What drawing knows of one item.
+@derive(Copy, Default)
+priv struct GridItem {
+    /// The item's shared left, right and center edge.
+    anchors: [Option<i32>; 3] = [.None, .None, .None]
+    /// The edge it is drawn by.
+    snap: Option<u64> = .None
+    /// The least number of spaces before it.
+    should_space: u64 = 0
+    /// Drawn without a column, after all columns.
+    force_unsnapped: bool = false
+    rendered: bool = false
+    /// The column of its first character.
+    column: u64 = 0
+}
+
+/// A line of the grid. `len` counts characters.
+@derive(Default)
+priv struct GridLine { text: str = "", len: u64 = 0 }
+
+priv fn GridLine.push(mut l: GridLine, s: str) {
+    l.text.push(s)
+    l.len += s.char_count()
+}
+
+/// Spaces up to column `to`.
+priv fn GridLine.pad(mut l: GridLine, to: u64) {
+    while l.len < to {
+        l.text.push(" ")
+        l.len += 1
+    }
+}
+
+priv fn GridLine.trim(mut l: GridLine) {
+    let (bytes, dropped) = trailing_space(l.text)
+    if dropped == 0 { return }
+    let kept: view str = l.text[0..bytes]
+    l.text = kept.to_owned()
+    l.len -= dropped
+}
+
+priv fn GridLine.trimmed_len(l: GridLine) -> u64 { l.len - trailing_space(l.text).1 }
+
+/// The bytes of `s` before its trailing whitespace, and the characters in that whitespace.
+priv fn trailing_space(s: str) -> (u64, u64) {
+    let end = s.len()
+    let dropped: u64 = 0
+    while end > 0 {
+        let from = s.floor_char_boundary(end - 1)
+        let tail: view str = s[from..end]
+        if !is_whitespace(first_char(tail)) { break }
+        end = from
+        dropped += 1
+    }
+    (end, dropped)
+}
+
+/// The byte where character `n` of `s` starts, or its length.
+priv fn byte_of_char(s: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < n && at < s.len() {
+        at += 1
+        while at < s.len() && (s.byte(at) & 0xC0) == 0x80 { at += 1 }
+        i += 1
+    }
+    at
+}
+
+/// The page being drawn. `items` and `raw` go line by line with `lines`.
+priv struct Grid {
+    page_width: f32
+    page_height: f32
+    median_width: f32
+    lines: Vec<Vec<ProjectedTextItem>>
+    items: Vec<Vec<GridItem>>
+    raw: Vec<GridLine>
+    /// Drawn column by edge, for each kind of edge.
+    forward: Vec<Map<i32, u64>>
+}
+
+/// The laid out items of a page, in line order, and its text.
+pub struct GridPage { items: Vec<ProjectedTextItem>, text: str }
+
+pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, style_runs: bool) -> GridPage {
+    if boxes.is_empty() { return GridPage { items: [], text: "" } }
+    // Forms with leaders lose the dots. A lone "•" is a list's bullet, not what is left of one.
+    let dots = boxes.count { p => is_all_dots(p.item.text) }
+    if dots > 100 && dots.to_f64() > boxes.len().to_f64() * 0.05 {
+        boxes.retain { p => p.item.text == "•" || !is_all_dots(p.item.text) }
+    }
+    for p in mut boxes {
+        p.item.width = p.item.width.round()
+        p.item.height = p.item.height.round()
+    }
+    let (median_width, median_height) = median_char_size(boxes)
+    handle_rotation_reading_order(mut boxes, page_height)
+    let lines = form_lines(boxes, median_width, median_height, page_width, page_height, style_runs)
+    if lines.is_empty() { return GridPage { items: [], text: "" } }
+
+    let g = Grid {
+        page_width, page_height, median_width
+        items: lines.map { line => Vec.filled(line.len(), GridItem {}) }
+        raw: lines.map { _ => GridLine {} }
+        lines: []
+        forward: [Map.new(), Map.new(), Map.new(), Map.new()]
+    }
+    g.lines = lines
+    let blocks = segment_blocks(g.lines)
+    for block in blocks { render_block(mut g, block) }
+    for block in blocks { align_turned_items(mut g, block) }
+    for block in blocks { fix_sparse_block(mut g.raw, block) }
+
+    let text = ""
+    for i in 0..g.raw.len() {
+        if i > 0 { text.push("\n") }
+        let (end, _) = trailing_space(g.raw[i].text)
+        text.push(g.raw[i].text[0..end])
+    }
+    let out: Vec<ProjectedTextItem> = []
+    let li: u64 = 0
+    for line in move g.lines {
+        let bi: u64 = 0
+        for p in move line {
+            let m = g.items[li][bi]
+            p.force_unsnapped = m.force_unsnapped
+            p.num_spaces = m.should_space
+            p.rendered = true
+            if m.snap is .Some(kind) {
+                p.snap = if kind == LEFT { .Left } else if kind == RIGHT { .Right } else { .Center }
+                p.anchor = if kind == LEFT { .Left } else if kind == RIGHT { .Right } else { .Center }
+            }
+            out.push(p)
+            bi += 1
+        }
+        li += 1
+    }
+    clean_projected_items(mut out, page_width, page_height)
+    GridPage { items: out, text: clean_rendered_text(text) }
+}
+
+priv fn is_all_dots(s: str) -> bool {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c != '.' && c != 0xB7 && c != 0x2022 { return false }
+    }
+    true
+}
+
+/// The middle of the items' character widths and of their heights.
+priv fn median_char_size(items: Vec<ProjectedTextItem>) -> (f32, f32) {
+    let widths: Vec<f32> = []
+    let heights: Vec<f32> = []
+    for p in items {
+        let n = p.item.text.char_count()
+        if !(p.item.width <= 0.0) && n > 0 { widths.push(p.item.width / n.to_f32()) }
+        if p.item.height > 0.0 { heights.push(p.item.height) }
+    }
+    (median_or_one(widths), median_or_one(heights))
+}
+
+priv fn median_or_one(move xs: Vec<f32>) -> f32 {
+    if xs.is_empty() { return 1.0 }
+    xs.sort_by { a, b => total_cmp(a, b) }
+    let mid = xs.len() / 2
+    if xs.len() % 2 == 0 { (xs[mid - 1] + xs[mid]) / 2.0 } else { xs[mid] }
+}
+
+/// The blocks of the page, which two empty lines separate.
+priv fn segment_blocks(lines: Vec<Vec<ProjectedTextItem>>) -> Vec<LineRange> {
+    let blocks: Vec<LineRange> = []
+    let empty: u64 = 0
+    let start: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !lines[i].is_empty() {
+            empty = 0
+            if start.is_none() { start = .Some(i) }
+            continue
+        }
+        empty += 1
+        if empty > 1 {
+            if start is .Some(s) { blocks.push(LineRange { start: s, end: i + 1 }) }
+            start = .None
+        }
+    }
+    if start is .Some(s) { blocks.push(LineRange { start: s, end: lines.len() }) }
+    if blocks.is_empty() && !lines.is_empty() { blocks.push(LineRange { start: 0, end: lines.len() }) }
+    blocks
+}
+
+priv fn anchor_key(x: f32) -> i32 { (x * 4.0).round().to_i32() }
+/// How far `b` lies after `a`. For text very far off the page the difference wraps, as it does in
+/// Rust, where Blood's `-` would stop the program.
+priv fn edge_gap(a: i32, b: i32) -> i32 { b.wrapping_sub(a) }
+priv fn anchor_x(key: i32) -> f32 { key.to_f32() / 4.0 }
+
+/// The x of an item's edge of the given kind.
+priv fn edge_x(it: TextItem, kind: u64) -> f32 {
+    if kind == LEFT { it.x } else if kind == RIGHT { it.x + it.width } else { it.x + it.width * 0.5 }
+}
+
+/// The edges of one kind that items of the block share, each with its items.
+priv fn block_anchors(g: Grid, block: LineRange, kind: u64) -> Map<i32, Vec<Spot>> {
+    let found: Map<i32, Vec<Spot>> = Map.new()
+    for li in block.start..block.end {
+        for bi in 0..g.lines[li].len() {
+            // turned items were moved, so their edges mean nothing
+            if g.lines[li][bi].rotated { continue }
+            found.push_entry(anchor_key(edge_x(g.lines[li][bi].item, kind)), Spot { li, bi })
+        }
+    }
+    merge_nearby_anchors(mut found)
+    let reach: f32 = if kind == LEFT { 0.25 } else if kind == RIGHT { 0.17 } else { 0.05 }
+    let near: Map<i32, Vec<Spot>> = Map.new()
+    for entry in move found.into_entries() {
+        let (key, members) = entry
+        let kept = drop_isolated(g.lines, members, g.page_height * reach)
+        if !kept.is_empty() && !is_crossed(g.lines, key, kept) { near.insert(key, kept) }
+    }
+    align_floating(mut near, g.lines, block, kind)
+    let out: Map<i32, Vec<Spot>> = Map.new()
+    for entry in move near.into_entries() {
+        let (key, members) = entry
+        if members.len() >= 2 { out.insert(key, members) }
+    }
+    out
+}
+
+/// Folds edges within the tolerance into the one that more items share.
+priv fn merge_nearby_anchors(mut found: Map<i32, Vec<Spot>>) {
+    let keys = found.keys()
+    keys.sort()
+    for i in 0..keys.len() {
+        let anchor = keys[i]
+        if !found.contains(anchor) { continue }
+        for j in i + 1..keys.len() {
+            let next = keys[j]
+            if !found.contains(next) { continue }
+            if edge_gap(anchor, next) > ANCHOR_TOLERANCE { break }
+            let here = member_count(found, anchor)
+            let there = member_count(found, next)
+            let (from, to) = if there > here { (anchor, next) } else { (next, anchor) }
+            let moved = found.remove(from) ?? []
+            let _ = found.modify(to) { members => members.append_copy(moved) }
+            if there > here { break }
+        }
+    }
+}
+
+priv fn member_count(found: Map<i32, Vec<Spot>>, key: i32) -> u64 {
+    if found.get_view(key) is .Some(m) { m.len() } else { 0 }
+}
+
+priv fn spot_y(lines: Vec<Vec<ProjectedTextItem>>, s: Spot) -> f32 { lines[s.li][s.bi].item.y }
+
+/// The members from top to bottom, without those that have no other within `reach`.
+priv fn drop_isolated(lines: Vec<Vec<ProjectedTextItem>>, move members: Vec<Spot>, reach: f32) -> Vec<Spot> {
+    members.sort_by { a, b => total_cmp(spot_y(lines, a), spot_y(lines, b)) }
+    let out: Vec<Spot> = []
+    for i in 0..members.len() {
+        let y = spot_y(lines, members[i])
+        if (i > 0 && y - spot_y(lines, members[i - 1]) < reach)
+            || (i + 1 < members.len() && spot_y(lines, members[i + 1]) - y < reach) {
+            out.push(members[i])
+        }
+    }
+    out
+}
+
+/// Whether other text lies across the edge between every two members that follow each other.
+priv fn is_crossed(lines: Vec<Vec<ProjectedTextItem>>, key: i32, members: Vec<Spot>) -> bool {
+    if members.len() < 2 { return false }
+    let x = anchor_x(key)
+    for i in 1..members.len() {
+        let y1 = spot_y(lines, members[i - 1])
+        let y2 = spot_y(lines, members[i])
+        if !has_text_across(lines, x, y1.min(y2), y1.max(y2)) { return false }
+    }
+    true
+}
+
+priv fn has_text_across(lines: Vec<Vec<ProjectedTextItem>>, x: f32, top: f32, bottom: f32) -> bool {
+    for line in lines {
+        if line.is_empty() || !(line[0].item.y > top && line[0].item.y < bottom) { continue }
+        if (line.any { p => p.item.x < x && p.item.x + p.item.width > x }) { return true }
+    }
+    false
+}
+
+/// Adds items without an edge to one that an item on the line above or below lies at, at most
+/// 4 points away.
+priv fn align_floating(mut anchors: Map<i32, Vec<Spot>>, lines: Vec<Vec<ProjectedTextItem>>, block: LineRange, kind: u64) {
+    let anchored: Set<Spot> = Set.new()
+    for members in anchors.values_view() {
+        for m in members { let _ = anchored.insert(m) }
+    }
+    let additions: Vec<(i32, Spot)> = []
+    for li in block.start..block.end {
+        for bi in 0..lines[li].len() {
+            if lines[li][bi].rotated || anchored.contains(Spot { li, bi }) { continue }
+            let x = edge_x(lines[li][bi].item, kind)
+            let best: Option<i32> = .None
+            let best_diff: f32 = 5.0
+            for side in 0..2u64 {
+                if (if side == 0 { li == block.start } else { li + 1 >= block.end }) { continue }
+                let near = if side == 0 { li - 1 } else { li + 1 }
+                for p in lines[near] {
+                    let key = anchor_key(edge_x(p.item, kind))
+                    let diff = (anchor_x(key) - x).abs()
+                    if diff <= 4.0 && diff < best_diff && anchors.contains(key) {
+                        best = .Some(key)
+                        best_diff = diff
+                    }
+                }
+            }
+            if best is .Some(key) { additions.push((key, Spot { li, bi })) }
+        }
+    }
+    for a in additions { let _ = anchors.modify(a.0) { members => members.push(a.1) } }
+}
+
+priv fn line_span(line: Vec<ProjectedTextItem>) -> f32 {
+    let last: view TextItem = line[line.len() - 1].item
+    last.x + last.width - line[0].item.x
+}
+
+/// The widest gap between two items next to each other.
+priv fn line_max_gap(line: Vec<ProjectedTextItem>) -> f32 {
+    let max_gap: f32 = 0.0
+    for i in 1..line.len() {
+        let gap = line[i].item.x - (line[i - 1].item.x + line[i - 1].item.width)
+        if gap > max_gap { max_gap = gap }
+    }
+    max_gap
+}
+
+/// Whether a gap of over two characters lies across the middle of the page.
+priv fn has_column_gap(line: Vec<ProjectedTextItem>, median_width: f32, page_width: f32) -> bool {
+    let middle = page_width * 0.5
+    for i in 1..line.len() {
+        let end = line[i - 1].item.x + line[i - 1].item.width
+        let start = line[i].item.x
+        if start - end > median_width * 2.0 && end < middle && start > middle { return true }
+    }
+    false
+}
+
+/// Whether a block is running text rather than columns.
+priv fn is_flowing_block(g: Grid, block: LineRange, anchors: Vec<Map<i32, Vec<Spot>>>) -> bool {
+    if anchors[LEFT].len() + anchors[RIGHT].len() + anchors[CENTER].len() > FLOWING_MAX_TOTAL_ANCHORS { return false }
+    if anchors[LEFT].len() > FLOWING_MAX_LEFT_ANCHORS { return false }
+    let (filled, wide, gaps) = (0u64, 0u64, 0u64)
+    for li in block.start..block.end {
+        if g.lines[li].is_empty() { continue }
+        filled += 1
+        if line_span(g.lines[li]) > g.page_width * FLOWING_WIDE_LINE_RATIO { wide += 1 }
+        if has_column_gap(g.lines[li], g.median_width, g.page_width) { gaps += 1 }
+    }
+    filled >= FLOWING_MIN_LINES && gaps < 2 && wide.to_f32() / filled.to_f32() > FLOWING_WIDE_LINE_THRESHOLD
+}
+
+/// The left end of the block's lines.
+priv fn block_left(g: Grid, block: LineRange) -> f32 {
+    let x = std.f32.INFINITY
+    for li in block.start..block.end {
+        if !g.lines[li].is_empty() { x = x.min(g.lines[li][0].item.x) }
+    }
+    if x == std.f32.INFINITY { 0.0 } else { x }
+}
+
+/// Draws a line as running text: its indent, then its items with single spaces.
+priv fn render_flowing_line(mut g: Grid, li: u64, left: f32) {
+    if g.lines[li].is_empty() { return }
+    let line = GridLine {}
+    let indent = ((g.lines[li][0].item.x - left) / g.median_width).round().max(0.0).min(FLOWING_MAX_INDENT)
+    line.pad(indent.to_u64())
+    let advances: Vec<f32> = []
+    for p in g.lines[li] {
+        let n = ink_count(p.item.text)
+        if n > 0 && p.item.width > 0.0 { advances.push(p.item.width / n.to_f32()) }
+    }
+    advances.sort_by { a, b => total_cmp(a, b) }
+    let limit = if advances.is_empty() { std.f32.INFINITY } else { advances[advances.len() / 2] * FLOWING_SPACE_ADV_RATIO }
+    for bi in 0..g.lines[li].len() {
+        let cur: view TextItem = g.lines[li][bi].item
+        if bi > 0 {
+            let prev: view TextItem = g.lines[li][bi - 1].item
+            let space = (cur.height * FLOWING_SPACE_HEIGHT_RATIO).min(limit).max(FLOWING_SPACE_MIN_THRESHOLD)
+            if cur.x - (prev.x + prev.width) > space && !line.text.ends_with(" ") { line.push(" ") }
+        }
+        line.push(cur.text)
+        g.items[li][bi].rendered = true
+    }
+    g.raw[li] = line
+}
+
+/// Whether nothing on a line speaks against running text: no two kinds of edge, no wide gap.
+priv fn may_flow(g: Grid, li: u64) -> bool {
+    let first: Option<u64> = .None
+    for m in g.items[li] {
+        if m.snap.is_none() { continue }
+        if first.is_some() && first != m.snap { return false }
+        first = m.snap
+    }
+    line_max_gap(g.lines[li]) < g.median_width * FLOWING_COLUMN_GAP_MULTIPLIER
+        && !has_column_gap(g.lines[li], g.median_width, g.page_width)
+}
+
+/// Draws the lines of running text in a block with columns: wide ones without column gaps, and
+/// those that follow or lead up to them.
+priv fn render_flowing_lines(mut g: Grid, block: LineRange) {
+    let left = block_left(g, block)
+    let flowing = Vec.filled(g.lines.len(), false)
+    for li in block.start..block.end {
+        flowing[li] = g.lines[li].len() >= FLOWING_MIN_LINE_ITEMS
+            && line_span(g.lines[li]) > g.page_width * FLOWING_WIDE_LINE_RATIO && may_flow(g, li)
+    }
+    for li in block.start + 1..block.end {
+        if !flowing[li] && flowing[li - 1] && !g.lines[li].is_empty() && may_flow(g, li) { flowing[li] = true }
+    }
+    let li = block.end
+    while li > block.start {
+        li -= 1
+        if li + 1 < block.end && !flowing[li] && flowing[li + 1] && !g.lines[li].is_empty() && may_flow(g, li) {
+            flowing[li] = true
+        }
+    }
+    for i in block.start..block.end {
+        if flowing[i] { render_flowing_line(mut g, i, left) }
+    }
+}
+
+/// The edge an item is drawn by: the one most items share, left before right before center.
+/// Justified text has more even right edges than left ones, as paragraphs are indented, so left
+/// also wins when it is close behind right.
+priv fn strongest_edge(left: u64, right: u64, center: u64) -> Option<u64> {
+    if left == 0 && right == 0 && center == 0 { return .None }
+    let near_right = left > 0 && right > 0 && left.to_f64() >= right.to_f64() * 0.8
+    if (left >= right || near_right) && left >= center { return .Some(LEFT) }
+    if right >= left && right >= center { return .Some(RIGHT) }
+    .Some(CENTER)
+}
+
+priv fn assign_anchors(mut g: Grid, block: LineRange, anchors: Vec<Map<i32, Vec<Spot>>>) {
+    for kind in 0..3u64 {
+        anchors[kind].for_each { key, members =>
+            for m in members { g.items[m.li][m.bi].anchors[kind] = .Some(key) }
+        }
+    }
+    for li in block.start..block.end {
+        for m in mut g.items[li] {
+            let counts: [u64; 3] = [0, 0, 0]
+            for kind in 0..3u64 {
+                if m.anchors[kind] is .Some(key) { counts[kind] = member_count(anchors[kind], key) }
+            }
+            m.snap = strongest_edge(counts[LEFT], counts[RIGHT], counts[CENTER])
+        }
+    }
+}
+
+/// Lets go of items that share only the right margin of a justified column, such as the
+/// indented first lines of paragraphs: they stand where they are.
+priv fn unsnap_justified(mut g: Grid, block: LineRange, right: Map<i32, Vec<Spot>>) {
+    // for each right edge: members, those with a left edge too, and the middle x of those
+    let info: Map<i32, (u64, u64, f32)> = Map.new()
+    right.for_each { key, members =>
+        let xs: Vec<f32> = []
+        for m in members {
+            if g.items[m.li][m.bi].anchors[LEFT].is_some() { xs.push(g.lines[m.li][m.bi].item.x) }
+        }
+        xs.sort_by { a, b => total_cmp(a, b) }
+        info.insert(key, (members.len(), xs.len(), if xs.is_empty() { 0.0 } else { xs[xs.len() / 2] }))
+    }
+    for li in block.start..block.end {
+        for bi in 0..g.items[li].len() {
+            let m = g.items[li][bi]
+            if m.snap != .Some(RIGHT) || m.anchors[LEFT].is_some() { continue }
+            let .Some(key) = m.anchors[RIGHT] else { continue }
+            let (total, with_left, middle) = info.lookup(key) ?? (0, 0, 0.0)
+            if total < 10 || with_left.to_f64() / total.to_f64() < 0.9 { continue }
+            if (g.lines[li][bi].item.x - middle).abs() > g.page_width * 0.25 { continue }
+            g.items[li][bi].snap = .None
+            g.items[li][bi].anchors[RIGHT] = .None
+        }
+    }
+}
+
+/// Lets go of the short lines of a right-hand column whose full lines are drawn by their right
+/// edge: by the left one they would stand too far left.
+priv fn unsnap_short_lines(mut g: Grid, block: LineRange, left: Map<i32, Vec<Spot>>) {
+    let least = anchor_key(g.page_width * 0.4)
+    let mostly_right: Set<i32> = Set.new()
+    left.for_each { key, members =>
+        let n = members.count { m => g.items[m.li][m.bi].snap == .Some(RIGHT) }
+        if key >= least && members.len() >= 4 && n.to_f64() / members.len().to_f64() >= 0.5 { let _ = mostly_right.insert(key) }
+    }
+    for li in block.start..block.end {
+        // Such an item is drawn after all columns, so one with a column behind it on its line
+        // would end up behind that ("Hong Kong" as "Kong Hong").
+        let bi = g.items[li].len()
+        while bi > 0 {
+            bi -= 1
+            let m = g.items[li][bi]
+            let short = m.snap == .Some(LEFT) && m.anchors[RIGHT].is_none()
+                && m.anchors[LEFT] is .Some(key) && mostly_right.contains(key)
+            if !short {
+                if m.snap.is_some() { break }
+                continue
+            }
+            g.items[li][bi].snap = .None
+            g.items[li][bi].anchors[LEFT] = .None
+            g.items[li][bi].force_unsnapped = true
+        }
+    }
+}
+
+/// How many spaces an item needs before it, by the gap to the item before.
+priv fn set_spacing(mut g: Grid, block: LineRange) {
+    for li in block.start..block.end {
+        for bi in 1..g.lines[li].len() {
+            if g.items[li][bi].rendered || g.items[li][bi - 1].rendered { continue }
+            g.items[li][bi].should_space = spaces_before(g, li, bi)
+        }
+    }
+}
+
+priv fn spaces_before(g: Grid, li: u64, bi: u64) -> u64 {
+    let prev: view TextItem = g.lines[li][bi - 1].item
+    let gap = g.lines[li][bi].item.x - (prev.x + prev.width)
+    if !(gap > 2.0) { return 0 }
+    let char_width = (prev.width / std.num.max(prev.text.char_count(), 1).to_f32()).max(0.1)
+    if !(gap > char_width * 2.0) { return 1 }
+    let same_column = gap < g.page_width * 0.1
+        && !(gap > g.median_width * 2.0 && has_column_gap(g.lines[li], g.median_width, g.page_width))
+    let cur = g.items[li][bi]
+    let before = g.items[li][bi - 1].snap
+    if (!cur.force_unsnapped && gap > char_width * 8.0) || cur.snap == .Some(LEFT) || before == .Some(RIGHT)
+        || (cur.snap.is_some() && before.is_some()) {
+        return if same_column { FLOATING_SPACES } else { COLUMN_SPACES }
+    }
+    if same_column { 1 } else { FLOATING_SPACES }
+}
+
+priv fn render_block(mut g: Grid, block: LineRange) {
+    let anchors: Vec<Map<i32, Vec<Spot>>> = []
+    for kind in 0..3u64 { anchors.push(block_anchors(g, block, kind)) }
+    if is_flowing_block(g, block, anchors) {
+        let left = block_left(g, block)
+        for li in block.start..block.end { render_flowing_line(mut g, li, left) }
+        return
+    }
+    assign_anchors(mut g, block, anchors)
+    unsnap_justified(mut g, block, anchors[RIGHT])
+    unsnap_short_lines(mut g, block, anchors[LEFT])
+    render_flowing_lines(mut g, block)
+    set_spacing(mut g, block)
+
+    // the edges still to draw, by kind, from left to right
+    let snaps: Vec<Vec<i32>> = []
+    for kind in 0..3u64 { snaps.push(anchors[kind].keys()) }
+    let floating: Set<i32> = Set.new()
+    for li in block.start..block.end {
+        for bi in 0..g.lines[li].len() {
+            if g.items[li][bi].snap.is_none() && !g.items[li][bi].rendered {
+                let _ = floating.insert(anchor_key(g.lines[li][bi].item.x))
+            }
+        }
+    }
+    snaps.push(floating.items_view().to_vec())
+    for s in mut snaps { s.sort() }
+
+    let changed = true
+    while changed || next_kind(snaps).is_some() {
+        changed = render_floating(mut g, block, snaps)
+        let .Some(kind) = next_kind(snaps) else { continue }
+        if render_column(mut g, block, snaps, kind) { changed = true }
+        snaps[kind].drop_front(1)
+    }
+    for li in block.start..block.end {
+        for bi in 0..g.lines[li].len() {
+            if g.items[li][bi].rendered { continue }
+            if g.raw[li].len > 0 && !g.raw[li].text.ends_with(" ") { g.raw[li].push(" ") }
+            place_item(mut g, li, bi)
+        }
+    }
+}
+
+/// The kind whose next edge is leftmost; left before right before center.
+priv fn next_kind(snaps: Vec<Vec<i32>>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: i32 = 0
+    for kind in 0..3u64 {
+        if snaps[kind].is_empty() || (best.is_some() && snaps[kind][0] >= least) { continue }
+        best = .Some(kind)
+        least = snaps[kind][0]
+    }
+    best
+}
+
+/// Writes an item at the end of its line.
+priv fn place_item(mut g: Grid, li: u64, bi: u64) {
+    g.items[li][bi].column = g.raw[li].len
+    g.items[li][bi].rendered = true
+    g.raw[li].push(g.lines[li][bi].item.text)
+}
+
+/// The column that `x` stands for by itself, at most `COLUMN_SPACES`.
+priv fn natural_column(x: f32, median_width: f32) -> u64 {
+    std.num.clamp((x / median_width).round().to_i64(), 0, COLUMN_SPACES.to_i64()).to_u64()
+}
+
+/// The furthest column that a left edge at or before `x` was drawn at.
+priv fn column_left_of(g: Grid, x: f32) -> u64 {
+    let key = anchor_key(x)
+    let most: u64 = 0
+    g.forward[LEFT].for_each { k, v => if k <= key && v > most { most = v } }
+    most
+}
+
+/// The first column an item can take after the text on its line and the columns to its left.
+priv fn free_column(g: Grid, li: u64, bi: u64) -> u64 {
+    std.num.max(column_left_of(g, g.lines[li][bi].item.x), g.raw[li].trimmed_len() + g.items[li][bi].should_space)
+}
+
+/// Draws the items without a column that no edge still to draw stands before. True when it drew
+/// any.
+priv fn render_floating(mut g: Grid, block: LineRange, snaps: Vec<Vec<i32>>) -> bool {
+    let drawn = false
+    for li in block.start..block.end {
+        for bi in 0..g.lines[li].len() {
+            let m = g.items[li][bi]
+            if m.rendered { continue }
+            let x = g.lines[li][bi].item.x
+            if m.force_unsnapped {
+                // the columns must be drawn first, to carry over those of its neighbours
+                if !(snaps[LEFT].is_empty() && snaps[RIGHT].is_empty() && snaps[CENTER].is_empty()) { continue }
+            } else {
+                let key = anchor_key(x)
+                let center = anchor_key(edge_x(g.lines[li][bi].item, CENTER))
+                if m.snap.is_some() || is_before(snaps[LEFT], key) || is_before(snaps[RIGHT], key)
+                    || is_before(snaps[CENTER], center) {
+                    continue
+                }
+            }
+            // items of a line are drawn in order
+            if bi > 0 && !are_rendered(g.items[li].view_of()[0..bi]) { break }
+            let target = std.num.max(natural_column(x, g.median_width), free_column(g, li, bi))
+            if !m.force_unsnapped && g.forward[FLOATING].lookup(anchor_key(x)) is .Some(f) && target < f {
+                target = std.num.min(f, target + 4)
+            }
+            g.raw[li].trim()
+            g.raw[li].pad(target)
+            place_item(mut g, li, bi)
+            carry_forward(mut g, snaps, li, bi)
+            drawn = true
+        }
+    }
+    drawn
+}
+
+priv fn are_rendered(items: [GridItem]) -> bool { items.all { m => m.rendered } }
+
+/// Whether the next edge to draw lies before `key`.
+priv fn is_before(snaps: Vec<i32>, key: i32) -> bool { !snaps.is_empty() && snaps[0] < key }
+
+/// Draws the items of the next edge of the given kind, all at one column. False when it has
+/// none.
+priv fn render_column(mut g: Grid, block: LineRange, snaps: Vec<Vec<i32>>, kind: u64) -> bool {
+    let anchor = snaps[kind][0]
+    let turn: Vec<Spot> = []
+    for li in block.start..block.end {
+        for bi in 0..g.items[li].len() {
+            let m = g.items[li][bi]
+            if !m.rendered && m.anchors[kind] == .Some(anchor)
+                && (m.snap == .Some(kind) || (kind == LEFT && m.snap.is_none())) {
+                turn.push(Spot { li, bi })
+            }
+        }
+    }
+    if turn.is_empty() { return false }
+    let target = natural_column(anchor_x(anchor), g.median_width)
+    for s in turn { target = std.num.max(target, column_needed(g, s.li, s.bi, kind)) }
+    target = std.num.max(target, g.forward[kind].lookup(anchor) ?? 0)
+    g.forward[kind].insert(anchor, target)
+    for s in turn {
+        let (li, bi) = (s.li, s.bi)
+        let len = g.lines[li][bi].item.text.char_count()
+        if kind == LEFT {
+            g.raw[li].pad(target)
+        } else if kind == RIGHT {
+            g.raw[li].trim()
+            if target > len { g.raw[li].pad(target - len) }
+        } else if target > len / 2 {
+            g.raw[li].pad(target - len / 2)
+        }
+        place_item(mut g, li, bi)
+        carry_forward(mut g, snaps, li, bi)
+    }
+    true
+}
+
+/// The least column its edge can take for an item: where the item's start, end or middle falls.
+priv fn column_needed(g: Grid, li: u64, bi: u64, kind: u64) -> u64 {
+    let len = g.lines[li][bi].item.text.char_count()
+    if kind == RIGHT { return free_column(g, li, bi) + len }
+    let end = g.raw[li].len + spaces_to_add(g.raw[li], g.items[li][bi].should_space)
+    if kind == LEFT { end + 1 } else { end + len / 2 }
+}
+
+/// How many spaces a line needs to end with `wanted` of them.
+priv fn spaces_to_add(line: GridLine, wanted: u64) -> u64 {
+    if wanted > 1 {
+        let trailing = line.len - line.trimmed_len()
+        if trailing < wanted { return wanted - trailing }
+    }
+    if line.text.ends_with(" ") { 0 } else { wanted }
+}
+
+/// Moves the edges that lie past an item just drawn to after it.
+priv fn carry_forward(mut g: Grid, snaps: Vec<Vec<i32>>, li: u64, bi: u64) {
+    let next = if bi + 1 < g.items[li].len() { g.items[li][bi + 1].should_space } else { 0 }
+    let bound = anchor_key(edge_x(g.lines[li][bi].item, RIGHT))
+    let column = g.raw[li].len + next
+    for kind in [LEFT, RIGHT, FLOATING] {
+        let i = snaps[kind].len()
+        while i > 0 && snaps[kind][i - 1] >= bound {
+            i -= 1
+            let edge = snaps[kind][i]
+            raise_column(mut g.forward[kind], edge, column)
+            // and those within the tolerance before it
+            let j = i
+            while j > 0 && edge_gap(snaps[kind][j - 1], edge) <= ANCHOR_TOLERANCE {
+                j -= 1
+                raise_column(mut g.forward[kind], snaps[kind][j], column)
+            }
+        }
+    }
+}
+
+priv fn raise_column(mut forward: Map<i32, u64>, key: i32, column: u64) {
+    if column > (forward.lookup(key) ?? 0) { forward.insert(key, column) }
+}
+
+/// Moves labels that were laid flat to the columns of the lines around them. They have no edges
+/// of their own, so they stand where their x falls, which may be further right.
+priv fn align_turned_items(mut g: Grid, block: LineRange) {
+    for li in block.start..block.end {
+        let turned: Vec<u64> = []
+        for bi in 0..g.lines[li].len() {
+            if g.lines[li][bi].rotated && g.items[li][bi].snap.is_none() { turned.push(bi) }
+        }
+        if turned.is_empty() { continue }
+        let first = turned[0]
+        let column = g.items[li][first].column
+        let .Some(near) = nearest_column(g, block, li, g.lines[li][first].item.x) else { continue }
+        if near >= column { continue }
+        let shift = column - near
+        let line = GridLine {}
+        line.push(g.raw[li].text[0..byte_of_char(g.raw[li].text, column)])
+        line.trim()
+        let left = std.f32.INFINITY
+        let right = std.f32.NEG_INFINITY
+        for bi in turned {
+            let old = g.items[li][bi].column
+            line.pad(if old > shift { old - shift } else { 0 })
+            g.items[li][bi].column = line.len
+            line.push(g.lines[li][bi].item.text)
+            left = left.min(g.lines[li][bi].item.x)
+            right = right.max(edge_x(g.lines[li][bi].item, RIGHT))
+        }
+        g.raw[li] = line
+        // centered items just above and below may have been pulled out of place by their column
+        let slack = g.median_width * 2.0
+        for side in 0..2u64 {
+            if (if side == 0 { li == block.start } else { li + 1 >= block.end }) { continue }
+            let adj = if side == 0 { li - 1 } else { li + 1 }
+            for bi in 0..g.lines[adj].len() {
+                let b: view TextItem = g.lines[adj][bi].item
+                if g.items[adj][bi].snap != .Some(CENTER) || b.x + b.width < left - slack || b.x > right + slack { continue }
+                let offset = ((b.x - g.lines[li][first].item.x) / g.median_width).round().max(0.0).to_u64()
+                shift_right(mut g, adj, bi, g.items[li][first].column + offset)
+            }
+        }
+    }
+}
+
+/// The column of the item with an edge that lies nearest to `x`, up to four lines away. Centered
+/// items count only when there is no other.
+priv fn nearest_column(g: Grid, block: LineRange, li: u64, x: f32) -> Option<u64> {
+    let from = if li >= block.start + 4 { li - 4 } else { block.start }
+    let best: Option<u64> = .None
+    let best_diff = std.f32.INFINITY
+    let best_centered = true
+    for adj in from..std.num.min(li + 5, block.end) {
+        if adj == li { continue }
+        for bi in 0..g.lines[adj].len() {
+            let m = g.items[adj][bi]
+            if m.snap.is_none() { continue }
+            let centered = m.snap == .Some(CENTER)
+            let diff = (g.lines[adj][bi].item.x - x).abs()
+            if !(diff < g.median_width * 3.0) { continue }
+            if best.is_none() || (best_centered && !centered) || (best_centered == centered && diff < best_diff) {
+                best = .Some(m.column)
+                best_diff = diff
+                best_centered = centered
+            }
+        }
+    }
+    best
+}
+
+/// Moves an item, and what follows it on its line, right to `column`.
+priv fn shift_right(mut g: Grid, li: u64, bi: u64, column: u64) {
+    let old = g.items[li][bi].column
+    if column <= old { return }
+    let at = byte_of_char(g.raw[li].text, old)
+    let line = GridLine {}
+    line.push(g.raw[li].text[0..at])
+    line.trim()
+    line.pad(column)
+    g.items[li][bi].column = line.len
+    line.push(g.raw[li].text[at..])
+    line.trim()
+    g.raw[li] = line
+}
+
+/// Narrows the wide gaps of a block that is over four fifths space.
+priv fn fix_sparse_block(mut raw: Vec<GridLine>, block: LineRange) {
+    let (total, space) = (0u64, 0u64)
+    for li in block.start..block.end {
+        raw[li].trim()
+        total += raw[li].text.len()
+        space += raw[li].len - ink_count(raw[li].text)
+    }
+    if total < 500 || !(space.to_f32() / total.to_f32() > 0.8) { return }
+    for li in block.start..block.end {
+        raw[li].text = compress_wide_spaces(raw[li].text, COLUMN_SPACES, FLOATING_SPACES)
+        raw[li].len = raw[li].text.char_count()
+    }
+}
+
+/// `line` with every run of at least `min_run` spaces cut to `width`.
+priv fn compress_wide_spaces(line: str, min_run: u64, width: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let start = i
+        let space = line.byte(i) == ' '
+        while i < line.len() && (line.byte(i) == ' ') == space { i += 1 }
+        if space && i - start >= min_run {
+            for _ in 0..width { out.push(" ") }
+        } else {
+            out.push(line[start..i])
+        }
+    }
+    out
+}
+
+/// The text without the page's empty margins at the top, bottom and left, and with spaces for
+/// NUL characters.
+priv fn clean_rendered_text(text: str) -> str {
+    let clean = text.replace("\0", " ")
+    let lines = clean.split("\n")
+    let (first, last) = (lines.len(), 0u64)
+    let margin = std.u64.MAX
+    for i in 0..lines.len() {
+        if ink_count(lines[i]) == 0 { continue }
+        let lead: u64 = 0
+        for c in lines[i].chars() {
+            if !is_whitespace(c) { break }
+            lead += 1
+        }
+        margin = std.num.min(margin, lead)
+        first = std.num.min(first, i)
+        last = i
+    }
+    let out = ""
+    for i in first..std.num.min(last + 1, lines.len()) {
+        if i > first { out.push("\n") }
+        let at = byte_of_char(lines[i], margin)
+        // a line that ends within the margin holds only space
+        if at < lines[i].len() { out.push(lines[i][at..]) }
+    }
+    out
+}

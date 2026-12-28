@@ -1,0 +1,85 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/projection.rs: the character grid.
+namespace bloodparse;
+
+test "a page's empty margin goes, also when it is of wide spaces" {
+    assert clean_rendered_text("\u{3000}A\n B") == "A\nB"
+    assert clean_rendered_text("\u{3000}A\n\u{3000}B") == "A\nB"
+}
+
+test "narrowing wide spaces keeps text beyond ASCII" {
+    assert compress_wide_spaces("売上高    1,234 Café  Größe", 4, 2) == "売上高  1,234 Café  Größe"
+}
+
+test "sparse blocks keep text beyond ASCII" {
+    let raw: Vec<GridLine> = []
+    for label in ["売上高", "営業利益", "Café", "Größe"] {
+        let text = label.clone()
+        for _ in 0..120u64 { text.push(" ") }
+        text.push("1,234")
+        raw.push(GridLine { len: text.char_count(), text })
+    }
+    fix_sparse_block(mut raw, LineRange { start: 0, end: 4 })
+    assert raw.map { l => l.text.clone() } == ["売上高  1,234", "営業利益  1,234", "Café  1,234", "Größe  1,234"]
+}
+
+test "items without text or width draw nothing" {
+    let grid = project_to_grid([item_at("", 10.0, 10.0, 0.0, 10.0), item_at("", 10.0, 30.0, 0.0, 20.0)], 612.0, 792.0, false)
+    assert grid.text.is_empty()
+}
+
+/// Whether a drawn line holds just these words.
+priv fn has_line(text: str, words: str) -> bool {
+    text.split("\n").any { l =>
+        let found = ""
+        for w in l.split(" ") {
+            if w.is_empty() { continue }
+            if !found.is_empty() { found.push(" ") }
+            found.push(w)
+        }
+        found == words
+    }
+}
+
+test "words stay before those to their right that share an edge" {
+    // The right column of a paragraph starts at one x on four lines, two of which end on a shared
+    // right edge (LiteParse issue 614).
+    let grid = project_to_grid([
+        item_at("Hong", 276.28, 130.75, 23.38, 10.45),
+        item_at("Kong", 305.99, 130.75, 22.88, 10.45),
+        item_at("Our", 313.84, 145.75, 15.0, 10.45),
+        item_at("described", 276.75, 160.75, 39.17, 10.45),
+        item_at("in", 321.43, 160.75, 7.33, 10.45),
+        item_at("Consolidated", 275.59, 175.75, 53.29, 10.45),
+        item_at("independent", 277.88, 190.75, 51.04, 10.45),
+        item_at("for", 317.34, 205.75, 11.5, 10.45)
+    ], 595.276, 807.874, false)
+    assert has_line(grid.text, "Hong Kong")
+    assert has_line(grid.text, "described in")
+}
+
+/// Text this far off the page made `-` overflow; LiteParse goes on. Not from LiteParse's tests.
+test "text very far left of the page doesn't stop layout" {
+    let grid = project_to_grid([
+        item_at("Hello", 72.0, 100.0, 27.0, 12.0),
+        item_at("Hello", -1.5e9, 114.0, 27.0, 12.0),
+        item_at("Hello", 72.0, 128.0, 27.0, 12.0)
+    ], 612.0, 792.0, false)
+    assert grid.items.len() == 3
+}
+
+test "an edge just drawn past carries over edges very far left of it" {
+    let line = [item_at("a", 0.0, 100.0, 10.0, 10.0)].to_vec()
+    let g = Grid {
+        page_width: 612.0
+        page_height: 792.0
+        median_width: 5.0
+        lines: [line]
+        items: [[GridItem {}]]
+        raw: [GridLine { text: "abc", len: 3 }]
+        forward: [Map.new(), Map.new(), Map.new(), Map.new()]
+    }
+    // the difference of the first two wraps, so it counts as within the tolerance
+    carry_forward(mut g, [[-2000000000, 2000000000], [], [], []], 0, 0)
+    assert g.forward[LEFT].lookup(2000000000) == .Some(3)
+    assert g.forward[LEFT].lookup(-2000000000) == .Some(3)
+}

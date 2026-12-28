@@ -1,0 +1,252 @@
+/// The page's lines in reading order, with what the Markdown stage asks of each. Ported from
+/// LiteParse crates/liteparse/src/projection.rs (`build_projected_lines`, `build_one_line`).
+namespace bloodparse;
+
+/// The path of a page number at the foot, which stands outside the region tree.
+const FOOTER_PATH: u16 = 65535
+/// PDFium gives some items the height of their whole em box, so heights count up to this only
+/// when items are put into lines.
+const ROW_HEIGHT_CAP: f32 = 24.0
+
+pub fn build_projected_lines(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, obstacles: Vec<Rect>) -> (Vec<ProjectedLine>, Region) {
+    if items.is_empty() { return ([], empty_region()) }
+    let root = xy_cut(items, page_width, page_height, obstacles)
+    let leaves: Vec<(Vec<u16>, Vec<u64>)> = []
+    collect_leaves(root, [], mut leaves)
+    // Large text in a chart is no heading. On a poster or a slide the whole page is one
+    // graphic, and its text is.
+    let figures: Vec<Rect> = []
+    for f in obstacles {
+        if f.width * f.height < page_width.max(1.0) * page_height.max(1.0) * 0.55 { figures.push(f) }
+    }
+    let has_native_text = items.any { p => !is_ocr_item(p.item) }
+
+    let lines: Vec<ProjectedLine> = []
+    for leaf in leaves {
+        let from = lines.len()
+        for row in leaf_rows(items, sorted_by_y_x(items, leaf.1)) {
+            lines.push(build_line(items, row, leaf.0, figures, has_native_text))
+        }
+        indent_from_left(mut lines, from)
+    }
+    let footers = lines.len()
+    for i in 0..items.len() {
+        if is_isolated_footer(items, i, page_width, page_height) {
+            lines.push(build_line(items, [i], [FOOTER_PATH], figures, has_native_text))
+        }
+    }
+    indent_from_left(mut lines, footers)
+    (lines, root)
+}
+
+/// The leaves with items, in reading order, each with its path from the root.
+priv fn collect_leaves(node: Region, path: Vec<u16>, mut out: Vec<(Vec<u16>, Vec<u64>)>) {
+    match node.kind {
+        .Leaf { item_indices } => {
+            if !item_indices.is_empty() { out.push((path.clone(), item_indices.clone())) }
+        }
+        .Split { children, .. } => {
+            for i in 0..children.len() {
+                let next = path.clone()
+                next.push(i.to_u16())
+                collect_leaves(children[i], next, mut out)
+            }
+        }
+    }
+}
+
+priv fn is_ocr_item(it: TextItem) -> bool { it.font_name is .Some(n) && n == "OCR" }
+
+/// Indents count from the left edge of the leaf, which starts at line `from`.
+priv fn indent_from_left(mut lines: Vec<ProjectedLine>, from: u64) {
+    let left = std.f32.INFINITY
+    for i in from..lines.len() { left = left.min(lines[i].indent_x) }
+    for i in from..lines.len() { lines[i].indent_x = (lines[i].indent_x - left).max(0.0) }
+}
+
+/// The items of a leaf, sorted by y, as rows.
+priv fn leaf_rows(items: Vec<ProjectedTextItem>, sorted: Vec<u64>) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = []
+    let row: Vec<u64> = []
+    let (y, h) = (0f32, 0f32)
+    for i in sorted {
+        let it: view TextItem = items[i].item
+        let own = it.height.clamp(1.0, ROW_HEIGHT_CAP)
+        if !row.is_empty() {
+            // The smaller height decides: the next row is about that far down. An item far
+            // taller than the row has a box larger than its text, so it must lie closer still.
+            let share: f32 = if it.height > ROW_HEIGHT_CAP && it.height > h * 2.0 { 0.3 } else { 0.5 }
+            if (it.y - y).abs() < h.min(own) * share && !(row.any { j => is_ocr_line_below(items[j].item, it) }) {
+                row.push(i)
+                y = y.min(it.y)
+                h = h.max(own)
+                continue
+            }
+            rows.push(std.mem.take(mut row))
+        }
+        row.push(i)
+        y = it.y
+        h = own
+    }
+    if !row.is_empty() { rows.push(row) }
+    rows
+}
+
+/// Whether two OCR boxes share so much width that one must be the line below the other.
+priv fn is_ocr_line_below(a: TextItem, b: TextItem) -> bool {
+    if a.confidence.is_none() || b.confidence.is_none() || (b.y - a.y).abs() < 1.5 { return false }
+    let overlap = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x)
+    overlap > 4.0 && overlap > a.width.min(b.width) * 0.25
+}
+
+/// Sizes with the number of characters set in each, by hundredths of a point.
+priv struct SizeVotes { sizes: Map<u32, (f32, u64)> }
+
+priv fn SizeVotes.add(mut v: SizeVotes, size: f32, n: u64) {
+    let key = (size.max(0.0) * 100.0).round().to_u32()
+    let (first, count) = v.sizes.lookup(key) ?? (size, 0)
+    v.sizes.insert(key, (first, count + n))
+}
+
+/// The size of most characters, the larger one of two equals.
+priv fn SizeVotes.winner(v: SizeVotes) -> Option<f32> {
+    let best: Option<f32> = .None
+    let (most, best_key) = (0u64, 0u32)
+    v.sizes.for_each { key, vote =>
+        if best.is_none() || vote.1 > most || (vote.1 == most && key > best_key) {
+            best = .Some(vote.0)
+            most = vote.1
+            best_key = key
+        }
+    }
+    best
+}
+
+priv fn top_font(names: Map<str, u64>) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    names.for_each { name, n =>
+        let wins = if best is .Some(b) { n > most || (n == most && name > b) } else { true }
+        if wins {
+            best = .Some(name.clone())
+            most = n
+        }
+    }
+    best
+}
+
+priv fn build_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, path: Vec<u16>, figures: Vec<Rect>, has_native_text: bool) -> ProjectedLine {
+    let sorted = idxs.clone()
+    sorted.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+    let sizes = SizeVotes { sizes: Map.new() }
+    let heights = SizeVotes { sizes: Map.new() }
+    let font_heights = SizeVotes { sizes: Map.new() }
+    let names: Map<str, u64> = Map.new()
+    let anchors: [u64; 4] = [0, 0, 0, 0]
+    let (total, bold, italic, mono, ocr) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let mcid: Option<i32> = .None
+    let box = Extent {}
+    let original = Extent {}
+    let spans: Vec<TextItem> = []
+    for i in sorted {
+        let p: view ProjectedTextItem = items[i]
+        let it: view TextItem = p.item
+        let span = items[i].item.clone()
+        // layout set turned text upright; the Markdown stage still has to tell it apart
+        span.rotation = p.orig_rotation
+        spans.push(span)
+        box.add(item_box(it))
+        original.add(original_box(p))
+
+        let n = std.num.max(it.text.char_count(), 1)
+        total += n
+        if is_ocr_item(it) { ocr += n }
+        if it.font_size is .Some(s) && s > 0.0 { sizes.add(s, n) }
+        heights.add(it.height, n)
+        if it.font_height is .Some(h) && h > 1.5 { font_heights.add(h, n) }
+        if it.font_name is .Some(name) { names.insert(name.clone(), (names.lookup(name) ?? 0) + n) }
+        if is_bold_item(it) { bold += n }
+        if is_italic_item(it) { italic += n }
+        if is_mono_item(it) { mono += n }
+        let a: u64 = match p.anchor { .Left => 0, .Right => 1, .Center => 2, .Floating => 3 }
+        anchors[a] += n
+        if mcid.is_none() { mcid = it.mcid }
+    }
+    let anchor: u64 = 0
+    for a in 1..4u64 {
+        if anchors[a] >= anchors[anchor] && anchors[a] > 0 { anchor = a }
+    }
+    let (text, rtl) = line_text(items, sorted)
+    // OCR sizes are box heights. A size of about 1 means the matrix scales the text, so the box
+    // height stands in for it, and the size from the matrix is kept for finding headings.
+    let is_ocr = ocr * 2 > total
+    let size = sizes.winner() ?? 0.0
+    let is_real_size = size > 1.5
+    let bbox = box.rect()
+    ProjectedLine {
+        text
+        bbox
+        anchor: if anchor == 1 { .Right } else if anchor == 2 { .Center } else if anchor == 3 { .Floating } else { .Left }
+        indent_x: bbox.x
+        dominant_font_size: if is_real_size { size } else { heights.winner() ?? 0.0 }
+        font_size_is_estimated: !is_real_size || is_ocr
+        heading_font_size: if is_real_size { .None } else { font_heights.winner() }
+        dominant_font_name: top_font(names)
+        all_bold: bold * 2 > total
+        all_italic: italic * 2 > total
+        all_mono: mono * 2 > total
+        all_strike: false
+        spans
+        span_item_indices: sorted
+        rtl
+        region_path: path.clone()
+        mcid
+        // on a page with text of its own, OCR reads only the pictures
+        in_figure: is_in_figure(original, figures) || (is_ocr && has_native_text)
+    }
+}
+
+/// The items' texts in reading order, a space apart, and whether the line reads right to left.
+priv fn line_text(items: Vec<ProjectedTextItem>, sorted: Vec<u64>) -> (str, bool) {
+    let pieces = sorted.map { i => bidi_piece(items[i].item) }
+    let rtl = is_rtl_pieces(pieces)
+    let text = ""
+    for o in reading_order(pieces, rtl) {
+        if !text.is_empty() && !text.ends_with(" ") { text.push(" ") }
+        text.push(pieces[o.0].text)
+    }
+    (text, rtl)
+}
+
+/// The edges around a line's items.
+@derive(Copy, Default)
+priv struct Extent {
+    left: f32 = std.f32.INFINITY
+    top: f32 = std.f32.INFINITY
+    right: f32 = std.f32.NEG_INFINITY
+    bottom: f32 = std.f32.NEG_INFINITY
+}
+
+priv fn Extent.add(mut e: Extent, r: Rect) {
+    e.left = e.left.min(r.x)
+    e.top = e.top.min(r.y)
+    e.right = e.right.max(r.x + r.width)
+    e.bottom = e.bottom.max(r.y + r.height)
+}
+
+priv fn Extent.rect(e: Extent) -> Rect {
+    Rect { x: e.left, y: e.top, width: (e.right - e.left).max(0.0), height: (e.bottom - e.top).max(0.0) }
+}
+
+/// Whether at least half the line lies in a figure three times as tall. The bar behind a
+/// heading may pass for a figure too, but is no taller than the heading.
+priv fn is_in_figure(line: Extent, figures: Vec<Rect>) -> bool {
+    let h = (line.bottom - line.top).max(0.0)
+    let area = (line.right - line.left) * h
+    if !(line.right > line.left) || !(area > 0.0) { return false }
+    figures.any { f =>
+        let w = (line.right.min(f.x + f.width) - line.left.max(f.x)).max(0.0)
+        let inside = w * (line.bottom.min(f.y + f.height) - line.top.max(f.y)).max(0.0)
+        !(f.height < h * 3.0) && inside / area >= 0.5
+    }
+}

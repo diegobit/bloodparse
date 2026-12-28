@@ -1,0 +1,225 @@
+/// Turned text put into reading order. Ported from LiteParse
+/// crates/liteparse/src/projection.rs (`handle_rotation_reading_order`).
+///
+/// Text turned by 90° or 270° is either laid flat where it stands (an axis title, the pin
+/// labels of a drawing) or taken out of the page and stacked below it as a block of its own.
+namespace bloodparse;
+
+/// `rotation` as one of 0, 90, 180 and 270 when it is within 2° of it, else in whole degrees.
+priv fn canonical_rotation(rotation: f32) -> i32 {
+    let r = rotation.rem_euclid(360.0)
+    let best: f32 = 0.0
+    let best_delta = std.f32.INFINITY
+    for k in 0..4u32 {
+        let c = k.to_f32() * 90.0
+        let raw = (r - c).abs()
+        let delta = raw.min(360.0 - raw)
+        if delta < best_delta {
+            best_delta = delta
+            best = c
+        }
+    }
+    if best_delta <= 2.0 { best.to_i32() } else { r.round().to_i32() }
+}
+
+/// The least and greatest of `f` over the items of `group`.
+priv fn group_min(items: Vec<ProjectedTextItem>, group: Vec<u64>, f: fn(ProjectedTextItem) -> f32) -> f32 {
+    let m = std.f32.INFINITY
+    for i in group { m = m.min(f(items[i])) }
+    m
+}
+
+priv fn group_max(items: Vec<ProjectedTextItem>, group: Vec<u64>, f: fn(ProjectedTextItem) -> f32) -> f32 {
+    let m = std.f32.NEG_INFINITY
+    for i in group { m = m.max(f(items[i])) }
+    m
+}
+
+priv fn left_of(p: ProjectedTextItem) -> f32 { p.item.x }
+priv fn right_of(p: ProjectedTextItem) -> f32 { p.item.x + p.item.width }
+priv fn top_of(p: ProjectedTextItem) -> f32 { p.item.y }
+priv fn bottom_of(p: ProjectedTextItem) -> f32 { p.item.y + p.item.height }
+
+pub fn handle_rotation_reading_order(mut items: Vec<ProjectedTextItem>, page_height: f32) {
+    if (items.all { p => canonical_rotation(p.item.rotation) == 0 }) { return }
+    let groups = rotation_groups(items)
+    // pieces of a label folded into the piece before them, dropped at the end
+    let dead = Vec.filled(items.len(), false)
+    for g in 0..groups.len() {
+        let group = groups[g].clone()
+        let rotation = canonical_rotation(items[group[0]].item.rotation)
+        if rotation != 90 && rotation != 270 { continue }
+        // text along much of the page's height is a side note or a stamp, never a label
+        let vspan = (group_max(items, group, bottom_of) - group_min(items, group, top_of)).max(0.0)
+        let long_span = page_height > 0.0 && vspan > page_height * 0.4
+        if !long_span && has_near_text(items, group, rotation) {
+            lay_label_flat(mut items, group, mut dead)
+            continue
+        }
+        let delta_y: f32 = 0.0
+        if g != 0 { delta_y = group_max(items, groups[g - 1], bottom_of) + page_height }
+        let right = group_max(items, group, right_of)
+        stack_group(mut items, group, rotation, delta_y)
+        // Later groups go just below this block. `delta_y` already holds the earlier pushes.
+        let later_top = std.f32.INFINITY
+        for later in g + 1..groups.len() {
+            for i in groups[later] { later_top = later_top.min(items[i].item.y + items[i].d) }
+        }
+        if !later_top.is_finite() { continue }
+        let push = (delta_y + right + page_height - later_top).max(0.0)
+        for later in g + 1..groups.len() {
+            for i in groups[later] {
+                let r = canonical_rotation(items[i].item.rotation)
+                if r == 90 || r == 270 { items[i].d += push } else { items[i].item.y += push }
+            }
+        }
+    }
+    for group in groups {
+        if canonical_rotation(items[group[0]].item.rotation) != 180 { continue }
+        for i in group {
+            items[i].item.rotation = 0.0
+            items[i].rotated = true
+        }
+    }
+    if (dead.any { d => d }) {
+        let all = std.mem.take(mut items)
+        let i: u64 = 0
+        for p in move all {
+            if !dead[i] { items.push(p) }
+            i += 1
+        }
+    }
+    items.sort_by { a, b => total_cmp(a.item.y, b.item.y) }
+}
+
+/// The items by rotation, turned ones also split where there is a wide vertical gap, so the
+/// labels above and below a drawing stay apart. Each group runs down the page; the groups run
+/// from left to right.
+priv fn rotation_groups(items: Vec<ProjectedTextItem>) -> Vec<Vec<u64>> {
+    let by_rotation: Map<i32, Vec<u64>> = Map.new()
+    for i in 0..items.len() { by_rotation.push_entry(canonical_rotation(items[i].item.rotation), i) }
+    let groups: Vec<Vec<u64>> = []
+    for entry in move by_rotation.into_entries() {
+        let (rotation, group) = entry
+        group.sort_by { a, b => total_cmp(items[a].item.y, items[b].item.y) }
+        if (rotation != 90 && rotation != 270) || group.len() < 2 {
+            groups.push(group)
+            continue
+        }
+        let max_h: f32 = 0.0
+        for i in group { max_h = max_h.max(items[i].item.height) }
+        let cluster: Vec<u64> = [group[0]]
+        for k in 1..group.len() {
+            if items[group[k]].item.y - bottom_of(items[group[k - 1]]) > max_h * 3.0 {
+                groups.push(std.mem.take(mut cluster))
+            }
+            cluster.push(group[k])
+        }
+        groups.push(cluster)
+    }
+    groups.sort_by { a, b =>
+        total_cmp(group_min(items, a, left_of), group_min(items, b, left_of))
+            .then(total_cmp(items[a[0]].item.y, items[b[0]].item.y))
+            .then(a[0].cmp(b[0]))
+    }
+    groups
+}
+
+/// Whether text of another rotation overlaps the group, or stands within a line above or below.
+priv fn has_near_text(items: Vec<ProjectedTextItem>, group: Vec<u64>, rotation: i32) -> bool {
+    for p in items {
+        if canonical_rotation(p.item.rotation) == rotation { continue }
+        for i in group {
+            let b: view TextItem = items[i].item
+            let margin = b.height.max(p.item.height)
+            if b.x < p.item.x + p.item.width && b.x + b.width > p.item.x
+                && b.y < p.item.y + p.item.height + margin && b.y + b.height + margin > p.item.y {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Keeps a group in place as upright labels, all on one row at the group's middle.
+priv fn lay_label_flat(mut items: Vec<ProjectedTextItem>, all: Vec<u64>, mut dead: Vec<bool>) {
+    join_inline_label_pieces(mut items, all, mut dead)
+    let group: Vec<u64> = []
+    for i in all {
+        if !dead[i] { group.push(i) }
+    }
+    let sum_cy: f32 = 0.0
+    let sum_w: f32 = 0.0
+    for i in group {
+        sum_cy += items[i].item.y + items[i].item.height / 2.0
+        sum_w += items[i].item.width
+    }
+    let n = group.len().to_f32()
+    let width = sum_w / n
+    let y = sum_cy / n - width / 2.0
+    for i in group {
+        items[i].d = 0.0
+        items[i].item.y = y
+        items[i].item.height = width
+        items[i].item.rotation = 0.0
+        items[i].rotated = true
+    }
+}
+
+/// Turns a group upright and stacks its lines from `delta_y` down. Text at 90° reads down the
+/// page with its first line rightmost; at 270° it reads up, with its first line leftmost.
+priv fn stack_group(mut items: Vec<ProjectedTextItem>, group: Vec<u64>, rotation: i32, delta_y: f32) {
+    let left = group_min(items, group, left_of)
+    let right = group_max(items, group, right_of)
+    let top = group_min(items, group, top_of)
+    let bottom = group_max(items, group, bottom_of)
+    for i in group {
+        let b = item_box(items[i].item)
+        let box = if rotation == 90 {
+            Rect { x: (b.y - top).round(), y: left + right - b.x - b.width + delta_y, width: b.height, height: b.width }
+        } else {
+            Rect { x: (bottom - b.y - b.height).round(), y: b.x + delta_y, width: b.height, height: b.width }
+        }
+        set_item_box(mut items[i].item, box)
+        items[i].item.rotation = 0.0
+        items[i].rotated = true
+    }
+}
+
+/// Joins the pieces of a turned label that extraction cut at a wide word space. A label kept in
+/// place is laid out as one item, and pieces that share its column would each take its row.
+/// `dead` marks the pieces folded into another.
+priv fn join_inline_label_pieces(mut items: Vec<ProjectedTextItem>, group: Vec<u64>, mut dead: Vec<bool>) {
+    let rotation = canonical_rotation(items[group[0]].item.rotation)
+    for i in group {
+        // Only a piece cut at a space goes on: tick labels in one column are items of their own.
+        while !dead[i] && items[i].item.followed_by_space {
+            let .Some(j) = next_label_piece(items, group, dead, i, rotation) else { break }
+            dead[j] = true
+            let tail = std.mem.replace(mut items[j].item.text, "")
+            let words = std.mem.take(mut items[j].item.words)
+            let box = item_box(items[i].item).union(item_box(items[j].item))
+            let followed = items[j].item.followed_by_space
+            if !items[i].item.text.ends_with(" ") { items[i].item.text.push(" ") }
+            items[i].item.text.push(tail)
+            items[i].item.followed_by_space = followed
+            items[i].item.words.append_move(words)
+            set_item_box(mut items[i].item, box)
+        }
+    }
+}
+
+/// The piece in the same column that starts within a line height of where piece `i` ends.
+priv fn next_label_piece(items: Vec<ProjectedTextItem>, group: Vec<u64>, dead: Vec<bool>, i: u64, rotation: i32) -> Option<u64> {
+    let cur: view TextItem = items[i].item
+    let tol = 0.25 * cur.width
+    for j in group {
+        if j == i || dead[j] { continue }
+        let o: view TextItem = items[j].item
+        let gap = if rotation == 90 { o.y - (cur.y + cur.height) } else { cur.y - (o.y + o.height) }
+        if (o.x - cur.x).abs() <= tol && (o.width - cur.width).abs() <= tol && gap > -tol && gap < cur.width {
+            return .Some(j)
+        }
+    }
+    .None
+}

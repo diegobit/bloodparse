@@ -1,0 +1,475 @@
+/// Columns found by where their lines start. Ported from LiteParse
+/// crates/liteparse/src/projection.rs (`xy_find_column_cut` and the functions it calls).
+///
+/// A heading or a figure across a gutter hides it from the search for valleys. Lines stacked at
+/// two or more left edges still show the columns. A table looks much the same, so this also
+/// tells the two apart: prose fills its columns, cells leave most of theirs empty.
+namespace bloodparse;
+
+const COLUMN_BUCKET_PT: f32 = 5.0
+/// Lines that make a left edge a column's. Fewer do in a small region.
+const COLUMN_MAX_NEEDED_LINES: u64 = 10
+/// The least distance between two columns' left edges, as a share of the region's width.
+const COLUMN_MIN_GAP_FRACTION: f32 = 0.25
+/// The least share of line starts at the columns' edges.
+const COLUMN_PEAK_DOMINANCE: f32 = 0.55
+/// The least ratio between the line counts of two columns.
+const COLUMN_BALANCE_RATIO: f32 = 0.4
+/// How much of their columns lines of prose fill on average, and the least for any column.
+const COLUMN_MIN_FILL: f32 = 0.55
+const COLUMN_FILL_FLOOR: f32 = 0.38
+/// Columns with fewer rows than this share of the fullest may be scattered labels of a figure.
+const COLUMN_PHANTOM_ROW_FRACTION: f32 = 0.25
+/// Two columns whose type differs this much in size are no table.
+const TWO_COLUMN_MAX_SIZE_RATIO: f32 = 1.6
+/// How near, in points, a doubtful line start must lie to sure ones.
+const RESCUE_ALIGN_TOL_PT: f32 = 1.5
+
+/// A left edge where lines are stacked, and how many.
+@derive(Copy)
+priv struct Peak { x: f32, count: u64 }
+
+/// What the rows of the region hold in one column.
+@derive(Copy, Default)
+priv struct ColumnStats {
+    rows: u64 = 0
+    /// Sum over the rows of the share of the column's width that is filled.
+    covered: f32 = 0.0
+    full_rows: u64 = 0
+    /// Rows of display math only, and of math and formula fragments only.
+    math_rows: u64 = 0
+    formula_rows: u64 = 0
+    /// Rows whose line runs on past the next column's edge.
+    crossing_rows: u64 = 0
+    /// Rows that start with math or a formula fragment.
+    formula_starts: u64 = 0
+    page_number_rows: u64 = 0
+    word_rows: u64 = 0
+    right: f32 = std.f32.NEG_INFINITY
+}
+
+priv fn ColumnStats.fill(s: ColumnStats) -> f32 { if s.rows > 0 { s.covered / s.rows.to_f32() } else { 0.0 } }
+
+/// The cut between two columns, or the leftmost two of more. Sets `tabular` when the region
+/// looks like a table instead.
+pub fn find_column_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, mut tabular: bool) -> Option<Cut> {
+    if bbox.width <= 1.0 || idxs.len() < 8 { return .None }
+    let sorted = sorted_by_y_x(items, idxs)
+    let rows = row_ranges(items, sorted, row_tolerance(median_h))
+    let (sure, doubtful) = line_starts(items, sorted, rows, median_h)
+    if sure.len() < 8 { return .None }
+
+    let (left, right) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for i in idxs {
+        left = left.min(items[i].item.x)
+        right = right.max(items[i].item.x + items[i].item.width.max(0.0))
+    }
+    if !left.is_finite() || right <= left + 1.0 { return .None }
+    let width = right - left
+    // A tight gutter gives doubtful starts. One counts when it lies at the very x of two sure
+    // ones; the word gaps of justified text drift by several points from line to line.
+    let starts = sure.clone()
+    for x in doubtful {
+        // none at the right edge itself, which is past the last bucket
+        if start_bucket(x, left) < bucket_count(width) && (sure.count { s => (s - x).abs() <= RESCUE_ALIGN_TOL_PT }) >= 2 {
+            starts.push(x)
+        }
+    }
+    let all_peaks = start_peaks(starts, left, width)
+
+    let needed = std.num.clamp(starts.len() / 6, 4, COLUMN_MAX_NEEDED_LINES)
+    let peaks: Vec<Peak> = []
+    for p in all_peaks {
+        if p.count >= needed { peaks.push(p) }
+    }
+    if peaks.len() < 2 {
+        // A table with few rows falls short of the count, but is still one.
+        tabular = is_sparse_table(items, sorted, rows, all_peaks, starts.len(), right, median_h)
+        return .None
+    }
+    if peaks.len() > 2 {
+        peaks = comparable_peaks(peaks)
+        if peaks.len() < 2 { return .None }
+    }
+
+    let stats = column_stats(items, sorted, rows, peaks, right, median_h)
+    while formula_peak(stats) is .Some(c) {
+        peaks[c].count += peaks[c + 1].count
+        let _ = peaks.try_remove(c + 1)
+        if peaks.len() < 2 { return .None }
+        stats = column_stats(items, sorted, rows, peaks, right, median_h)
+    }
+    let (min_fill, avg_fill) = fill_range(stats)
+    if real_columns(stats) is .Some(kept) {
+        peaks = kept.map { c => peaks[c] }
+        let (least, average) = fill_range(kept.map { c => stats[c] })
+        min_fill = least
+        avg_fill = average
+    }
+    let n = peaks.len()
+    // From here on `stats` still goes by the columns before `real_columns`, as in LiteParse.
+    if n == 4 && is_index(stats) && peaks[2].x - stats[1].right >= median_h * 1.2 {
+        return .Some(Cut { axis: .Vertical, position: (stats[1].right + peaks[2].x) * 0.5, source: .Index })
+    }
+    // With two columns, a sparse one shows in the average already.
+    if n > 2 && min_fill < COLUMN_FILL_FLOOR {
+        tabular = true
+        return .None
+    }
+    // Lines of wrapped prose often fill their column; cells rarely do, row after row.
+    let wrapped = n == 2 && stats[0].full_rows >= 2 && stats[0].full_rows * 10 >= stats[0].rows
+        && stats[1].full_rows >= 2 && stats[1].full_rows * 10 >= stats[1].rows
+    if avg_fill < COLUMN_MIN_FILL && !wrapped
+        && !(n == 2 && two_column_size_ratio(items, idxs, (peaks[0].x + peaks[1].x) * 0.5) >= TWO_COLUMN_MAX_SIZE_RATIO) {
+        tabular = true
+        return .None
+    }
+
+    let (sum, smallest, largest) = (0u64, std.u64.MAX, 0u64)
+    for p in peaks {
+        sum += p.count
+        smallest = std.num.min(smallest, p.count)
+        largest = std.num.max(largest, p.count)
+    }
+    if sum.to_f32() / starts.len().to_f32() < COLUMN_PEAK_DOMINANCE
+        || smallest.to_f32() / largest.to_f32() < COLUMN_BALANCE_RATIO {
+        return .None
+    }
+    for k in 1..n {
+        if peaks[k].x - peaks[k - 1].x >= width * COLUMN_MIN_GAP_FRACTION {
+            let x = gutter_x(items, idxs, starts, peaks[k - 1].x, peaks[k].x)
+            if x <= left + 1.0 || x >= right - 1.0 { return .None }
+            return .Some(Cut { axis: .Vertical, position: x, source: .Columns })
+        }
+    }
+    .None
+}
+
+/// Where the lines of the region start: the first item of each row, and each after a gap as
+/// wide as a gutter. Those after a gap just short of that come second, as doubtful.
+priv fn line_starts(items: Vec<ProjectedTextItem>, sorted: Vec<u64>, rows: Vec<(u64, u64)>, median_h: f32) -> (Vec<f32>, Vec<f32>) {
+    // OCR gives whole lines, so two in a row are never parted at a mere word space.
+    let ocr = sorted.count { i => items[i].item.confidence.is_some() }
+    let gutter = (if ocr * 2 > sorted.len() { median_h * 0.5 } else { median_h }).max(4.0)
+    let sure: Vec<f32> = []
+    let doubtful: Vec<f32> = []
+    for r in rows {
+        let row = sorted.slice(r.0, r.1)
+        row.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+        let right = std.f32.NEG_INFINITY
+        for i in row {
+            let it: view TextItem = items[i].item
+            let gap = it.x - right
+            if gap > gutter * 0.6 && !is_inline_math(items, sorted, i, median_h) {
+                if gap > gutter { sure.push(it.x) } else { doubtful.push(it.x) }
+            }
+            right = right.max(it.x + it.width.max(0.0))
+        }
+    }
+    (sure, doubtful)
+}
+
+priv fn bucket_count(width: f32) -> u64 { std.num.max((width / COLUMN_BUCKET_PT).ceil().to_u64(), 1) }
+priv fn start_bucket(x: f32, left: f32) -> u64 { ((x - left) / COLUMN_BUCKET_PT).floor().max(0.0).to_u64() }
+
+/// The line starts gathered into peaks from left to right; gaps of up to two empty buckets do
+/// not part a peak.
+priv fn start_peaks(starts: Vec<f32>, left: f32, width: f32) -> Vec<Peak> {
+    let hist: Vec<u64> = Vec.filled(bucket_count(width), 0)
+    for x in starts {
+        let b = start_bucket(x, left)
+        if b < hist.len() { hist[b] += 1 }
+    }
+    let peaks: Vec<Peak> = []
+    let i: u64 = 0
+    while i < hist.len() {
+        if hist[i] == 0 {
+            i += 1
+            continue
+        }
+        let first = i
+        let last = i
+        let count: u64 = 0
+        while i < hist.len() {
+            if hist[i] > 0 {
+                count += hist[i]
+                last = i
+            } else if i - last > 2 {
+                break
+            }
+            i += 1
+        }
+        peaks.push(Peak { x: left + COLUMN_BUCKET_PT * (first.to_f32() + last.to_f32() + 1.0) * 0.5, count })
+    }
+    peaks
+}
+
+/// Of three or more peaks, the two with most lines when they stand out: the rest is a caption or
+/// a quote between two columns. Else those not much smaller than the largest.
+priv fn comparable_peaks(peaks: Vec<Peak>) -> Vec<Peak> {
+    let by_count = peaks.clone()
+    by_count.sort_by { a, b => b.count.cmp(a.count) }
+    if by_count[2].count.to_f32() / by_count[1].count.to_f32() < COLUMN_BALANCE_RATIO {
+        let (a, b) = (by_count[0], by_count[1])
+        return if a.x <= b.x { [a, b] } else { [b, a] }
+    }
+    let largest = by_count[0].count.to_f32()
+    let out: Vec<Peak> = []
+    for p in peaks {
+        if p.count.to_f32() / largest >= COLUMN_BALANCE_RATIO { out.push(p) }
+    }
+    out
+}
+
+/// Whether three or more even peaks with too few lines for columns are a table's.
+priv fn is_sparse_table(items: Vec<ProjectedTextItem>, sorted: Vec<u64>, rows: Vec<(u64, u64)>, peaks: Vec<Peak>, starts: u64, right: f32, median_h: f32) -> bool {
+    if peaks.len() < 3 { return false }
+    let (sum, smallest, largest) = (0u64, std.u64.MAX, 0u64)
+    for p in peaks {
+        sum += p.count
+        smallest = std.num.min(smallest, p.count)
+        largest = std.num.max(largest, p.count)
+    }
+    if smallest < 2 || smallest.to_f32() / largest.to_f32() < COLUMN_BALANCE_RATIO
+        || sum.to_f32() / starts.to_f32() < COLUMN_PEAK_DOMINANCE {
+        return false
+    }
+    // newspaper columns can be as short, but fill their width
+    let (min_fill, avg_fill) = fill_range(column_stats(items, sorted, rows, peaks, right, median_h))
+    min_fill < COLUMN_FILL_FLOOR || avg_fill < COLUMN_MIN_FILL
+}
+
+/// The least fill of a column, and the average by rows. Infinity when no column has a row.
+priv fn fill_range(stats: Vec<ColumnStats>) -> (f32, f32) {
+    let least = std.f32.INFINITY
+    let sum: f32 = 0.0
+    let rows: f32 = 0.0
+    for s in stats {
+        if s.rows == 0 { continue }
+        least = least.min(s.fill())
+        sum += s.fill() * s.rows.to_f32()
+        rows += s.rows.to_f32()
+    }
+    (least, if rows > 0.0 { sum / rows } else { std.f32.INFINITY })
+}
+
+/// What one row holds in one column.
+@derive(Default)
+priv struct RowCell {
+    left: f32 = std.f32.INFINITY
+    right: f32 = std.f32.NEG_INFINITY
+    first: Option<u64> = .None
+    all_math: bool = true
+    all_formula: bool = true
+    spans: Vec<(f32, f32)> = []
+}
+
+priv fn column_stats(items: Vec<ProjectedTextItem>, sorted: Vec<u64>, rows: Vec<(u64, u64)>, peaks: Vec<Peak>, right: f32, median_h: f32) -> Vec<ColumnStats> {
+    let n = peaks.len()
+    let stats: Vec<ColumnStats> = Vec.filled(n, ColumnStats {})
+    for r in rows {
+        let cells: Vec<RowCell> = Vec.from_fn(n) { _ => RowCell {} }
+        for k in r.0..r.1 {
+            let it: view TextItem = items[sorted[k]].item
+            // a peak's middle can lie a bucket to the right of where its lines start
+            let c: u64 = 0
+            while c + 1 < n && it.x >= peaks[c + 1].x - COLUMN_BUCKET_PT { c += 1 }
+            let end = it.x + it.width.max(0.0)
+            if it.x < cells[c].left { cells[c].first = .Some(sorted[k]) }
+            cells[c].left = cells[c].left.min(it.x)
+            cells[c].right = cells[c].right.max(end)
+            cells[c].spans.push((it.x, end))
+            let math = it.math || is_equation_number(it.text)
+            if !math {
+                cells[c].all_math = false
+                if !is_formula_fragment(it.text) { cells[c].all_formula = false }
+            }
+        }
+        for c in 0..n {
+            let width = (if c + 1 < n { peaks[c + 1].x } else { right }) - peaks[c].x
+            if !(cells[c].right > cells[c].left) || !(width > 1.0) { continue }
+            add_row(mut stats[c], cells[c], width)
+            if cells[c].first is .Some(i) { add_row_start(mut stats[c], items[i].item, cells[c].spans.len()) }
+            if c + 1 < n && line_reach(cells[c].spans, peaks[c].x, median_h) > peaks[c + 1].x + COLUMN_BUCKET_PT {
+                stats[c].crossing_rows += 1
+            }
+        }
+    }
+    stats
+}
+
+priv fn add_row(mut s: ColumnStats, cell: RowCell, width: f32) {
+    let cover = ((cell.right - cell.left) / width).min(1.0)
+    s.rows += 1
+    s.covered += cover
+    if cover >= 0.85 { s.full_rows += 1 }
+    if cell.all_math { s.math_rows += 1 }
+    if cell.all_formula { s.formula_rows += 1 }
+    s.right = s.right.max(cell.right)
+}
+
+/// Counts what a row starts with in a column; `pieces` is how many items it holds there.
+priv fn add_row_start(mut s: ColumnStats, it: TextItem, pieces: u64) {
+    let cs = to_chars(trimmed(to_chars(it.text)))
+    // a value or a table's marker ("28.6±10.3", "$", "—") is no formula
+    if it.math || (is_formula_fragment(it.text) && !(cs.all { c => is_value_char(c) })) { s.formula_starts += 1 }
+    if pieces == 1 && !cs.is_empty() && cs.len() <= 4 && (cs.all { c => is_ascii_digit(c) }) { s.page_number_rows += 1 }
+    if (cs.count { c => is_alphabetic(c) }) >= 2 { s.word_rows += 1 }
+}
+
+priv fn is_value_char(c: u32) -> bool {
+    is_ascii_digit(c) || is_whitespace(c) || match c {
+        '.' | ',' | '%' | '+' | '-' | '(' | ')' | '/' | ':' | '$' => true
+        0xB1 | 0x2212 | 0x2013 | 0x2014 | 0x20AC | 0xA3 | 0xA5 => true
+        _ => false
+    }
+}
+
+/// How far the line that starts by a column's edge goes, over gaps no wider than a word space.
+priv fn line_reach(spans: Vec<(f32, f32)>, edge: f32, median_h: f32) -> f32 {
+    let sorted = spans.clone()
+    sorted.sort_by { a, b => total_cmp(a.0, b.0) }
+    let reach = std.f32.NEG_INFINITY
+    for s in sorted {
+        if s.0 <= edge + COLUMN_BUCKET_PT || s.0 <= reach + 0.75 * median_h { reach = reach.max(s.1) }
+    }
+    reach
+}
+
+/// The column before one that is made of formulas. The pieces of display math line up at one x
+/// inside a column of prose; when that column's own lines often run past them, they are part of
+/// it.
+priv fn formula_peak(stats: Vec<ColumnStats>) -> Option<u64> {
+    for c in 1..stats.len() {
+        let before = stats[c - 1]
+        if before.crossing_rows >= 3 && before.crossing_rows * 4 >= before.rows && stats[c].rows >= 3
+            && stats[c].formula_starts * 2 >= stats[c].rows {
+            return .Some(c - 1)
+        }
+    }
+    .None
+}
+
+/// The columns without those that only a figure's labels or display math make: sparse ones with
+/// few rows, or mostly math. `.None` when nothing goes, or when what is left is not all prose.
+priv fn real_columns(stats: Vec<ColumnStats>) -> Option<Vec<u64>> {
+    if stats.len() <= 2 { return .None }
+    let most: u64 = 0
+    for s in stats { most = std.num.max(most, s.rows) }
+    let least = (most.to_f32() * COLUMN_PHANTOM_ROW_FRACTION).ceil().to_u64()
+    let kept: Vec<u64> = []
+    for c in 0..stats.len() {
+        let s = stats[c]
+        if s.fill() < COLUMN_FILL_FLOOR {
+            if s.rows < least || (s.math_rows * 3 >= s.rows && s.formula_rows * 3 >= s.rows * 2) { continue }
+            return .None
+        }
+        kept.push(c)
+    }
+    if most > 0 && kept.len() >= 2 && kept.len() < stats.len() { .Some(kept) } else { .None }
+}
+
+/// Whether four columns are names and page numbers, twice.
+priv fn is_index(stats: Vec<ColumnStats>) -> bool {
+    for c in 0..4u64 {
+        let s = stats[c]
+        let hits = if c % 2 == 0 { s.word_rows } else { s.page_number_rows }
+        if s.rows < 5 || hits * 10 < s.rows * 8 { return false }
+    }
+    true
+}
+
+/// The ratio of the middle text heights left and right of `x`; 1 when a side is empty.
+priv fn two_column_size_ratio(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, x: f32) -> f32 {
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    for i in idxs {
+        let it: view TextItem = items[i].item
+        if ink_count(it.text) == 0 || it.height <= 0.0 { continue }
+        if it.x >= x { right.push(it.height) } else { left.push(it.height) }
+    }
+    if left.is_empty() || right.is_empty() { return 1.0 }
+    left.sort_by { a, b => total_cmp(a, b) }
+    right.sort_by { a, b => total_cmp(a, b) }
+    let a = left[left.len() / 2]
+    let b = right[right.len() / 2]
+    a.max(b) / a.min(b)
+}
+
+/// The middle of the gutter between two columns' edges: from the end of the text on the left to
+/// the first line start on the right, which can lie left of its peak.
+priv fn gutter_x(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, starts: Vec<f32>, left: f32, right: f32) -> f32 {
+    let middle = (left + right) * 0.5
+    let boundary = std.f32.INFINITY
+    for x in starts {
+        if x > middle { boundary = boundary.min(x) }
+    }
+    if !boundary.is_finite() { boundary = right }
+    let end = std.f32.NEG_INFINITY
+    for i in idxs {
+        let r = items[i].item.x + items[i].item.width.max(0.0)
+        if r <= boundary - 1.0 { end = end.max(r) }
+    }
+    if end.is_finite() && end > left { (end + boundary) * 0.5 } else { middle }
+}
+
+/// An equation's number: "(22)", "(3.14)", "(A.2)".
+priv fn is_equation_number(s: str) -> bool {
+    let cs = to_chars(trimmed(to_chars(s)))
+    let n = cs.len()
+    if n < 3 || n > 8 || cs[0] != '(' || cs[n - 1] != ')' { return false }
+    let inner = cs.view_of()[1..n - 1]
+    (inner.any { c => is_ascii_digit(c) }) && (inner.all { c => is_ascii_digit(c) || is_ascii_letter(c) || c == '.' })
+}
+
+/// Text without three letters in a row: an entry of a matrix, a bracket, a loose accent.
+priv fn is_formula_fragment(s: str) -> bool {
+    let run: u64 = 0
+    let ink = false
+    for c in s.chars() {
+        run = if is_alphabetic(c) { run + 1 } else { 0 }
+        if run >= 3 { return false }
+        if !is_whitespace(c) { ink = true }
+    }
+    ink
+}
+
+/// A piece of math within a line, which never starts a line of a column: a raised or lowered
+/// glyph, or a piece that starts with an operator. Math cuts prose into such pieces with wide
+/// gaps, and they would pile up to a column that is not there. Signed numbers do start one.
+/// `by_y` holds the region's items by y.
+priv fn is_inline_math(items: Vec<ProjectedTextItem>, by_y: Vec<u64>, i: u64, median_h: f32) -> bool {
+    let it: view TextItem = items[i].item
+    if it.math { return true }
+    let cs = to_chars(trimmed(to_chars(it.text)))
+    if cs.len() <= 3 && it.height > 0.0 && it.height < median_h * 0.8 && touches_taller_glyph(items, by_y, i) { return true }
+    if cs.is_empty() { return false }
+    let c = cs[0]
+    let closing = c == ')' || c == ']' || c == '}'
+    let sign = c == '+' || c == '-' || c == 0x2212 || c == 0xB1
+    let operator = sign || c == '=' || c == 0xD7 || c == 0xB7 || c == 0xF7 || c == '<' || c == '>' || c == 0x2264 || c == 0x2265
+    if !closing && !(operator && cs.len() > 1) { return false }
+    if sign && cs.len() > 1 && (is_ascii_digit(cs[1]) || cs[1] == '.') { return false }
+    is_formula_fragment(it.text)
+}
+
+/// Whether item `i` touches one a quarter taller or more, as a raised or lowered glyph does.
+priv fn touches_taller_glyph(items: Vec<ProjectedTextItem>, by_y: Vec<u64>, i: u64) -> bool {
+    let it: view TextItem = items[i].item
+    let bottom = it.y + it.height
+    let left = it.x - 2.0
+    let right = it.x + it.width.max(0.0) + 2.0
+    let least = it.height * 1.25
+    // a base starts at most a few heights above
+    let top = it.y - least.max(it.height) * 4.0
+    let k = by_y.view_of().partition_point { j => items[j].item.y < top }
+    while k < by_y.len() && items[by_y[k]].item.y <= bottom {
+        let o: view TextItem = items[by_y[k]].item
+        if by_y[k] != i && o.height >= least && o.y < bottom && o.y + o.height > it.y && o.x <= right
+            && o.x + o.width.max(0.0) >= left {
+            return true
+        }
+        k += 1
+    }
+    false
+}

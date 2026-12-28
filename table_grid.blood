@@ -1,0 +1,273 @@
+/// Tables found by their drawn lines alone. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs (`detect_table_grids`) and
+/// crates/liteparse/src/projection.rs (`is_layout_frame`).
+///
+/// Layout only needs to know where such a grid lies, so that no cut goes through it. Whether it
+/// is a sound table is for the Markdown stage.
+namespace bloodparse;
+
+/// A line may slant this much, in points, and still run along an axis.
+const TABLE_AXIS_TOLERANCE_PT: f32 = 1.0
+/// Lines this close together are one.
+const TABLE_GRID_CLUSTER_PT: f32 = 2.0
+/// How short of each other two lines may stop and still cross.
+const TABLE_CROSS_TOLERANCE_PT: f32 = 3.0
+/// A grid this large in both directions is the page's border.
+const TABLE_MAX_PAGE_COVERAGE: f32 = 0.95
+
+/// A grid whose cells hold at least this many lines of text, filling at least this share of
+/// their width and made mostly of letters, frames text: the rules of a newspaper.
+const FRAME_MIN_LINES_PER_CELL: u64 = 6
+const FRAME_MIN_FILL: f32 = 0.6
+const FRAME_MIN_LETTER_SHARE: f32 = 0.6
+/// Rules closer than this bound no text: a double rule, or a border's inner line.
+const FRAME_MIN_CELL_WIDTH_PT: f32 = 20.0
+const FRAME_MIN_CELL_HEIGHT_PT: f32 = 4.0
+
+/// A line along an axis: where it lies, and from where to where it goes.
+@derive(Copy)
+priv struct Rule { at: f32, from: f32, to: f32 }
+
+/// A ruled grid, with the x of its vertical rules and the y of its horizontal ones, ascending.
+pub struct TableGrid { rect: Rect, xs: Vec<f32>, ys: Vec<f32> }
+
+pub fn detect_table_grids(graphics: Vec<GraphicPrimitive>, page_width: f32, page_height: f32) -> Vec<TableGrid> {
+    let (across, down) = page_rules(graphics)
+    let hs = merge_rules(across)
+    let vs = merge_rules(down)
+    if hs.len() < 2 || vs.len() < 2 { return [] }
+    let out: Vec<TableGrid> = []
+    for (ys, xs) in move grid_components(hs, vs) {
+        // both ascend, as the merged rules do
+        let (left, top) = (xs[0], ys[0])
+        let w = xs[xs.len() - 1] - left
+        let h = ys[ys.len() - 1] - top
+        if w < 5.0 || h < 5.0 { continue }
+        if page_width > 0.0 && page_height > 0.0 && w / page_width >= TABLE_MAX_PAGE_COVERAGE
+            && h / page_height >= TABLE_MAX_PAGE_COVERAGE {
+            continue
+        }
+        out.push(TableGrid { rect: Rect { x: left, y: top, width: w, height: h }, xs, ys })
+    }
+    out
+}
+
+/// A color that leaves no mark on a white page: transparent, or nearly white.
+priv fn is_invisible_ink(argb: str) -> bool {
+    let v: u64 = 0
+    let digits: u64 = 0
+    for i in 0..argb.len() {
+        let b = argb.byte(i)
+        if b == '#' && digits == 0 { continue }
+        let d = if b >= '0' && b <= '9' { b - '0' } else if (b | 32) >= 'a' && (b | 32) <= 'f' { (b | 32) - 'a' + 10 } else { return false }
+        v = v * 16 + d.to_u64()
+        digits += 1
+        if digits > 8 { return false }
+    }
+    if digits == 0 { return false }
+    (argb.len() == 8 && v >> 24 == 0) || ((v >> 16) & 0xFF >= 0xF5 && (v >> 8) & 0xFF >= 0xF5 && v & 0xFF >= 0xF5)
+}
+
+/// Whether ink of this color shows at a point. White does over a box of another color, as in a
+/// dark header row.
+priv fn is_visible_at(color: Option<str>, tinted: Vec<Rect>, x: f32, y: f32) -> bool {
+    let .Some(c) = color else { return true }
+    !is_invisible_ink(c) || (tinted.any { r =>
+        x >= r.x - 1.0 && x <= r.x + r.width + 1.0 && y >= r.y - 1.0 && y <= r.y + r.height + 1.0
+    })
+}
+
+/// The horizontal and the vertical lines that show, with the edges of boxes that do.
+priv fn page_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
+    let tinted: Vec<Rect> = []
+    for g in graphics {
+        if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) { tinted.push(bbox) }
+    }
+    let across: Vec<Rule> = []
+    let down: Vec<Rule> = []
+    for g in graphics {
+        match g {
+            .Stroke { x1, y1, x2, y2, color, .. } => {
+                let (x, y) = ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+                if !is_visible_at(color, tinted, x, y) { continue }
+                let dx = (x1 - x2).abs()
+                let dy = (y1 - y2).abs()
+                if dy <= TABLE_AXIS_TOLERANCE_PT && dx > 1.0 {
+                    across.push(Rule { at: y, from: x1.min(x2), to: x1.max(x2) })
+                } else if dx <= TABLE_AXIS_TOLERANCE_PT && dy > 1.0 {
+                    down.push(Rule { at: x, from: y1.min(y2), to: y1.max(y2) })
+                }
+            }
+            .Rect { bbox, fill, stroke } => {
+                let (x, y) = (bbox.x + bbox.width * 0.5, bbox.y + bbox.height * 0.5)
+                let stroked = stroke.is_some() && is_visible_at(stroke, tinted, x, y)
+                let filled = fill is .Some(f) && !is_invisible_ink(f)
+                if !stroked && !filled { continue }
+                let right = bbox.x + bbox.width
+                let bottom = bbox.y + bbox.height
+                if bbox.width > 1.0 {
+                    across.push(Rule { at: bbox.y, from: bbox.x, to: right })
+                    across.push(Rule { at: bottom, from: bbox.x, to: right })
+                }
+                if bbox.height > 1.0 {
+                    down.push(Rule { at: bbox.x, from: bbox.y, to: bottom })
+                    down.push(Rule { at: right, from: bbox.y, to: bottom })
+                }
+            }
+        }
+    }
+    (across, down)
+}
+
+/// Joins rules that lie together into one as long as all of them.
+priv fn merge_rules(move rules: Vec<Rule>) -> Vec<Rule> {
+    rules.sort_by { a, b => total_cmp(a.at, b.at) }
+    let out: Vec<Rule> = []
+    for r in rules {
+        if !out.is_empty() {
+            let k = out.len() - 1
+            if (out[k].at - r.at).abs() <= TABLE_GRID_CLUSTER_PT {
+                out[k].from = out[k].from.min(r.from)
+                out[k].to = out[k].to.max(r.to)
+                continue
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// The y and x of the rules in each group that cross one another, for groups with two or more
+/// of each, by their topmost rule.
+priv fn grid_components(hs: Vec<Rule>, vs: Vec<Rule>) -> Vec<(Vec<f32>, Vec<f32>)> {
+    let n = hs.len()
+    let parent = Vec.from_fn(n + vs.len()) { i => i }
+    let tol = TABLE_CROSS_TOLERANCE_PT
+    for i in 0..n {
+        for j in 0..vs.len() {
+            if vs[j].at >= hs[i].from - tol && vs[j].at <= hs[i].to + tol && hs[i].at >= vs[j].from - tol
+                && hs[i].at <= vs[j].to + tol {
+                uf_union(mut parent, i, n + j)
+            }
+        }
+    }
+    // a rule that crosses nothing is a group of one
+    let groups: Map<u64, (Vec<f32>, Vec<f32>)> = Map.new()
+    for i in 0..parent.len() {
+        let root = uf_find(mut parent, i)
+        let k = groups.ensure(root, ([], []))
+        groups.with_value_mut(k) { g =>
+            if i < n { g.0.push(hs[i].at) } else { g.1.push(vs[i - n].at) }
+        }
+    }
+    let out: Vec<(Vec<f32>, Vec<f32>)> = []
+    for entry in move groups.into_entries() {
+        let (_, g) = entry
+        if g.0.len() >= 2 && g.1.len() >= 2 { out.push(g) }
+    }
+    out
+}
+
+/// An item in a cell of a grid, by index.
+@derive(Copy)
+priv struct CellItem { cell: u64, item: u64 }
+
+/// Whether a grid frames running text. Such a frame must not stop the cuts between the columns
+/// in it, or they would be read across.
+pub fn is_layout_frame(grid: TableGrid, items: Vec<TextItem>) -> bool {
+    let xs: view Vec<f32> = grid.xs
+    let ys: view Vec<f32> = grid.ys
+    if xs.len() < 2 || ys.len() < 2 { return false }
+    let rows = ys.len() - 1
+    let placed: Vec<CellItem> = []
+    let (letters, chars) = (0u64, 0u64)
+    for i in 0..items.len() {
+        let .Some((col, row)) = cell_of(xs, ys, items[i]) else { continue }
+        placed.push(CellItem { cell: col * rows + row, item: i })
+        chars += ink_count(items[i].text)
+        for c in items[i].text.chars() {
+            if is_alphabetic(c) { letters += 1 }
+        }
+    }
+    if placed.is_empty() { return false }
+    placed.sort_by { a, b => a.cell.cmp(b.cell).then(total_cmp(items[a.item].y, items[b.item].y)) }
+
+    // lines and mean fill of each cell with text
+    let cells: Vec<(u64, f32)> = []
+    let start: u64 = 0
+    while start < placed.len() {
+        let end = start
+        while end < placed.len() && placed[end].cell == placed[start].cell { end += 1 }
+        let col = placed[start].cell / rows
+        cells.push(cell_lines(items, placed.view_of()[start..end], xs[col + 1] - xs[col]))
+        start = end
+    }
+    // A grid with text in every cell is a table; frames leave some empty or hold a picture.
+    let text_columns = wide_steps(xs, FRAME_MIN_CELL_WIDTH_PT)
+    let text_rows = wide_steps(ys, FRAME_MIN_CELL_HEIGHT_PT)
+    if text_rows >= 2 && text_columns >= 2 && cells.len() == text_columns * text_rows { return false }
+    if letters.to_f32() < FRAME_MIN_LETTER_SHARE * chars.to_f32() { return false }
+
+    // by lines: the cell that a typical line lies in, not a typical cell
+    cells.sort_by { a, b => a.0.cmp(b.0) }
+    let total: u64 = 0
+    let filled: f32 = 0.0
+    for c in cells {
+        total += c.0
+        filled += c.0.to_f32() * c.1
+    }
+    let seen: u64 = 0
+    let median: u64 = 0
+    for c in cells {
+        seen += c.0
+        if seen * 2 >= total {
+            median = c.0
+            break
+        }
+    }
+    median >= FRAME_MIN_LINES_PER_CELL && filled / total.to_f32() >= FRAME_MIN_FILL
+}
+
+/// The column and row of the cell that holds the middle of an item, if the cell can hold text.
+priv fn cell_of(xs: Vec<f32>, ys: Vec<f32>, it: TextItem) -> Option<(u64, u64)> {
+    if ink_count(it.text) == 0 { return .None }
+    let x = it.x + it.width / 2.0
+    let y = it.y + it.height / 2.0
+    let col = xs.view_of().partition_point { v => v < x }
+    let row = ys.view_of().partition_point { v => v < y }
+    if col == 0 || col == xs.len() || row == 0 || row == ys.len() || xs[col] == x || ys[row] == y
+        || xs[col] - xs[col - 1] < FRAME_MIN_CELL_WIDTH_PT || ys[row] - ys[row - 1] < FRAME_MIN_CELL_HEIGHT_PT {
+        return .None
+    }
+    .Some((col - 1, row - 1))
+}
+
+/// How many lines of text a cell holds, and the mean share of its width that they fill.
+priv fn cell_lines(items: Vec<TextItem>, placed: [CellItem], width: f32) -> (u64, f32) {
+    // top, height, left and right
+    let lines: Vec<(f32, f32, f32, f32)> = []
+    for p in placed {
+        let it: view TextItem = items[p.item]
+        if !lines.is_empty() {
+            let k = lines.len() - 1
+            let l = lines[k]
+            if (it.y - l.0).abs() < 0.5 * l.1.max(it.height) {
+                lines[k] = (l.0, l.1, l.2.min(it.x), l.3.max(it.x + it.width))
+                continue
+            }
+        }
+        lines.push((it.y, it.height.max(1.0), it.x, it.x + it.width))
+    }
+    let sum: f32 = 0.0
+    for l in lines { sum += ((l.3 - l.2) / width).min(1.0) }
+    (lines.len(), sum / lines.len().to_f32())
+}
+
+/// How many neighbours in `xs` are at least `least` apart.
+priv fn wide_steps(xs: Vec<f32>, least: f32) -> u64 {
+    let n: u64 = 0
+    for k in 1..xs.len() {
+        if xs[k] - xs[k - 1] >= least { n += 1 }
+    }
+    n
+}

@@ -1,0 +1,152 @@
+/// Figures found by their lines and boxes. Ported from LiteParse
+/// crates/liteparse/src/figure_cluster.rs.
+///
+/// Paths that lie close together are one figure when they cover enough space and little of it
+/// is text. The page is cut around figures, so one too many spoils the reading order: when in
+/// doubt a cluster is dropped.
+namespace bloodparse;
+
+const FIG_MIN_EXTENT_PT: f32 = 30.0
+const FIG_MIN_AREA_PT2: f32 = 1500.0
+/// Anything nearly as large as the page is its background.
+const FIG_MAX_FRACTION: f32 = 0.95
+const FIG_CLUSTER_GAP_PT: f32 = 10.0
+const FIG_GRID_CELL_PT: f32 = 64.0
+/// A long thin line across parts sections, and is no figure.
+const HR_MIN_WIDTH_FRACTION: f32 = 0.3
+const HR_MAX_THICKNESS_PT: f32 = 2.0
+const FIG_MAX_ASPECT_RATIO: f32 = 15.0
+/// From this area on, a single path can be a figure.
+const FIG_LARGE_SOLO_AREA: f32 = 5000.0
+const FIG_MAX_TEXT_COVERAGE: f32 = 0.55
+
+/// The page's figures, from top to bottom.
+pub fn detect_figure_rects(graphics: Vec<GraphicPrimitive>, text_items: Vec<TextItem>, page_width: f32, page_height: f32) -> Vec<Rect> {
+    if graphics.is_empty() || page_width <= 0.0 || page_height <= 0.0 { return [] }
+    let boxes: Vec<Rect> = []
+    for g in graphics {
+        if may_be_figure_part(g, page_width, page_height) { boxes.push(g.bbox()) }
+    }
+    if boxes.is_empty() { return [] }
+    let parent = cluster_boxes(boxes, page_width, page_height)
+    // each cluster's box and number of paths, by its root
+    let clusters: Map<u64, (Rect, u64)> = Map.new()
+    for i in 0..boxes.len() {
+        let root = uf_find(mut parent, i)
+        clusters.insert(root, if clusters.lookup(root) is .Some(c) { (c.0.union(boxes[i]), c.1 + 1) } else { (boxes[i], 1) })
+    }
+    let out: Vec<Rect> = []
+    for c in clusters.values_view() {
+        if is_figure_cluster(c.0, c.1, page_width, page_height, text_items) { out.push(c.0) }
+    }
+    out.sort_by { a, b => total_cmp(a.y, b.y).then(total_cmp(a.x, b.x)) }
+    out
+}
+
+/// Everything but page backgrounds, long horizontal lines and specks.
+priv fn may_be_figure_part(g: GraphicPrimitive, page_width: f32, page_height: f32) -> bool {
+    let box = g.bbox()
+    if box.width >= page_width * FIG_MAX_FRACTION && box.height >= page_height * FIG_MAX_FRACTION { return false }
+    match g {
+        .Stroke { width, .. } => {
+            let thin = box.height <= HR_MAX_THICKNESS_PT && width <= HR_MAX_THICKNESS_PT
+            !(thin && box.width >= page_width * HR_MIN_WIDTH_FRACTION) && !(box.width < 4.0 && box.height < 4.0)
+        }
+        .Rect { .. } => !(box.width < 2.0 && box.height < 2.0)
+    }
+}
+
+priv fn is_figure_cluster(box: Rect, paths: u64, page_width: f32, page_height: f32, text_items: Vec<TextItem>) -> bool {
+    let area = box.width * box.height
+    if box.width < FIG_MIN_EXTENT_PT || box.height < FIG_MIN_EXTENT_PT || area < FIG_MIN_AREA_PT2 { return false }
+    if box.width >= page_width * FIG_MAX_FRACTION && box.height >= page_height * FIG_MAX_FRACTION { return false }
+    if box.width.max(box.height) / box.width.min(box.height) > FIG_MAX_ASPECT_RATIO { return false }
+    if paths < 2 && area < FIG_LARGE_SOLO_AREA { return false }
+    !(text_coverage(box, text_items) > FIG_MAX_TEXT_COVERAGE)
+}
+
+priv fn is_near(a: Rect, b: Rect, gap: f32) -> bool {
+    (a.x - (b.x + b.width)).max(b.x - (a.x + a.width)) <= gap && (a.y - (b.y + b.height)).max(b.y - (a.y + a.height)) <= gap
+}
+
+/// Joins boxes within the gap of each other, as a union-find forest. Boxes are compared only
+/// within the squares of the page they touch.
+priv fn cluster_boxes(boxes: Vec<Rect>, page_width: f32, page_height: f32) -> Vec<u64> {
+    let parent = Vec.from_fn(boxes.len()) { i => i }
+    let half = FIG_CLUSTER_GAP_PT / 2.0
+    let columns = (page_width / FIG_GRID_CELL_PT).floor().to_u64() + 1
+    let rows = (page_height / FIG_GRID_CELL_PT).floor().to_u64() + 1
+    let cells: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let (right, bottom) = (b.x + b.width, b.y + b.height)
+        for row in cell_at(b.y.min(bottom) - half, rows)..=cell_at(b.y.max(bottom) + half, rows) {
+            for col in cell_at(b.x.min(right) - half, columns)..=cell_at(b.x.max(right) + half, columns) {
+                cells.push_entry(row * columns + col, i)
+            }
+        }
+    }
+    for cell in cells.values_view() {
+        for k in 0..cell.len() {
+            for m in k + 1..cell.len() {
+                let (i, j) = (cell[k], cell[m])
+                if uf_find(mut parent, i) != uf_find(mut parent, j) && is_near(boxes[i], boxes[j], FIG_CLUSTER_GAP_PT) {
+                    uf_union(mut parent, i, j)
+                }
+            }
+        }
+    }
+    parent
+}
+
+/// The square that a coordinate falls in, of `count`.
+priv fn cell_at(x: f32, count: u64) -> u64 {
+    std.num.min((x / FIG_GRID_CELL_PT).floor().max(0.0).to_u64(), count - 1)
+}
+
+/// The share of `box` under lines of text, each from its first item to its last. Item by item
+/// the gaps between words and cells would be left out, and a dense table would pass.
+priv fn text_coverage(box: Rect, text_items: Vec<TextItem>) -> f32 {
+    let area = box.width * box.height
+    if area <= 0.0 { return 0.0 }
+    let parts: Vec<(f32, f32, f32, f32)> = []
+    let heights: Vec<f32> = []
+    for it in text_items {
+        let .Some(p) = clipped(item_box(it), box) else { continue }
+        parts.push(p)
+        let h = it.height.max(p.3 - p.1)
+        if h > 0.5 { heights.push(h) }
+    }
+    if parts.is_empty() { return 0.0 }
+    heights.sort_by { a, b => total_cmp(a, b) }
+    let median_h = if heights.is_empty() { 8.0 } else { heights[heights.len() / 2].max(4.0) }
+    parts.sort_by { a, b => total_cmp((a.1 + a.3) * 0.5, (b.1 + b.3) * 0.5) }
+    let covered: f32 = 0.0
+    let line = parts[0]
+    for k in 1..parts.len() {
+        let p = parts[k]
+        if ((p.1 + p.3) * 0.5 - (line.1 + line.3) * 0.5).abs() <= median_h * 0.5 {
+            line = (line.0.min(p.0), line.1.min(p.1), line.2.max(p.2), line.3.max(p.3))
+        } else {
+            covered += (line.2 - line.0) * (line.3 - line.1)
+            line = p
+        }
+    }
+    covered += (line.2 - line.0) * (line.3 - line.1)
+    (covered / area).min(1.0)
+}
+
+priv fn uf_find(mut parent: Vec<u64>, at: u64) -> u64 {
+    let x = at
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    x
+}
+
+priv fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let from = uf_find(mut parent, a)
+    let to = uf_find(mut parent, b)
+    parent[from] = to
+}

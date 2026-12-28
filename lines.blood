@@ -1,0 +1,471 @@
+/// Text items gathered into lines. Ported from LiteParse
+/// crates/liteparse/src/projection.rs (`form_lines`).
+namespace bloodparse;
+
+/// Pieces of a line at most this far apart, in points, are one word.
+const MERGE_THRESHOLD: f32 = 1.0
+const WORD_GAP_ALIGNMENT_TOLERANCE: f32 = 0.1
+/// Slanted boxes can hide small word spaces, so only a gap this small is bridged there.
+const GLYPH_GAP_HEIGHT_RATIO: f32 = 0.001
+const GLYPH_OVERLAP_HEIGHT_RATIO: f32 = 0.04
+/// A wide word space, as a share of the type size. Boxes hug the ink, so the letters' side
+/// bearings add to the font's own space.
+const WORD_SPACE_EM: f32 = 0.45
+
+/// The page's lines from top to bottom, each from left to right, with empty lines where the
+/// page has a gap. `style_runs` keeps the pieces of an item merged across a change of emphasis.
+pub fn form_lines(move items: Vec<ProjectedTextItem>, median_width: f32, median_height: f32, page_width: f32, page_height: f32, style_runs: bool) -> Vec<Vec<ProjectedTextItem>> {
+    mark_gutter_numbers(mut items, page_width, page_height)
+    // A key that snaps y to a grid keeps the order of items on nearly the same line total.
+    let y_step = (median_height * 0.5).max(5.0)
+    items.sort_by { a, b => snap_y(a.item.y, y_step).cmp(snap_y(b.item.y, y_step)).then(total_cmp(a.item.x, b.item.x)) }
+    let rtl_page = (items.any { p => has_rtl_text(p.item) }) && is_rtl_items(items)
+    let lines = group_lines(merge_touching(items, y_step, style_runs), median_width, median_height)
+    for line in mut lines { mark_script_items(mut line) }
+    lines.sort_by { a, b => total_cmp(a[0].item.y, b[0].item.y) }
+    let has_rtl_letter = lines.any { line => line.any { p => has_rtl_letter_in(p.item.text) } }
+    for line in mut lines {
+        let old = std.mem.take(mut line)
+        line = if (old.any { p => has_rtl_text(p.item) }) {
+            join_rtl_line(old, rtl_page, style_runs)
+        } else {
+            join_line_words(old, !has_rtl_letter, style_runs)
+        }
+    }
+    add_blank_lines(merge_overlapping_lines(lines), median_height)
+}
+
+priv fn snap_y(y: f32, step: f32) -> i64 { (y / step).round().to_i64() }
+
+priv fn has_rtl_letter_in(s: str) -> bool { !s.is_ascii() && (to_chars(s).any { c => is_rtl_char(c) }) }
+
+/// See `has_rtl_word`.
+priv fn has_rtl_text(it: TextItem) -> bool { !it.text.is_ascii() && has_rtl_word(to_chars(it.text)) }
+
+/// `is_rtl_text` for the items' texts together.
+priv fn is_rtl_items(items: Vec<ProjectedTextItem>) -> bool {
+    if (items.all { p => p.item.text.is_ascii() }) { return false }
+    let all: Vec<u32> = []
+    for p in items { all.append_copy(to_chars(p.item.text)) }
+    is_rtl_chars(all)
+}
+
+priv fn first_char(s: str) -> u32 {
+    for c in s.chars() { return c }
+    0
+}
+
+priv fn last_char(s: str) -> u32 {
+    let last: u32 = 0
+    if s.len() == 0 { return last }
+    let from = s.floor_char_boundary(s.len() - 1)
+    let end: view str = s[from..]
+    for c in end.chars() {
+        let u: u32 = c
+        last = u
+    }
+    last
+}
+
+/// The height a gap is judged by: the smaller of the two items'.
+priv fn gap_height(a: ProjectedTextItem, b: ProjectedTextItem) -> f32 {
+    (a.item.font_height ?? a.orig_height).min(b.item.font_height ?? b.orig_height).max(0.0)
+}
+
+/// Text whose boxes can be measured to a tenth of a point: upright, Latin, soundly encoded.
+priv fn is_plain_latin(p: ProjectedTextItem) -> bool {
+    if p.rotated || p.item.confidence.is_some() || p.item.font_is_buggy || p.item.has_unicode_map_error
+        || is_script_item(p.item) || p.item.script_geom.is_some() {
+        return false
+    }
+    if p.item.text.is_ascii() { return true }
+    to_chars(p.item.text).all { c =>
+        c <= 0x024F || (c >= 0x1E00 && c <= 0x1EFF) || (c >= 0xFB00 && c <= 0xFB06) || !is_alphabetic(c)
+    }
+}
+
+/// The gap between two items in one font on one baseline, before layout rounded their widths.
+/// `.None` where the boxes are not that exact.
+priv fn native_gap(a: ProjectedTextItem, b: ProjectedTextItem) -> Option<f32> {
+    if !is_plain_latin(a) || !is_plain_latin(b) || a.item.font_size != b.item.font_size
+        || a.item.font_height != b.item.font_height
+        || (a.orig_y - b.orig_y).abs() > WORD_GAP_ALIGNMENT_TOLERANCE
+        || (a.orig_height - b.orig_height).abs() > WORD_GAP_ALIGNMENT_TOLERANCE {
+        return .None
+    }
+    let gap = b.orig_x - (a.orig_x + a.orig_width)
+    // monospace and slanted boxes can overlap across a true word space
+    if gap < 0.0 && (is_mono_item(a.item) || is_mono_item(b.item)
+        || canonical_rotation(a.item.rotation) != 0 || canonical_rotation(b.item.rotation) != 0) {
+        return .None
+    }
+    if gap >= -(gap_height(a, b) * GLYPH_OVERLAP_HEIGHT_RATIO).min(0.5) { .Some(gap) } else { .None }
+}
+
+/// Whether `cur` carries straight on from `prev`.
+priv fn is_touching(prev: ProjectedTextItem, cur: ProjectedTextItem, use_native_gaps: bool) -> bool {
+    // a script run stays apart until the scripts are flagged
+    if prev.item.script_geom.is_some() || cur.item.script_geom.is_some() { return false }
+    if !((cur.item.y - prev.item.y).abs() <= 0.1 && (cur.item.height - prev.item.height).abs() <= 0.1) { return false }
+    let gap = cur.item.x - (prev.item.x + prev.item.width)
+    let max_gap: f32 = 0.1
+    if use_native_gaps && is_same_emphasis(prev.item, cur.item) && native_gap(prev, cur) is .Some(g) {
+        gap = g
+        if canonical_rotation(prev.item.rotation) != 0 || canonical_rotation(cur.item.rotation) != 0 {
+            max_gap = (gap_height(prev, cur) * GLYPH_GAP_HEIGHT_RATIO).min(0.1)
+        }
+    }
+    gap >= -0.5 && (gap < 0.0 || gap < max_gap)
+}
+
+priv fn keeps_style_pieces(prev: TextItem, next: TextItem, style_runs: bool) -> bool {
+    style_runs && (!prev.style_pieces.is_empty() || !next.style_pieces.is_empty() || !is_same_emphasis(prev, next))
+}
+
+priv fn trailing_sep(p: ProjectedTextItem) -> str { if p.item.followed_by_space { " " } else { "" } }
+
+/// Appends the text and words of `next`, and widens the original box. The projected box is the
+/// caller's.
+priv fn append_item(mut prev: ProjectedTextItem, move next: ProjectedTextItem, sep: str, style_runs: bool) {
+    if keeps_style_pieces(prev.item, next.item, style_runs) { record_style_piece(mut prev.item, next.item, sep) }
+    if !prev.item.text.ends_with(" ") { prev.item.text.push(sep) }
+    prev.item.text.push(next.item.text)
+    prev.item.followed_by_space = next.item.followed_by_space
+    let box = original_box(prev).union(original_box(next))
+    prev.orig_x = box.x
+    prev.orig_y = box.y
+    prev.orig_width = box.width
+    prev.orig_height = box.height
+    prev.item.words.append_move(std.mem.take(mut next.item.words))
+}
+
+priv fn original_box(p: ProjectedTextItem) -> Rect {
+    Rect { x: p.orig_x, y: p.orig_y, width: p.orig_width, height: p.orig_height }
+}
+
+/// Joins the items that touch, in one pass. Rows with right-to-left text wait for
+/// `join_rtl_line`: joining by x would reverse them.
+priv fn merge_touching(move items: Vec<ProjectedTextItem>, y_step: f32, style_runs: bool) -> Vec<ProjectedTextItem> {
+    let use_native_gaps = !(items.any { p => has_rtl_letter_in(p.item.text) })
+    let rtl_rows: Set<i64> = Set.new()
+    for p in items {
+        if !has_rtl_text(p.item) { continue }
+        let row = snap_y(p.item.y, y_step)
+        // wraps for text very far off the page, as in Rust
+        for r in [row.wrapping_sub(1), row, row.wrapping_add(1)] { let _ = rtl_rows.insert(r) }
+    }
+    let out: Vec<ProjectedTextItem> = Vec.with_capacity(items.len())
+    for cur in move items {
+        if out.is_empty() || (!rtl_rows.is_empty() && rtl_rows.contains(snap_y(cur.item.y, y_step)))
+            || !is_touching(out[out.len() - 1], cur, use_native_gaps) {
+            out.push(cur)
+            continue
+        }
+        let last = out.len() - 1
+        let box = item_box(out[last].item).union(item_box(cur.item))
+        // the pieces must see the space that the text itself already ends with
+        let sep = if out[last].item.text.ends_with(" ") { "" } else { trailing_sep(out[last]) }
+        append_item(mut out[last], cur, sep, style_runs)
+        set_item_box(mut out[last].item, box)
+    }
+    out
+}
+
+/// Puts the items, sorted by row, into lines, each sorted by x.
+priv fn group_lines(move items: Vec<ProjectedTextItem>, median_width: f32, median_height: f32) -> Vec<Vec<ProjectedTextItem>> {
+    let lines: Vec<Vec<ProjectedTextItem>> = []
+    let line: Vec<ProjectedTextItem> = []
+    let (top, bottom) = (0f32, 0f32)
+    for p in move items {
+        let p_bottom = p.item.y + p.item.height
+        if line.is_empty() {
+            top = p.item.y
+            bottom = p_bottom
+        } else if belongs_to_line(line, p, top, bottom, median_width, median_height) {
+            top = top.min(p.item.y)
+            bottom = bottom.max(p_bottom)
+        } else {
+            lines.push(std.mem.take(mut line))
+            top = p.item.y
+            bottom = p_bottom
+        }
+        line.push(p)
+    }
+    if !line.is_empty() { lines.push(line) }
+    for l in mut lines { sort_by_x(mut l) }
+    lines
+}
+
+priv fn sort_by_x(mut line: Vec<ProjectedTextItem>) { line.sort_by { a, b => total_cmp(a.item.x, b.item.x) } }
+
+priv fn belongs_to_line(line: Vec<ProjectedTextItem>, p: ProjectedTextItem, top: f32, bottom: f32, median_width: f32, median_height: f32) -> bool {
+    let right = p.item.x + p.item.width
+    let max_overlap = (median_width / 3.0).max(5.0)
+    let has_margin = false
+    // The line may grow to a multiple of its smallest sound height, so rows of two columns
+    // slightly out of step do not run into one. Heights that hold the whole em box (PDFium's
+    // answer for a size set by the matrix) are not sound.
+    let sound_h = std.f32.INFINITY
+    for o in line {
+        if (o.item.x + o.item.width).min(right) - o.item.x.max(p.item.x) > max_overlap { return false }
+        if o.is_margin_line_number { has_margin = true }
+        if (o.item.font_size is .Some(fs) && fs > 1.5) || o.item.height < median_height { sound_h = sound_h.min(o.item.height) }
+    }
+    if has_margin != p.is_margin_line_number { return false }
+    let limit = if sound_h.is_finite() { (sound_h * 1.8).max(median_height * 0.6) } else { median_height * 1.8 }
+    if bottom.max(p.item.y + p.item.height) - top.min(p.item.y) > limit { return false }
+    if p.rotated && (p.item.y - top).abs() < (median_height * 2.0).max(20.0) { return true }
+    let middle = p.item.y + p.item.height * 0.5
+    (middle >= top && middle <= bottom) || (p.item.y >= top && p.item.y <= bottom)
+}
+
+/// A number as tables have them: "1,234.5", "$-12", "0.77**", "15%". One digit is not enough.
+priv fn is_table_number(s: str) -> bool {
+    let cs = to_chars(s)
+    let (i, end) = (0u64, cs.len())
+    while i < end && is_whitespace(cs[i]) { i += 1 }
+    while end > i && (cs[end - 1] == '*' || cs[end - 1] == 0x2020 || cs[end - 1] == 0x2021 || is_whitespace(cs[end - 1])) {
+        end -= 1
+    }
+    if end - i < 2 { return false }
+    if cs[i] == '$' { i += 1 }
+    if i < end && cs[i] == '-' { i += 1 }
+    let digit = false
+    let decimal = false
+    while i < end {
+        let c = cs[i]
+        if is_ascii_digit(c) {
+            digit = true
+        } else if c == '.' {
+            if decimal { return false }
+            decimal = true
+        } else if c == '%' {
+            return digit && cs[end - 1] == '%'
+        } else if c != ',' {
+            return false
+        }
+        i += 1
+    }
+    digit
+}
+
+/// Whether `next` holds the decimals of the number `prev` ends with: PDFium gives "15.6" as
+/// "15" and ".6" at times.
+priv fn is_decimal_tail(prev: TextItem, next: TextItem, gap: f32) -> bool {
+    if !(gap >= -2.0 && gap <= 1.0) || !next.text.starts_with(".") || next.text.len() < 2 { return false }
+    std.text.is_ascii_digit(next.text.byte(1)) && is_ascii_digit(last_char(prev.text))
+}
+
+/// Joins a left-to-right line's pieces of words and phrases.
+priv fn join_line_words(move line: Vec<ProjectedTextItem>, use_native_gaps: bool, style_runs: bool) -> Vec<ProjectedTextItem> {
+    let out: Vec<ProjectedTextItem> = Vec.with_capacity(line.len())
+    for cur in move line {
+        let sep: Option<str> = if out.is_empty() { .None } else { word_join(out[out.len() - 1], cur, use_native_gaps) }
+        let .Some(sep) = sep else {
+            out.push(cur)
+            continue
+        }
+        let last = out.len() - 1
+        let width = cur.item.x + cur.item.width - out[last].item.x
+        append_item(mut out[last], cur, sep, style_runs)
+        out[last].item.width = width
+    }
+    out
+}
+
+/// What to put between `prev` and `cur` to join them, `.None` to keep them apart.
+priv fn word_join(prev: ProjectedTextItem, cur: ProjectedTextItem, use_native_gaps: bool) -> Option<str> {
+    if !((cur.item.y - prev.item.y).abs() <= 1.5) { return .None }
+    let gap = cur.item.x - prev.item.x - prev.item.width
+    if is_decimal_tail(prev.item, cur.item, gap) { return .Some("") }
+    if is_table_number(prev.item.text) && is_table_number(cur.item.text) { return .None }
+    if gap <= MERGE_THRESHOLD {
+        // Between two letters any gap is a space that PDFium left out ("of" "the").
+        let measured = if use_native_gaps && native_gap(prev, cur) is .Some(g) { g } else { gap }
+        if !(measured > 0.0 && is_alphabetic(last_char(prev.item.text)) && is_alphabetic(first_char(cur.item.text))) {
+            return .Some(trailing_sep(prev))
+        }
+    }
+    let n = std.num.max(prev.item.text.char_count(), 1)
+    if gap < prev.item.width / n.to_f32() { .Some(" ") } else { .None }
+}
+
+/// Joins the pieces of a line that holds right-to-left text.
+///
+/// Pieces a word space or less apart form a cluster, one phrase or cell. That is decided from
+/// the page alone, so a phrase never joins across a column gap. Each cluster is then read in
+/// its own direction.
+priv fn join_rtl_line(move line: Vec<ProjectedTextItem>, rtl_page: bool, style_runs: bool) -> Vec<ProjectedTextItem> {
+    sort_by_x(mut line)
+    let out: Vec<ProjectedTextItem> = []
+    let cluster: Vec<ProjectedTextItem> = []
+    for p in move line {
+        if !cluster.is_empty() && !joins_cluster(cluster[cluster.len() - 1], p) {
+            out.push(join_cluster(std.mem.take(mut cluster), rtl_page, style_runs))
+        }
+        cluster.push(p)
+    }
+    if !cluster.is_empty() { out.push(join_cluster(cluster, rtl_page, style_runs)) }
+    out
+}
+
+priv fn x_gap(l: ProjectedTextItem, r: ProjectedTextItem) -> f32 { r.item.x - l.item.x - l.item.width }
+
+priv fn joins_cluster(l: ProjectedTextItem, r: ProjectedTextItem) -> bool {
+    let a: view TextItem = l.item
+    let b: view TextItem = r.item
+    // Words with and without tall letters have boxes of different heights on one baseline.
+    let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y)
+    let same_line = (a.y - b.y).abs() <= 1.5
+        || (!is_script_item(a) && !is_script_item(b) && overlap >= 0.5 * a.height.min(b.height))
+    if !same_line { return false }
+    let gap = x_gap(l, r)
+    if is_decimal_tail(a, b, gap) { return true }
+    if is_table_number(a.text) && is_table_number(b.text) { return false }
+    let char_width = a.width / std.num.max(a.text.char_count(), 1).to_f32()
+    gap <= MERGE_THRESHOLD || gap < char_width.max(WORD_SPACE_EM * (a.font_height ?? a.height))
+}
+
+priv fn join_cluster(move cluster: Vec<ProjectedTextItem>, rtl_page: bool, style_runs: bool) -> ProjectedTextItem {
+    let order = reading_order(cluster.map { p => bidi_piece(p.item) }, is_rtl_cluster(cluster, rtl_page))
+    let seps: Vec<str> = []
+    for k in 1..order.len() {
+        let (from, to) = (order[k - 1], order[k])
+        let a: view str = cluster[from.0].item.text
+        let b: view str = cluster[to.0].item.text
+        let room = cluster_room(cluster, from, to)
+        let words_apart = room > 0.0 && is_alphabetic(last_char(a)) && is_alphabetic(first_char(b))
+        seps.push(if room > MERGE_THRESHOLD || words_apart { " " } else { trailing_sep(cluster[from.0]) })
+    }
+    let pieces: Vec<Option<ProjectedTextItem>> = []
+    for p in move cluster { pieces.push(.Some(p)) }
+    let joined: Option<ProjectedTextItem> = .None
+    let k: u64 = 0
+    for o in order {
+        let .Some(next) = std.mem.replace(mut pieces[o.0], .None) else { continue }
+        joined = .Some(if std.mem.replace(mut joined, .None) is .Some(so_far) {
+            let box = item_box(so_far.item).union(item_box(next.item))
+            append_item(mut so_far, next, seps[k - 1], style_runs)
+            set_item_box(mut so_far.item, box)
+            so_far
+        } else {
+            next
+        })
+        k += 1
+    }
+    joined ?? ProjectedTextItem { item: TextItem {}, snap: .Left, anchor: .Left }
+}
+
+priv fn bidi_piece(it: TextItem) -> Piece {
+    Piece { text: it.text.clone(), left: it.x, right: it.x + it.width, height: it.height }
+}
+
+/// Which way a cluster reads.
+priv fn is_rtl_cluster(cluster: Vec<ProjectedTextItem>, rtl_page: bool) -> bool {
+    // Pieces that the document gives from right to left are read so, whatever their letters: an
+    // Arabic sentence can hold more Latin letters than Arabic ones. Any other order says little.
+    let given_rtl = true
+    for k in 1..cluster.len() {
+        if cluster[k - 1].stream_index <= cluster[k].stream_index { given_rtl = false }
+    }
+    if given_rtl { return true }
+    if rtl_page {
+        // a phrase that starts and ends in right-to-left text reads so around the Latin in it
+        let ends: Vec<bool> = []
+        for p in cluster {
+            if piece_rtl(p.item.text) is .Some(d) { ends.push(d) }
+        }
+        if ends.len() >= 2 && ends[0] && ends[ends.len() - 1] { return true }
+    }
+    is_rtl_items(cluster)
+}
+
+/// The room between two pieces that follow each other in reading order. Into or out of a run
+/// against the line, the two may not be neighbours; the room is then beside the piece outside
+/// the run, on the side of the other.
+priv fn cluster_room(cluster: Vec<ProjectedTextItem>, a: (u64, bool), b: (u64, bool)) -> f32 {
+    let lo = std.num.min(a.0, b.0)
+    if a.1 == b.1 && std.num.max(a.0, b.0) - lo == 1 { return x_gap(cluster[lo], cluster[lo + 1]) }
+    let (from, to) = if b.1 { (a.0, b.0) } else { (b.0, a.0) }
+    let left = if to > from { from } else { from - 1 }
+    x_gap(cluster[left], cluster[left + 1])
+}
+
+/// Joins lines that share height but no width, such as columns set slightly out of step. The
+/// last line keeps taking in those after it and is sorted when it stops, so the time stays
+/// linear on pages with very many lines.
+priv fn merge_overlapping_lines(move lines: Vec<Vec<ProjectedTextItem>>) -> Vec<Vec<ProjectedTextItem>> {
+    let out: Vec<Vec<ProjectedTextItem>> = Vec.with_capacity(lines.len())
+    let (top, bottom) = (0f32, 0f32)
+    let grown = false
+    for cur in move lines {
+        let cur_top = std.f32.INFINITY
+        let cur_bottom = std.f32.NEG_INFINITY
+        for p in cur {
+            cur_top = cur_top.min(p.item.y)
+            cur_bottom = cur_bottom.max(p.item.y + p.item.height)
+        }
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if bottom > cur_top && top < cur_bottom && !shares_width(out[last], cur) {
+                out[last].append_move(cur)
+                top = top.min(cur_top)
+                bottom = bottom.max(cur_bottom)
+                grown = true
+                continue
+            }
+            if grown { sort_by_x(mut out[last]) }
+        }
+        out.push(cur)
+        top = cur_top
+        bottom = cur_bottom
+        grown = false
+    }
+    if grown {
+        let last = out.len() - 1
+        sort_by_x(mut out[last])
+    }
+    out
+}
+
+priv fn shares_width(a: Vec<ProjectedTextItem>, b: Vec<ProjectedTextItem>) -> bool {
+    a.any { p => b.any { q =>
+        (q.item.x >= p.item.x && q.item.x <= p.item.x + p.item.width) || (p.item.x >= q.item.x && p.item.x <= q.item.x + q.item.width)
+    } }
+}
+
+/// Adds up to 10 empty lines where the page has a vertical gap.
+priv fn add_blank_lines(move lines: Vec<Vec<ProjectedTextItem>>, median_height: f32) -> Vec<Vec<ProjectedTextItem>> {
+    let out: Vec<Vec<ProjectedTextItem>> = Vec.with_capacity(lines.len())
+    let prev: Option<(f32, f32, f32)> = .None
+    for line in move lines {
+        let cur = representative_line_metrics(line, median_height)
+        if prev is .Some(p) {
+            let gap = cur.0 - p.1
+            let reference = median_height.max(p.2.min(cur.2))
+            if gap > reference {
+                let n = std.num.max((gap / reference).round().to_u64(), 2) - 1
+                for _ in 0..std.num.min(n, 10) { out.push([]) }
+            }
+        }
+        prev = .Some(cur)
+        out.push(line)
+    }
+    out
+}
+
+/// Top, bottom and height of a line by the items at least half as tall as the page's text, or
+/// by all when none is.
+priv fn representative_line_metrics(line: Vec<ProjectedTextItem>, median_height: f32) -> (f32, f32, f32) {
+    if line.is_empty() { return (0.0, 0.0, 0.0) }
+    let least = median_height * 0.5
+    let has_tall = line.any { p => p.item.height >= least }
+    let top = std.f32.INFINITY
+    let bottom = std.f32.NEG_INFINITY
+    for p in line {
+        if has_tall && !(p.item.height >= least) { continue }
+        top = top.min(p.item.y)
+        bottom = bottom.max(p.item.y + p.item.height)
+    }
+    (top, bottom, bottom - top)
+}

@@ -1,0 +1,200 @@
+/// Emphasis, and raised and lowered text. Ported from LiteParse
+/// crates/liteparse/src/projection.rs ("ProjectedLine derivation").
+namespace bloodparse;
+
+const FONT_FLAG_FIXED_PITCH: i32 = 1
+const FONT_FLAG_SYMBOLIC: i32 = 4
+const FONT_FLAG_ITALIC: i32 = 64
+
+/// Bold. An item merged from pieces of different styles is bold only when every piece is: a
+/// bold lead merged with the plain sentence after it is not a bold line.
+priv fn is_bold_item(it: TextItem) -> bool {
+    if !it.style_pieces.is_empty() { return it.style_pieces.all { p => is_bold_item(p) } }
+    font_is_bold(it.font_name, it.font_flags)
+}
+
+priv fn is_italic_item(it: TextItem) -> bool {
+    if !it.style_pieces.is_empty() { return it.style_pieces.all { p => is_italic_item(p) } }
+    if it.font_flags is .Some(f) && f & FONT_FLAG_ITALIC != 0 { return true }
+    let .Some(n) = it.font_name else { return false }
+    n.contains("Italic") || n.contains("Oblique")
+}
+
+/// Code. The fixed-pitch flag counts only on a Latin text font: CJK fonts are full-width by
+/// design, and symbol subsets carry the flag loosely.
+priv fn is_mono_item(it: TextItem) -> bool {
+    if it.font_flags is .Some(f) && f & FONT_FLAG_FIXED_PITCH != 0 && f & FONT_FLAG_SYMBOLIC == 0
+        && !is_mostly_cjk(it.text) {
+        return true
+    }
+    let .Some(n) = it.font_name else { return false }
+    for hint in ["Courier", "Mono", "Consolas", "Menlo", "Source Code", "Inconsolata", "Hack", "Fira Code"] {
+        if n.contains(hint) { return true }
+    }
+    false
+}
+
+/// Whether most letters of `s` are CJK (Han, kana, Hangul, full-width forms).
+priv fn is_mostly_cjk(s: str) -> bool {
+    let cjk: u64 = 0
+    let letters: u64 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        if !is_alphanumeric(c) { continue }
+        letters += 1
+        if (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+            || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF)
+            || (c >= 0x20000 && c <= 0x2FA1F) {
+            cjk += 1
+        }
+    }
+    letters > 0 && cjk * 2 > letters
+}
+
+/// Whether two items render with the same emphasis.
+priv fn is_same_emphasis(a: TextItem, b: TextItem) -> bool {
+    is_bold_item(a) == is_bold_item(b) && is_italic_item(a) == is_italic_item(b) && a.strike == b.strike
+        && is_mono_item(a) == is_mono_item(b) && a.underline == b.underline && a.sup == b.sup && a.sub == b.sub
+}
+
+/// `it` as a piece of a merged item, without its words.
+priv fn style_piece_of(it: TextItem) -> TextItem {
+    let piece = it.clone()
+    piece.words = []
+    piece
+}
+
+/// Adds the pieces of `next` to those of `prev`, so Markdown can render every merged character
+/// in its own style. A piece that starts with "." in the same style joins the one before it,
+/// which keeps web addresses and numbers whole. `sep` is what the caller puts between the texts.
+priv fn record_style_piece(mut prev: TextItem, next: TextItem, sep: str) {
+    if prev.style_pieces.is_empty() {
+        let first = style_piece_of(prev)
+        prev.style_pieces.push(first)
+    }
+    let pieces: Vec<TextItem> = if next.style_pieces.is_empty() { [style_piece_of(next)] } else { next.style_pieces.clone() }
+    let n = prev.style_pieces.len() - 1
+    if joins_last_piece(prev.style_pieces[n], pieces[0], sep) {
+        let first = pieces.try_remove(0) ?? TextItem {}
+        let box = item_box(prev.style_pieces[n]).union(item_box(first))
+        set_item_box(mut prev.style_pieces[n], box)
+        prev.style_pieces[n].text.push(first.text)
+    }
+    prev.style_pieces.append_move(pieces)
+}
+
+priv fn joins_last_piece(last: TextItem, first: TextItem, sep: str) -> bool {
+    sep.is_empty() && first.text.starts_with(".") && is_same_emphasis(last, first) && last.link == first.link
+        && !is_rtl_text("${last.text}${first.text}")
+}
+
+priv fn item_box(it: TextItem) -> Rect { Rect { x: it.x, y: it.y, width: it.width, height: it.height } }
+
+priv fn set_item_box(mut it: TextItem, box: Rect) {
+    it.x = box.x
+    it.y = box.y
+    it.width = box.width
+    it.height = box.height
+}
+
+priv fn is_script_item(it: TextItem) -> bool { it.sup || it.sub }
+
+priv fn is_native_text(it: TextItem) -> bool { it.confidence.is_none() && !it.math }
+
+/// Top and height of an item's own glyphs: a run split off at a size step carries its host's.
+priv fn glyph_band(it: TextItem) -> (f32, f32) {
+    if it.script_geom is .Some(g) { (g.y, g.height) } else { (it.y, it.height) }
+}
+
+/// The characters of `s` that are not whitespace.
+priv fn ink_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if !is_whitespace(c) { n += 1 }
+    }
+    n
+}
+
+/// Flags a line's short items that are clearly smaller than its body text and raised above its
+/// baseline (footnote markers, ordinals) or dropped below it. The body is the text at the
+/// median height by character. OCR boxes are too loose to tell a raised glyph from jitter, so
+/// OCR items are left alone, and so is math.
+priv fn mark_script_items(mut line: Vec<ProjectedTextItem>) {
+    let hs: Vec<(f32, u64)> = []
+    let total: u64 = 0
+    for p in line {
+        let h = glyph_band(p.item).1
+        if !is_native_text(p.item) || !(h > 0.0) { continue }
+        let n = ink_count(p.item.text)
+        total += n
+        hs.push((h, n))
+    }
+    if total < 4 { return }
+    hs.sort_by { a, b => total_cmp(a.0, b.0) }
+    let acc: u64 = 0
+    let body_h: f32 = 0.0
+    for h in hs {
+        acc += h.1
+        if acc * 2 >= total {
+            body_h = h.0
+            break
+        }
+    }
+    let bottoms: Vec<f32> = []
+    for p in line {
+        let (y, h) = glyph_band(p.item)
+        if is_native_text(p.item) && h >= body_h * 0.9 { bottoms.push(y + h) }
+    }
+    if bottoms.is_empty() || body_h <= 0.0 { return }
+    bottoms.sort_by { a, b => total_cmp(a, b) }
+    let base = bottoms[bottoms.len() / 2]
+    for p in mut line { flag_script(mut p.item, body_h, base) }
+    drop_loose_scripts(mut line, body_h)
+}
+
+priv fn flag_script(mut it: TextItem, body_h: f32, base: f32) {
+    if !is_native_text(it) { return }
+    let cs = to_chars(it.text)
+    let n = to_chars(trimmed(cs)).len()
+    let (y, h) = glyph_band(it)
+    // right-to-left scripts have no raised letters, and a short word without tall letters
+    // ("سنة") looks like one
+    if n == 0 || n > 6 || h > body_h * 0.78 || (cs.any { c => is_rtl_char(c) }) { return }
+    let bottom = y + h
+    if bottom <= base - body_h * 0.2 {
+        it.sup = true
+    } else if bottom >= base + body_h * 0.1 && y >= base - body_h * 0.6 {
+        it.sub = true
+    }
+}
+
+/// Takes the flags back where they mark no script. A script hugs the text it marks ("Taha¹",
+/// "CO₂"); a run of three or more items or over 8 characters is a phrase in smaller type.
+priv fn drop_loose_scripts(mut line: Vec<ProjectedTextItem>, body_h: f32) {
+    let order = Vec.from_fn(line.len()) { i => i }
+    order.sort_by { a, b => total_cmp(line[a].item.x, line[b].item.x) }
+    let k: u64 = 0
+    while k < order.len() {
+        if !is_script_item(line[order[k]].item) {
+            k += 1
+            continue
+        }
+        let e = k
+        while e + 1 < order.len() && is_script_item(line[order[e + 1]].item) { e += 1 }
+        let chars: u64 = 0
+        for j in k..=e { chars += ink_count(line[order[j]].item.text) }
+        let hugs = (k > 0 && hugs_script(line[order[k - 1]].item, line[order[k]].item, body_h))
+            || (e + 1 < order.len() && hugs_script(line[order[e]].item, line[order[e + 1]].item, body_h))
+        if e - k + 1 >= 3 || chars > 8 || !hugs {
+            for j in k..=e {
+                line[order[j]].item.sup = false
+                line[order[j]].item.sub = false
+            }
+        }
+        k = e + 1
+    }
+}
+
+/// Whether the gap from `l` to `r` is at most half the body height. The one of them that is
+/// not a script is the caller's to know.
+priv fn hugs_script(l: TextItem, r: TextItem, body_h: f32) -> bool { r.x - (l.x + l.width) <= body_h * 0.5 }

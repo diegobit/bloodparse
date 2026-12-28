@@ -1,0 +1,333 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/projection.rs: lines, margin
+/// numbers, fonts and turned text.
+namespace bloodparse;
+
+priv fn text_item(text: str, x: f32, y: f32, w: f32, h: f32) -> TextItem {
+    TextItem { text: text.clone(), x, y, width: w, height: h }
+}
+
+priv fn item_at(text: str, x: f32, y: f32, w: f32, h: f32) -> ProjectedTextItem {
+    ProjectedTextItem {
+        item: text_item(text, x, y, w, h)
+        snap: .Left
+        anchor: .Left
+        orig_x: x
+        orig_y: y
+        orig_width: w
+        orig_height: h
+    }
+}
+
+priv fn turned_item(text: str, x: f32, y: f32, w: f32, h: f32, rotation: f32) -> ProjectedTextItem {
+    let p = item_at(text, x, y, w, h)
+    p.item.rotation = rotation
+    p
+}
+
+/// Extraction rounds the sizes of items, but keeps their first ones for layout.
+priv fn round_sizes(mut items: Vec<ProjectedTextItem>) {
+    for p in mut items {
+        p.item.width = p.item.width.round()
+        p.item.height = p.item.height.round()
+    }
+}
+
+priv fn line_texts(items: Vec<ProjectedTextItem>) -> Vec<str> { items.map { p => p.item.text.clone() } }
+
+priv fn flat(move lines: Vec<Vec<ProjectedTextItem>>) -> Vec<ProjectedTextItem> {
+    let out: Vec<ProjectedTextItem> = []
+    for line in move lines {
+        for p in move line { out.push(p) }
+    }
+    out
+}
+
+priv fn arabic_page_line(move other: ProjectedTextItem) -> str {
+    // The Latin words have more letters than the Arabic ones around them.
+    let items = [
+        item_at("للمزيد", 392.2, 100.0, 25.4, 12.0),
+        item_at("Microsoft Excel", 422.1, 100.0, 99.3, 12.0),
+        item_at("راجع", 526.0, 100.0, 22.2, 12.0),
+        other
+    ].to_vec()
+    let lines = form_lines(items, 6.0, 12.0, 612.0, 792.0, false)
+    assert lines[0].len() == 1
+    lines[0][0].item.text.clone()
+}
+
+test "a phrase between Arabic words reads right to left on an Arabic page" {
+    let arabic = item_at("هذا نص طويل في العمود الأول", 300.0, 140.0, 248.0, 12.0)
+    assert arabic_page_line(arabic) == "راجع Microsoft Excel للمزيد"
+    // on an English page the letters decide
+    let english = item_at("a long line of English text", 60.0, 140.0, 248.0, 12.0)
+    assert arabic_page_line(english) == "للمزيد Microsoft Excel راجع"
+}
+
+test "a digit in the gutter that touches its neighbour is no line number" {
+    // a table cell "7.7" in two runs, in the middle of the page
+    let lines = form_lines([
+        item_at("58.5", 252.7, 149.76, 10.9, 8.42),
+        item_at("7", 313.37, 149.76, 3.108, 8.42),
+        item_at(".7", 316.478, 149.76, 4.66, 8.42),
+        item_at("2.3", 370.9, 149.76, 10.6, 8.42)
+    ], 10.0, 8.42, 612.0, 792.0, true)
+    assert lines.len() == 1
+    assert lines[0].any { p => p.item.text == "7.7" }
+    assert lines[0].all { p => !p.is_margin_line_number }
+}
+
+test "a merged item takes the trailing space of its last part" {
+    // "case" was split at a space, but "." must not see that
+    let first = item_at("case", 10.0, 100.0, 20.0, 10.0)
+    first.item.followed_by_space = true
+    let items: Vec<ProjectedTextItem> = [first, item_at("estimates", 33.0, 100.0, 45.0, 10.0), item_at(".", 78.0, 101.0, 2.0, 9.0)]
+    let lines = form_lines(items, 10.0, 10.0, 612.0, 792.0, true)
+    assert line_texts(lines[0]) == ["case estimates."]
+}
+
+test "a digit alone in the gutter is a line number" {
+    let lines = flat(form_lines([
+        item_at("left column text", 60.0, 100.0, 230.0, 10.0),
+        item_at("12", 310.0, 100.0, 8.0, 10.0),
+        item_at("right column text", 330.0, 100.0, 230.0, 10.0)
+    ], 10.0, 10.0, 612.0, 792.0, true))
+    for p in lines { assert p.is_margin_line_number == (p.item.text == "12") }
+    assert lines.any { p => p.is_margin_line_number }
+}
+
+test "a footnote marker beside text of the left column stays" {
+    let items = flat(form_lines([
+        item_at("out in Schedule J for that month.", 72.0, 195.5, 130.0, 11.0),
+        item_at("2", 318.0, 194.3, 3.0, 7.0),
+        item_at("Business days exclude public holidays.", 323.8, 195.5, 156.0, 11.0)
+    ], 10.0, 11.0, 612.0, 792.0, false))
+    assert items.all { p => !p.is_margin_line_number }
+    clean_projected_items(mut items, 612.0, 792.0)
+    assert items.any { p => p.item.text.starts_with("2") }
+}
+
+test "a lone number at the foot stays, a column of them in the gutter goes" {
+    let lone = flat(form_lines([item_at("12", 310.0, 760.0, 8.0, 10.0)], 10.0, 10.0, 612.0, 792.0, true))
+    assert lone.all { p => !p.is_margin_line_number }
+    clean_projected_items(mut lone, 612.0, 792.0)
+    assert line_texts(lone) == ["12"]
+
+    let column = flat(form_lines([
+        item_at("12", 310.0, 100.0, 8.0, 10.0),
+        item_at("12", 310.0, 120.0, 8.0, 10.0),
+        item_at("12", 310.0, 140.0, 8.0, 10.0)
+    ], 10.0, 10.0, 612.0, 792.0, true))
+    assert column.all { p => p.is_margin_line_number }
+    clean_projected_items(mut column, 612.0, 792.0)
+    assert column.is_empty()
+}
+
+test "numbers in the middle of the page don't make the page number a line number" {
+    // ticks of a chart in line, and numbers spread over the gutter
+    for x in [(310f32, 310f32), (299f32, 321f32)] {
+        let items = flat(form_lines([
+            item_at("10", x.0, 100.0, 8.0, 10.0),
+            item_at("20", x.1, 120.0, 8.0, 10.0),
+            item_at("body text", 50.0, 600.0, 200.0, 10.0),
+            item_at("12", 310.0, 760.0, 8.0, 10.0)
+        ], 10.0, 10.0, 612.0, 792.0, true))
+        assert items.any { p => p.item.text == "12" && !p.is_margin_line_number }
+        clean_projected_items(mut items, 612.0, 792.0)
+        assert items.any { p => p.item.text == "12" }
+    }
+}
+
+test "OCR numbers in the gutter go, but not the one at the foot" {
+    let raw: Vec<ProjectedTextItem> = [
+        item_at("body text", 50.0, 100.0, 200.0, 10.0)
+        item_at("12", 310.0, 120.0, 8.0, 10.0)
+        item_at("34", 310.0, 760.0, 8.0, 10.0)
+    ]
+    for p in mut raw { p.item.confidence = .Some(0.4) }
+    let items = flat(form_lines(raw, 10.0, 10.0, 612.0, 792.0, true))
+    assert items.any { p => p.item.text == "12" && p.is_margin_line_number }
+    assert items.any { p => p.item.text == "34" && !p.is_margin_line_number }
+    clean_projected_items(mut items, 612.0, 792.0)
+    assert !(items.any { p => p.item.text == "12" })
+    assert items.any { p => p.item.text == "34" }
+}
+
+/// Two runs with this height, width of the first, gap and rotation, joined into lines.
+priv fn joined_pair(left: str, right: str, h: f32, w: f32, gap: f32, rotation: f32, mono: bool) -> str {
+    let items: Vec<ProjectedTextItem> = [item_at(left, 40.0, 100.0, w, h), item_at(right, 40.0 + w + gap, 100.0, 20.0, h)]
+    for p in mut items {
+        p.item.font_height = .Some(h)
+        p.item.rotation = rotation
+        if mono { p.item.font_name = .Some("Courier") }
+    }
+    round_sizes(mut items)
+    let lines = form_lines(items, 5.0, h, 500.0, 800.0, true)
+    let text = ""
+    for p in lines[0] { text.push(p.item.text) }
+    text
+}
+
+test "gaps judged by the font's size keep word spaces and kerning" {
+    assert joined_pair("word", "next", 12.75, 35.4, -0.222, 0.0, true) == "word next"
+    assert joined_pair("word", "next", 8.0, 15.885, 0.063, 10.0, false) == "word next"
+    assert joined_pair("word", "next", 6.745, 38.1856, -0.0706, 12.0, false) == "word next"
+    assert joined_pair("r", "e", 6.9975, 2.4281, -0.0979, 0.0, false) == "re"
+    assert joined_pair("W", "ord", 6.9975, 6.602, -0.2537, 0.0, false) == "Word"
+    assert joined_pair("acti viti", "es", 16.0, 49.7824, 0.0960, 0.0, false) == "acti vities"
+    assert joined_pair("Operati", "ng", 27.0, 86.5485, -0.2592, 0.0, false) == "Operating"
+}
+
+test "text that goes on after a decimal point keeps its styled pieces" {
+    let items: Vec<ProjectedTextItem> = [
+        item_at("Reference", 10.0, 100.0, 29.8, 9.0)
+        item_at("doi.org/10", 40.2, 100.0, 39.8, 9.0)
+        item_at(".1234/example", 80.4, 100.0, 40.0, 9.0)
+    ]
+    items[1].item.underline = true
+    items[2].item.underline = true
+    round_sizes(mut items)
+    let lines = form_lines(items, 5.0, 9.0, 500.0, 800.0, true)
+    let merged: view TextItem = lines[0][0].item
+    assert merged.text.contains("doi.org/10.1234/example")
+    let pieces = ""
+    for p in merged.style_pieces { pieces.push(p.text) }
+    assert pieces.contains("doi.org/10.1234/example")
+}
+
+test "a label after overlapping OCR boxes stays apart" {
+    let items: Vec<ProjectedTextItem> = [
+        item_at("b", 9.12218, 34.08, 5.2812614, 4.799999)
+        item_at("h", 9.12218, 34.56, 3.6008606, 3.8400002)
+        item_at("Label", 13.6832695, 33.36, 60.2544, 5.040001)
+    ]
+    for p in mut items {
+        p.item.font_name = .Some("OCR")
+        p.item.font_size = .Some(p.item.height)
+        p.item.confidence = .Some(0.98)
+    }
+    round_sizes(mut items)
+    assert line_texts(flat(form_lines(items, 5.0, 5.0, 500.0, 800.0, true))) == ["bh Label"]
+}
+
+test "gaps beside OCR text count from rounded sizes" {
+    let ocr: Option<f32> = .Some(0.98)
+    for c in [(ocr, ocr), (ocr, .None), (.None, ocr)] {
+        let items: Vec<ProjectedTextItem> = [item_at("first", 40.0, 100.0, 10.4, 9.0), item_at("second", 50.2, 100.0, 12.3, 9.0)]
+        items[0].item.confidence = c.0
+        items[1].item.confidence = c.1
+        round_sizes(mut items)
+        assert line_texts(flat(form_lines(items, 5.0, 9.0, 500.0, 800.0, true))) == ["first second"]
+    }
+}
+
+test "a touching script or a run of another size is not glued to its word" {
+    for case in 0..6u64 {
+        let items: Vec<ProjectedTextItem> = [item_at("word", 40.0, 100.0, 10.2, 9.0), item_at("a", 50.2, 100.0, 3.3, 9.0)]
+        if case == 0 { items[1].item.script_geom = .Some(ScriptGeom { y: 98.0, height: 6.0 }) }
+        if case == 1 { items[1].item.sup = true }
+        if case == 2 { items[1].item.sub = true }
+        if case == 3 { items[1].item.font_size = .Some(6.0) }
+        if case == 4 { items[1].item.font_height = .Some(6.0) }
+        if case == 5 {
+            items[1].item.y += 0.2
+            items[1].orig_y += 0.2
+        }
+        round_sizes(mut items)
+        assert line_texts(flat(form_lines(items, 5.0, 9.0, 500.0, 800.0, true))) == ["word a"]
+    }
+}
+
+priv fn is_mono(text: str, flags: i32, name: str) -> bool {
+    let it = text_item(text, 0.0, 0.0, 10.0, 10.0)
+    it.font_flags = .Some(flags)
+    it.font_name = .Some(name.clone())
+    is_mono_item(it)
+}
+
+test "a fixed pitch means code only in Latin text fonts" {
+    // TeX's typewriter
+    assert is_mono("printf", 33, "CMTT10")
+    // full-width CJK is fixed pitch by design
+    assert !is_mono("規則第", 5, "MS-Mincho")
+    assert !is_mono("規則第", 33, "SomeCJKFont")
+    // a symbolic font for one letter in a text set in Times
+    assert !is_mono("č", 5, "TT288o00")
+    // the name decides whatever the flags say
+    assert is_mono("x = 1", 4, "CourierNewPSMT")
+}
+
+test "turned groups at one x follow their place, then the input" {
+    let items: Vec<ProjectedTextItem> = [
+        turned_item("bottom-first", 500.0, 300.0, 5.0, 50.0, 90.0)
+        turned_item("top-first", 500.0, 20.0, 5.0, 50.0, 270.0)
+        turned_item("top-second", 500.0, 20.0, 5.0, 50.0, 90.0)
+        turned_item("bottom-second", 500.0, 300.0, 5.0, 50.0, 270.0)
+    ]
+    handle_rotation_reading_order(mut items, 100.0)
+    items.sort_by { a, b => total_cmp(a.item.y, b.item.y) }
+    assert line_texts(items) == ["top-first", "top-second", "bottom-first", "bottom-second"]
+}
+
+test "a turned block keeps the order of its lines" {
+    // turned clockwise, lines stack from right to left; the other way, from left to right
+    for c in [(90f32, 300f32, -18f32), (270f32, 100f32, 18f32)] {
+        let items: Vec<ProjectedTextItem> = [
+            turned_item("first", c.1, 100.0, 14.0, 200.0, c.0)
+            turned_item("second", c.1 + c.2, 100.0, 14.0, 200.0, c.0)
+            turned_item("third", c.1 + c.2 * 2.0, 100.0, 14.0, 200.0, c.0)
+        ]
+        handle_rotation_reading_order(mut items, 800.0)
+        assert line_texts(items) == ["first", "second", "third"]
+    }
+}
+
+test "a turned label cut at a space is one item" {
+    // It reads from bottom to top: "Match" starts where "Exact" ends, further up.
+    let exact = turned_item("Exact", 100.0, 330.0, 7.0, 20.0, 270.0)
+    exact.item.followed_by_space = true
+    let items: Vec<ProjectedTextItem> = [
+        turned_item("Match", 100.0, 308.0, 7.0, 20.0, 270.0)
+        exact
+        // the ticks of an axis are items of their own, however close
+        turned_item("MoCo", 300.0, 330.0, 7.0, 20.0, 270.0)
+        turned_item("BYOL", 300.0, 308.0, 7.0, 20.0, 270.0)
+        item_at("42", 104.0, 325.0, 10.0, 8.0)
+        item_at("0.5", 304.0, 325.0, 12.0, 8.0)
+    ]
+    handle_rotation_reading_order(mut items, 800.0)
+    let texts = line_texts(items)
+    texts.sort()
+    assert texts == ["0.5", "42", "BYOL", "Exact Match", "MoCo"]
+}
+
+test "many turned groups lengthen the page in step, not twofold each" {
+    let page_height: f32 = 4000.0
+    let items: Vec<ProjectedTextItem> = [item_at("heading", 100.0, 40.0, 200.0, 12.0)]
+    for i in 0..30u64 {
+        let k = i.to_f32()
+        let (x, y) = (200.0 + 60.0 * k, 150.0 + 100.0 * k)
+        items.push(turned_item("m", x - 30.0, y, 6.0, 6.0, 30.0 + k))
+        items.push(turned_item("label", x, y, 10.0, 22.0, 90.0))
+    }
+    handle_rotation_reading_order(mut items, page_height)
+    let bottom: f32 = 0.0
+    for p in items { bottom = bottom.max(p.item.y + p.item.height) }
+    assert bottom < 90.0 * (page_height + 2000.0)
+}
+
+test "angles near a quarter turn snap to it" {
+    for c in [(0f32, 0i32), (90f32, 90i32), (180f32, 180i32), (270f32, 270i32), (1f32, 0i32), (88.5f32, 90i32), (271f32, 270i32)] {
+        assert canonical_rotation(c.0) == c.1
+    }
+    // just under a full turn is upright
+    for r in [358f32, 359f32, 359.5f32, 360f32, -1f32] { assert canonical_rotation(r) == 0 }
+    assert canonical_rotation(45.0) == 45
+    assert canonical_rotation(357.0) == 357
+}
+
+/// Not from LiteParse's tests: the row number next to the last one overflowed.
+test "Hebrew very far down the page doesn't stop layout" {
+    let lines = form_lines([item_at("שלום", 10.0, 5.0, 30.0, 10.0), item_at("שלום", 10.0, 1.0e20, 30.0, 10.0)],
+        6.0, 10.0, 612.0, 792.0, false)
+    assert line_texts(flat(lines)) == ["שלום", "שלום"]
+}

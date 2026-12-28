@@ -1,0 +1,245 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/projection.rs: whole pages,
+/// their lines and layout frames.
+namespace bloodparse;
+
+priv fn page_with(move text_items: Vec<TextItem>) -> Page {
+    Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items }
+}
+
+priv fn rule(x1: f32, y1: f32, x2: f32, y2: f32) -> GraphicPrimitive {
+    .Stroke { x1, y1, x2, y2, color: .None, width: 0.5 }
+}
+
+priv fn table_grid(xs: Vec<f32>, ys: Vec<f32>) -> TableGrid {
+    TableGrid {
+        rect: Rect { x: xs[0], y: ys[0], width: xs[xs.len() - 1] - xs[0], height: ys[ys.len() - 1] - ys[0] }
+        xs: xs.clone()
+        ys: ys.clone()
+    }
+}
+
+/// The lines and regions as text, to compare.
+priv fn layout_json(items: Vec<ProjectedTextItem>, lines: u64) -> (str, str) {
+    let (found, tree) = build_projected_lines(items, 612.0, 792.0, [])
+    let text = ""
+    for i in 0..lines { text.push("${std.json.encode(found[i])}\n") }
+    (text, std.json.encode(tree))
+}
+
+test "a page number of three digits leaves the body's layout alone" {
+    let items: Vec<ProjectedTextItem> = [item_at("body text", 50.0, 600.0, 200.0, 10.0)]
+    let body = layout_json(items, 1)
+    items.push(item_at("100", 300.0, 760.0, 18.0, 10.0))
+    assert !is_gutter_number_candidate(items[1], 612.0)
+    let with_footer = layout_json(items, 1)
+    assert body.0 == with_footer.0 && body.1 == with_footer.1
+    let (lines, _) = build_projected_lines(items, 612.0, 792.0, [])
+    assert lines.len() == 2 && lines[1].text == "100"
+    assert lines[1].region_path == [FOOTER_PATH]
+}
+
+test "a page number above a blank margin stands apart, a table's value does not" {
+    let items: Vec<ProjectedTextItem> = [item_at("description", 50.0, 560.0, 200.0, 10.0), item_at("67", 294.0, 605.0, 8.0, 10.0)]
+    let (lines, _) = build_projected_lines(items, 595.0, 842.0, [])
+    assert lines[lines.len() - 1].region_path == [FOOTER_PATH]
+    items[1].orig_y = 575.0
+    items[1].item.y = 575.0
+    let (near, _) = build_projected_lines(items, 595.0, 842.0, [])
+    assert near.all { l => l.region_path != [FOOTER_PATH] }
+}
+
+test "a page number under two columns leaves their regions and lines alone" {
+    let items = two_columns(5)
+    let body = layout_json(items, 10)
+    let footer = item_at("12", 304.0, 760.0, 8.0, 10.0)
+    footer.item.words.push(WordBox { text: "12", x: 304.0, y: 760.0, width: 8.0, height: 10.0 })
+    items.push(footer)
+    let with_footer = layout_json(items, 10)
+    assert body.0 == with_footer.0 && body.1 == with_footer.1
+    let (lines, _) = build_projected_lines(items, 612.0, 792.0, [])
+    let last: view ProjectedLine = lines[lines.len() - 1]
+    assert last.text == "12" && last.region_path == [FOOTER_PATH]
+    assert std.json.encode(last.spans[0]) == std.json.encode(items[10].item)
+}
+
+test "lines run down the left column first" {
+    let (lines, _) = build_projected_lines(two_columns(5), 612.0, 792.0, [])
+    assert lines.len() == 10
+    for i in 0..10u64 { assert lines[i].region_path[0] == (if i < 5 { 0 } else { 1 }) }
+}
+
+test "a title across two columns comes first, on its own" {
+    let items: Vec<ProjectedTextItem> = [item_at("Wide Centered Title Spanning Full Page", 100.0, 50.0, 412.0, 14.0)]
+    for p in move two_columns(5) {
+        p.item.y += 100.0
+        items.push(p)
+    }
+    let (lines, _) = build_projected_lines(items, 612.0, 792.0, [])
+    assert lines[0].text.contains("Title")
+    for i in 1..lines.len() { assert lines[i].region_path != lines[0].region_path }
+}
+
+const LEFT_PROSE: str = "the left column runs on with prose here"
+const RIGHT_PROSE: str = "and the right column holds prose as well"
+
+/// Rules around and between two columns of prose, which make a grid of two cells.
+priv fn framed_columns() -> Page {
+    let page = page_with([])
+    for row in 0..8u64 {
+        let y = 100.0 + row.to_f32() * 15.0
+        page.text_items.push(text_item(LEFT_PROSE, 45.0, y, 245.0, 12.0))
+        page.text_items.push(text_item(RIGHT_PROSE, 300.0, y, 255.0, 12.0))
+    }
+    page.graphics = [
+        rule(40.0, 90.0, 560.0, 90.0)
+        rule(40.0, 300.0, 560.0, 300.0)
+        rule(40.0, 90.0, 40.0, 300.0)
+        rule(295.0, 90.0, 295.0, 300.0)
+        rule(560.0, 90.0, 560.0, 300.0)
+    ]
+    page
+}
+
+test "a layout frame has many lines that fill their cell" {
+    let page = framed_columns()
+    assert is_layout_frame(table_grid([40.0, 295.0, 560.0], [90.0, 300.0]), page.text_items)
+
+    // one short value in each cell
+    let xs: Vec<f32> = [40.0, 200.0, 300.0, 400.0]
+    let ys: Vec<f32> = [90.0, 110.0, 130.0, 150.0, 170.0]
+    let values: Vec<TextItem> = []
+    for r in 0..4u64 {
+        for c in 0..3u64 { values.push(text_item("1,234.5", xs[c] + 4.0, ys[r] + 6.0, 30.0, 8.0)) }
+    }
+    assert !is_layout_frame(table_grid(xs, ys), values)
+
+    // text that wraps to three lines in each cell
+    let wrapped: Vec<TextItem> = []
+    for top in [90f32, 130f32] {
+        for line in 0..3u64 { wrapped.push(text_item("a long description", 44.0, top + 4.0 + line.to_f32() * 11.0, 150.0, 8.0)) }
+    }
+    assert !is_layout_frame(table_grid([40.0, 200.0], [90.0, 130.0, 170.0]), wrapped)
+
+    // a tall cell of short values is a column of numbers
+    let column = Vec.from_fn(10) { row => text_item("12", 44.0, 94.0 + row.to_f32() * 11.0, 12.0, 8.0) }
+    assert !is_layout_frame(table_grid([40.0, 200.0], [90.0, 210.0]), column)
+}
+
+test "a table of numbers without rules between its rows is no frame" {
+    let xs: Vec<f32> = [40.0, 140.0, 240.0, 340.0]
+    let items: Vec<TextItem> = []
+    for c in 0..3u64 {
+        items.push(text_item("CODE ELR RATIO", xs[c] + 4.0, 94.0, 90.0, 8.0))
+        for row in 0..15u64 { items.push(text_item("0005 0.957 0.41", xs[c] + 4.0, 108.0 + row.to_f32() * 12.0, 90.0, 8.0)) }
+    }
+    assert !is_layout_frame(table_grid(xs, [90.0, 300.0]), items)
+}
+
+test "a table with text in every cell is no frame" {
+    // One column lists many names that fill its cells, as prose would.
+    let xs: Vec<f32> = [40.0, 190.0, 390.0, 540.0]
+    let ys: Vec<f32> = [90.0, 110.0, 200.0, 500.0]
+    let items: Vec<TextItem> = [
+        text_item("STANDARD", 44.0, 96.0, 50.0, 8.0)
+        text_item("FORM(S)", 194.0, 96.0, 45.0, 8.0)
+        text_item("FORM NUMBER", 394.0, 96.0, 70.0, 8.0)
+        text_item("Life Insurance Policy", 44.0, 114.0, 110.0, 8.0)
+        text_item("Uniform Standards", 44.0, 126.0, 95.0, 8.0)
+        text_item("N/A", 394.0, 114.0, 20.0, 8.0)
+        text_item("Uniform Standards for", 44.0, 204.0, 115.0, 8.0)
+        text_item("Filing Revisions", 44.0, 216.0, 90.0, 8.0)
+        text_item("N/A", 394.0, 204.0, 20.0, 8.0)
+    ]
+    for row in 0..6u64 { items.push(text_item("Compact Whole Life Series", 194.0, 114.0 + row.to_f32() * 12.0, 185.0, 8.0)) }
+    for row in 0..22u64 { items.push(text_item("Term Life Revised Actuarial Memo", 194.0, 204.0 + row.to_f32() * 12.0, 185.0, 8.0)) }
+    assert !is_layout_frame(table_grid(xs, ys), items)
+    // the band inside a double rule is no row
+    assert !is_layout_frame(table_grid(xs, [90.0, 110.0, 111.5, 200.0, 500.0]), items)
+
+    // the same rules around two columns of prose, with the other cells empty
+    let prose: Vec<TextItem> = []
+    for row in 0..20u64 {
+        let y = 204.0 + row.to_f32() * 12.0
+        prose.push(text_item(LEFT_PROSE, 194.0, y, 185.0, 8.0))
+        prose.push(text_item(RIGHT_PROSE, 394.0, y, 140.0, 8.0))
+    }
+    assert is_layout_frame(table_grid(xs, ys), prose)
+}
+
+test "rules around columns of prose don't stop the cut between them" {
+    let page = framed_columns()
+    assert detect_table_grids(page.graphics, 612.0, 792.0).len() == 1
+    let parsed = project_page(page, false)
+    assert has_vertical_split(parsed.regions)
+    assert parsed.projected_lines.all { l => !(l.text.contains("left column") && l.text.contains("right column")) }
+}
+
+test "a page without text has no text" {
+    let parsed = project_page(page_with([]), false)
+    assert parsed.text.is_empty()
+    assert parsed.text_items.is_empty()
+}
+
+priv fn is_box_near(it: TextItem, x: f32, y: f32, w: f32, h: f32) -> bool {
+    (it.x - x).abs() < 0.001 && (it.y - y).abs() < 0.001 && (it.width - w).abs() < 0.01 && (it.height - h).abs() < 0.01
+}
+
+test "words that merge share one box and keep their word boxes" {
+    let a = text_item("A", 10.0, 50.25, 10.0, 8.0)
+    a.words = [WordBox { text: "A", x: 10.0, y: 50.25, width: 10.0, height: 8.0 }]
+    let b = text_item("B", 24.0, 50.26, 8.0, 7.5)
+    b.words = [WordBox { text: "B", x: 24.0, y: 50.26, width: 8.0, height: 7.5 }]
+    let parsed = project_page(page_with([a, b]), false)
+    assert parsed.text_items.len() == 1
+    assert parsed.text_items[0].text == "A B"
+    assert is_box_near(parsed.text_items[0], 10.0, 50.25, 22.0, 8.0)
+    assert parsed.text_items[0].words.map { w => w.text.clone() } == ["A", "B"]
+}
+
+test "runs that touch share one box" {
+    let parsed = project_page(page_with([text_item("ab", 40.0, 100.0, 10.2, 9.0), text_item("cd", 50.2, 100.0, 12.3, 9.0)]), false)
+    assert parsed.text_items[0].text == "abcd"
+    assert is_box_near(parsed.text_items[0], 40.0, 100.0, 22.5, 9.0)
+}
+
+test "a lone letter joins its word, and the next word stays apart" {
+    let x: f32 = 40.0
+    let items: Vec<TextItem> = []
+    for c in [("F", 4.26848f32, 0.006f32), ("inancials", 28.2f32, 1.95f32), ("Sector", 20.4f32, 0f32)] {
+        items.push(text_item(c.0, x, 100.0, c.1, 6.9975))
+        x += c.1 + c.2
+    }
+    assert has_line(project_page(page_with(items), false).text, "Financials Sector")
+}
+
+test "spans point at the page's items" {
+    let items: Vec<TextItem> = []
+    for row in 0..5u64 {
+        let y = 100.0 + row.to_f32() * 14.0
+        items.push(text_item("left${row}", 50.0, y, 200.0, 10.0))
+        items.push(text_item("right${row}", 350.0, y, 200.0, 10.0))
+    }
+    let page = project_page(page_with(items), false)
+    let seen: Vec<u64> = []
+    for line in page.projected_lines {
+        assert line.spans.len() == line.span_item_indices.len()
+        for k in 0..line.spans.len() {
+            let i = line.span_item_indices[k]
+            assert page.text_items[i].text == line.spans[k].text
+            seen.push(i)
+        }
+    }
+    seen.sort()
+    assert seen == Vec.from_fn(page.text_items.len()) { i => i }
+}
+
+test "OCR lines set so close that they overlap stay in order" {
+    // The first line of a paragraph is indented, and the boxes are taller than the lines are apart.
+    let first = text_item("Maine began to shed some of its", 137.4, 534.0, 138.5, 19.7)
+    let second = text_item("lightly used branchlines. The Claremont", 113.5, 541.3, 163.3, 19.7)
+    first.confidence = .Some(0.95)
+    second.confidence = .Some(0.95)
+    let page = Page { page_number: 1, page_width: 1224.0, page_height: 790.0, text_items: [first, second] }
+    assert project_page(page, false).projected_lines.map { l => l.text.clone() }
+        == ["Maine began to shed some of its", "lightly used branchlines. The Claremont"]
+}

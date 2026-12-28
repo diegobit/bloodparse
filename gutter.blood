@@ -1,0 +1,123 @@
+/// Line numbers printed between two columns. Ported from LiteParse
+/// crates/liteparse/src/projection.rs (`is_gutter_number_candidate` to `clean_projected_items`).
+namespace bloodparse;
+
+/// This many rows of numbers show a gutter. A lone number may be a page number.
+const MIN_GUTTER_ROWS: u64 = 3
+
+priv fn row_of(p: ProjectedTextItem) -> i32 { p.item.y.round().to_i32() }
+
+/// One or two digits just around the middle of the page. OCR may read a last zero as "O".
+priv fn is_gutter_number_candidate(p: ProjectedTextItem, page_width: f32) -> bool {
+    let center = p.item.x + p.item.width * 0.5
+    if !(center > page_width * 0.5 - 5.0 && center < page_width * 0.5 + 20.0 && p.item.width < 15.0) { return false }
+    let cs = to_chars(trimmed(to_chars(p.item.text)))
+    if cs.is_empty() || cs.len() > 3 { return false }
+    let digits: u64 = 0
+    for i in 0..cs.len() {
+        if is_ascii_digit(cs[i]) {
+            digits += 1
+        } else if cs[i] != 'O' || i != cs.len() - 1 {
+            return false
+        }
+    }
+    digits == 1 || digits == 2
+}
+
+/// Whether text stands on both sides of number `i` on its baseline, clear of it. Text within
+/// half a line height is the number's own line: a footnote marker before its note.
+priv fn is_between_text(items: Vec<ProjectedTextItem>, i: u64) -> bool {
+    let number: view TextItem = items[i].item
+    let left = false
+    let right = false
+    for j in 0..items.len() {
+        let t: view TextItem = items[j].item
+        let tol = number.height.min(t.height) * 0.5
+        if j == i || ink_count(t.text) == 0 || (t.y - number.y).abs() > tol { continue }
+        let gap_left = number.x - (t.x + t.width)
+        let gap_right = t.x - (number.x + number.width)
+        if (gap_left >= 0.0 && gap_left <= tol) || (gap_right >= 0.0 && gap_right <= tol) { return false }
+        if gap_left > tol { left = true }
+        if gap_right > tol { right = true }
+    }
+    left && right
+}
+
+/// Whether item `i` touches another on its baseline: the "7" of a cell PDFium gives as "7" and
+/// ".7" is no line number.
+priv fn is_abutting(items: Vec<ProjectedTextItem>, i: u64) -> bool {
+    let it: view TextItem = items[i].item
+    let max_gap = it.height * 0.25
+    for j in 0..items.len() {
+        let o: view TextItem = items[j].item
+        if j == i || (o.y - it.y).abs() > it.height * 0.5 { continue }
+        let right = o.x - (it.x + it.width)
+        let left = it.x - (o.x + o.width)
+        if (right >= -0.5 && right <= max_gap) || (left >= -0.5 && left <= max_gap) { return true }
+    }
+    false
+}
+
+/// Marks the line numbers of the gutter. A lone centered footer looks the same, so numbers of
+/// the PDF's own text need a repeated column or text on both sides.
+priv fn mark_gutter_numbers(mut items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32) {
+    if !(page_width > 0.0) { return }
+    let found: Vec<u64> = []
+    let rows: Set<i32> = Set.new()
+    for i in 0..items.len() {
+        if is_gutter_number_candidate(items[i], page_width) && !is_abutting(items, i) {
+            found.push(i)
+            let _ = rows.insert(row_of(items[i]))
+        }
+    }
+    for i in found {
+        if is_isolated_footer(items, i, page_width, page_height) { continue }
+        if items[i].item.confidence.is_some() || rows.len() >= MIN_GUTTER_ROWS || is_between_text(items, i) {
+            items[i].is_margin_line_number = true
+        }
+    }
+}
+
+/// Drops the gutter's numbers once the text is laid out, but for those on a line with content.
+priv fn clean_projected_items(mut items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32) {
+    let content_rows: Set<i32> = Set.new()
+    let rows: Set<i32> = Set.new()
+    let likely: Vec<bool> = []
+    for p in items {
+        if !p.is_margin_line_number { let _ = content_rows.insert(row_of(p)) }
+        let margin = p.is_margin_line_number || is_gutter_number_candidate(p, page_width)
+        if margin { let _ = rows.insert(row_of(p)) }
+        likely.push(margin)
+    }
+    let keep: Vec<bool> = []
+    for i in 0..items.len() {
+        keep.push(!likely[i] || (rows.len() < MIN_GUTTER_ROWS && !items[i].is_margin_line_number)
+            || content_rows.contains(row_of(items[i])) || is_isolated_footer(items, i, page_width, page_height))
+    }
+    if (keep.all { k => k }) { return }
+    let all = std.mem.take(mut items)
+    let i: u64 = 0
+    for p in move all {
+        if keep[i] { items.push(p) }
+        i += 1
+    }
+}
+
+/// A page number: a centered number of one to three digits below all other text. In the lower
+/// half of the page it takes a blank line above it, in the bottom tenth just a line of its own.
+/// Goes by the original boxes, which the grid does not move.
+priv fn is_isolated_footer(items: Vec<ProjectedTextItem>, i: u64, page_width: f32, page_height: f32) -> bool {
+    let p: view ProjectedTextItem = items[i]
+    if p.is_margin_line_number || p.orig_y < page_height * 0.5 { return false }
+    let center = p.orig_x + p.orig_width * 0.5
+    if center <= page_width * 0.5 - 5.0 || center >= page_width * 0.5 + 20.0 { return false }
+    let digits = to_chars(trimmed(to_chars(p.item.text)))
+    if digits.is_empty() || digits.len() > 3 || !(digits.all { c => is_ascii_digit(c) }) { return false }
+    let ratio: f32 = if p.orig_y < page_height * 0.9 { 2.0 } else { 0.5 }
+    for j in 0..items.len() {
+        let o: view ProjectedTextItem = items[j]
+        if j == i || ink_count(o.item.text) == 0 { continue }
+        if !(o.orig_y + p.orig_height.min(o.orig_height) * ratio < p.orig_y) { return false }
+    }
+    true
+}

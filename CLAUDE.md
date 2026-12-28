@@ -5,7 +5,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 ## Commands
 - `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`
 - Loop: `blood check`, `blood test` once tests exist, `blood build -o ./bp`, `scripts/compare.py`
-- `scripts/compare_items.py -v` compares every text item and page field with LiteParse's, before layout
+- `scripts/compare_items.py -v` compares every text item and page field with LiteParse's, before layout, and
+  `scripts/compare_layout.py -v` compares the pages after it
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`
@@ -28,8 +29,9 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - Port behaviour, including odd cases, and port the matching Rust unit tests with it.
 - Start each ported file with a comment naming its Rust source file.
 - `fixtures/expected` is LiteParse's own output (`--no-ocr`), and `fixtures/items` what it reads before
-  layout (made with `scripts/dump_items.rs`). Never edit either to make a check pass.
-- `tables.blood` is written by `scripts/gen_tables.py`. Text rules work on `Vec<u32>` characters, where the
-  Rust counts bytes.
+  layout (made with `scripts/dump_items.rs`); `fixtures/layout` is the pages after layout, gzipped (made with
+  `scripts/dump_layout.rs`). Never edit any of them to make a check pass.
+- `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
+  `Vec<u32>` characters, where the Rust counts bytes.
 - The reference builds with `cargo build --release -p liteparse --no-default-features`, with
   `PDFIUM_LIB_PATH` and `PDFIUM_INCLUDE_PATH` set to the full paths of `vendor/lib` and `vendor/include`.

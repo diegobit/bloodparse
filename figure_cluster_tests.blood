@@ -1,0 +1,102 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/figure_cluster.rs.
+namespace bloodparse;
+
+priv fn filled_box(x: f32, y: f32, w: f32, h: f32) -> GraphicPrimitive {
+    .Rect { bbox: Rect { x, y, width: w, height: h }, fill: .None, stroke: .None }
+}
+
+/// Numbers that look random, the same in every run.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state = (d.state * 1103515245 + 12345) % 2147483648
+    d.state >> 8
+}
+
+priv fn Dice.range(mut d: Dice, from: f32, to: f32) -> f32 { from + (d.next() % 100000).to_f32() / 100000.0 * (to - from) }
+
+/// Up to 200 boxes on and off a page, with two pairs far away: one at the gap, one just past it.
+priv fn random_boxes(seed: u64) -> Vec<Rect> {
+    let d = Dice { state: seed * 7919 + 1 }
+    let out = far_pairs()
+    for _ in 0..d.next() % 200 {
+        let most: f32 = match d.next() % 4 { 0 => 40.0, 1 => 600.0, _ => 80.0 }
+        out.push(Rect { x: d.range(-120.0, 740.0), y: d.range(-120.0, 900.0), width: d.range(0.5, most), height: d.range(0.5, most) })
+    }
+    out
+}
+
+priv fn far_pairs() -> Vec<Rect> {
+    [1000f32, 1022f32, 1300f32, 1322.01f32].to_vec().map { x => Rect { x, y: -1000.0, width: 12.0, height: 12.0 } }
+}
+
+/// For each box, the first box of its cluster.
+priv fn cluster_firsts(move parent: Vec<u64>) -> Vec<u64> {
+    let roots: Vec<u64> = []
+    for i in 0..parent.len() { roots.push(uf_find(mut parent, i)) }
+    roots.map { r => roots.find_index { o => o == r } ?? 0 }
+}
+
+test "clusters by squares of the page are those of all pairs" {
+    for seed in 0..60u64 {
+        let boxes = random_boxes(seed)
+        let parent = Vec.from_fn(boxes.len()) { i => i }
+        for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                if is_near(boxes[i], boxes[j], FIG_CLUSTER_GAP_PT) { uf_union(mut parent, i, j) }
+            }
+        }
+        assert cluster_firsts(cluster_boxes(boxes, 612.0, 792.0)) == cluster_firsts(parent)
+    }
+}
+
+test "boxes just at the gap are one cluster" {
+    let boxes = far_pairs()
+    assert is_near(boxes[0], boxes[1], FIG_CLUSTER_GAP_PT)
+    assert !is_near(boxes[2], boxes[3], FIG_CLUSTER_GAP_PT)
+    assert cluster_firsts(cluster_boxes(boxes, 612.0, 792.0)) == [0, 0, 2, 3]
+}
+
+test "a page without paths has no figures" {
+    assert detect_figure_rects([], [], 612.0, 792.0).is_empty()
+}
+
+test "a long thin line is no figure" {
+    assert detect_figure_rects([rule(100.0, 400.0, 500.0, 400.0)], [], 612.0, 792.0).is_empty()
+}
+
+/// 30 short strokes, `dx` and `dy` apart, as in a chart.
+priv fn add_strokes(mut g: Vec<GraphicPrimitive>, x0: f32, y0: f32, dx: f32, dy: f32, w: f32, h: f32) {
+    for i in 0..6u64 {
+        for j in 0..5u64 {
+            let (x, y) = (x0 + i.to_f32() * dx, y0 + j.to_f32() * dy)
+            g.push(rule(x, y, x + w, y + h))
+        }
+    }
+}
+
+test "many strokes close together are a figure" {
+    let g: Vec<GraphicPrimitive> = []
+    add_strokes(mut g, 100.0, 200.0, 30.0, 25.0, 20.0, 15.0)
+    let figures = detect_figure_rects(g, [], 612.0, 792.0)
+    assert figures.len() == 1
+    assert figures[0] == Rect { x: 100.0, y: 200.0, width: 170.0, height: 115.0 }
+}
+
+test "strokes far apart are two figures" {
+    let g: Vec<GraphicPrimitive> = []
+    add_strokes(mut g, 50.0, 100.0, 25.0, 20.0, 18.0, 12.0)
+    add_strokes(mut g, 400.0, 500.0, 25.0, 20.0, 18.0, 12.0)
+    assert detect_figure_rects(g, [], 612.0, 792.0).len() == 2
+}
+
+test "a large box alone is a figure, the page's background is not" {
+    assert detect_figure_rects([filled_box(100.0, 300.0, 200.0, 100.0)], [], 612.0, 792.0).len() == 1
+    assert detect_figure_rects([filled_box(0.0, 0.0, 612.0, 792.0)], [], 612.0, 792.0).is_empty()
+}
+
+test "a box full of text is no figure" {
+    let text = Vec.from_fn(8) { row => text_item("lorem ipsum dolor", 105.0, 105.0 + row.to_f32() * 12.0, 190.0, 10.0) }
+    assert detect_figure_rects([filled_box(100.0, 100.0, 200.0, 100.0)], text, 612.0, 792.0).is_empty()
+}
