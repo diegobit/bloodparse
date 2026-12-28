@@ -1,0 +1,303 @@
+/// The fixed encodings of TeX's math fonts: LaTeX for the glyph codes PDFium has no Unicode for.
+/// Ported from LiteParse crates/liteparse/src/tex_math/encodings.rs.
+///
+/// Some entries are marks for the code that puts the formula together: "ACC:" before the name of
+/// an accent, "SQRT" for a root sign, "NOT" for a slash through the next symbol, "MAPSTO" for the
+/// foot of an arrow.
+namespace bloodparse;
+
+@derive(Copy, Eq, Show)
+pub enum TexEncoding {
+    /// Letters, as in cmmi.
+    Oml
+    /// Symbols, as in cmsy.
+    Oms
+    /// Large and growing signs, as in cmex.
+    Omx
+    Msam
+    /// The two fonts of the mathabx package.
+    Matha
+    Mathx
+}
+
+/// OMS from code 0, and from 91.
+const OMS_LOW: [str; 65] = [
+    "-", r"\cdot", r"\times", r"\ast", r"\div", r"\diamond", r"\pm", r"\mp", r"\oplus", r"\ominus", r"\otimes",
+    r"\oslash", r"\odot", r"\bigcirc", r"\circ", r"\bullet", r"\asymp", r"\equiv", r"\subseteq", r"\supseteq",
+    r"\leq", r"\geq", r"\preceq", r"\succeq", r"\sim", r"\approx", r"\subset", r"\supset", r"\ll", r"\gg", r"\prec",
+    r"\succ", r"\leftarrow", r"\to", r"\uparrow", r"\downarrow", r"\leftrightarrow", r"\nearrow", r"\searrow",
+    r"\simeq", r"\Leftarrow", r"\Rightarrow", r"\Uparrow", r"\Downarrow", r"\Leftrightarrow", r"\nwarrow",
+    r"\swarrow", r"\propto", "'", r"\infty", r"\in", r"\ni", r"\triangle", r"\triangledown", "NOT", "MAPSTO",
+    r"\forall", r"\exists", r"\neg", r"\emptyset", r"\Re", r"\Im", r"\top", r"\perp", r"\aleph",
+]
+const OMS_HIGH: [str; 37] = [
+    r"\cup", r"\cap", r"\uplus", r"\wedge", r"\vee", r"\vdash", r"\dashv", r"\lfloor", r"\rfloor", r"\lceil",
+    r"\rceil", r"\{", r"\}", r"\langle", r"\rangle", "|", r"\|", r"\updownarrow", r"\Updownarrow", r"\setminus",
+    r"\wr", r"\surd", r"\amalg", r"\nabla", r"\int", r"\sqcup", r"\sqcap", r"\sqsubseteq", r"\sqsupseteq", r"\S",
+    r"\dagger", r"\ddagger", r"\P", r"\clubsuit", r"\diamondsuit", r"\heartsuit", r"\spadesuit",
+]
+const OML_GREEK: [str; 40] = [
+    r"\Gamma", r"\Delta", r"\Theta", r"\Lambda", r"\Xi", r"\Pi", r"\Sigma", r"\Upsilon", r"\Phi", r"\Psi", r"\Omega",
+    r"\alpha", r"\beta", r"\gamma", r"\delta", r"\epsilon", r"\zeta", r"\eta", r"\theta", r"\iota", r"\kappa",
+    r"\lambda", r"\mu", r"\nu", r"\xi", r"\pi", r"\rho", r"\sigma", r"\tau", r"\upsilon", r"\phi", r"\chi", r"\psi",
+    r"\omega", r"\varepsilon", r"\vartheta", r"\varpi", r"\varrho", r"\varsigma", r"\varphi",
+]
+const OMX_DELIMITERS: [str; 16] = [
+    "(", ")", "[", "]", r"\lfloor", r"\rfloor", r"\lceil", r"\rceil", r"\{", r"\}", r"\langle", r"\rangle", "|",
+    r"\|", "/", r"\backslash",
+]
+
+/// LaTeX for a glyph's code. `.None` when the encoding has no such code.
+priv fn tex_symbol(e: TexEncoding, code: u32) -> Option<str> {
+    match e {
+        .Oml => oml_symbol(code)
+        .Oms => oms_symbol(code)
+        .Omx => omx_symbol(code)
+        .Msam => msam_symbol(code)
+        .Matha => matha_symbol(code)
+        .Mathx => mathx_symbol(code)
+    }
+}
+
+priv fn oms_symbol(code: u32) -> Option<str> {
+    if code <= 64 { return .Some(OMS_LOW[code.to_u64()].clone()) }
+    if code >= 91 && code <= 127 { .Some(OMS_HIGH[(code - 91).to_u64()].clone()) } else { .None }
+}
+
+/// Large delimiters read as plain ones. Of a tall delimiter made of pieces, the top one stands for
+/// it and the others for nothing.
+priv fn omx_symbol(code: u32) -> Option<str> {
+    if code < 16 { return .Some(OMX_DELIMITERS[code.to_u64()].clone()) }
+    match code {
+        16 | 18 | 32 | 48 => .Some("(")
+        17 | 19 | 33 | 49 => .Some(")")
+        20 | 34 | 50 | 104 => .Some("[")
+        21 | 35 | 51 | 105 => .Some("]")
+        22 | 36 | 106 => .Some(r"\lfloor")
+        23 | 37 | 107 => .Some(r"\rfloor")
+        24 | 38 | 108 => .Some(r"\lceil")
+        25 | 39 | 109 => .Some(r"\rceil")
+        26 | 40 | 56 | 110 => .Some(r"\{")
+        27 | 41 | 57 | 111 => .Some(r"\}")
+        28 | 42 | 68 => .Some(r"\langle")
+        29 | 43 | 69 => .Some(r"\rangle")
+        30 | 44 | 46 => .Some("/")
+        31 | 45 | 47 => .Some(r"\backslash")
+        52 | 53 | 54 | 55 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 => .Some("")
+        70 | 71 => .Some(r"\bigsqcup")
+        72 | 73 => .Some(r"\oint")
+        74 | 75 => .Some(r"\bigodot")
+        76 | 77 => .Some(r"\bigoplus")
+        78 | 79 => .Some(r"\bigotimes")
+        80 | 88 => .Some(r"\sum")
+        81 | 89 => .Some(r"\prod")
+        82 | 90 => .Some(r"\int")
+        83 | 91 => .Some(r"\bigcup")
+        84 | 92 => .Some(r"\bigcap")
+        85 | 93 => .Some(r"\biguplus")
+        86 | 94 => .Some(r"\bigwedge")
+        87 | 95 => .Some(r"\bigvee")
+        96 | 97 => .Some(r"\coprod")
+        98 | 99 | 100 => .Some("ACC:widehat")
+        101 | 102 | 103 => .Some("ACC:widetilde")
+        112 | 113 | 114 | 115 | 116 => .Some("SQRT")
+        _ => .None
+    }
+}
+
+/// Letters are not listed: they stand for themselves.
+priv fn oml_symbol(code: u32) -> Option<str> {
+    if code < 40 { return .Some(OML_GREEK[code.to_u64()].clone()) }
+    match code {
+        58 => .Some(".")
+        59 => .Some(",")
+        60 => .Some("<")
+        61 => .Some("/")
+        62 => .Some(">")
+        63 => .Some(r"\star")
+        64 => .Some(r"\partial")
+        91 => .Some(r"\flat")
+        92 => .Some(r"\natural")
+        93 => .Some(r"\sharp")
+        96 => .Some(r"\ell")
+        123 => .Some(r"\imath")
+        124 => .Some(r"\jmath")
+        125 => .Some(r"\wp")
+        126 => .Some("ACC:vec")
+        _ => .None
+    }
+}
+
+/// The AMS symbols that documents use.
+priv fn msam_symbol(code: u32) -> Option<str> {
+    match code {
+        3 => .Some(r"\square")
+        4 => .Some(r"\blacksquare")
+        6 => .Some(r"\Diamond")
+        54 | 44 => .Some(r"\leqslant")
+        62 => .Some(r"\geqslant")
+        38 => .Some(r"\gtrsim")
+        45 => .Some(r"\eqslantless")
+        46 => .Some(r"\lesssim")
+        _ => .None
+    }
+}
+
+/// From `mathabx.dcl`.
+priv fn matha_symbol(code: u32) -> Option<str> {
+    match code {
+        0x00 => .Some("+")
+        0x01 => .Some("-")
+        0x02 => .Some(r"\times")
+        0x03 => .Some(r"\div")
+        0x04 => .Some(r"\cdot")
+        0x05 => .Some(r"\circ")
+        0x06 => .Some(r"\ast")
+        0x07 => .Some(r"\ast")
+        0x08 => .Some(r"\pm")
+        0x09 => .Some(r"\mp")
+        0x0A => .Some(r"\ltimes")
+        0x0B => .Some(r"\rtimes")
+        0x0C => .Some(r"\diamond")
+        0x0D => .Some(r"\bullet")
+        0x0E => .Some(r"\star")
+        0x10 => .Some("=")
+        0x11 => .Some(r"\equiv")
+        0x12 => .Some(r"\sim")
+        0x13 => .Some(r"\approx")
+        0x14 => .Some(r"\simeq")
+        0x15 => .Some(r"\cong")
+        0x16 => .Some(r"\asymp")
+        0x17 => .Some("|")
+        0x18 => .Some(r"\neq")
+        0x20 => .Some(r"\neg")
+        0x21 => .Some(r"\ll")
+        0x22 => .Some(r"\gg")
+        0x24 => .Some(r"\vdash")
+        0x25 => .Some(r"\dashv")
+        0x31 => .Some("'")
+        0x32 => .Some("''")
+        0x33 => .Some("'''")
+        0x35 => .Some(r"\flat")
+        0x36 => .Some(r"\natural")
+        0x37 => .Some(r"\sharp")
+        0x38 => .Some(r"\infty")
+        0x39 => .Some(r"\propto")
+        0x3A => .Some(r"\dagger")
+        0x3B => .Some(r"\ddagger")
+        0x3E => .Some(r"\amalg")
+        0x3F => .Some("SQRT")
+        0x40 => .Some(r"\forall")
+        0x42 => .Some(r"\partial")
+        0x44 => .Some(r"\exists")
+        0x45 => .Some(r"\nexists")
+        0x48 => .Some(r"\emptyset")
+        0x4A => .Some(r"\top")
+        0x4B => .Some(r"\perp")
+        0x50 => .Some(r"\in")
+        0x51 => .Some(r"\ni")
+        0x52 => .Some(r"\notin")
+        0x58 => .Some(r"\cap")
+        0x59 => .Some(r"\cup")
+        0x5A => .Some(r"\uplus")
+        0x5B => .Some(r"\sqcap")
+        0x5C => .Some(r"\sqcup")
+        0x5E => .Some(r"\wedge")
+        0x5F => .Some(r"\vee")
+        0x60 => .Some(r"\oplus")
+        0x61 => .Some(r"\ominus")
+        0x62 => .Some(r"\otimes")
+        0x64 => .Some(r"\odot")
+        0x6D => .Some(r"\oslash")
+        0x70 => .Some("(")
+        0x71 => .Some(")")
+        0x72 => .Some("[")
+        0x73 => .Some("]")
+        0x74 => .Some(r"\{")
+        0x75 => .Some(r"\}")
+        0x78 => .Some(r"\langle")
+        0x79 => .Some(r"\rangle")
+        0x7A => .Some(r"\setminus")
+        0x7B => .Some("/")
+        0x7C => .Some("|")
+        0x7D => .Some(r"\|")
+        0x7F => .Some("NOT")
+        0x80 => .Some(r"\subset")
+        0x81 => .Some(r"\supset")
+        0x84 => .Some(r"\subseteq")
+        0x85 => .Some(r"\supseteq")
+        0x88 | 0x8A => .Some(r"\subsetneq")
+        0x89 | 0x8B => .Some(r"\supsetneq")
+        0x98 => .Some(r"\triangleleft")
+        0x99 => .Some(r"\triangleright")
+        0xA0 => .Some("<")
+        0xA1 => .Some(">")
+        0xA4 | 0xA8 => .Some(r"\leq")
+        0xA5 | 0xA9 => .Some(r"\geq")
+        0xC0 => .Some(r"\lesssim")
+        0xC1 => .Some(r"\gtrsim")
+        0xD0 => .Some(r"\leftarrow")
+        0xD1 => .Some(r"\to")
+        0xD2 => .Some(r"\uparrow")
+        0xD3 => .Some(r"\downarrow")
+        0xD4 => .Some(r"\nwarrow")
+        0xD5 => .Some(r"\nearrow")
+        0xD6 => .Some(r"\swarrow")
+        0xD7 => .Some(r"\searrow")
+        0xD8 => .Some(r"\leftrightarrow")
+        0xD9 => .Some(r"\updownarrow")
+        0xDD => .Some("-")
+        0xDE => .Some("MAPSTO")
+        0xE0 => .Some(r"\leftharpoonup")
+        0xE1 => .Some(r"\rightharpoonup")
+        0xF0 => .Some(r"\Leftarrow")
+        0xF1 => .Some(r"\Rightarrow")
+        0xF2 => .Some(r"\Uparrow")
+        0xF3 => .Some(r"\Downarrow")
+        0xF4 => .Some(r"\Leftrightarrow")
+        0xF5 => .Some(r"\Updownarrow")
+        _ => .None
+    }
+}
+
+/// Large operators, growing delimiters, roots and wide accents.
+priv fn mathx_symbol(code: u32) -> Option<str> {
+    match code {
+        0x00 | 0x01 | 0x02 | 0x03 | 0x04 => .Some("(")
+        0x07 => .Some("|")
+        0x08 | 0x09 | 0x0A | 0x0B | 0x0C => .Some(")")
+        0x0F => .Some(r"\|")
+        0x10 | 0x11 | 0x12 | 0x13 | 0x14 => .Some("[")
+        0x18 | 0x19 | 0x1A | 0x1B | 0x1C => .Some("]")
+        0x20 | 0x21 | 0x22 | 0x23 | 0x24 => .Some(r"\{")
+        0x28 | 0x29 | 0x2A | 0x2B | 0x2C => .Some(r"\}")
+        0x40 => .Some(r"\langle")
+        0x44 => .Some(r"\rangle")
+        0x48 => .Some(r"\backslash")
+        0x50 | 0x51 | 0x52 | 0x53 => .Some(r"\lceil")
+        0x54 | 0x55 | 0x56 | 0x57 => .Some(r"\rceil")
+        0x58 | 0x59 | 0x5A | 0x5B => .Some(r"\lfloor")
+        0x5C | 0x5D | 0x5E | 0x5F => .Some(r"\rfloor")
+        0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 => .Some("SQRT")
+        0x70 => .Some("ACC:widehat")
+        0x72 => .Some("ACC:widetilde")
+        0x73 => .Some("ACC:overline")
+        0x93 => .Some(r"\bigcap")
+        0x94 => .Some(r"\bigcup")
+        0x95 => .Some(r"\biguplus")
+        0x97 => .Some(r"\bigsqcup")
+        0x99 => .Some(r"\bigwedge")
+        0x9A => .Some(r"\bigvee")
+        0xB0 => .Some(r"\sum")
+        0xB1 => .Some(r"\prod")
+        0xB2 => .Some(r"\coprod")
+        0xB3 => .Some(r"\int")
+        0xB4 => .Some(r"\iint")
+        0xB5 => .Some(r"\iiint")
+        0xB6 => .Some(r"\oint")
+        0xC0 => .Some(r"\bigoplus")
+        0xC2 => .Some(r"\bigotimes")
+        0xC4 => .Some(r"\bigodot")
+        _ => .None
+    }
+}

@@ -1,0 +1,268 @@
+/// Fractions, overlines, square roots, and the limits of big operators. Ported from LiteParse
+/// crates/liteparse/src/tex_math/structures.rs.
+///
+/// Thin rules draw the first three. They are taken narrowest first, so an inner fraction is done
+/// before the one that holds it: its glyphs become one stand-in glyph with the finished LaTeX.
+namespace bloodparse;
+
+/// A thin horizontal rule. `y` is measured from the page's bottom, y up.
+@derive(Copy)
+pub struct TexRule { x0: f32, x1: f32, y: f32 }
+
+/// The rule a box in viewport points draws, if it is thin and wide enough to be one.
+pub fn TexRule.of(b: RectF, page_h: f32) -> Option<TexRule> {
+    if b.bottom - b.top <= 1.2 && b.right - b.left >= 1.5 {
+        .Some(TexRule { x0: b.left, x1: b.right, y: page_h - (b.top + b.bottom) / 2.0 })
+    } else {
+        .None
+    }
+}
+
+priv fn TexRule.width(r: TexRule) -> f32 { r.x1 - r.x0 }
+
+/// The LaTeX of glyphs that make a formula of their own, such as a numerator.
+priv fn part_tex(mut p: TexGlyphs, gs: [u64]) -> str {
+    let sorted = gs.to_vec()
+    sort_by_left(p, mut sorted)
+    let kept = attach_accents(mut p, sorted)
+    if kept.is_empty() { return "" }
+    let size = largest_size(p, kept)
+    let base = middle_base(p, kept, 0.92 * size)
+    build_tex(p, kept, base, size)
+}
+
+/// Puts one glyph with this LaTeX in place of `parts`.
+priv fn fold_glyphs(
+    mut p: TexGlyphs, mut live: Vec<u64>, tex: str, parts: [u64], across: (f32, f32), base: f32, size: f32, role: Option<TexRole>,
+) {
+    let g = TexGlyph {
+        c: 0, font: TexFont {}, role, size, base, x0: across.0, x1: across.1, top: std.f32.MAX, bottom: std.f32.MIN
+        loose_top: std.f32.MAX, loose_bottom: std.f32.MIN, stand_in: true
+    }
+    let sources: Vec<u64> = []
+    for i in parts {
+        let part = p.all[i]
+        g.top = g.top.min(part.top)
+        g.bottom = g.bottom.max(part.bottom)
+        g.loose_top = g.loose_top.min(part.loose_top)
+        g.loose_bottom = g.loose_bottom.max(part.loose_bottom)
+        for s in p.parts[i].sources { sources.push(s) }
+    }
+    live.retain { i => !(parts.any { x => x == i }) }
+    live.push(p.all.len())
+    p.all.push(g)
+    p.parts.push(TexPart { tex: tex.clone(), sources })
+}
+
+/// The glyphs stacked right above or below a rule, within its width: the nearest baseline and its
+/// scripts. Much larger glyphs are the next line of text.
+priv fn stacked_on(p: TexGlyphs, live: [u64], r: TexRule, h: f32, above: bool) -> Vec<u64> {
+    let near: Vec<u64> = []
+    let first: Option<u64> = .None
+    for i in live {
+        let g = p.all[i]
+        if !(r.x0 - 0.8 <= tex_mid(g) && tex_mid(g) <= r.x1 + 0.8) { continue }
+        let fits = if above {
+            h - g.bottom >= r.y - 0.6 && g.base - r.y < 1.6 * g.size
+        } else {
+            h - g.top <= r.y + 0.6 && r.y - (h - g.top) < 0.9 * g.size
+        }
+        if !fits { continue }
+        near.push(i)
+        let nearer = if first is .Some(f) {
+            if above { g.base < p.all[f].base } else { h - g.top > h - p.all[f].top }
+        } else {
+            true
+        }
+        if nearer { first = .Some(i) }
+    }
+    let .Some(f) = first else { return [] }
+    let nearest = p.all[f]
+    let size = std.f32.MIN
+    for i in near {
+        let g = p.all[i]
+        let beside = if above { g.base <= nearest.base + 0.4 * g.size } else { h - g.top >= h - nearest.top - 0.4 * g.size }
+        if beside { size = size.max(g.size) }
+    }
+    let base = if above { std.f32.MAX } else { std.f32.MIN }
+    for i in near {
+        let g = p.all[i]
+        if g.size >= 0.85 * size { base = if above { base.min(g.base) } else { base.max(g.base) } }
+    }
+    near.retain { i =>
+        let g = p.all[i]
+        g.size <= 1.15 * size && base - 0.45 * size <= g.base && g.base <= base + 0.6 * size
+    }
+    near
+}
+
+/// Whether the glyphs hold a word of running text, as in table cells above and below a rule:
+/// three or more letters of the text font that don't name an operator.
+priv fn has_word(p: TexGlyphs, gs: [u64]) -> bool {
+    let sorted = gs.to_vec()
+    sort_by_left(p, mut sorted)
+    let from: u64 = 0
+    for k in 0..sorted.len() + 1 {
+        if k < sorted.len() && is_text_letter(p.all[sorted[k]]) { continue }
+        if k - from >= 3 && !is_tex_operator(tex_word(p, sorted[from..k])) { return true }
+        from = k + 1
+    }
+    false
+}
+
+priv fn is_radical(p: TexGlyphs, i: u64) -> bool {
+    p.all[i].c == '√' || p.parts[i].tex == "SQRT" || p.parts[i].tex == r"\surd" || p.parts[i].tex == r"\surd "
+}
+
+/// Folds the fractions, square roots and overlines the rules draw. Gives back the glyphs left.
+priv fn fold_rules(mut p: TexGlyphs, move live: Vec<u64>, rules: [TexRule], h: f32) -> Vec<u64> {
+    if live.is_empty() || rules.is_empty() { return live }
+    let body = middle_size(p, live)
+    let sorted = rules.to_vec()
+    sorted.sort_by { a, b => total_cmp(a.width(), b.width()) }
+    for r in sorted {
+        // LiteParse takes every page to be US Letter here, 612 points wide
+        if r.width() > 0.6 * 612.0 { continue }
+        if fold_root(mut p, mut live, r, h) { continue }
+        let over = stacked_on(p, live, r, h, true)
+        let under = stacked_on(p, live, r, h, false)
+        if fold_fraction(mut p, mut live, r, over, under, body) { continue }
+        fold_overline(mut p, mut live, r, under, body, h)
+    }
+    live
+}
+
+/// Folds a radical sign whose top right meets the rule's left end, with what is under the rule.
+priv fn fold_root(mut p: TexGlyphs, mut live: Vec<u64>, r: TexRule, h: f32) -> bool {
+    let signs: Vec<u64> = []
+    for i in live {
+        let g = p.all[i]
+        if is_radical(p, i) && (g.x1 - r.x0).abs() < 1.5 && (h - g.top - r.y).abs() < 0.35 * g.size + 1.5 { signs.push(i) }
+    }
+    if signs.is_empty() { return false }
+    let under: Vec<u64> = []
+    for i in live {
+        let g = p.all[i]
+        if signs.contains(i) || !(r.x0 - 0.5 <= tex_mid(g) && tex_mid(g) <= r.x1 + 0.5) { continue }
+        if h - g.top <= r.y + 0.6 && r.y - (h - g.top) < 1.6 * g.size { under.push(i) }
+    }
+    if under.is_empty() { return false }
+    let size = largest_size(p, under)
+    let base = middle_base(p, under, 0.85 * size)
+    under.retain { i => base - 0.6 * size <= p.all[i].base && p.all[i].base <= base + 0.8 * size }
+    let tex = "\\sqrt{${part_tex(mut p, under)}}"
+    let x0 = p.all[signs[0]].x0
+    for i in signs { under.push(i) }
+    fold_glyphs(mut p, mut live, tex, under, (x0, r.x1), base, size, .Some(.Letter))
+    true
+}
+
+/// Folds what is above and below the rule when one is as wide as it, and both are centred on it.
+priv fn fold_fraction(mut p: TexGlyphs, mut live: Vec<u64>, r: TexRule, over: [u64], under: [u64], body: f32) -> bool {
+    if over.is_empty() || under.is_empty() { return false }
+    let (n0, n1) = tex_extent(p, over)
+    let (d0, d1) = tex_extent(p, under)
+    let wide = (n1 - n0).max(d1 - d0)
+    let x = (r.x0 + r.x1) / 2.0
+    let off = 0.15 * r.width() + 1.5
+    let centred = ((n0 + n1) / 2.0 - x).abs() < off && ((d0 + d1) / 2.0 - x).abs() < off
+    let tolerance = (0.3 * body).max(3.0)
+    if !(r.width() - tolerance <= wide && wide <= r.width() + 1.0) || !centred || has_word(p, over) || has_word(p, under) {
+        return false
+    }
+    let top = part_tex(mut p, over)
+    let bottom = part_tex(mut p, under)
+    let parts = over.to_vec()
+    for i in under { parts.push(i) }
+    // a fraction within a line has its parts at script size, about 0.7 of the fraction's
+    let part = largest_size(p, parts)
+    let size = if part >= 0.92 * body { part } else { body.min(part / 0.7) }
+    let tex = "\\frac{$top}{$bottom}"
+    fold_glyphs(mut p, mut live, tex, parts, (r.x0, r.x1), r.y - 0.25 * size, size, .Some(.Letter))
+    true
+}
+
+/// Folds math right under the rule and as wide as it.
+priv fn fold_overline(mut p: TexGlyphs, mut live: Vec<u64>, r: TexRule, under: [u64], body: f32, h: f32) {
+    if under.is_empty() { return }
+    let (x0, x1) = tex_extent(p, under)
+    let close = under.any { i => r.y - (h - p.all[i].top) < 0.45 * p.all[i].size + 1.0 }
+    let math = under.any { i => p.all[i].role.is_some() }
+    let top = std.f32.MAX
+    for i in under { top = top.min(p.all[i].top) }
+    let as_wide = (x1 - x0 - r.width()).abs() < (0.3 * body).max(2.5)
+    if !close || !math || !as_wide || !(r.y - (h - top) < 0.5 * body) { return }
+    let tex = "\\overline{${part_tex(mut p, under)}}"
+    let size = largest_size(p, under)
+    fold_glyphs(mut p, mut live, tex, under, (x0, x1), middle_base(p, under, 0.85 * size), size, .Some(.Letter))
+}
+
+/// The command of a big operator, which carries its limits above and below in display style.
+priv fn big_operator(p: TexGlyphs, i: u64) -> Option<str> {
+    match p.all[i].c {
+        0 => {}
+        '∑' => return .Some(r"\sum")
+        '∏' => return .Some(r"\prod")
+        '∫' => return .Some(r"\int")
+        '∮' => return .Some(r"\oint")
+        _ => return .None
+    }
+    let tex = trimmed(to_chars(p.parts[i].tex))
+    match tex {
+        r"\sum" | r"\prod" | r"\coprod" | r"\bigcup" | r"\bigcap" | r"\bigsqcup" | r"\bigoplus" | r"\bigotimes" => .Some(tex)
+        r"\bigvee" | r"\bigwedge" | r"\int" | r"\oint" => .Some(tex)
+        _ => .None
+    }
+}
+
+/// Folds the limits above and below big operators into them, before they would make lines of their
+/// own. Gives back the glyphs left.
+priv fn fold_limits(mut p: TexGlyphs, move live: Vec<u64>, h: f32) -> Vec<u64> {
+    if live.is_empty() { return live }
+    let body = middle_size(p, live)
+    let operators: Vec<u64> = []
+    for i in live {
+        if big_operator(p, i).is_some() && (p.all[i].role == .Some(.Large) || p.all[i].size >= 0.9 * body) { operators.push(i) }
+    }
+    for at in operators {
+        if !live.contains(at) { continue }
+        let op = p.all[at]
+        let em = op.size.max(body)
+        // limits like i=1 can be wider than the operator
+        let (left, right) = (op.x0 - 0.85 * em, op.x1 + 0.85 * em)
+        let below: Vec<u64> = []
+        let nearest_below = std.f32.MIN
+        for i in live {
+            let g = p.all[i]
+            if i == at || !(g.size < 0.88 * em) || !(left <= tex_mid(g) && tex_mid(g) <= right) { continue }
+            if h - g.top <= h - op.bottom + 0.35 * em && h - op.bottom - (h - g.top) < 1.1 * em {
+                below.push(i)
+                nearest_below = nearest_below.max(g.base)
+            }
+        }
+        // only the baseline nearest the operator
+        below.retain { i => (nearest_below - p.all[i].base).abs() <= 0.45 * em }
+        let above: Vec<u64> = []
+        let nearest_above = std.f32.MAX
+        for i in live {
+            let g = p.all[i]
+            if i == at || below.contains(i) || !(g.size < 0.88 * em) || !(left <= tex_mid(g) && tex_mid(g) <= right) { continue }
+            if h - g.bottom >= h - op.top - 0.35 * em && h - g.bottom - (h - op.top) < 1.1 * em {
+                above.push(i)
+                nearest_above = nearest_above.min(g.base)
+            }
+        }
+        above.retain { i => (p.all[i].base - nearest_above).abs() <= 0.45 * em }
+        if below.is_empty() && above.is_empty() { continue }
+        let tex = big_operator(p, at) ?? ""
+        let parts: Vec<u64> = [at]
+        if !below.is_empty() { push_script(mut tex, "_", part_tex(mut p, below)) }
+        if !above.is_empty() { push_script(mut tex, "^", part_tex(mut p, above)) }
+        for i in below { parts.push(i) }
+        for i in above { parts.push(i) }
+        // the role stays, so that a cmex operator still finds its line by hanging from it
+        let across = tex_extent(p, parts)
+        fold_glyphs(mut p, mut live, tex, parts, across, op.base, op.size, op.role)
+    }
+    live
+}

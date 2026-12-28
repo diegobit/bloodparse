@@ -1,0 +1,354 @@
+/// TeX's math fonts by name, and the LaTeX for the characters in them. Ported from LiteParse
+/// crates/liteparse/src/tex_math/mod.rs.
+namespace bloodparse;
+
+/// What a math font holds.
+@derive(Copy, Eq, Show)
+pub enum TexRole { Letter, Symbol, Blackboard, Large, Fraktur, Script, Calligraphic }
+
+/// What a font's name tells of it.
+@derive(Copy, Default)
+pub struct TexFont {
+    /// `.None` for a text font.
+    role: Option<TexRole> = .None
+    /// Set when the font follows cmmi, cmsy or cmex: a glyph without Unicode is read through it,
+    /// and a capital in an OMS font is calligraphic.
+    encoding: Option<TexEncoding> = .None
+    /// One of the Computer Modern text faces, which hold the upright Greek capitals.
+    text_face: bool = false
+    bold: bool = false
+    /// The same, or a "Medi" cut, which is the bold of the URW fonts.
+    bold_or_medium: bool = false
+    italic: bool = false
+    open_type_math: bool = false
+}
+
+pub fn TexFont.of(name: str) -> TexFont {
+    let f = tex_family(name)
+    let (role, encoding) = tex_font_kind(f)
+    let bold = f == "CMB" || f.contains("BX") || f.ends_with("BOLD") || f.ends_with("-B")
+    TexFont {
+        role
+        encoding
+        text_face: f == "CMR" || f == "CMBX" || f == "CMSL" || f == "CMTI"
+        bold
+        bold_or_medium: bold || f.contains("MEDI")
+        italic: f.contains("ITAL") || f.ends_with("TI") || f.ends_with("SL") || f.ends_with("-I") || f.contains("OBLIQUE")
+        open_type_math: is_open_type_math(f)
+    }
+}
+
+/// Whether the font makes its page one set by TeX: it follows a TeX encoding, or is an OpenType
+/// math font or one of the AMS, Euler and rsfs alphabets. Word's Symbol font, and the rules of
+/// its tables, would otherwise read as math.
+pub fn TexFont.marks_tex(f: TexFont) -> bool {
+    f.encoding.is_some() || f.open_type_math
+        || f.role is .Some(.Blackboard) | .Some(.Fraktur) | .Some(.Calligraphic) | .Some(.Script)
+}
+
+/// Whether the font's Unicode map is usually wrong, so that only its codes can be trusted.
+pub fn TexFont.needs_codes(f: TexFont) -> bool { f.encoding is .Some(.Matha) | .Some(.Mathx) }
+
+/// The font's family: no subset tag, "-Regular" or size, in capitals ("ABCDEF+CMMI10" is "CMMI").
+priv fn tex_family(name: str) -> str {
+    let up = std.text.upper(after_subset_tag(name))
+    let end = up.len()
+    if up.ends_with("-REGULAR") { end -= 8 }
+    while end > 0 && is_ascii_digit(up.byte(end - 1).to_u32()) { end -= 1 }
+    let kept: view str = up[..end]
+    kept.to_owned()
+}
+
+/// What follows each of `prefixes` that `f` starts with.
+priv fn tails(f: str, prefixes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefixes {
+        if f.starts_with(p) {
+            let rest: view str = f[p.len()..]
+            out.push(rest.to_owned())
+        }
+    }
+    out
+}
+
+priv fn starts_with_any(f: str, prefixes: [str]) -> bool { prefixes.any { p => f.starts_with(p) } }
+
+/// The math fonts by family, looked for in this order.
+priv fn tex_font_kind(f: str) -> (Option<TexRole>, Option<TexEncoding>) {
+    // the tx and px families
+    let tx = tails(f, ["TX", "RTX", "PX", "RPX"])
+    let newer = tails(f, ["TX", "RTX", "PX", "RPX", "NEWTX"])
+    let letters = tails(f, ["TX", "RTX", "PX", "RPX", "NEWTX", "ZX", "NTX"])
+    match f {
+        "CMMI" | "CMMIB" | "LMMATHITALIC" | "MLMMATHITALIC" | "CMBRMI" => return (.Some(.Letter), .Some(.Oml))
+        _ => {}
+    }
+    if (letters.any { r => r.starts_with("MI") || r.starts_with("BMI") }) { return (.Some(.Letter), .Some(.Oml)) }
+    match f {
+        "EURM" | "EURB" | "PAZOMATH-ITALIC" | "STIXMATH-ITALIC" => return (.Some(.Letter), .None)
+        _ => {}
+    }
+    if f.contains("MATHITALIC") { return (.Some(.Letter), .None) }
+    match f {
+        "CMSY" | "CMBSY" | "LMMATHSYMBOLS" | "TXBSY" | "TXBSYS" => return (.Some(.Symbol), .Some(.Oms))
+        _ => {}
+    }
+    if (newer.any { r => r == "SY" || r == "SYS" }) { return (.Some(.Symbol), .Some(.Oms)) }
+    if (tx.any { r => r == "SYB" }) || f == "MSBM" || f == "BBOLD" || starts_with_any(f, ["DSROM", "BBM", "PAZOMATHBLACKBOARDBOLD"]) {
+        return (.Some(.Blackboard), .None)
+    }
+    match f {
+        "CMEX" | "LMMATHEXTENSION" | "EUEX" | "YHCMEX" => return (.Some(.Large), .Some(.Omx))
+        _ => {}
+    }
+    if f.contains("EXTENSION") || (newer.any { r => r == "EX" || r == "EXA" || r == "EXS" || r == "EXAS" }) {
+        return (.Some(.Large), .Some(.Omx))
+    }
+    match f {
+        "MSAM" => return (.Some(.Symbol), .Some(.Msam))
+        "TEX-MATHA" => return (.Some(.Symbol), .Some(.Matha))
+        "TEX-MATHX" => return (.Some(.Large), .Some(.Mathx))
+        "EUFM" | "EUFB" => return (.Some(.Fraktur), .None)
+        _ => {}
+    }
+    if starts_with_any(f, ["RSFS", "STIXMATHSCRIPT"]) { return (.Some(.Script), .None) }
+    if f == "EUSM" || f == "EUSB" || f.starts_with("STIXMATHCALLIGRAPHY") { return (.Some(.Calligraphic), .None) }
+    if f.starts_with("BOONDOXDOUBLESTRUCK") { return (.Some(.Blackboard), .None) }
+    if is_open_type_math(f) { return (.Some(.Letter), .None) }
+    let symbols = match f {
+        "TEX-MATH" | "TEX-MATHB" | "TEX-MATHC" | "LASY" | "WASY" | "OAMATHSYMBOLS" | "STIXMATH-REGULAR" => true
+        _ => false
+    }
+    if symbols || (tx.any { r => r == "SYA" || r == "SYC" }) || starts_with_any(f, ["MNSYMBOL", "STANDARDSYML", "ESINT", "STMARY"])
+        || f.ends_with("SYMBOL") || f.ends_with("SYMBOL-") || (f.starts_with("MATHDESIGN") && f.contains("SYMBOL")) {
+        return (.Some(.Symbol), .None)
+    }
+    (.None, .None)
+}
+
+priv fn is_open_type_math(f: str) -> bool {
+    f.ends_with("MODERNMATH") || (f.starts_with("TEXGYRE") && f.ends_with("MATH"))
+        || starts_with_any(f, ["STIXTWOMATH", "XITSMATH", "ASANAMATH", "CAMBRIAMATH", "LIBERTINUST1MATH", "LIBERTINUSMATH"])
+}
+
+/// The name of a Greek letter's command.
+priv fn tex_greek(c: u32) -> Option<str> {
+    match c {
+        'α' => .Some("alpha")
+        'β' => .Some("beta")
+        'γ' => .Some("gamma")
+        'δ' => .Some("delta")
+        'ϵ' => .Some("epsilon")
+        'ε' => .Some("varepsilon")
+        'ǫ' => .Some("epsilon")
+        'ζ' => .Some("zeta")
+        'η' => .Some("eta")
+        'θ' => .Some("theta")
+        'ϑ' => .Some("vartheta")
+        'ι' => .Some("iota")
+        'κ' => .Some("kappa")
+        'λ' => .Some("lambda")
+        0x00B5 | 0x03BC => .Some("mu")
+        'ν' => .Some("nu")
+        'ξ' => .Some("xi")
+        'π' => .Some("pi")
+        'ϖ' => .Some("varpi")
+        'ρ' => .Some("rho")
+        'ϱ' => .Some("varrho")
+        'σ' => .Some("sigma")
+        'ς' => .Some("varsigma")
+        'τ' => .Some("tau")
+        'υ' => .Some("upsilon")
+        'φ' | 'ϕ' => .Some("phi")
+        'χ' => .Some("chi")
+        'ψ' => .Some("psi")
+        'ω' => .Some("omega")
+        'Γ' => .Some("Gamma")
+        0x2206 | 0x0394 => .Some("Delta")
+        'Θ' => .Some("Theta")
+        'Λ' => .Some("Lambda")
+        'Ξ' => .Some("Xi")
+        'Π' => .Some("Pi")
+        'Σ' => .Some("Sigma")
+        'Υ' => .Some("Upsilon")
+        'Φ' => .Some("Phi")
+        'Ψ' => .Some("Psi")
+        'Ω' | 0x2126 => .Some("Omega")
+        _ => .None
+    }
+}
+
+/// The LaTeX for a symbol.
+priv fn tex_symbol_char(c: u32) -> Option<str> {
+    match c {
+        '∈' => .Some(r"\in")
+        '∉' => .Some(r"\notin")
+        '≤' | '⩽' => .Some(r"\leq")
+        '≥' | '⩾' => .Some(r"\geq")
+        '≠' => .Some(r"\neq")
+        '≈' => .Some(r"\approx")
+        '∼' | '~' => .Some(r"\sim")
+        '≃' => .Some(r"\simeq")
+        '≡' => .Some(r"\equiv")
+        '∝' => .Some(r"\propto")
+        '≪' => .Some(r"\ll")
+        '≫' => .Some(r"\gg")
+        '⊂' => .Some(r"\subset")
+        '⊆' => .Some(r"\subseteq")
+        '⊃' => .Some(r"\supset")
+        '⊇' => .Some(r"\supseteq")
+        '∪' => .Some(r"\cup")
+        '∩' => .Some(r"\cap")
+        '∞' => .Some(r"\infty")
+        '∂' => .Some(r"\partial")
+        '∇' => .Some(r"\nabla")
+        '±' => .Some(r"\pm")
+        '∓' => .Some(r"\mp")
+        '×' => .Some(r"\times")
+        0x00B7 | 0x22C5 => .Some(r"\cdot")
+        '÷' => .Some(r"\div")
+        0x2217 | 0x02DA => .Some(r"\ast")
+        '◦' | '∘' => .Some(r"\circ")
+        '→' => .Some(r"\to")
+        '←' => .Some(r"\leftarrow")
+        '↔' => .Some(r"\leftrightarrow")
+        '⇒' => .Some(r"\Rightarrow")
+        '⇐' => .Some(r"\Leftarrow")
+        '⇔' => .Some(r"\Leftrightarrow")
+        '↦' => .Some(r"\mapsto")
+        '∀' => .Some(r"\forall")
+        '∃' => .Some(r"\exists")
+        '¬' => .Some(r"\neg")
+        '∧' => .Some(r"\wedge")
+        '∨' => .Some(r"\vee")
+        '∅' => .Some(r"\emptyset")
+        '∑' => .Some(r"\sum")
+        '∏' => .Some(r"\prod")
+        '∫' => .Some(r"\int")
+        '∮' => .Some(r"\oint")
+        '⊗' => .Some(r"\otimes")
+        '⊕' => .Some(r"\oplus")
+        '∥' | '‖' => .Some(r"\|")
+        '⟨' => .Some(r"\langle")
+        '⟩' => .Some(r"\rangle")
+        '⌊' => .Some(r"\lfloor")
+        '⌋' => .Some(r"\rfloor")
+        '⌈' => .Some(r"\lceil")
+        '⌉' => .Some(r"\rceil")
+        '…' => .Some(r"\ldots")
+        '⋯' => .Some(r"\cdots")
+        '−' => .Some("-")
+        '′' => .Some("'")
+        '{' => .Some(r"\{")
+        '}' => .Some(r"\}")
+        '\\' | '∖' => .Some(r"\setminus")
+        '†' => .Some(r"\dagger")
+        '⊤' => .Some(r"\top")
+        '⊥' => .Some(r"\perp")
+        'ℓ' => .Some(r"\ell")
+        'ı' => .Some(r"\imath")
+        'ȷ' => .Some(r"\jmath")
+        '≺' => .Some(r"\prec")
+        '≻' => .Some(r"\succ")
+        '⪯' | '≼' => .Some(r"\preceq")
+        '♯' | '#' => .Some(r"\#")
+        '%' => .Some(r"\%")
+        '&' => .Some(r"\&")
+        '_' => .Some(r"\_")
+        '^' => .Some(r"\hat{}")
+        '⊢' => .Some(r"\vdash")
+        '|' => .Some("|")
+        '√' => .Some(r"\surd")
+        'ℝ' => .Some(r"\mathbb{R}")
+        'ℕ' => .Some(r"\mathbb{N}")
+        'ℤ' => .Some(r"\mathbb{Z}")
+        'ℚ' => .Some(r"\mathbb{Q}")
+        'ℂ' => .Some(r"\mathbb{C}")
+        '⊊' => .Some(r"\subsetneq")
+        '≜' => .Some(r"\triangleq")
+        '≔' => .Some(":=")
+        '⟶' => .Some(r"\longrightarrow")
+        '⟹' => .Some(r"\Longrightarrow")
+        '↪' => .Some(r"\hookrightarrow")
+        '⇀' => .Some(r"\rightharpoonup")
+        // the slash of a negated relation
+        0x0338 => .Some("NOT")
+        // the top piece of a tall bracket stands for it
+        0xF8EB => .Some("(")
+        0xF8EE => .Some("[")
+        0xF8F1 => .Some(r"\{")
+        0xF8F6 => .Some(")")
+        0xF8F9 => .Some("]")
+        0xF8FC => .Some(r"\}")
+        // the middle and lower pieces of tall brackets
+        0xF8EC | 0xF8ED | 0xF8EF | 0xF8F0 | 0xF8F2 | 0xF8F3 | 0xF8F4 | 0xF8F5 | 0xF8F7 | 0xF8F8 => .Some("")
+        0xF8FA | 0xF8FB | 0xF8FD | 0xF8FE | 0xF8E5 => .Some("")
+        '⋆' => .Some(r"\star")
+        '⋄' => .Some(r"\diamond")
+        '□' => .Some(r"\square")
+        '△' => .Some(r"\triangle")
+        _ => .None
+    }
+}
+
+/// The name of the accent a character draws by itself.
+priv fn tex_accent(c: u32) -> Option<str> {
+    match c {
+        'ˆ' | '^' => .Some("hat")
+        '˜' | '~' => .Some("tilde")
+        '¯' => .Some("bar")
+        '˙' => .Some("dot")
+        '¨' => .Some("ddot")
+        '´' => .Some("acute")
+        '`' => .Some("grave")
+        'ˇ' => .Some("check")
+        '˘' => .Some("breve")
+        0x20D7 => .Some("vec")
+        _ => .None
+    }
+}
+
+const TEX_GREEK_UP: [str; 25] = [
+    "A", "B", r"\Gamma", r"\Delta", "E", "Z", "H", r"\Theta", "I", "K", r"\Lambda", "M", "N", r"\Xi", "O", r"\Pi", "P",
+    r"\Theta", r"\Sigma", "T", r"\Upsilon", r"\Phi", "X", r"\Psi", r"\Omega",
+]
+const TEX_GREEK_LOW: [str; 32] = [
+    r"\alpha", r"\beta", r"\gamma", r"\delta", r"\varepsilon", r"\zeta", r"\eta", r"\theta", r"\iota", r"\kappa",
+    r"\lambda", r"\mu", r"\nu", r"\xi", "o", r"\pi", r"\rho", r"\varsigma", r"\sigma", r"\tau", r"\upsilon", r"\varphi",
+    r"\chi", r"\psi", r"\omega", r"\partial", r"\epsilon", r"\vartheta", r"\kappa", r"\phi", r"\varrho", r"\varpi",
+]
+/// The command for each Latin alphabet of the block from U+1D400, in the order of the block; ""
+/// for plain letters. "-" marks those LiteParse doesn't read: bold Fraktur, and bold sans-serif on.
+const TEX_ALPHABETS: [str; 13] = [
+    r"\mathbf", "", r"\mathbf", r"\mathcal", r"\mathcal", r"\mathfrak", r"\mathbb", "-", "", "-", "-", "-", "-",
+]
+
+/// The LaTeX for a letter or digit that OpenType math fonts have a character of its own for.
+priv fn tex_math_alphanumeric(c: u32) -> Option<str> {
+    match c {
+        0x210E => return .Some("h")
+        0x210B => return .Some(r"\mathcal{H}")
+        0x2110 => return .Some(r"\mathcal{I}")
+        0x2112 => return .Some(r"\mathcal{L}")
+        0x211B => return .Some(r"\mathcal{R}")
+        0x212C => return .Some(r"\mathcal{B}")
+        0x2130 => return .Some(r"\mathcal{E}")
+        0x2131 => return .Some(r"\mathcal{F}")
+        0x2133 => return .Some(r"\mathcal{M}")
+        _ => {}
+    }
+    if c >= 0x1D400 && c <= 0x1D6A3 {
+        let command = TEX_ALPHABETS[((c - 0x1D400) / 52).to_u64()]
+        if command == "-" { return .None }
+        let letter = from_chars([fold_math_alphanumeric(c)])
+        return .Some(if command.is_empty() { letter } else { "$command{$letter}" })
+    }
+    // the bold, italic and bold italic Greek alphabets
+    if c >= 0x1D6A8 && c <= 0x1D755 {
+        let k = ((c - 0x1D6A8) % 58).to_u64()
+        if k < 25 { return .Some(TEX_GREEK_UP[k].clone()) }
+        return if k == 25 { .None } else { .Some(TEX_GREEK_LOW[k - 26].clone()) }
+    }
+    if c >= 0x1D7CE && c <= 0x1D7FF { return .Some(from_chars([fold_math_alphanumeric(c)])) }
+    .None
+}

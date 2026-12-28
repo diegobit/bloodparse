@@ -55,7 +55,8 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage
     let g = read_geometry(page)
     let links = if options.links { page_links(doc, page, g) } else { [] }
     let bounds: Option<Rect> = if options.content_bounds { content_bounds(page, g) } else { .None }
-    let graphics = page_graphics(page, g.view)
+    let paths = page_paths(page, g)
+    let graphics = paths.graphics
     let struct_nodes = page_struct_nodes(doc, page, g.view)
     let image_refs = page_image_refs(page, g, index.to_u64() + 1)
     // lines and links are matched to words, so read those even if the caller doesn't want them
@@ -67,17 +68,17 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage
     let items: Vec<TextItem> = []
     let flattened = false
     if rects.is_empty() {
-        items = read_items(doc, page, g, text)?
+        items = read_items(doc, page, g, paths.rules, text)?
     } else {
         // PDFium keeps only one of two texts that start at the same point, so a field's value can
         // knock out the page's own text under it: read that first
-        let before = if text_lies_under(page, g, rects) { read_items(doc, page, g, text)? } else { [] }
+        let before = if text_lies_under(page, g, rects) { read_items(doc, page, g, paths.rules, text)? } else { [] }
         flattened = flatten_widgets(page)
         Pdfium.close_page(page)
         open = false
         let .Some(flat) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
         defer Pdfium.close_page(flat)
-        items = read_items(doc, flat, with_view_of(flat, g), text)?
+        items = read_items(doc, flat, with_view_of(flat, g), paths.rules, text)?
         restore_covered_text(mut items, before, rects)
     }
     let _ = repair_text_items(mut items)
@@ -104,10 +105,10 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage
     ExtractedPage { page: out, flattened }
 }
 
-priv fn read_items(doc: Doc, page: PageH, g: PageGeometry, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } fails { ParseError } {
+priv fn read_items(doc: Doc, page: PageH, g: PageGeometry, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } fails { ParseError } {
     let .Some(text) = Pdfium.load_text(page) else { fail .Pdf(.OperationFailed) }
     defer Pdfium.close_text(text)
-    page_text_items(page, text, g, reads_right_to_left(doc), options)
+    page_text_items(page, text, g, reads_right_to_left(doc), rules, options)
 }
 
 /// Puts back the page's own text that a form field's value knocked out. Text that is still

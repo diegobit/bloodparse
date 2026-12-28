@@ -4,7 +4,7 @@ Line counts are LiteParse's Rust without its unit tests.
 
 ## Done
 - [x] Call PDFium from Blood with no C glue
-- [x] Text and JSON equal to LiteParse's, byte for byte, on all 14 fixtures (2 of those have no text without OCR)
+- [x] Text and JSON equal to LiteParse's, byte for byte, on all 15 fixtures (2 of those have no text without OCR)
 - [x] Core types and config
 - [x] Extraction, but for the parts listed in step 1
 - [x] Layout
@@ -16,9 +16,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Extraction: fonts, rotation, clipping, encoding repair, form values (`extract.rs`, about 6,500), with
       links, underlines, right-to-left order and tagged structure. Text items and page fields equal LiteParse's
       on every fixture (`scripts/compare_items.py`)
+- [x] Math set by TeX, turned into LaTeX (`tex_math/`, about 2,500). Text and JSON were also equal on 72 papers from
+      arXiv
 - [ ] Extraction, what is left:
-  - Math set by TeX, which LiteParse turns into LaTeX (`tex_math.rs`, about 2,700). Such formulas come out as
-    loose symbols, and the text around them is cut differently
   - The opt-in extras: image files, vector graphics, annotations, form field and structure tree lists, and
     the lookup of unknown glyphs by their outline (LiteParse's `LITEPARSE_FONT_DB_DIR`, ignored here so far)
   - The document metadata, which LiteParse gives its library callers but not its command line

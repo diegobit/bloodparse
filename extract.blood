@@ -34,7 +34,7 @@ pub struct PageSource {
     chars: Vec<RawChar>
     /// The place of each character's font in the font table.
     fonts: Vec<Option<u64>>
-    /// Characters that clips hide.
+    /// Characters that clips hide, and those that formulas stand for.
     hidden: Set<u64>
     tracking: Tracking
     skip_invisible: bool
@@ -61,8 +61,9 @@ priv struct SpaceLog {
 /// glyph itself told what it is.
 priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
 
-/// The text items of a page, in the order they are drawn.
-pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_to_left: bool, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } {
+/// The text items of a page, in the order they are drawn, then its formulas. `rules` are the thin
+/// lines its paths draw, such as fraction bars.
+pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } {
     let chars = read_chars(text)
     if chars.is_empty() { return [] }
     let table = FontTable {}
@@ -94,6 +95,10 @@ pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_t
         chars
         fonts
     }
+    let formulas = page_formulas(source, table, rules)
+    for f in formulas {
+        for i in f.chars { let _ = source.hidden.insert(i) }
+    }
     let actual = ActualTextOrder {}
     if (source.chars.any { c => c.kind == CHAR_ACTUAL_TEXT && (is_rtl_char(c.unicode) || is_combining_mark(c.unicode)) }) {
         source.order = actual.line_order(page, source.chars)
@@ -112,6 +117,7 @@ pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_t
         spaces.checks.clear()
         items = extract_pass(source, mut table, mut actual, mut dropped, mut spaces)
     }
+    for f in formulas { items.push(f.to_item()) }
     items
 }
 

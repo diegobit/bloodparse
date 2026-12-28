@@ -25,6 +25,10 @@ fn main() {
         if c.is_uppercase() && !has_lower { println!("U {}", c as u32) }
         if c.is_lowercase() && (has_lower || !has_upper) { println!("L {}", c as u32) }
         if has_lower && !c.is_uppercase() { println!("T {}", c as u32) }
+        if c.to_uppercase().count() > 1 {
+            let all: Vec<String> = c.to_uppercase().map(|u| (u as u32).to_string()).collect();
+            println!("W {} {}", c as u32, all.join(" "))
+        }
     }
 }
 """
@@ -35,9 +39,10 @@ def rust_sets():
         (pathlib.Path(d) / "chars.rs").write_text(RUST)
         subprocess.run(["rustc", "-O", "chars.rs"], cwd=d, check=True)
         out = subprocess.run(["./chars"], cwd=d, check=True, capture_output=True, text=True).stdout
-    sets = {k: set() for k in "NULT"}
+    sets = {k: set() for k in "NULTW"}
     for line in out.splitlines():
-        sets[line[0]].add(int(line[2:]))
+        numbers = tuple(map(int, line[2:].split()))
+        sets[line[0]].add(numbers if line[0] == "W" else numbers[0])
     return sets
 
 
@@ -92,6 +97,8 @@ table("NUMBERS", "First and last of each run of numeric characters above ASCII."
 table("UPPER_ONLY", "The same for uppercase letters without a lowercase form.", ranges(lambda c: c in sets["U"]))
 table("LOWER_ONLY", "The same for lowercase letters without an uppercase form.", ranges(lambda c: c in sets["L"]))
 table("TITLE_CASE", "The same for letters with a lowercase form that are not uppercase, such as \u01c5.", ranges(lambda c: c in sets["T"]))
+long = [(w + (0, 0))[:4] for w in sorted(sets["W"])]
+table("LONG_CAPITALS", "Letters whose uppercase form is longer than a character, each with its two or three (or 0).", long)
 blob("AGL", "LiteParse's subset of the Adobe Glyph List: `name=code points`, sorted.", [f"{n}={hexes(t)}" for n, t in names])
 blob("LIGATURE_LETTERS", "The letters each Arabic or Hebrew presentation ligature stands for (NFKC).", sorted(hexes(l) for l in letters if len(l) > 1))
 

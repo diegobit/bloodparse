@@ -14,26 +14,41 @@ const FLAG_HIDDEN: i32 = 2
 const FLAG_NO_VIEW: i32 = 32
 const FLATTEN_SUCCESS: i32 = 1
 
-/// What layout needs of the page's paths: a box for each filled one, however it is shaped, and
-/// a line for each straight piece of a stroked one. Curves are left out.
-pub fn page_graphics(page: PageH, view: Matrix) -> Vec<GraphicPrimitive> needs { Pdfium } {
-    let out: Vec<GraphicPrimitive> = []
-    for o in page_objects(page) { collect_graphics(mut out, o, Matrix {}, view, 0) }
+pub struct PagePaths {
+    /// What layout needs: a box for each filled path, however it is shaped, and a line for each
+    /// straight piece of a stroked one. Curves are left out.
+    graphics: Vec<GraphicPrimitive>
+    /// The thin horizontal ones, for formulas.
+    rules: Vec<TexRule>
+}
+
+pub fn page_paths(page: PageH, g: PageGeometry) -> PagePaths needs { Pdfium } {
+    let out = PagePaths { graphics: [], rules: [] }
+    for o in page_objects(page) { collect_paths(mut out, o, Matrix {}, g, 0) }
     out
 }
 
-priv fn collect_graphics(mut out: Vec<GraphicPrimitive>, obj: ObjH, parent: Matrix, view: Matrix, depth: u64) needs { Pdfium } {
+priv fn collect_paths(mut out: PagePaths, obj: ObjH, parent: Matrix, g: PageGeometry, depth: u64) needs { Pdfium } {
     let kind = Pdfium.object_type(obj)
     if kind == OBJ_FORM {
         if depth >= MAX_FORM_DEPTH { return }
         let m = compose(parent, object_matrix(obj) ?? Matrix {})
-        for child in form_objects(obj) { collect_graphics(mut out, child, m, view, depth + 1) }
+        for child in form_objects(obj) { collect_paths(mut out, child, m, g, depth + 1) }
         return
     }
     if kind != OBJ_PATH { return }
     let .Some(b) = object_bounds(obj) else { return }
     let (fill, stroke) = (0i32, 0i32)
-    if Pdfium.path_mode(obj, mut fill, mut stroke) == 0 { return }
+    let _ = Pdfium.path_mode(obj, mut fill, mut stroke)
+    let width: f32 = 0.0
+    if stroke != 0 { let _ = Pdfium.object_stroke_width(obj, mut width) }
+    // the object's box is in the units of the form it is in
+    let bbox = g.view.bounds(page_box(parent, b))
+    // PDFium widens a stroked path's box by the stroke's width on every side
+    let pad = width.max(0.0)
+    let (left, top) = (bbox.left + pad, bbox.top + pad)
+    let line = RectF { left, top, right: (bbox.right - pad).max(left), bottom: (bbox.bottom - pad).max(top) }
+    if TexRule.of(line, g.height) is .Some(r) { out.rules.push(r) }
     let (red, green, blue, alpha) = (0u32, 0u32, 0u32, 0u32)
     let stroke_color: Option<str> = .None
     // PDFium has a stroke colour for unstroked paths too (black by default), which would read
@@ -44,13 +59,9 @@ priv fn collect_graphics(mut out: Vec<GraphicPrimitive>, obj: ObjH, parent: Matr
     if fill != 0 {
         let color: Option<str> = .None
         if Pdfium.object_fill(obj, mut red, mut green, mut blue, mut alpha) != 0 { color = .Some(argb_hex(red, green, blue, alpha)) }
-        // the object's box is in the units of the form it is in
-        let on_page = page_box(parent, b)
-        out.push(.Rect { bbox: view.bounds(on_page).to_rect(), fill: color, stroke: stroke_color.clone() })
+        out.graphics.push(.Rect { bbox: bbox.to_rect(), fill: color, stroke: stroke_color.clone() })
     }
     if stroke == 0 { return }
-    let width: f32 = 0.0
-    let _ = Pdfium.object_stroke_width(obj, mut width)
     let own = compose(parent, object_matrix(obj) ?? Matrix {})
     let last: Option<(f32, f32)> = .None
     let start: Option<(f32, f32)> = .None
@@ -58,13 +69,13 @@ priv fn collect_graphics(mut out: Vec<GraphicPrimitive>, obj: ObjH, parent: Matr
         let .Some(handle) = Pdfium.path_segment(obj, i) else { continue }
         let .Some(s) = read_segment(handle) else { continue }
         let on_page = own.apply(s.x, s.y)
-        let p = view.apply(on_page.0, on_page.1)
+        let p = g.view.apply(on_page.0, on_page.1)
         if s.kind == SEG_MOVE {
             start = .Some(p)
         } else if s.kind == SEG_LINE {
-            if last is .Some(q) { out.push(.Stroke { x1: q.0, y1: q.1, x2: p.0, y2: p.1, color: stroke_color.clone(), width }) }
+            if last is .Some(q) { out.graphics.push(.Stroke { x1: q.0, y1: q.1, x2: p.0, y2: p.1, color: stroke_color.clone(), width }) }
             if s.close && start is .Some(q) && (p.0 - q.0).hypot(p.1 - q.1) > 0.01 {
-                out.push(.Stroke { x1: p.0, y1: p.1, x2: q.0, y2: q.1, color: stroke_color.clone(), width })
+                out.graphics.push(.Stroke { x1: p.0, y1: p.1, x2: q.0, y2: q.1, color: stroke_color.clone(), width })
             }
         } else if s.kind != SEG_CURVE {
             continue

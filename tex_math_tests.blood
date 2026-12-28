@@ -1,0 +1,241 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/tex_math/mod.rs.
+namespace bloodparse;
+
+test "a font's family has no subset tag, size or Regular" {
+    assert tex_family("ABCDEF+CMMI10") == "CMMI"
+    assert tex_family("LMMathItalic10-Regular") == "LMMATHITALIC"
+    assert tex_family("MSBM10") == "MSBM"
+}
+
+test "font names tell what math fonts hold" {
+    assert tex_font_kind("CMMI") == (.Some(.Letter), .Some(.Oml))
+    assert tex_font_kind("CMSY") == (.Some(.Symbol), .Some(.Oms))
+    assert tex_font_kind("CMEX") == (.Some(.Large), .Some(.Omx))
+    assert tex_font_kind("MSBM") == (.Some(.Blackboard), .None)
+    assert tex_font_kind("MSAM") == (.Some(.Symbol), .Some(.Msam))
+    assert tex_font_kind("CMR") == (.None, .None)
+    assert tex_font_kind("TIMES-ROMAN") == (.None, .None)
+}
+
+test "mathabx fonts are read by their codes" {
+    assert TexFont.of("IVSNAB+TeX-matha10").needs_codes()
+    assert TexFont.of("KJSWVS+TeX-mathx10").needs_codes()
+    assert !TexFont.of("ABCDEF+CMMI10").needs_codes()
+    assert tex_font_kind("TEX-MATHA") == (.Some(.Symbol), .Some(.Matha))
+    assert tex_font_kind("TEX-MATHX") == (.Some(.Large), .Some(.Mathx))
+    assert tex_symbol(.Matha, 0x70) == .Some("(")
+    assert tex_symbol(.Matha, 0x10) == .Some("=")
+    assert tex_symbol(.Matha, 0xD1) == .Some(r"\to")
+    assert tex_symbol(.Matha, 0x50) == .Some(r"\in")
+    assert tex_symbol(.Mathx, 0xB0) == .Some(r"\sum")
+}
+
+test "Unicode's math letters become LaTeX" {
+    assert tex_math_alphanumeric('𝛼') == .Some(r"\alpha")
+    assert tex_math_alphanumeric('𝐸') == .Some("E")
+    assert tex_math_alphanumeric('𝑽') == .Some(r"\mathbf{V}")
+    assert tex_math_alphanumeric('𝑥') == .Some("x")
+    assert tex_math_alphanumeric('a').is_none()
+}
+
+/// Adds a glyph to a page 800 points high. Text longer than a character is LaTeX.
+priv fn add_tex_glyph(mut p: TexGlyphs, text: str, font: str, size: f32, base: f32, x0: f32, x1: f32) {
+    let cs = to_chars(text)
+    let f = TexFont.of(font)
+    let (top, bottom) = (800.0 - (base + size * 0.75), 800.0 - (base - size * 0.25))
+    p.all.push(TexGlyph {
+        c: if cs.len() == 1 { cs[0] } else { 0 }
+        font: f, role: f.role, size, base, x0, x1, top, bottom, loose_top: top, loose_bottom: bottom
+    })
+    p.parts.push(TexPart { tex: if cs.len() == 1 { "" } else { text.clone() } })
+}
+
+/// A line of glyphs, each with its font, size, baseline, left and right edge.
+priv fn glyph_line(glyphs: [(str, str, f32, f32, f32, f32)]) -> TexGlyphs {
+    let p = TexGlyphs { all: [], parts: [] }
+    for g in glyphs { add_tex_glyph(mut p, g.0, g.1, g.2, g.3, g.4, g.5) }
+    p
+}
+
+priv fn all_places(p: TexGlyphs) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.all.len() { out.push(i) }
+    out
+}
+
+test "scripts go under and over what they follow" {
+    let p = glyph_line([
+        ("x", "CMMI", 10.0, 100.0, 0.0, 5.0)
+        ("i", "CMMI", 7.0, 98.0, 5.0, 8.0)
+        ("2", "CMR", 7.0, 104.0, 8.0, 11.0)
+    ])
+    assert build_tex(p, all_places(p), 100.0, 10.0) == "x_{i}^{2}"
+}
+
+test "primes stay outside a superscript's braces" {
+    let p = glyph_line([("f", "CMMI", 10.0, 100.0, 0.0, 5.0), ("′", "CMSY", 7.0, 104.0, 5.0, 7.0)])
+    assert build_tex(p, all_places(p), 100.0, 10.0) == "f'"
+}
+
+test "a footnote mark after a word is no superscript" {
+    let name = glyph_line([
+        ("K", "CMR", 10.0, 100.0, 0.0, 7.0)
+        ("i", "CMR", 10.0, 100.0, 7.0, 10.0)
+        ("m", "CMR", 10.0, 100.0, 10.0, 18.0)
+        ("∗", "CMSY", 7.0, 104.0, 18.0, 22.0)
+    ])
+    assert spans_in_line(name, all_places(name)).is_empty()
+    // tight against a bracket it is one
+    let function = glyph_line([
+        ("A", "CMR", 10.0, 100.0, 0.0, 7.0)
+        ("u", "CMR", 10.0, 100.0, 7.0, 12.0)
+        ("t", "CMR", 10.0, 100.0, 12.0, 16.0)
+        ("0", "CMR", 7.0, 104.0, 16.0, 20.0)
+        ("(", "CMR", 10.0, 100.0, 20.0, 23.0)
+        ("X", "CMMI", 10.0, 100.0, 23.0, 31.0)
+        (")", "CMR", 10.0, 100.0, 31.0, 34.0)
+    ])
+    assert spans_in_line(function, all_places(function)) == [all_places(function)]
+}
+
+test "brackets without a partner are cut off the ends" {
+    let p = glyph_line([
+        ("q", "CMR", 10.0, 100.0, 0.0, 3.0)
+        (")", "CMR", 10.0, 100.0, 3.0, 6.0)
+        ("[", "CMR", 10.0, 100.0, 6.0, 9.0)
+        ("0", "CMR", 10.0, 100.0, 9.0, 12.0)
+        (")", "CMR", 10.0, 100.0, 12.0, 15.0)
+    ])
+    assert trim_unmatched_brackets(p, [0, 1]) == [0u64]
+    // a half-open interval has both
+    assert trim_unmatched_brackets(p, [2, 3, 4]) == [2u64, 3, 4]
+}
+
+priv fn says_more(tex: str) -> bool {
+    MathSpan { tex: tex.clone(), x0: 0.0, x1: 0.0, top: 0.0, bottom: 0.0, size: 0.0, chars: [] }.has_structure()
+}
+
+test "plain symbols stay text" {
+    assert !says_more(r"\pm ")
+    assert !says_more(r"\alpha ")
+    assert says_more("x_{i}")
+    assert says_more(r"\mathcal{O}(2^{M}\cdot K)")
+    assert says_more(r"\alpha \in \Phi ")
+    assert says_more(r"\log P(z) = \log |P(z)|")
+    assert !says_more("0.11 ± 0.02")
+}
+
+test "a sentence's full stop stays out of the formula after it" {
+    let p = glyph_line([
+        ("d", "CMR", 10.0, 100.0, 0.0, 6.0)
+        (".", "CMR", 10.0, 100.0, 6.0, 9.0)
+        ("x", "CMMI", 10.0, 100.0, 12.0, 18.0)
+        ("1", "CMR", 7.0, 98.0, 18.0, 22.0)
+    ])
+    assert spans_in_line(p, all_places(p)) == [[2u64, 3]]
+}
+
+test "a name before an equals sign, and a bold argument, belong to the formula" {
+    let equation = glyph_line([
+        ("T", "CMR", 10.0, 100.0, 0.0, 7.0)
+        ("O", "CMR", 10.0, 100.0, 7.0, 14.0)
+        ("L", "CMR", 10.0, 100.0, 14.0, 20.0)
+        ("=", "CMR", 10.0, 100.0, 24.0, 31.0)
+        ("x", "CMMI", 10.0, 100.0, 35.0, 41.0)
+        ("1", "CMR", 7.0, 98.0, 41.0, 45.0)
+    ])
+    assert spans_in_line(equation, all_places(equation)) == [all_places(equation)]
+    let call = glyph_line([
+        ("f", "CMMI", 10.0, 100.0, 0.0, 6.0)
+        ("(", "CMR", 10.0, 100.0, 6.5, 10.0)
+        ("x", "CMBX", 10.0, 100.0, 10.0, 16.0)
+        (")", "CMR", 10.0, 100.0, 16.0, 19.5)
+    ])
+    assert spans_in_line(call, all_places(call)) == [all_places(call)]
+}
+
+test "single bold and italic letters join the math beside them" {
+    let call = glyph_line([
+        ("U", "CMMI", 10.0, 100.0, 0.0, 7.0)
+        ("(", "CMR", 10.0, 100.0, 7.5, 11.0)
+        ("x", "CMBX", 10.0, 100.0, 11.5, 17.0)
+        (";", "CMR", 10.0, 100.0, 17.5, 20.5)
+        ("θ", "CMMI", 10.0, 100.0, 22.0, 27.0)
+        (")", "CMR", 10.0, 100.0, 27.5, 31.0)
+    ])
+    assert spans_in_line(call, all_places(call)) == [all_places(call)]
+    let member = glyph_line([
+        ("x", "NimbusRomNo9L-ReguItal", 10.0, 100.0, 0.0, 5.0)
+        ("0", "CMR", 7.0, 98.0, 5.2, 8.5)
+        ("∈", "CMSY", 10.0, 100.0, 11.0, 17.0)
+        ("B", "NimbusRomNo9L-ReguItal", 10.0, 100.0, 19.5, 26.0)
+    ])
+    assert spans_in_line(member, all_places(member)) == [all_places(member)]
+}
+
+test "limits above and below a sum become its scripts" {
+    let p = glyph_line([
+        (r"\sum", "CMEX", 10.0, 100.0, 20.0, 34.0)
+        ("i", "CMMI", 7.0, 88.0, 20.0, 23.0)
+        ("=", "CMR", 7.0, 88.0, 23.0, 28.0)
+        ("1", "CMR", 7.0, 88.0, 28.0, 32.0)
+        ("d", "CMMI", 7.0, 113.0, 25.0, 29.0)
+    ])
+    p.all[0].top = 800.0 - 110.0
+    p.all[0].bottom = 800.0 - 94.0
+    let live = fold_limits(mut p, all_places(p), 800.0)
+    assert live.len() == 1
+    assert p.parts[live[0]].tex == r"\sum_{i=1}^{d}"
+}
+
+test "a formula's item stands between dollar signs" {
+    let it = MathSpan { tex: "x_{i}", x0: 1.0, x1: 4.0, top: 2.0, bottom: 7.0, size: 10.0, chars: [3] }.to_item()
+    assert it.text == "$$x_{i}$$"
+    assert it.text.len() == 7
+    assert (it.x, it.y, it.width, it.height) == (1.0, 2.0, 3.0, 5.0)
+    assert it.math
+}
+
+// New: LiteParse has no unit tests for rules and accents.
+
+test "a rule between two rows is a fraction" {
+    let p = glyph_line([
+        ("a", "CMMI", 10.0, 107.0, 20.0, 25.0)
+        ("b", "CMMI", 10.0, 93.0, 20.0, 25.0)
+        ("x", "CMMI", 10.0, 100.0, 40.0, 45.0)
+    ])
+    let rule = TexRule { x0: 19.0, x1: 26.0, y: 103.0 }
+    let live = fold_rules(mut p, all_places(p), [rule], 800.0)
+    assert live.len() == 2
+    assert p.parts[live[1]].tex == r"\frac{a}{b}"
+    // words above and below it are cells of a table
+    let cells = glyph_line([
+        ("o", "CMR", 10.0, 107.0, 20.0, 25.0)
+        ("n", "CMR", 10.0, 107.0, 25.0, 30.0)
+        ("e", "CMR", 10.0, 107.0, 30.0, 35.0)
+        ("x", "CMMI", 10.0, 93.0, 25.0, 30.0)
+    ])
+    assert fold_rules(mut cells, all_places(cells), [TexRule { x0: 19.0, x1: 36.0, y: 103.0 }], 800.0).len() == 4
+}
+
+test "a rule from a radical sign is a root, and one over a letter an overline" {
+    let p = glyph_line([
+        ("√", "CMSY", 10.0, 100.0, 20.0, 28.0)
+        ("x", "CMMI", 10.0, 100.0, 28.0, 33.0)
+    ])
+    let rule = TexRule { x0: 28.0, x1: 33.0, y: 108.0 }
+    let live = fold_rules(mut p, all_places(p), [rule], 800.0)
+    assert live.len() == 1
+    assert p.parts[live[0]].tex == r"\sqrt{x}"
+    let letter = glyph_line([("x", "CMMI", 10.0, 100.0, 28.0, 33.0)])
+    let over = fold_rules(mut letter, [0], [rule], 800.0)
+    assert letter.parts[over[0]].tex == r"\overline{x}"
+}
+
+test "an accent goes around the letter under it" {
+    let p = glyph_line([("ˆ", "CMR", 10.0, 100.0, 20.5, 24.5), ("x", "CMMI", 10.0, 100.0, 20.0, 25.0)])
+    p.all[0].top = 790.0 - 100.0
+    let kept = attach_accents(mut p, all_places(p))
+    assert kept == [1u64]
+    assert build_tex(p, kept, 100.0, 10.0) == r"\hat{x}"
+}
