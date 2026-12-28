@@ -127,6 +127,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] Charts drawn with very many lines are read faster, with the output unchanged, as lines that are already joined to a
+      figure aren't compared with each other again. A made-up page with 4,000 curves (196,000 lines) took 0.25 s of
+      processor time instead of 9.2 s. Real papers gain where they have such charts: one with large network diagrams took
+      0.8 s instead of 1.3 s, the Llama 2 paper about 15% less, most others the same
 - [x] Finding what is underlined, struck through or linked compares only what is at the same height. Topographic maps, with
       thousands of drawn lines and texts on a page, took 3.4, 3.5 and 4.9 seconds of processor time and take 1.0, 1.0 and
       2.0; two with fewer lines gained about a third. Ordinary documents take as long as before

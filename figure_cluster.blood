@@ -80,7 +80,7 @@ struct FigureGrid { side: f32, columns: u64, rows: u64 }
 
 /// Rows from first to last, then columns, with half the gap around the box. Boxes within the gap share a square, however
 /// large the squares are.
-priv fn FigureGrid.touched(g: FigureGrid, b: Rect) -> (u64, u64, u64, u64) {
+fn FigureGrid.touched(g: FigureGrid, b: Rect) -> (u64, u64, u64, u64) {
     let half = FIG_CLUSTER_GAP_PT / 2.0
     let (right, bottom) = (b.x + b.width, b.y + b.height)
     (cell_at(b.y.min(bottom) - half, g.side, g.rows), cell_at(b.y.max(bottom) + half, g.side, g.rows),
@@ -127,17 +127,65 @@ priv fn cluster_boxes(boxes: Vec<Rect>, page_width: f32, page_height: f32) -> Ve
             for col in left..=right { cells.push_entry(row * g.columns + col, i) }
         }
     }
-    for cell in cells.values_view() {
-        for k in 0..cell.len() {
-            for m in k + 1..cell.len() {
-                let (i, j) = (cell[k], cell[m])
-                if uf_find(mut parent, i) != uf_find(mut parent, j) && is_near(boxes[i], boxes[j], FIG_CLUSTER_GAP_PT) {
+    for cell in cells.values_view() { join_near(mut parent, boxes, cell) }
+    parent
+}
+
+/// Joins those of the boxes `at` that are near each other, or linked by others there. A group grows from one box, and
+/// what has joined isn't compared with the rest of its group again: a chart can have thousands of lines in one spot.
+priv fn join_near(mut parent: Vec<u64>, boxes: Vec<Rect>, at: Vec<u64>) {
+    let rest = at.clone()
+    let joined: Vec<u64> = []
+    let reach = common_reach(boxes, rest)
+    while rest.len() > 1 {
+        joined.push(rest[rest.len() - 1])
+        rest.truncate(rest.len() - 1)
+        // the latest first, which leaves a crowded spot soonest
+        while !joined.is_empty() && !rest.is_empty() {
+            let i = joined[joined.len() - 1]
+            joined.truncate(joined.len() - 1)
+            // so that two crowded spots aren't compared line by line
+            if reach.is_far_from(boxes[i], FIG_CLUSTER_GAP_PT) { continue }
+            let left: u64 = 0
+            for k in 0..rest.len() {
+                let j = rest[k]
+                if is_near(boxes[i], boxes[j], FIG_CLUSTER_GAP_PT) {
                     uf_union(mut parent, i, j)
+                    joined.push(j)
+                } else {
+                    rest[left] = j
+                    left += 1
                 }
             }
+            if left < rest.len() {
+                rest.truncate(left)
+                reach = common_reach(boxes, rest)
+            }
         }
+        joined.clear()
     }
-    parent
+}
+
+/// How far some boxes reach together: the least `x` and `y`, and the greatest right and bottom edges.
+@derive(Copy)
+priv struct Reach { x: f32, y: f32, right: f32, bottom: f32 }
+
+priv fn common_reach(boxes: Vec<Rect>, at: Vec<u64>) -> Reach {
+    let inf = std.f32.INFINITY
+    let r = Reach { x: inf, y: inf, right: -inf, bottom: -inf }
+    for i in at {
+        let b = boxes[i]
+        let (right, bottom) = (b.x + b.width, b.y + b.height)
+        // `is_near` can hold with an edge that is no number, so nothing is far from those
+        if (b.x + right + b.y + bottom).is_nan() { return Reach { x: -inf, y: -inf, right: inf, bottom: inf } }
+        r = Reach { x: r.x.min(b.x), y: r.y.min(b.y), right: r.right.max(right), bottom: r.bottom.max(bottom) }
+    }
+    r
+}
+
+/// Whether `is_near` is false for `b` and each of the boxes: its distances to them are no smaller than those here.
+fn Reach.is_far_from(r: Reach, b: Rect, gap: f32) -> bool {
+    b.x - r.right > gap || r.x - (b.x + b.width) > gap || b.y - r.bottom > gap || r.y - (b.y + b.height) > gap
 }
 
 /// The square that a coordinate falls in, of `count`. The last one has all that lies further out.

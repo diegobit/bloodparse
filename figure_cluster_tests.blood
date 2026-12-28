@@ -116,6 +116,96 @@ test "boxes just at the gap are one cluster" {
     assert cluster_firsts(cluster_boxes(boxes, 612.0, 792.0)) == [0, 0, 2, 3]
 }
 
+/// The clusters as LiteParse finds them: in each square of the page, every box against every other.
+priv fn clusters_by_pairs(boxes: Vec<Rect>, page_width: f32, page_height: f32) -> Vec<u64> {
+    let g = figure_grid(boxes, page_width, page_height)
+    let cells: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..boxes.len() {
+        let (top, bottom, left, right) = g.touched(boxes[i])
+        for row in top..=bottom {
+            for col in left..=right { cells.push_entry(row * g.columns + col, i) }
+        }
+    }
+    let parent = Vec.from_fn(boxes.len()) { i => i }
+    for cell in cells.values_view() {
+        for k in 0..cell.len() {
+            for m in k + 1..cell.len() {
+                if is_near(boxes[cell[k]], boxes[cell[m]], FIG_CLUSTER_GAP_PT) { uf_union(mut parent, cell[k], cell[m]) }
+            }
+        }
+    }
+    parent
+}
+
+/// Coordinates in steps of 5, so that many boxes are just at the gap, with sizes of zero and below it. In some sets also
+/// numbers without end, and what is no number.
+priv fn odd_boxes(mut d: Dice, most: u64) -> Vec<Rect> {
+    let spread = [4u64, 12, 40, 160][d.next() % 4]
+    let odd = d.next() % 3 == 0
+    Vec.from_fn(d.next() % most) { _ =>
+        let at = Vec.from_fn(4) { k =>
+            let size = k > 1
+            match if odd { d.next() % 24 } else { 24 } {
+                0 => std.f32.INFINITY,
+                1 => -std.f32.INFINITY,
+                2 => std.f32.NAN,
+                3 => 1.0e30,
+                4 => 800.0,
+                _ => if size { ((d.next() % 6).to_f32() - 1.0) * 5.0 } else { (d.next() % spread).to_f32() * 5.0 - 20.0 }
+            }
+        }
+        Rect { x: at[0], y: at[1], width: at[2], height: at[3] }
+    }
+}
+
+/// Not from LiteParse's tests.
+test "clusters are the same as with every pair compared, for odd boxes too" {
+    let d = Dice { state: 11 }
+    let mixed: u64 = 0
+    for _ in 0..4000u64 {
+        let boxes = odd_boxes(mut d, 40)
+        let firsts = cluster_firsts(cluster_boxes(boxes, 612.0, 792.0))
+        assert firsts == cluster_firsts(clusters_by_pairs(boxes, 612.0, 792.0))
+        let groups = Set.new<u64>()
+        for f in firsts { groups.insert(f) }
+        if groups.len() > 1 && groups.len() < boxes.len() { mixed += 1 }
+    }
+    // most sets have to say something: neither one group nor all boxes by themselves
+    assert mixed > 2000
+}
+
+/// Not from LiteParse's tests. In each order, a box between two others joins them, and 0.01 more leaves them apart.
+test "a chain is one cluster in any order of its boxes" {
+    let d = Dice { state: 3 }
+    for _ in 0..50u64 {
+        let order = Vec.from_fn(60) { i => i }
+        for i in 1..order.len() {
+            let (other, at) = (d.next() % (i + 1), order[i])
+            order[i] = order[other]
+            order[other] = at
+        }
+        // steps of 12 for boxes of 2, with one longer step before the 40th
+        let boxes = order.map { k => Rect { x: k.to_f32() * 12.0 + (if k < 40 { 0.0 } else { 0.01 }), y: 300.0, width: 2.0, height: 2.0 } }
+        let firsts = cluster_firsts(cluster_boxes(boxes, 792.0, 612.0))
+        for i in 0..order.len() {
+            for j in 0..order.len() { assert (firsts[i] == firsts[j]) == ((order[i] < 40) == (order[j] < 40)) }
+        }
+    }
+}
+
+/// Not from LiteParse's tests. Compared in pairs, these would take minutes.
+test "very many lines in one spot, or in two that are apart, are clustered quickly" {
+    for apart in [40f32, 40.01] {
+        let boxes = Vec.from_fn(200000) { i =>
+            Rect { x: 100.0 + (if i % 2 == 0 { 0.0 } else { apart }), y: 100.0, width: 30.0, height: 300.0 }
+        }
+        let parent = cluster_boxes(boxes, 612.0, 792.0)
+        let roots = Set.new<u64>()
+        for i in 0..boxes.len() { roots.insert(uf_find(mut parent, i)) }
+        assert roots.len() == (if apart > 40.0 { 2 } else { 1 })
+    }
+}
+
 test "a page without paths has no figures" {
     assert detect_figure_rects([], [], 612.0, 792.0).is_empty()
 }
