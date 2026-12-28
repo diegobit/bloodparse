@@ -12,17 +12,22 @@ priv const PAGE_TREE_DEPTH_LIMIT: u64 = 256
 /// it is too small, that number belongs to an object, which the new one would replace.
 priv const UNUSED_OBJECT: u64 = pdf.MAX_XREF_SIZE
 
-/// The file with a form for its fields added at the end, as a saved change would be. `.None` when
-/// it has a form already, has no fields, or PDFium reads no fields from the result.
+/// The file with a form for its fields added at the end, as a saved change would be, and without its
+/// encryption if it had any. `.None` when it has a form already, has no fields, needs a password, or
+/// PDFium reads no fields from the result.
 pub fn repair_orphaned_widgets(data: [u8], password: Option<str>) -> Option<Vec<u8>> needs { Pdfium } {
     if find_from(data, 0, "/Widget").is_none() { return .None }
     // PDFium keeps pointing at `data` until the document is closed
     defer keep(data)
     let before = load_document(.Bytes(data), password)?
     let (pages, form_type) = (Pdfium.page_count(before), Pdfium.form_type(before))
+    let encrypted = Pdfium.security_revision(before) != -1
     Pdfium.close(before)
     if form_type != 0 { return .None }
-    let added: Option<Option<(Vec<u8>, u64)>> = try add_form(data)
+    let added: Option<Option<(Vec<u8>, u64)>> = if encrypted {
+        let plain = decrypted_pdf(data)?
+        try add_form(plain)
+    } else { try add_form(data) }
     let (repaired, first_page) = (added?)?
     if has_fields(repaired, password, pages, first_page) { .Some(repaired) } else { .None }
 }

@@ -125,6 +125,7 @@ priv fn send_one(first: http.ClientRequest) -> str needs { http.Client } fails {
     for _ in 0..MAX_REDIRECTS + 1 {
         let url = request.url.clone()
         last = url.clone()
+        request.url = plain_url(url)
         let opened = try { http.Client.open(request)? } catch { e => fail open_failure(url, e) }
         let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
         defer http.Client.close_body_quiet(move handle)
@@ -132,7 +133,7 @@ priv fn send_one(first: http.ClientRequest) -> str needs { http.Client } fails {
         if (status == 301 || status == 302 || status == 303) && headers.get("location") is .Some(to) {
             let next: Option<std.url.Url> = try std.url.resolve(url, to)
             if next is .Some(u) {
-                request = redirected(request, u)
+                request = redirected(request, url, u)
                 continue
             }
         }
@@ -156,13 +157,21 @@ priv fn read_body(mut handle: http.BodyHandle, most: u64) -> Option<Vec<u8>> nee
     .Some(body)
 }
 
-/// The GET that a redirect asks for. Another host doesn't get to see who is asking.
-priv fn redirected(from: http.ClientRequest, to: std.url.Url) -> http.ClientRequest {
+/// The GET that a redirect asks for. Another host doesn't get to see who is asking, nor the path and query of the
+/// address, which can have a key in it.
+priv fn redirected(from: http.ClientRequest, from_url: str, to: std.url.Url) -> http.ClientRequest {
     let headers = from.headers.clone()
-    for name in ["content-type", "content-length", "content-encoding", "transfer-encoding"] { headers.remove(name) }
-    let before: Option<std.url.Url> = try std.url.parse(from.url)
-    if before is .Some(b) && b.origin() != to.origin() {
-        for name in ["authorization", "cookie", "cookie2", "proxy-authorization", "www-authenticate"] { headers.remove(name) }
+    for name in ["content-type", "content-length", "content-encoding", "transfer-encoding", "referer"] { headers.remove(name) }
+    let before: Option<std.url.Url> = try std.url.parse(from_url)
+    if before is .Some(b) {
+        let same = b.origin() == to.origin()
+        if !same {
+            for name in ["authorization", "cookie", "cookie2", "proxy-authorization", "www-authenticate"] { headers.remove(name) }
+        }
+        if b.scheme != "https" || to.scheme != "http" {
+            // an address that was sent has no characters that a header can't
+            let _ = try headers.append("Referer", if same { from_url.clone() } else { "${b.origin()}/" })
+        }
     }
     let r = http.ClientRequest.get(request_url(to))
     r.headers = headers
@@ -238,6 +247,13 @@ priv fn ocr_request(server: OcrServer, png: Vec<u8>, options: OcrOptions) -> htt
         fail RequestFailure { message: "builder error for url ($shown)", wait: .Never }
     }
 
+    for h in server.headers {
+        let name = std.text.lower(h.name)
+        if name == "host" || name == "content-length" || name == "transfer-encoding" {
+            fail RequestFailure { message: "the header ${h.name} can't be set", wait: .Never }
+        }
+    }
+
     let boundary = form_boundary(png)
     let fields = options.request_fields.clone()
     if !fields.contains("language") { fields.insert("language", options.language.clone()) }
@@ -268,6 +284,27 @@ priv fn request_url(u: std.url.Url) -> str {
     let query = if u.query is .Some(q) { "?$q" } else { "" }
     "${u.origin()}${u.path}$query"
 }
+
+/// `url` with the characters percent-encoded that LiteParse sends as they are, but Blood's client refuses. Servers
+/// read both the same.
+priv fn plain_url(url: str) -> str {
+    let bytes = std.bytes.of_str(url)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    // the brackets of an IPv6 address stay
+    let start = (url.find("://") ?? 0) + 3
+    while start < bytes.len() && bytes[start] != '/' && bytes[start] != '?' { start += 1 }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let is_escape = i + 2 < bytes.len() && is_hex(bytes[i + 1]) && is_hex(bytes[i + 2])
+        let odd = b == '|' || b == '[' || b == ']' || b == '^' || b == '`' || b == '{' || b == '}' || b == '\\' || (b == '%' && !is_escape)
+        if i >= start && odd {
+            out.push_bytes(std.bytes.of_str("%${std.text.upper(std.text.fmt_hex_u64(b.to_u64(), 2))}"))
+        } else { out.push(b) }
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
 
 /// The most of an answer that is read. LiteParse has no limit.
 priv const MAX_ANSWER_BYTES: u64 = 1024 * 1024 * 1024

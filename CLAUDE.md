@@ -45,6 +45,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   every new call.
 - A file on disk is opened by its path (`PdfInput.File`), and PDFium reads from it as needed. Don't read it whole for an
   ordinary parse: that made a 64 MB PDF take 64 MB more memory.
+- Only `write_file_block` in `pdf_save.blood` is called by C. Since it is there, waits in tests are real, also under
+  `Tasks.Deterministic`, so tests with retries set them to 0.
 - Pair every open with a `defer` close, in order: text page, page, document.
 - PDFium is not thread-safe. Keep calls on one thread. While OCR requests run in tasks, only the task that parses
   renders pages.

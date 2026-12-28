@@ -1,0 +1,82 @@
+/// Reads the arguments as LiteParse's do (Rust's clap, in LiteParse crates/liteparse/src/main.rs). Blood's `cli` takes
+/// some lines that clap refuses, and has no command `help`.
+namespace bloodparse;
+
+priv fn command_spec() -> cli.Spec {
+    let s = cli.with_version(cli.describe<Command>(NAME), VERSION)
+    // for the list of commands in the help: `parse_arguments` answers it before the spec is read
+    let _ = cli.sub(mut s, cli.ROOT_CMD, "help", "Print this message or the help of a command")
+    s
+}
+
+priv fn usage_refusal(s: cli.Spec, cmd: cli.CmdId, move err: cli.ParseError) -> cli.Usage {
+    cli.Usage { message: cli.render_error(s, err, .Clap), usage: cli.usage(s, cmd), code: 2, kind: .Error { err } }
+}
+
+priv fn option_name(s: cli.Spec, arg: cli.ArgId) -> str {
+    let field: str = s.field(arg).to_owned()
+    "--${field.replace("_", "-")}"
+}
+
+/// The help for `names`, the words after `help`.
+priv fn help_page(s: cli.Spec, names: [str], code: u8) -> cli.Usage {
+    let cmd = cli.ROOT_CMD
+    for name in names {
+        let .Some(child) = s.find_child(cmd, name) else {
+            return usage_refusal(s, cmd, .UnknownSubcommand { cmd, name: name.clone(), suggestion: .None })
+        }
+        cmd = child
+    }
+    cli.Usage { message: cli.help(s, cmd, .Long), usage: cli.usage(s, cmd), code, kind: .Help { level: .Long } }
+}
+
+/// Reads the command in `args`. Unlike `cli.parse`, this refuses a flag given twice, a value that starts with `-`
+/// after a space (`--password=-x` is fine), and `--version` after a command.
+pub fn parse_arguments(args: Vec<str>) -> Command fails { cli.Usage } {
+    let s = command_spec()
+    // without a command the help is an error
+    if args.is_empty() { fail help_page(s, [], 2) }
+    if args[0] == "help" { fail help_page(s, args[1..args.len()], 0) }
+    let found = try { cli.matches(s.clone(), args)? } catch { u => {
+        if u.kind is .Version && s.find_child(cli.ROOT_CMD, args[0]) is .Some(cmd) {
+            let flag = if args.contains("--version") { "--version" } else { "-V" }
+            fail usage_refusal(s, cmd, .UnknownFlag { cmd, flag, suggestion: .None, pass_through_tip: true })
+        }
+        if u.kind is .Version { u.message = "$NAME $VERSION\n" }
+        fail u
+    } }
+    let cmd = s.find_child(cli.ROOT_CMD, args[0]) ?? cli.ROOT_CMD
+    // `-o=FILE` means `-o FILE`, where `cli` takes the equals sign for a part of the value
+    let words: Vec<str> = []
+    for i in 0..args.len() {
+        let word = args[i]
+        let value: Option<str> = .None
+        if word.starts_with("-") && !word.starts_with("--") {
+            for h in found.hits {
+                if h.arg_no == i + 1 && !h.after_double_dash && h.text is .Some(t) && t.starts_with("=") && word.ends_with(t) { value = .Some(t.clone()) }
+            }
+        }
+        if value is .Some(v) {
+            words.push(word[0..word.len() - v.len()].clone())
+            words.push(v[1..v.len()].clone())
+        } else { words.push(word.clone()) }
+    }
+    for i in 0..found.hits.len() {
+        let h = found.hits[i]
+        let flag = option_name(s, h.arg)
+        match h.text {
+            .None => {
+                for before in found.hits[0..i] {
+                    if before.arg == h.arg { fail usage_refusal(s, cmd, .Duplicate { cmd, arg: h.arg, flag }) }
+                }
+            }
+            .Some(value) => {
+                let is_word = h.arg_no > 0 && args[h.arg_no - 1] == value
+                if is_word && !h.after_double_dash && value.len() > 1 && value.starts_with("-") {
+                    fail usage_refusal(s, cmd, .MissingValue { cmd, arg: .Some(h.arg), flag, need: 1, got: 0 })
+                }
+            }
+        }
+    }
+    cli.parse_spec<Command>(move s, words)?
+}

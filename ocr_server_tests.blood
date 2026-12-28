@@ -12,7 +12,11 @@ priv fn dot() -> OcrPixels { OcrPixels { data: [255, 255, 255], width: 1, height
 
 priv fn in_english(move fields: Map<str, str>) -> OcrOptions { OcrOptions { language: "en", dpi: 150.0, request_fields: fields } }
 
-priv fn server_at(url: str) -> OcrServer { OcrServer { url: url.clone() } }
+/// Without waits between attempts. Those are real in tests, even of `Tasks.Deterministic`, since the package has a
+/// function that C calls (`write_file_block`).
+priv fn server_at(url: str) -> OcrServer {
+    OcrServer { url: url.clone(), retry: OcrRetryConfig { base_backoff_ms: 0, jitter_ms: 0, fast_retry_ms: 0 } }
+}
 
 priv fn body_of(r: http.ClientRequest) -> str {
     match r.body {
@@ -173,6 +177,40 @@ test "a redirect is followed with a GET, and another host doesn't see the login"
     }
 }
 
+/// A server that redirects `at` to `to`.
+priv fn redirect(method: http.Method, at: str, to: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.append("Location", to)?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(method, .Url { url: at.clone() }, 302, headers, []))
+}
+
+// LiteParse sends the other host the whole address, and the second address there the login again
+test "another host never sees the login or the query of the address, however many redirects follow" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        redirect(.Post, "http://ocr.test/ocr?key=secret", "/b?key=secret")?
+        redirect(.Get, "http://ocr.test/b?key=secret", "http://other.test/c?x=1")?
+        redirect(.Get, "http://other.test/c?x=1", "/d")?
+        http.ClientStubCtrl.on_get("/d", 200, NO_RESULTS)
+        let s = OcrServer { url: "http://ocr.test/ocr?key=secret", headers: [HttpHeader { name: "Authorization", value: "a" }, HttpHeader { name: "Cookie", value: "c" }] }
+        assert asked(s) == "0 results"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        assert sent[1].headers.get("referer") == .Some("http://ocr.test/ocr?key=secret") && sent[1].headers.get("authorization") == .Some("a")
+        assert sent[2].headers.get("referer") == .Some("http://ocr.test/") && sent[3].headers.get("referer") == .Some("http://other.test/c?x=1")
+        for r in sent[2..4] { assert r.headers.get("authorization").is_none() && r.headers.get("cookie").is_none() }
+    }
+}
+
+test "a redirect from https to http says nothing of the address" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        redirect(.Post, "https://ocr.test/ocr?key=secret", "/b")?
+        redirect(.Get, "https://ocr.test/b", "http://ocr.test/c")?
+        http.ClientStubCtrl.on_get("/c", 200, NO_RESULTS)
+        assert asked(server_at("https://ocr.test/ocr?key=secret")) == "0 results"
+        assert http.ClientStubCtrl.requests()[2].headers.get("referer").is_none()
+    }
+}
+
 test "an answer that can't be read is shown in part" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
         http.ClientStubCtrl.on_post("/ocr", 200, "é${std.text.repeat("x", 300)}")
@@ -191,6 +229,26 @@ test "an address without http is named in full, but for the login" {
         match (try ocr_request(OcrServer { url: url.clone() }, [1u8], OcrOptions { language: "eng", dpi: 72.0 })) {
             .Ok(_) => assert false
             .Err(e) => assert e.message == "builder error for url ($shown)"
+        }
+    }
+}
+
+test "characters that Blood's client refuses are sent encoded, and messages have the address as it was given" {
+    assert plain_url("http://[::1]:80/a|b[1]?x=[{^`}]&p=5%&q=%7c") == "http://[::1]:80/a%7Cb%5B1%5D?x=%5B%7B%5E%60%7D%5D&p=5%25&q=%7c"
+    assert plain_url("http://ocr.test") == "http://ocr.test" && plain_url("http://ocr.test/a%2") == "http://ocr.test/a%252"
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 404, http.ClientHeaders.new(), []))
+        assert asked(server_at("http://ocr.test/a|b")) == "HTTP status client error (404 Not Found) for url (http://ocr.test/a|b)"
+        assert http.ClientStubCtrl.requests()[0].url == "http://ocr.test/a%7Cb"
+    }
+}
+
+test "a header that Blood's client writes itself is refused by name" {
+    for name in ["Host", "content-length", "Transfer-Encoding"] {
+        let s = OcrServer { url: SERVER_URL.clone(), headers: [HttpHeader { name: name.clone(), value: "x" }] }
+        match (try ocr_request(s, [1u8], OcrOptions { language: "eng", dpi: 72.0 })) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "the header $name can't be set"
         }
     }
 }

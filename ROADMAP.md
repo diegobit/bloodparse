@@ -25,9 +25,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] The opt-in extras: image files, vector graphics, annotations, form field and structure tree lists, XFA packets,
       and the document metadata, which LiteParse gives its library callers but not its command line (parts of
       `extract.rs`, `parser.rs` and `acroform_repair.rs`). Checked by `scripts/compare_extras.py`. LiteParse reads
-      two things with lopdf, and Blood's `pkg/pdf` does here, which can differ: the XMP metadata, and form fields the
-      file's catalog doesn't list. So an encrypted file has no XMP and such fields stay unlisted, as `pkg/pdf` reads
-      no encrypted files; damaged files can differ in both; and XMP packed with LZW or ASCII85 comes out packed
+      two things with lopdf, and Blood's `pkg/pdf` does here: the XMP metadata, and form fields the file's catalog
+      doesn't list. `pkg/pdf` reads no encrypted files, so PDFium makes a decrypted copy in memory first. Both equalled
+      LiteParse's on 676 generated PDFs encrypted in every usual way. Damaged files can differ, see the end
 - [x] Layout: lines, columns, spacing (`projection.rs`, about 6,500, with `figure_cluster.rs` and the grid search
       of `markdown_layout/tables.rs`). Text, items, lines, regions and figures equal LiteParse's on every fixture
       (`scripts/compare_layout.py`)
@@ -76,10 +76,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       OCR (`scripts/compare_ocr.py`, against a stand-in server), and did on about 220 generated PDFs. No real OCR
       server was tried. Left out: OCR of page pictures that a library caller brings (refused with a message), proxies, debug
       output, and `image_rects` for library callers. `https` relies on Blood's TLS package, which is unaudited and speaks
-      only TLS 1.3. Some error messages differ: a status is named by its usual name, not the server's own, and broken
-      JSON is described in other words, or accepted where the broken part isn't used. The headers `Host`,
-      `Content-Length` and `Transfer-Encoding` can't be set, an address with characters such as `|` or `[` in its path is
-      refused, and a redirect is followed without a `Referer`
+      only TLS 1.3. The small differences that are left are listed at the end
 - [x] Built-in OCR with Tesseract, so scans work without a server (`ocr/tesseract.rs`). It is the same version, built with
       the same settings. Checked by `scripts/compare_tesseract.py`: the output, the messages and the exit code equal
       LiteParse's on every fixture with a page for OCR, and did on 120 generated PDFs and 18 made-up scans of papers.
@@ -107,6 +104,26 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 ## LiteParse's own bugs
 - [x] Those noticed while porting are fixed; see [DIFFERENCES.md](DIFFERENCES.md). Three change results saved from
       LiteParse for five made-up inputs, which are checked against results of our own in `fixtures/fixed`
+
+## Small differences from LiteParse that are left
+What a user would notice first comes first. Fixes of LiteParse's bugs are in [DIFFERENCES.md](DIFFERENCES.md) instead.
+- `https` to an OCR server needs TLS 1.3, and proxies are ignored. That is up to the HTTP and TLS packages of Blood.
+- The headers `Host`, `Content-Length` and `Transfer-Encoding` can't be set for an OCR server; a message says so. Blood's
+  client writes them itself.
+- Errors are worded for people. LiteParse prints Rust's own form, such as `Error: Pdf(FileNotFound)`, where this says
+  `Error: PDF error: file not found`. Exit codes are the same. The help and the usage line under an error are laid out by
+  Blood's command line package, and hints such as "a similar argument exists" can name another option.
+- Damaged PDFs: `pkg/pdf` and lopdf forgive different mistakes. Of 1,339 generated PDFs with random damage, 6
+  differed in the XMP metadata, 4 of 1,000 in form fields, and 2 of 339 in the page. Damaged files that are
+  encrypted too differ more often: 27 of 538 that opened, most with form fields listed here and not by LiteParse, 19 of
+  them the same before encrypted files had their forms repaired. Only porting lopdf would close this.
+- XMP metadata packed with LZW or ASCII85 comes out packed, as `pkg/pdf` can't unpack those. PDFs rarely pack it so.
+- An OCR server's error is named by the usual name of its status, not the server's own words, as Blood's client doesn't
+  tell them. Broken JSON from it is reported at the same place in other words, and accepted where the broken part isn't
+  used or is half of a character in two parts (`\ud83d`).
+- Characters such as `|` and `[` in an OCR server's address are sent percent-encoded, which servers read the same.
+- `-0.0` stands for `0.0`, or the other way round, in some numbers of slanted pages read by OCR. Seen only in made-up pages
+  with corners exactly at 0.
 
 ## Later
 - [x] Comparison with LiteParse: speed, memory, size and build times, in [BENCHMARKS.md](BENCHMARKS.md), measured by

@@ -66,7 +66,8 @@ comes from there. Plain `http` isn't encrypted at all, so keep it to a server on
 trust. For a server elsewhere, use a tunnel, such as `ssh -L`, and the tunnel's local address.
 
 Unlike in LiteParse, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, and the headers `Host`, `Content-Length` and
-`Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL.
+`Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL. What else differs a
+little is listed in [ROADMAP.md](ROADMAP.md#small-differences-from-liteparse-that-are-left).
 
 ## More options
 

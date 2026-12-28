@@ -1,0 +1,60 @@
+/// A copy of an encrypted PDF without the encryption, for pkg/pdf, which reads no encrypted files. LiteParse has lopdf
+/// for them.
+namespace bloodparse;
+
+/// `FPDF_FILEWRITE`, and after it the copy so far: `len` bytes at `data`, which has room for `room`.
+@repr(C)
+pub struct FileWriter { version: i32 = 1, write: u64, data: u64 = 0, room: u64 = 0, len: u64 = 0 }
+
+/// PDFium calls this with each piece of the file. 0 stops it.
+@c_fn("bloodparse_write_file_block")
+pub fn write_file_block(mut w: FileWriter, piece: [u8]) -> i32 needs { Pdfium } {
+    if piece.len() > w.room - w.len {
+        let room = std.num.max(w.room * 2, w.len + piece.len())
+        let data = Pdfium.resize_memory(w.data, room)
+        if data == 0 { return 0 }
+        w.data = data
+        w.room = room
+    }
+    if !piece.is_empty() { let _ = Pdfium.append_memory(w.data + w.len, piece, piece.len()) }
+    w.len += piece.len()
+    1
+}
+
+/// `FPDF_REMOVE_SECURITY`
+priv const REMOVE_SECURITY: u64 = 4
+
+/// The PDF in `data` without its encryption, its objects under the same numbers. `.None` if it isn't encrypted, or
+/// needs a password: LiteParse doesn't hand one to lopdf. Also `.None` for a file that pkg/pdf wouldn't read either if it
+/// weren't encrypted: PDFium mends more damage than lopdf, and the copy is as mended.
+fn decrypted_pdf(data: [u8]) -> Option<Vec<u8>> needs { Pdfium } {
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    let doc = load_document(.Bytes(data), .None)?
+    defer Pdfium.close(doc)
+    if Pdfium.security_revision(doc) == -1 { return .None }
+    let unmarked = unmarked_pdf(data)
+    if (try pdf.parse_doc(unmarked)) is .Err(_) { return .None }
+    let w = FileWriter { write: Pdfium.file_block_writer().raw() }
+    let saved = Pdfium.save_copy(doc, mut w, REMOVE_SECURITY)
+    let out: Option<Vec<u8>> = .None
+    if saved != 0 && w.len > 0 {
+        let copy = Vec.filled(w.len, 0u8)
+        let _ = Pdfium.copy_bytes(mut copy, w.data, w.len)
+        out = .Some(copy)
+    }
+    Pdfium.free_memory(w.data)
+    out
+}
+
+/// `data` without the mark that it is encrypted, so that pkg/pdf reads its objects. Their strings and streams are still
+/// encrypted, and so are objects packed into streams.
+fn unmarked_pdf(data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    let from: u64 = 0
+    while find_from(data, from, "/Encrypt") is .Some(i) {
+        out[i + 1] = 'X'
+        from = i + 8
+    }
+    out
+}

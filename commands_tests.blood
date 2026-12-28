@@ -4,7 +4,7 @@ namespace bloodparse;
 priv fn parse_config(args: [str]) -> LiteParseConfig fails { CommandError, cli.Usage } {
     let all: Vec<str> = ["parse", "document.pdf"]
     for a in args { all.push(a.clone()) }
-    match cli.parse_versioned<Command>(NAME, VERSION, all)? {
+    match parse_arguments(all)? {
         .Parse(c) => c.config(3)?
         _ => fail .Failed("another command")
     }
@@ -13,7 +13,7 @@ priv fn parse_config(args: [str]) -> LiteParseConfig fails { CommandError, cli.U
 priv fn batch_config(args: [str]) -> LiteParseConfig fails { CommandError, cli.Usage } {
     let all: Vec<str> = ["batch-parse", "input", "output"]
     for a in args { all.push(a.clone()) }
-    match cli.parse_versioned<Command>(NAME, VERSION, all)? {
+    match parse_arguments(all)? {
         .BatchParse(c) => c.config(3)?
         _ => fail .Failed("another command")
     }
@@ -74,4 +74,51 @@ test "a batch stops at a collision before it makes the output directory" {
 test "screenshots without a folder's name go to the current one" {
     assert screenshot_path("", 3) == "page_3.png"
     assert screenshot_path("out", 3) == "out/page_3.png" && screenshot_path("/", 3) == "//page_3.png"
+}
+
+priv fn usage_code(args: [str]) -> i32 {
+    let all: Vec<str> = []
+    for a in args { all.push(a.clone()) }
+    try { let _ = parse_arguments(all)?; -1 } catch { u => u.code.to_i32() }
+}
+
+test "a flag given twice is refused, and a header isn't" {
+    assert refuses(["--quiet", "--quiet"])
+    assert refuses(["-q", "--quiet"])
+    assert refuses(["-qq"])
+    assert parse_config(["--ocr-server-header", "A: b", "--ocr-server-header", "A: b"])?.ocr_server_headers.len() == 2
+}
+
+test "a short option can have an equals sign" {
+    for (word, path) in [("-o=x", "x"), ("-qo=x", "x"), ("-o==x", "=x"), ("-o=-x", "-x"), ("-ox=y", "x=y")] {
+        match parse_arguments(["parse", "a.pdf", word.clone()])? {
+            .Parse(c) => assert c.output == .Some(path.clone())
+            _ => assert false
+        }
+    }
+    match parse_arguments(["parse", "a.pdf", "-o", "=x"])? {
+        .Parse(c) => assert c.output == .Some("=x")
+        _ => assert false
+    }
+}
+
+test "a value that starts with a hyphen needs an equals sign" {
+    assert refuses(["--password", "--quiet"])
+    assert refuses(["-o", "-q"])
+    assert refuses(["--dpi", "-5"])
+    assert parse_config(["--password=-x"])?.password == .Some("-x")
+    assert parse_config(["--password", "-"])?.password == .Some("-")
+    assert usage_code(["parse", "-"]) == -1
+    assert usage_code(["parse", "--", "-x.pdf"]) == -1
+}
+
+test "help is a command, and the version belongs to the program" {
+    assert usage_code(["help"]) == 0
+    assert usage_code(["help", "is-complex"]) == 0
+    assert usage_code(["help", "nope"]) == 2
+    assert usage_code(["help", "parse", "x"]) == 2
+    assert usage_code(["--version"]) == 0
+    assert usage_code(["parse", "--version"]) == 2
+    assert usage_code(["parse", "a.pdf", "-V"]) == 2
+    assert usage_code([]) == 2
 }

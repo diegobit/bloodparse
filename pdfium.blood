@@ -101,6 +101,8 @@ pub extern service Pdfium {
     fn count_signatures(doc: Doc) -> i32 = "FPDF_GetSignatureCount";
     fn signature(doc: Doc, index: i32) -> Option<SignatureH> = "FPDF_GetSignatureObject";
     fn signature_range(signature: SignatureH, mut range: [i32]) -> u64 = "FPDFSignatureObj_GetByteRange";
+    /// Writes the document to `to`, whose `write` it calls.
+    fn save_copy(doc: Doc, mut to: FileWriter, flags: u64) -> i32 = "FPDF_SaveAsCopy";
     fn count_xfa(doc: Doc) -> i32 = "FPDF_GetXFAPacketCount";
     fn xfa_name(doc: Doc, index: i32, mut buf: [u8]) -> u64 = "FPDF_GetXFAPacketName";
     fn xfa_content(doc: Doc, index: i32, mut buf: [u8], mut len: u64) -> i32 = "FPDF_GetXFAPacketContent";
@@ -239,6 +241,14 @@ pub extern service Pdfium {
     fn bitmap_buffer(b: BitmapH) -> Option<std.ffi.Ptr<u8>> = "FPDFBitmap_GetBuffer";
     /// C's own, to read what a pointer from PDFium points at. `to` has room for `count` bytes.
     fn copy_memory(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, count: u64) -> u64 = "memcpy";
+    /// C's memory, for what a callback of PDFium's collects: it can't write to a buffer of Blood's that grows.
+    fn resize_memory(data: u64, room: u64) -> u64 = "realloc";
+    fn free_memory(data: u64) = "free";
+    fn append_memory(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
+    fn copy_bytes(@ptr mut to: [u8], from: u64, count: u64) -> u64 = "memcpy";
+    /// Where C finds `write_file_block`.
+    @c_symbol("bloodparse_write_file_block")
+    fn file_block_writer() -> std.ffi.CFn<fn(mut FileWriter, [u8]) -> i32>;
     /// `.None` for `memory` lets PDFium allocate the pixels itself, and choose the stride for 0.
     fn create_bitmap(width: i32, height: i32, format: i32, memory: Option<std.ffi.Ptr<u8>>, stride: i32) -> Option<BitmapH> = "FPDFBitmap_CreateEx";
     /// `color` is alpha, red, green, blue, from the highest byte.

@@ -26,7 +26,7 @@ pub fn read_document_metadata(data: [u8], doc: Doc) -> DocumentMetadata needs { 
     let signatures = std.num.max(Pdfium.count_signatures(doc), 0)
     m.signature_count = .Some(signatures.to_u32())
     if !data.is_empty() { m.signature_byte_range_reaches_eof = signatures_reach_end(doc, signatures, data.len()) }
-    if data.len() <= XMP_MAX_FILE_BYTES && catalog_xmp(data) is .Some(xmp) {
+    if data.len() <= XMP_MAX_FILE_BYTES && catalog_xmp(data, revision != -1) is .Some(xmp) {
         let cut = xmp.len() > XMP_MAX_BYTES
         let text = std.text.from_utf8_lossy(xmp[0..std.num.min(xmp.len(), XMP_MAX_BYTES)])
         if (to_chars(text).any { c => !is_whitespace(c) }) {
@@ -113,21 +113,54 @@ priv fn signatures_reach_end(doc: Doc, count: i32, file_size: u64) -> Option<boo
 }
 
 /// The XMP packet the catalog names, the only one sure to be the document's own.
-priv fn catalog_xmp(data: [u8]) -> Option<Vec<u8>> {
-    // a file pkg/pdf can't read, such as an encrypted one, reports no XMP
-    let found: Option<Option<Vec<u8>>> = try read_catalog_xmp(data)
+/// `.None` in a file that needs a password, as in LiteParse, or that pkg/pdf can't read.
+priv fn catalog_xmp(data: [u8], encrypted: bool) -> Option<Vec<u8>> needs { Pdfium } {
+    let found: Option<Option<Vec<u8>>> = if encrypted {
+        let plain = decrypted_pdf(data)?
+        try read_encrypted_xmp(data, plain)
+    } else { try read_catalog_xmp(data) }
     found?
+}
+
+/// The stream the catalog names under /Metadata, by its place in `doc.arena`.
+priv fn metadata_stream(data: [u8], mut doc: pdf.Doc) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(root) = doc.root_ref else { return .None }
+    let catalog = pdf.get_obj(data, mut doc, root.0)?
+    let .Some(entry) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), catalog, b"Metadata") else { return .None }
+    .Some(pdf.resolve_obj(data, mut doc, entry)?)
 }
 
 priv fn read_catalog_xmp(data: [u8]) -> Option<Vec<u8>> fails { pdf.Error } {
     let doc = pdf.parse_doc(data)?
-    let .Some(root) = doc.root_ref else { return .None }
-    let catalog = pdf.get_obj(data, mut doc, root.0)?
-    let .Some(entry) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), catalog, b"Metadata") else { return .None }
-    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, pdf.resolve_obj(data, mut doc, entry)?) else { return .None }
-    let raw = data[data_start..data_start + data_len]
+    let .Some(stream) = metadata_stream(data, mut doc)? else { return .None }
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, stream) else { return .None }
+    .Some(unpacked(data, doc, dict, data[data_start..data_start + data_len]))
+}
+
+/// `raw` unpacked as `dict` says, or as it is where that fails.
+priv fn unpacked(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, raw: [u8]) -> Vec<u8> {
     let decoded: Option<Vec<u8>> = try pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, pdf.MAX_STREAM_DECODE)
-    if decoded.is_some() { decoded } else { .Some(raw.to_vec()) }
+    if decoded is .Some(d) { d } else { raw.to_vec() }
+}
+
+/// The XMP packet from `plain`, the decrypted copy of `data`. PDFium packs what isn't, but where the stream has the
+/// type /Metadata it leaves it as it was and drops the /Filter that says how it is packed. That then comes from the
+/// file itself: only strings and streams are encrypted.
+priv fn read_encrypted_xmp(data: [u8], plain: [u8]) -> Option<Vec<u8>> fails { pdf.Error } {
+    let copy = pdf.parse_doc(plain)?
+    let .Some(stream) = metadata_stream(plain, mut copy)? else { return .None }
+    let .Stream { dict: copied, data_start, data_len, .. } = pdf.arena_get(copy.arena, stream) else { return .None }
+    let raw = plain[data_start..data_start + data_len]
+    if pdf.dict_get(plain, copy.arena, copy.objstm_pool.view_of(), copied, b"Filter").is_some() { return .Some(unpacked(plain, copy, copied, raw)) }
+    let readable = unmarked_pdf(data)
+    let doc = pdf.parse_doc(readable)?
+    // the copy has the objects under the numbers they have in the file
+    let .Some(root) = copy.root_ref else { return .None }
+    let catalog = pdf.get_obj(plain, mut copy, root.0)?
+    let .Some(entry) = pdf.dict_get(plain, copy.arena, copy.objstm_pool.view_of(), catalog, b"Metadata") else { return .None }
+    let .Ref { num, .. } = pdf.arena_get(copy.arena, entry) else { return .None }
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, pdf.get_obj(readable, mut doc, num)?) else { return .None }
+    .Some(unpacked(readable, doc, dict, raw))
 }
 
 /// The parts of the document's XFA form; none if it has no such form.

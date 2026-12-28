@@ -145,8 +145,8 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     if !inputs.is_empty() { log_time(config, "table inputs", read.table_input_time, "") }
 
     let pages = read.pages
+    let start_ocr = std.sys.Clock.now()
     if config.ocr_enabled {
-        let start_ocr = std.sys.Clock.now()
         let outcomes = if ocr_server(config) is .Some(s) {
             if !config.quiet && uses_tls(s.url) {
                 std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
@@ -156,8 +156,8 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
             provide { OcrEngine.Tesseract(tessdata_dir(config)) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
         }
         merge_ocr_results(mut pages, outcomes, config.ocr_failure_fatal, config.effective_emit_word_boxes())?
-        log_time(config, "ocr", std.sys.Clock.now() - start_ocr, "")
     }
+    log_time(config, "ocr", std.sys.Clock.now() - start_ocr, "")
     filter_content(mut pages, config)
     mark_ocr_inputs(mut inputs, pages)
 
