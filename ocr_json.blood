@@ -1,0 +1,56 @@
+/// Results of OCR as JSON, for the WebAssembly module, whose caller does the reading, and for checks.
+namespace bloodparse;
+
+@derive(std.Json)
+struct OcrWordJson { text: str, bbox: Vec<f32> }
+
+/// A reading as LiteParse writes it.
+@derive(std.Json)
+struct OcrResultJson {
+    text: str
+    bbox: Vec<f32>
+    confidence: f32
+    polygon: Option<Vec<Vec<f32>>> = .None
+    words: Vec<OcrWordJson> = []
+    rotation: Option<f32> = .None
+    faint: bool = false
+}
+
+@derive(std.Json)
+struct OcrOutcomeJson {
+    page_number: u64
+    dpi: f32
+    has_native_text: bool
+    replace_native: bool = false
+    results: Vec<OcrResultJson> = []
+    error: Option<str> = .None
+}
+
+fn OcrResultJson.result(r: OcrResultJson) -> OcrResult {
+    let polygon: Option<[[f32; 2]; 4]> = .None
+    if r.polygon is .Some(p) { polygon = .Some([[p[0][0], p[0][1]], [p[1][0], p[1][1]], [p[2][0], p[2][1]], [p[3][0], p[3][1]]]) }
+    OcrResult {
+        text: r.text.clone(), bbox: four(r.bbox), confidence: r.confidence, polygon
+        words: r.words.map { w => OcrWord { text: w.text.clone(), bbox: four(w.bbox) } }
+        rotation: r.rotation, faint: r.faint
+    }
+}
+
+fn OcrOutcomeJson.outcome(o: OcrOutcomeJson) -> PageOcrOutcome {
+    PageOcrOutcome {
+        page_number: o.page_number, dpi: o.dpi, has_native_text: o.has_native_text, replace_native: o.replace_native
+        results: o.results.map { r => r.result() }, error: o.error.clone()
+    }
+}
+
+fn OcrResultJson.from_result(r: OcrResult) -> OcrResultJson {
+    let polygon: Option<Vec<Vec<f32>>> = .None
+    if r.polygon is .Some(q) { polygon = .Some(Vec.from_fn(4) { i => [q[i][0], q[i][1]] }) }
+    OcrResultJson {
+        text: r.text.clone(), bbox: r.bbox.to_vec(), confidence: r.confidence, polygon
+        words: r.words.map { w => OcrWordJson { text: w.text.clone(), bbox: w.bbox.to_vec() } }
+        rotation: r.rotation, faint: r.faint
+    }
+}
+
+priv fn four(v: Vec<f32>) -> [f32; 4] { [v[0], v[1], v[2], v[3]] }

@@ -1,0 +1,33 @@
+/// Prints a document as Markdown. Pages without text are read with OCR.
+namespace sample;
+
+/// What a document says, and how many pages it has.
+pub struct Summary { pages: u32, markdown: str }
+
+pub fn read_document(path: str) -> Summary needs { bloodparse.Parsing } fails { bloodparse.ParseError } {
+    let config = bloodparse.LiteParseConfig { output_format: .Markdown, quiet: true }
+    let result = bloodparse.parse_file(path, config)?
+    Summary { pages: result.total_pages, markdown: result.markdown.clone() }
+}
+
+pub fn main() -> u8 {
+    provide { bloodparse.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: sample FILE")
+            return 2
+        }
+        try {
+            let read = read_document(args[0])?
+            std.sys.Stdio.write_out("${read.markdown}\n")?
+            std.sys.Stdio.eprintln("${read.pages} page(s)")
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message()}")
+                1
+            }
+        }
+    }
+}

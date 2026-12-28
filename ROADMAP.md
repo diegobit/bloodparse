@@ -165,6 +165,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       without OCR, and the extras equalled LiteParse's on every one. Two faults that both had are fixed here since, see
       [DIFFERENCES.md](DIFFERENCES.md): typed contracts shown as code, and clause numbers stuck to their titles. Real
       paper scans and photos are still untested, but for 12 pages
+- [x] A library for other Blood projects, which depend on it from Git, as Blood has no central registry. The program and the
+      WebAssembly module are packages of their own in the workspace (`program`, `wasm`), since Blood refuses their code in
+      a package that is fetched. `scripts/test_blood_package.sh` builds a sample project against it. What Blood 0.0.25 can't do:
+      native libraries don't come with a package, so [packages/blood/README.md](packages/blood/README.md) says how to build
+      them, and ONNX Runtime can't be used from one. No version is tagged
 - [x] A WebAssembly package for browsers and other JavaScript hosts, with PDFium in the same module (`crates/liteparse-wasm`):
       parsing, `isComplex`, batches of pages, search, and OCR by the caller's engine with a preview of each page. Checked by
       `scripts/compare_wasm.mjs`: what it gives equals what LiteParse's own WebAssembly package gives on every PDF in

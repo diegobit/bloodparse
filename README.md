@@ -82,7 +82,8 @@ OCR is on by default, for the pages that need it. The first time, it downloads 1
 | **Extras** | [Annotations, form fields, images and more](docs/usage.md#more-options), if you ask |
 
 There are packages for [Python and Node](packages/README.md), and for [the browser](packages/wasm/README.md) with
-WebAssembly. They aren't published yet, so you build them yourself.
+WebAssembly. They aren't published yet, so you build them yourself. Other Blood projects can
+[depend on it from Git](packages/blood/README.md).
 
 ## Blood work
 

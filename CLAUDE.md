@@ -33,6 +33,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `scripts/test_packages.sh` installs and tests them. `scripts/compare_packages.py --with LITEPARSE` compares them with
   LiteParse's packages, field by field; run it after a change to `packages`, `library_json.blood`, `serve.blood` or
   `parse_session.blood`. Publish nothing and reserve no name without Doug's word.
+- `scripts/test_blood_package.sh` builds and tests `packages/blood/sample`, a project that depends on this one through Git. Run
+  it after a change to a `package.blood`, `library.blood` or public names
 - `scripts/compare_pictures.py` compares the PDFs made of picture files (`bp dump FILE --picture-pdf`); with
   `--with LITEPARSE DUMP_PICTURE_PDF PICTURE...` those of any picture with a LiteParse build
 - `scripts/build_wasm.sh` builds packages/wasm (needs clang, lld and llvm). Then `node --test
@@ -50,6 +52,15 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - Pinned to 0.0.25 in `package.blood`. The language changes often; don't bump it as part of other work.
 - It is newer than most training data. Read `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md` before
   writing Blood, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
+
+## The library and the program
+- The folder itself is the library, a package that other projects fetch. `program` has the command line program and `wasm`
+  the WebAssembly module, each a package of the workspace. All share the namespace `bloodparse`, so a name of `program` used
+  in the library passes `blood check` here and fails for others: only `scripts/test_blood_package.sh` finds that.
+- The library may not use `std.Unsafe`, `provide` a host layer or `Pdfium`, or have a `main`: Blood refuses that in a fetched
+  package. A `priv` name can't be used from `program` or `wasm`.
+- A new C function goes into `symbols` of the package that declares it, and a new callback into `allow_callbacks` in
+  `packages/blood` too.
 
 ## PDFium safety
 - The ownership checker does not catch C code holding a pointer. PDFium keeps pointing at the PDF bytes
@@ -70,7 +81,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 
 ## WebAssembly
 - The module keeps nothing between calls: each gets the document and the options, and JavaScript holds the rest
-  (`wasm.blood`, `outside_ocr.blood`). Tasks run at once there, so nothing may wait for one that waits too.
+  (`wasm/wasm.blood`, `outside_ocr.blood`). Tasks run at once there, so nothing may wait for one that waits too.
 - A new PDFium function in `pdfium.blood` needs nothing more: `wasm/gen_shim.py` writes its wrapper from the declaration.
   A new C function from elsewhere has to be in `wasm/libc_stubs.c` or in Blood's own runtime.
   One that calls back needs a wrapper by hand, as in `wasm/save_copy.c`.
@@ -79,7 +90,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - LlamaIndex's weights (OCRia-nano) aren't open source. Never add them, their config, their lists of characters or their
   output to the repository, and don't add a command that downloads them. `scripts/make_table_model.py` and
   `scripts/make_ocria_models.py` make those for the checks.
-- `onnx_runtime.blood` finds the functions of ONNX Runtime by their place in its table (API version 8). Check a new
+- `program/onnx_library.blood` finds the functions of ONNX Runtime by their place in its table (API version 8). Check a new
   one against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
 
 ## Packages

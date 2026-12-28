@@ -1,0 +1,61 @@
+/// Run with `DOCUMENTS` naming a folder that is bloodparse's `fixtures`, and `TABLE_MODEL` a model of scripts/make_table_model.py.
+namespace sample;
+
+priv fn document(name: str) -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("DOCUMENTS") ?? ".", name) }
+
+test "a document becomes Markdown" {
+    provide { bloodparse.Host } {
+        let read = read_document(document("pdf/sample.pdf"))?
+        assert read.pages == 1
+        assert read.markdown.contains("Sample PDF")
+    }
+}
+
+test "a file that isn't there is an error" {
+    provide { bloodparse.Host } {
+        let read = try read_document(document("pdf/nothing.pdf"))
+        assert read.err() == .Some(.Pdf(.FileNotFound))
+    }
+}
+
+test "a long document is read a few pages at a time" {
+    provide { bloodparse.Host } {
+        let config = bloodparse.LiteParseConfig { ocr_enabled: false, quiet: true }
+        let session = bloodparse.open_session(document("pdf/sample.pdf"), config, 1)?
+        let pages: u64 = 0
+        while session.next_batch(.None)? is .Some(batch) { pages += batch.result.pages.len() }
+        assert pages == session.total_pages.to_u64()
+    }
+}
+
+test "a page becomes a PNG file, and a document in memory is read" {
+    provide { bloodparse.Host } {
+        let config = bloodparse.LiteParseConfig { ocr_enabled: false, quiet: true }
+        let shots = bloodparse.screenshot_file(document("pdf/sample.pdf"), .Some([1]), config)?
+        assert shots.len() == 1
+        assert shots[0].image_bytes[1..4] == std.bytes.of_str("PNG")
+        let read = bloodparse.parse_data(std.sys.Fs.read(document("pdf/sample.pdf"))?, config)?
+        assert bloodparse.format_text(read.pages).contains("Sample PDF")
+        assert bloodparse.format_json(read, false).starts_with("{")
+    }
+}
+
+test "a table model finds the same in a session as in one parse" {
+    provide { bloodparse.Host } {
+        let path = document("text_tables/borderless_tables.pdf")
+        let without = bloodparse.LiteParseConfig { ocr_enabled: false, quiet: true, output_format: .Markdown }
+        let config = bloodparse.LiteParseConfig { ocr_enabled: false, quiet: true, output_format: .Markdown, table_model: std.sys.Env.var("TABLE_MODEL") }
+        let whole = bloodparse.parse_file(path, config)?
+        assert whole.markdown != bloodparse.parse_file(path, without)?.markdown
+        let session = bloodparse.open_session(path, config, 1000)?
+        let batch = session.next_batch(bloodparse.configured_table_model(config))? ?? fail std.NotFound {}
+        assert batch.result.markdown == whole.markdown
+    }
+}
+
+test "ocria-nano says that it doesn't work here" {
+    provide { bloodparse.Host } {
+        let read = try bloodparse.parse_file(document("pdf/sample.pdf"), bloodparse.LiteParseConfig { quiet: true, ocr_backend: .Some(.OcriaNano) })
+        assert read is .Err(e) && e.message().contains("only works in the program")
+    }
+}

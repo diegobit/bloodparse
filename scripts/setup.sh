@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, Tesseract, resvg, and ONNX
 # Runtime for a check. With --wasm, only what scripts/build_wasm.sh needs, which downloads a PDFium of its own.
+# With --libraries DIR, only builds PDFium, Tesseract and resvg and copies them and their licenses to DIR, for a project
+# that uses bloodparse as a Blood package (packages/blood/README.md).
 set -euo pipefail
+libraries=
+if [ "${1:-}" = --libraries ]; then
+  [ -n "${2:-}" ] || { echo "usage: scripts/setup.sh --libraries DIR" >&2; exit 2; }
+  mkdir -p "$2"
+  libraries=$(cd "$2" && pwd)
+fi
 cd "$(dirname "$0")/.."
 BLOOD=0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p vendor
-if [ "$(blood --version 2>/dev/null | awk '{print $2}')" != "$BLOOD" ]; then
+if [ -z "$libraries" ] && [ "$(blood --version 2>/dev/null | awk '{print $2}')" != "$BLOOD" ]; then
   # Through git, not raw.githubusercontent.com, which Claude's cloud sessions may block.
   if [ ! -d vendor/blood-installer ]; then
     git clone -q --depth 1 --filter=blob:none --sparse --branch "v$BLOOD" https://github.com/anomalyco/blood vendor/blood-installer
@@ -31,6 +39,18 @@ if [ ! -f "vendor/lib/$lib" ]; then
 fi
 scripts/build_tesseract.sh # takes a few minutes the first time
 scripts/build_resvg.sh
+if [ -n "$libraries" ]; then
+  cp "vendor/lib/$lib" vendor/tesseract/lib/libtesseract.a vendor/tesseract/lib/libleptonica.a vendor/resvg/lib/libresvg.a "$libraries"
+  mkdir -p "$libraries/licenses/pdfium"
+  cp vendor/LICENSE vendor/licenses/* "$libraries/licenses/pdfium"
+  cp packages/licenses/leptonica.txt "$libraries/licenses"
+  cp vendor/resvg/licenses.txt "$libraries/licenses/resvg.txt"
+  cp LICENSE "$libraries/licenses/tesseract.txt" # Apache-2.0, like bloodparse
+  cp LICENSE "$libraries/licenses/bloodparse.txt"
+  cp NOTICE "$libraries/licenses/bloodparse-NOTICE.txt"
+  echo "The libraries are in $libraries"
+  exit
+fi
 # For the tests and scripts/compare_tesseract.py. bp itself downloads what it needs; see docs/usage.md.
 eng=vendor/tessdata/eng.traineddata
 if [ ! -f "$eng" ]; then

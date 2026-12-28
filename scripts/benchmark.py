@@ -209,7 +209,8 @@ def build_times(work, runs, edits):
     sh(["git", "clone", "-q", work / "liteparse", stage / "liteparse"])
     ours = stage / "bloodparse"
     ours.mkdir(parents=True)
-    for name in sh(["git", "ls-files", "*.blood", "package.lock"], ROOT).splitlines():
+    for name in sh(["git", "ls-files", "*.blood", "*.c", "package.lock"], ROOT).splitlines():
+        (ours / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / name, ours / name)
     for name in ("lib", "include", "tesseract", "resvg"):
         shutil.copytree(ROOT / "vendor" / name, ours / "vendor" / name)

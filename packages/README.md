@@ -1,5 +1,7 @@
 # Node and Python packages
 
+The one for browsers is in [wasm](wasm/README.md), and [blood](blood/README.md) is about using the library in a Blood project.
+
 Both have the interface of LiteParse's own packages, and run the program `bloodparse`, which comes inside them, instead of
 Rust bindings. They are for Linux on x86-64 with glibc. Neither is published anywhere.
 
@@ -79,8 +81,9 @@ rm -r node_modules/@llamaindex/liteparse-*    # an older release, which it would
 - `node/package.json` and its lock file: `name` and `bin`;
 - the imports in `python/tests` and `node/tests`, and the paths in `scripts/build_packages.sh`, `scripts/test_packages.sh`,
   `scripts/compare_packages.py` and `.gitignore`;
-- both READMEs.
+- both READMEs;
+- for Blood: `name` in `package.blood`, `program/package.blood` and `wasm/package.blood`, the namespace of each file, and `blood`.
 
-The version is in `python/pyproject.toml`, `node/package.json` and `commands.blood`; `scripts/test_packages.sh` checks that they
-agree. `"private": true` in `package.json` and the classifier `Private :: Do Not Upload` keep npm and PyPI from
+The version is in `python/pyproject.toml`, `node/package.json`, `program/commands.blood`, `package.blood` and
+`blood/sample/package.blood`; `scripts/test_packages.sh` and `scripts/test_blood_package.sh` check that they agree. `"private": true` in `package.json` and the classifier `Private :: Do Not Upload` keep npm and PyPI from
 accepting an upload by mistake.

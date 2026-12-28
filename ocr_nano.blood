@@ -49,7 +49,7 @@ fn is_nano_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// The folder of the models, or why they can't be used. That the library `ORT_DYLIB_PATH`
 /// names is missing only shows once a page needs OCR.
-priv fn checked_nano_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { OcrFailure } {
+fn checked_nano_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { OcrFailure } {
     let .Some(dir) = nano_model_dir() else { fail OcrFailure { message: "no home directory to find the ocria-nano models in" } }
     if !file_is_there(std.path.join(dir, DETECTOR_FILE)) { fail OcrFailure { message: "ocria-nano models not found in $dir; LiteParse downloads them with `lit models pull ocria-nano`, and they have a licence of their own" } }
     let runtime = nano_runtime(dir)
@@ -68,14 +68,14 @@ fn installed_table_model() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// The configuration with the engine that LiteParse would choose where it names none.
-pub fn LiteParseConfig.with_installed_engine(c: LiteParseConfig) -> LiteParseConfig needs { std.sys.Env, std.sys.Fs } {
+pub fn LiteParseConfig.with_installed_engine(c: LiteParseConfig) -> LiteParseConfig needs { OnnxRuntime, std.sys.Env, std.sys.Fs } {
     let out = c.clone()
-    if out.ocr_backend.is_none() && is_nano_installed() { out.ocr_backend = .Some(.OcriaNano) }
+    if out.ocr_backend.is_none() && OnnxRuntime.is_usable() && is_nano_installed() { out.ocr_backend = .Some(.OcriaNano) }
     out
 }
 
 /// Loads what is in `dir`, as LiteParse does: all readers, also those that no page may need.
-priv fn load_nano_engine(dir: str) -> NanoEngine needs { OnnxRuntime, std.sys.Fs } fails { OcrFailure } {
+fn load_nano_engine(dir: str) -> NanoEngine needs { OnnxRuntime, std.sys.Fs } fails { OcrFailure } {
     let readers: Vec<NanoReader> = []
     for group in SCRIPT_GROUPS { readers.push(load_nano_reader(dir, group)?) }
     let settings: Option<std.json.Value> = .None
