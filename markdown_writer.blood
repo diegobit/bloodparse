@@ -1,0 +1,212 @@
+/// Blocks as Markdown. Ported from LiteParse crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+pub fn render_blocks(blocks: Vec<PositionedBlock>) -> str {
+    let out = ""
+    for i in 0..blocks.len() {
+        if i > 0 {
+            // the items of a list follow each other without empty lines
+            let in_list = blocks[i].block is .ListItem { .. } && blocks[i - 1].block is .ListItem { .. }
+            out.push(if in_list { "\n" } else { "\n\n" })
+        }
+        write_block(mut out, blocks[i].block)
+    }
+    out
+}
+
+priv fn write_block(mut out: str, block: Block) {
+    match block {
+        .Heading { level, text } => {
+            out.push(std.text.repeat("#", std.num.clamp(level, 1, 6).to_u64()))
+            out.push(" ")
+            out.push(text)
+        }
+        .Paragraph { text, bold, italic } => out.push(wrap_emphasis(text, bold, italic))
+        .ListItem { ordered, marker, level, text, bold, italic } => {
+            out.push(std.text.repeat("  ", std.num.min(level, 6).to_u64()))
+            // the page's own marker, such as "138." for a footnote, as a new number would lose it
+            out.push(if ordered { marker } else { "-" })
+            out.push(" ")
+            out.push(wrap_emphasis(text, bold, italic))
+        }
+        .Table { header, rows } => {
+            if table_span_rows(header, rows) is .Some(t) {
+                write_html_table(mut out, t.rows, t.header_rows)
+                return
+            }
+            // Markdown has no table without a header, so the first row becomes one
+            let texts: Vec<Vec<str>> = []
+            if header is .Some(cells) { texts.push(row_texts(cells)) }
+            for row in rows { texts.push(row_texts(row)) }
+            write_pipe_table(mut out, texts)
+        }
+        .MergedTable { rows, header_rows } => {
+            if rows.is_empty() { return }
+            // HTML can do without a header, or with several rows of it
+            if header_rows == 1 && is_plain_grid(rows) {
+                write_pipe_table(mut out, rows.map { row => span_texts(row) })
+            } else { write_html_table(mut out, rows, header_rows) }
+        }
+        .GridFallback { lines } => out.push(render_plain_lines(lines))
+        .CodeBlock { lines, lang } => {
+            let fence = if (lines.any { l => l.contains("```") }) { "~~~" } else { "```" }
+            out.push(fence)
+            if lang is .Some(name) { out.push(name) }
+            out.push("\n")
+            for line in lines {
+                out.push(line)
+                out.push("\n")
+            }
+            out.push(fence)
+        }
+        .HorizontalRule => out.push("---")
+        .Figure { id, format } => out.push("![](img_$id.$format)")
+    }
+}
+
+/// `text` in bold, italics or both.
+priv fn wrap_emphasis(text: str, bold: bool, italic: bool) -> str {
+    if is_blank(text) { return text.clone() }
+    let marks = emphasis_marks(bold, italic)
+    "$marks$text$marks"
+}
+
+/// Lines of text without the spaces around them, as four in front would make them code. Any
+/// number of empty lines between two becomes one.
+pub fn render_plain_lines(lines: Vec<str>) -> str {
+    let out = ""
+    let after_blank = false
+    for line in lines {
+        let text = trim_both(line).to_owned()
+        if text.is_empty() {
+            after_blank = true
+            continue
+        }
+        if !out.is_empty() { out.push(if after_blank { "\n\n" } else { "\n" }) }
+        after_blank = false
+        out.push(escape_inline(text))
+    }
+    out
+}
+
+/// A table with pipes, whose first row is its header.
+priv fn write_pipe_table(mut out: str, rows: Vec<Vec<str>>) {
+    if rows.is_empty() || rows[0].is_empty() { return }
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        out.push("| ")
+        out.push(std.text.join(rows[i].map { t => escape_table_cell(t) }, " | "))
+        out.push(" |")
+        if i == 0 {
+            out.push("\n|")
+            out.push(std.text.repeat("---|", rows[0].len()))
+        }
+    }
+}
+
+priv fn row_texts(row: Vec<Cell>) -> Vec<str> { row.map { c => c.text.clone() } }
+
+priv fn span_texts(row: Vec<SpanCell>) -> Vec<str> { row.map { c => c.text.clone() } }
+
+/// Whether no cell spans others and all rows are equally long, so that pipes can show the table.
+priv fn is_plain_grid(rows: Vec<Vec<SpanCell>>) -> bool {
+    rows.all { row => row.len() == rows[0].len() && (row.all { c => c.colspan <= 1 && c.rowspan <= 1 }) }
+}
+
+priv fn write_html_table(mut out: str, rows: Vec<Vec<SpanCell>>, header_rows: u64) {
+    out.push("<table>")
+    for i in 0..rows.len() {
+        out.push("\n<tr>")
+        let tag = if i < header_rows { "th" } else { "td" }
+        for c in rows[i] {
+            out.push("\n<$tag")
+            if c.colspan > 1 { out.push(" colspan=\"${c.colspan}\"") }
+            if c.rowspan > 1 { out.push(" rowspan=\"${c.rowspan}\"") }
+            out.push(">")
+            out.push(escape_html_cell(c.text))
+            out.push("</$tag>")
+        }
+        out.push("\n</tr>")
+    }
+    out.push("\n</table>")
+}
+
+/// Escapes a cell's text for HTML, where Markdown's marks are plain text. The marks of
+/// `decorate_table` stay marks: `<u>…</u>`, and `~~…~~` as `<s>…</s>`.
+priv fn escape_html_cell(s: str) -> str {
+    let out = ""
+    let struck = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..].starts_with("<u>") {
+            out.push("<u>")
+            i += 3
+        } else if s[i..].starts_with("</u>") {
+            out.push("</u>")
+            i += 4
+        } else if s[i..].starts_with("~~") && (struck || s[i + 2..].contains("~~")) {
+            out.push(if struck { "</s>" } else { "<s>" })
+            struck = !struck
+            i += 2
+        } else {
+            let d = std.text.decode_char(s, i)
+            match d.c {
+                '&' => out.push("&amp;")
+                '<' => out.push("&lt;")
+                '>' => out.push("&gt;")
+                '\n' => out.push(" ")
+                _ => out.push(s[i..i + d.len])
+            }
+            i += d.len
+        }
+    }
+    out
+}
+
+/// The rows of a table in which cells span others, with its header first.
+priv struct SpanRows { rows: Vec<Vec<SpanCell>>, header_rows: u64 }
+
+/// Joins each covered cell of a table to the cell that spans it. `.None` when there is none, so
+/// that a plain table stays one.
+priv fn table_span_rows(header: Option<Vec<Cell>>, rows: Vec<Vec<Cell>>) -> Option<SpanRows> {
+    let spans = rows.any { row => has_span(row) }
+    if header is .Some(cells) && has_span(cells) { spans = true }
+    if !spans { return .None }
+    let out: Vec<Vec<SpanCell>> = []
+    let header_rows: u64 = 0
+    if header is .Some(cells) {
+        out.push(span_row(cells))
+        header_rows = 1
+        while header_rows <= rows.len() && is_header_row(rows[header_rows - 1]) { header_rows += 1 }
+    }
+    for row in rows { out.push(span_row(row)) }
+    .Some(SpanRows { rows: out, header_rows })
+}
+
+priv fn is_header_row(row: Vec<Cell>) -> bool { !row.is_empty() && row[0].header }
+
+/// Whether a cell of the row spans the one after it.
+priv fn has_span(row: Vec<Cell>) -> bool {
+    for i in 1..row.len() {
+        if row[i].covered { return true }
+    }
+    false
+}
+
+priv fn span_row(row: Vec<Cell>) -> Vec<SpanCell> {
+    let out: Vec<SpanCell> = []
+    for c in row {
+        if !c.covered || out.is_empty() {
+            out.push(span_cell(c))
+            continue
+        }
+        let last = out.len() - 1
+        out[last].colspan += 1
+        if c.bbox is .Some(b) { Rect.extend(mut out[last].bbox, b) }
+    }
+    out
+}
+
+priv fn span_cell(c: Cell) -> SpanCell {
+    SpanCell { text: c.text.clone(), bbox: c.bbox, text_item_indices: c.text_item_indices.clone() }
+}

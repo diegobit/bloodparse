@@ -1,0 +1,95 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+priv fn block_at(move block: Block, bbox: Option<Rect>, items: [u64]) -> PositionedBlock {
+    PositionedBlock { block, bbox, text_item_indices: items.to_vec() }
+}
+
+priv fn plain_paragraph(text: str) -> PositionedBlock {
+    block_at(.Paragraph { text: text.clone(), bold: false, italic: false }, .None, [])
+}
+
+priv fn png_figure(id: str) -> PositionedBlock { block_at(.Figure { id: id.clone(), format: "png" }, .None, []) }
+
+priv fn label_row(texts: [str]) -> Vec<Cell> { texts.to_vec().map { t => Cell.of(t) } }
+
+/// A table whose first row is its header, with cells parted by `|` and spaces.
+priv fn table_with(rows: [str]) -> Block {
+    let all = rows.to_vec().map { row => row.split("|").map { t => Cell.of(t.trim()) } }
+    table_of(all, true)
+}
+
+test "a figure within a sentence moves after the paragraph" {
+    let out = rejoin_paragraphs_around_figures([
+        plain_paragraph("Add the ability to engrave items, including")
+        png_figure("a")
+        png_figure("b")
+        plain_paragraph("glasses, bottles, and more.")
+    ])
+    assert render_blocks(out) == "Add the ability to engrave items, including glasses, bottles, and more.\n\n![](img_a.png)\n\n![](img_b.png)"
+}
+
+test "a figure between sentences stays" {
+    let out = rejoin_paragraphs_around_figures([plain_paragraph("One sentence."), png_figure("a"), plain_paragraph("next one.")])
+    assert out.len() == 3
+    out = rejoin_paragraphs_around_figures([plain_paragraph("A list of"), png_figure("a"), plain_paragraph("New section")])
+    assert out.len() == 3
+}
+
+test "a paragraph cut twice is joined twice" {
+    let out = rejoin_paragraphs_around_figures([
+        plain_paragraph("one"), png_figure("a"), plain_paragraph("two"), png_figure("b"), plain_paragraph("three"), plain_paragraph("four")
+    ])
+    assert render_blocks(out) == "one two three\n\n![](img_a.png)\n\n![](img_b.png)\n\nfour"
+}
+
+test "a rejoined paragraph keeps the items of both parts" {
+    let head = plain_paragraph("Add the ability to engrave items, including")
+    head.text_item_indices = [0, 1]
+    let tail = plain_paragraph("glasses, bottles, and more.")
+    tail.text_item_indices = [2, 3]
+    let out = rejoin_paragraphs_around_figures([head, png_figure("a"), tail])
+    assert out.len() == 2
+    assert out[0].text_item_indices == [0, 1, 2, 3]
+}
+
+priv fn spliced(a: str, b: str) -> str { render_blocks(splice_soft_hyphens([plain_paragraph(a), plain_paragraph(b)])) }
+
+test "a word cut between paragraphs is joined" {
+    assert spliced("they dis-", "lodged the part") == "they dislodged the part"
+    assert spliced("the well-", "Known fact") == "the well-\n\nKnown fact"
+    assert spliced("a -", "dash line") == "a -\n\ndash line"
+}
+
+test "joined paragraphs cover both boxes" {
+    let first = plain_paragraph("they dis-")
+    first.bbox = .Some(Rect { x: 10.0, y: 50.0, width: 100.0, height: 12.0 })
+    first.text_item_indices = [0, 1]
+    let second = plain_paragraph("lodged the part")
+    second.bbox = .Some(Rect { x: 10.0, y: 70.0, width: 100.0, height: 12.0 })
+    second.text_item_indices = [2, 3]
+    let out = splice_soft_hyphens([first, second])
+    assert out.len() == 1
+    assert out[0].bbox == .Some(Rect { x: 10.0, y: 50.0, width: 100.0, height: 32.0 })
+    assert out[0].text_item_indices == [0, 1, 2, 3]
+}
+
+test "answers numbered down the columns become a list" {
+    let table = table_with(["Matching|", "1. c|4. b", "2. d|5. f", "3. a|6. e", "Fact Check|", "1. True|3. True", "2. False|"])
+    let out = unwrap_numbered_list_tables([block_at(table, .None, [])])
+    assert render_blocks(out) == "Matching\n\n1. c\n2. d\n3. a\n4. b\n5. f\n6. e\n\nFact Check\n\n1. True\n2. False\n3. True"
+}
+
+test "a table of data is no list" {
+    let table = table_with(["Item|Value", "1. Alpha|4.5", "2. Beta|6.0"])
+    let out = unwrap_numbered_list_tables([block_at(table, .None, [])])
+    assert out.len() == 1
+    assert out[0].block is .Table { .. }
+}
+
+test "items can be cleared from a block and its cells" {
+    let table: Block = .Table { header: .None, rows: [[Cell.sourced("a", Rect {}, [1])]] }
+    let out = clear_text_items(block_at(table, .None, [2]))
+    assert out.text_item_indices.is_empty()
+    assert (out.block is .Table { rows, .. } && rows[0][0].text_item_indices.is_empty() && rows[0][0].text == "a")
+}

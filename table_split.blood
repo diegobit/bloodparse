@@ -1,0 +1,206 @@
+/// Parts tables that were read as one. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+/// Splits tables with the same columns that stand below or beside each other, such as one of rates
+/// per year. Below each other, a new one starts where a row repeats the header, and takes the
+/// title above that row with it.
+pub fn split_repeated_header_tables(move blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    for pb in move blocks {
+        let bbox = pb.bbox
+        let items = pb.text_item_indices.clone()
+        match move pb.block {
+            .Table { header, rows } => {
+                let has_header = header.is_some()
+                split_table(mut out, table_rows(header, rows), has_header, bbox)
+            }
+            .MergedTable { rows, header_rows } => split_merged_table(mut out, rows, header_rows, bbox)
+            other => out.push(PositionedBlock { block: other, bbox, text_item_indices: items })
+        }
+    }
+    out
+}
+
+/// `bbox` is the box of the whole table, for parts whose cells have none.
+priv fn split_table(mut out: Vec<PositionedBlock>, move all: Vec<Vec<Cell>>, has_header: bool, bbox: Option<Rect>) {
+    if side_by_side_gutter(all) is .Some(gutter) {
+        let left = all.map { row => row[..std.num.min(gutter, row.len())].to_vec() }
+        let right = all.map { row => row[std.num.min(gutter + 1, row.len())..].to_vec() }
+        // a row that ends early is filled up to the gutter
+        for row in mut left { while row.len() < gutter { row.push(Cell {}) } }
+        let left_box = or_box(cells_bbox(left), bbox)
+        let right_box = or_box(cells_bbox(right), bbox)
+        split_table(mut out, left, has_header, left_box)
+        split_table(mut out, right, has_header, right_box)
+        return
+    }
+    let groups = all.map { row => is_group_label_row(row) }
+    let cuts = repeated_header_cuts(all.map { row => row_texts(row) }, [], groups)
+    if cuts.is_empty() {
+        out.push(PositionedBlock { block: table_of(all, has_header), bbox })
+        return
+    }
+    cuts.push(all.len())
+    let start: u64 = 0
+    for end in cuts {
+        let part = all[start..end].to_vec()
+        let part_box = or_box(cells_bbox(part), bbox)
+        let block = if part.len() >= 3 && groups[start] && !groups[start + 1] {
+            // the labels of its groups and columns become one header
+            Block.Table { header: .Some(fold_group_header(part[0], part[1])), rows: part[2..].to_vec() }
+        } else { table_of(part, start > 0 || has_header) }
+        out.push(PositionedBlock { block, bbox: part_box })
+        start = end
+    }
+}
+
+priv fn split_merged_table(mut out: Vec<PositionedBlock>, move rows: Vec<Vec<SpanCell>>, header_rows: u64, bbox: Option<Rect>) {
+    // no cut may fall within a cell
+    let blocked = Vec.filled(rows.len(), false)
+    for r in 0..rows.len() {
+        for c in rows[r] {
+            for s in r + 1..std.num.min(r + c.rowspan.to_u64(), rows.len()) { blocked[s] = true }
+        }
+    }
+    let cuts = repeated_header_cuts(rows.map { row => span_texts(row) }, blocked, [])
+    if cuts.is_empty() {
+        out.push(PositionedBlock { block: .MergedTable { rows, header_rows }, bbox })
+        return
+    }
+    cuts.push(rows.len())
+    let start: u64 = 0
+    for end in cuts {
+        let part = rows[start..end].to_vec()
+        // later parts are headed by the repeated row, and the title above it
+        let heads = if start == 0 { header_rows } else if filled_count(span_texts(part[0])) == 1 { 2 } else { 1 }
+        let boxes: Vec<Option<Rect>> = []
+        for row in part { for c in row { boxes.push(c.bbox) } }
+        out.push(PositionedBlock { block: .MergedTable { header_rows: std.num.min(heads, part.len()), rows: part }, bbox: or_box(box_around(boxes), bbox) })
+        start = end
+    }
+}
+
+priv fn cells_bbox(rows: Vec<Vec<Cell>>) -> Option<Rect> {
+    let boxes: Vec<Option<Rect>> = []
+    for row in rows { for c in row { boxes.push(c.bbox) } }
+    box_around(boxes)
+}
+
+/// The box around all that are known. It goes by their edges, as `Rect.union` would round each
+/// time.
+priv fn box_around(boxes: Vec<Option<Rect>>) -> Option<Rect> {
+    let all: Option<RectF> = .None
+    for b in boxes {
+        let .Some(r) = b else { continue }
+        let e = RectF { left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height }
+        if all is .Some(a) {
+            e = RectF { left: a.left.min(e.left), top: a.top.min(e.top), right: a.right.max(e.right), bottom: a.bottom.max(e.bottom) }
+        }
+        all = .Some(e)
+    }
+    all.map { move e => e.to_rect() }
+}
+
+/// The column between two tables that stand side by side. It is empty, and the first rows on its
+/// two sides share at least half of their labels, unlike around a spacer within one table.
+priv fn side_by_side_gutter(rows: Vec<Vec<Cell>>) -> Option<u64> {
+    let width: u64 = 0
+    for row in rows { width = std.num.max(width, row.len()) }
+    if width < 5 { return .None }
+    let empty = Vec.from_fn(width) { c => rows.all { row => c >= row.len() || is_blank(row[c].text) } }
+    let labels = rows[0].map { c => lower_text(collapse_whitespace(c.text)) }
+    for g in 2..width - 2 {
+        if !empty[g] || (empty[..g].to_vec().all { e => e }) || (empty[g + 1..].to_vec().all { e => e }) { continue }
+        let left = labels[..std.num.min(g, labels.len())].to_vec().filter { t => !t.is_empty() }
+        let right = labels[std.num.min(g + 1, labels.len())..].to_vec().filter { t => !t.is_empty() }
+        let shared = (right.filter { t => left.contains(t) }).len()
+        if left.len() >= 2 && right.len() >= 2 && shared * 2 >= std.num.min(left.len(), right.len()) { return .Some(g) }
+    }
+    .None
+}
+
+/// Whether a row labels groups of columns ("Table 1-2 | Current Base Rates | | Proposed Base
+/// Rates |"): each label after the first column spans others. One across the whole table is a
+/// title instead.
+priv fn is_group_label_row(row: Vec<Cell>) -> bool {
+    if !(row.any { c => c.covered }) { return false }
+    let is_title = row.len() > 1
+    for i in 1..row.len() {
+        if !row[i].covered { is_title = false }
+        if !is_blank(row[i].text) && !(i + 1 < row.len() && row[i + 1].covered) { return false }
+    }
+    !is_title
+}
+
+/// Makes one header row of group labels and the column labels below them: each column gets the
+/// label of its group, then its own ("Current Base Rates F.R").
+priv fn fold_group_header(groups: Vec<Cell>, labels: Vec<Cell>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let group = ""
+    for i in 0..std.num.max(labels.len(), groups.len()) {
+        let cell = Cell {}
+        let own = ""
+        if i < groups.len() {
+            if !groups[i].covered { group = trim_both(groups[i].text).to_owned() }
+            cell.bbox = groups[i].bbox
+            cell.text_item_indices.append_cloned(groups[i].text_item_indices)
+        }
+        if i < labels.len() {
+            own = trim_both(labels[i].text).to_owned()
+            if labels[i].bbox is .Some(b) { Rect.extend(mut cell.bbox, b) }
+            cell.text_item_indices.append_cloned(labels[i].text_item_indices)
+        }
+        cell.text = if group.is_empty() { own } else if own.is_empty() || own == group { group.clone() } else { "$group $own" }
+        out.push(cell)
+    }
+    out
+}
+
+/// The rows where a new table starts. Its header repeats one of the first three rows of the
+/// table before, and the title or group labels above it go with it. `blocked` marks rows that
+/// can't be cut at, `groups` those of group labels; both may be empty for none.
+priv fn repeated_header_cuts(rows: Vec<Vec<str>>, blocked: Vec<bool>, groups: Vec<bool>) -> Vec<u64> {
+    let keys = rows.map { row => header_key(row) }
+    let cuts: Vec<u64> = []
+    let start: u64 = 0
+    for i in 1..rows.len() {
+        if keys[i].is_none() { continue }
+        let repeats = false
+        for j in start..std.num.min(i, start + 3) {
+            if keys[j] == keys[i] { repeats = true }
+        }
+        if !repeats { continue }
+        let has_title = i - 1 > start && (filled_count(rows[i - 1]) == 1 || (i <= groups.len() && groups[i - 1]))
+        let cut = if has_title { i - 1 } else { i }
+        if cut > start && !(cut < blocked.len() && blocked[cut]) {
+            cuts.push(cut)
+            start = cut
+        }
+    }
+    cuts
+}
+
+/// What a header row says, to find it again. `.None` for a row with fewer than three filled cells
+/// or with more than a third of them numbers: rows of data repeat too.
+priv fn header_key(row: Vec<str>) -> Option<str> {
+    let filled = filled_count(row)
+    let numbers = (row.filter { t => is_plain_number(t) }).len()
+    if filled < 3 || numbers * 3 > filled { return .None }
+    .Some(std.text.join(row.map { t => lower_text(collapse_whitespace(t)) }, "\u{1F}"))
+}
+
+priv fn filled_count(row: Vec<str>) -> u64 { (row.filter { t => !is_blank(t) }).len() }
+
+/// Whether a cell has digits, and otherwise only the signs that go with them.
+priv fn is_plain_number(text: str) -> bool {
+    let cs = to_chars(trim_both(text))
+    (cs.any { c => is_ascii_digit(c) }) && (cs.all { c => is_ascii_digit(c) || is_number_sign(c) })
+}
+
+priv fn is_number_sign(c: u32) -> bool {
+    match c {
+        ' ' | '.' | ',' | '%' | '$' | '(' | ')' | '-' | '–' | '+' | '*' | '/' => true
+        _ => false
+    }
+}

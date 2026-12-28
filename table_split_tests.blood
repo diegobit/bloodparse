@@ -1,0 +1,89 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+priv fn split_of(move table: Block) -> Vec<PositionedBlock> { split_repeated_header_tables([block_at(table, .None, [])]) }
+
+/// `table_with`, with item 100 * row + column for each cell with text.
+priv fn numbered_table(rows: [str]) -> Block {
+    let all = rows.to_vec().map { row => row.split("|").map { t => Cell.of(t.trim()) } }
+    for r in 0..all.len() {
+        for c in 0..all[r].len() {
+            if !all[r][c].text.is_empty() { all[r][c].text_item_indices = [100 * r + c] }
+        }
+    }
+    table_of(all, true)
+}
+
+/// The items of all cells, in ascending order.
+priv fn cell_items(blocks: Vec<PositionedBlock>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in blocks {
+        let .Table { header, rows } = b.block else { continue }
+        if header is .Some(cells) { for c in cells { out.append_cloned(c.text_item_indices) } }
+        for row in rows { for c in row { out.append_cloned(c.text_item_indices) } }
+    }
+    out.sort()
+    out
+}
+
+const STACKED: [str; 6] = [
+    "|Current Base Rate||", "CA|PPO 1500|PPO 2500|HDHP 3000", "Block A|254.96|207.94|173.76"
+    "|Proposed Base Rate||", "CA|PPO 1500|PPO 2500|HDHP 3000", "Block A|284.28|231.85|193.74"
+]
+
+const SIDE_BY_SIDE: [str; 3] = ["Tier|Type|Rate||Tier|Type|Rate", "001|AN|1.000||001|AN|1.000", "001|AN|0.170||001|AN|0.210"]
+
+test "a repeated header starts a new table" {
+    let out = split_of(table_with(STACKED))
+    assert out.len() == 2
+    assert (out[1].block is .Table { header: .Some(cells), rows } && cells[1].text == "Proposed Base Rate" && rows.len() == 2)
+}
+
+test "a repeated row of data is no header" {
+    let out = split_of(table_with([
+        "|OR|95% CI|OR", "Non-snacker|1.00||1.00", "Low snacker|0.68|0.44-1.05|0.80"
+        "Non-snacker|1.00||1.00", "Low snacker|0.96|0.70-1.30|0.36"
+    ]))
+    assert out.len() == 1
+}
+
+test "tables side by side are split" {
+    assert split_of(table_with(SIDE_BY_SIDE)).len() == 2
+    assert split_of(table_with(["Item|2024||2023|Change", "Revenue|10||9|1"])).len() == 1
+}
+
+test "split tables keep the items of their cells" {
+    let stacked = numbered_table(STACKED)
+    let items = cell_items([block_at(stacked.clone(), .None, [])])
+    assert items.len() == 18
+    assert cell_items(split_of(stacked)) == items
+    let beside = numbered_table(SIDE_BY_SIDE)
+    items = cell_items([block_at(beside.clone(), .None, [])])
+    assert items.len() == 18
+    assert cell_items(split_of(beside)) == items
+    let kept = split_repeated_header_tables([block_at(.Paragraph { text: "Body.", bold: false, italic: false }, .None, [7, 8])])
+    assert kept[0].text_item_indices == [7, 8]
+}
+
+test "group labels fold into the header of each part" {
+    let all = ["Now||", "Plan|Low|High", "A|1|2", "New||", "Plan|Low|High", "A|3|4"].to_vec().map { row => row.split("|").map { t => Cell.of(t) } }
+    for r in [0u64, 3] {
+        all[r][0].text = ""
+        all[r][1].text = if r == 0 { "Now" } else { "New" }
+        all[r][2].covered = true
+    }
+    let out = split_of(table_of(all, true))
+    assert render_blocks(out)
+        == "| Plan | Now Low | Now High |\n|---|---|---|\n| A | 1 | 2 |\n\n| Plan | New Low | New High |\n|---|---|---|\n| A | 3 | 4 |"
+}
+
+test "a merged table is not cut within a cell" {
+    let head: Vec<SpanCell> = [span_of("Plan", 1, 1), span_of("Low", 1, 1), span_of("High", 1, 1)]
+    let row: Vec<SpanCell> = [span_of("A", 1, 1), span_of("1", 1, 1), span_of("2", 1, 1)]
+    let rows: Vec<Vec<SpanCell>> = [head.clone(), row.clone(), head.clone(), row.clone()]
+    let out = split_of(.MergedTable { rows: rows.clone(), header_rows: 1 })
+    assert out.len() == 2
+    assert (out[1].block is .MergedTable { rows: part, header_rows } && part.len() == 2 && header_rows == 1)
+    rows[1][0].rowspan = 2
+    assert split_of(.MergedTable { rows, header_rows: 1 }).len() == 1
+}

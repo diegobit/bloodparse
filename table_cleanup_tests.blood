@@ -1,0 +1,153 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/table_fix.rs.
+namespace bloodparse;
+
+/// A merged table with cells parted by `|`.
+priv fn merged_with(rows: [str], header_rows: u64) -> Block {
+    .MergedTable { rows: rows.to_vec().map { row => row.split("|").map { t => span_of(t.trim(), 1, 1) } }, header_rows }
+}
+
+/// The same, where each text is followed by the items it was read from, as in `14,046 #4 5`.
+priv fn sourced_with(rows: [str], header_rows: u64) -> Block fails { std.Malformed, std.Overflow } {
+    let all: Vec<Vec<SpanCell>> = []
+    for row in rows {
+        let cells: Vec<SpanCell> = []
+        for part in row.split("|") {
+            let halves = part.split("#")
+            let cell = span_of(halves[0].trim(), 1, 1)
+            if halves.len() > 1 {
+                for n in words_of(halves[1]) { cell.text_item_indices.push(std.num.parse_u64(n)?) }
+            }
+            cells.push(cell)
+        }
+        all.push(cells)
+    }
+    .MergedTable { rows: all, header_rows }
+}
+
+/// The rows of a merged table once cleaned up, as they are written above.
+priv fn cleaned(move block: Block) -> Vec<str> {
+    let .MergedTable { rows, .. } = clean_table(block) else { return [] }
+    rows.map { row => std.text.join(row.map { c => with_items(c) }, "|") }
+}
+
+priv fn with_items(c: SpanCell) -> str {
+    let out = c.text.clone()
+    if !c.text_item_indices.is_empty() { out.push(" #${std.text.join(c.text_item_indices.map { i => "$i" }, " ")}") }
+    out
+}
+
+test "a merged table without spans goes back to a plain one" {
+    let out = unspan_plain_table(merged_with(["Item|2024", "Cash|10"], 1))
+    assert (out is .Table { header: .Some(cells), rows } && cells[1].text == "2024" && rows.len() == 1)
+    out = unspan_plain_table(.MergedTable { rows: [[span_of("Item", 1, 1), span_of("2024", 1, 1)], [span_of("Total", 2, 1)]], header_rows: 1 })
+    assert out is .MergedTable { .. }
+    out = unspan_plain_table(merged_with(["Cash|10"], 0))
+    assert out is .Table { header: .None, .. }
+}
+
+test "signs of currency move, and their empty column goes" {
+    assert cleaned(merged_with(["Item||2024|Pct", "Appliances|$|14,046|8.8 %", "Bath||6,485|4.1"], 1))
+        == ["Item|2024|Pct", "Appliances|$ 14,046|8.8 %", "Bath|6,485|4.1"]
+}
+
+test "signs of currency move onto the dash for zero" {
+    assert cleaned(merged_with(["Dato||Totale|Importi", "Dato Nazionale||€ 1.056.066,97|€ 1.056.066,97", "Abruzzo|€|- €|-"], 1))
+        == ["Dato|Totale|Importi", "Dato Nazionale|€ 1.056.066,97|€ 1.056.066,97", "Abruzzo|€ -|€ -"]
+}
+
+test "cleaning up keeps the items of each cell" {
+    // a plain table that no rule changes
+    let plain = clean_table(.Table {
+        header: .Some([Cell.sourced("Item", Rect {}, [0]), Cell.sourced("2024", Rect {}, [1])])
+        rows: [[Cell.sourced("Cash", Rect {}, [2]), Cell.sourced("10", Rect {}, [3])]]
+    })
+    assert (plain is .Table { header: .Some(cells), rows } && cells[1].text_item_indices == [1] && rows[0][0].text_item_indices == [2])
+    // the item of a sign goes before that of the value
+    let rows = cleaned(sourced_with(["Item #0||2024 #1", "Appliances #2|$ #3|14,046 #4", "Bath #5||6,485 #6"], 1)?)
+    assert rows[1] == "Appliances #2|$ 14,046 #3 4"
+    // an item with a value and a sign belongs to both cells
+    rows = cleaned(sourced_with(["A #0|8.8 % $ #1|13,917 #2", "B #3|4.3 #4|6,630 #5"], 0)?)
+    assert rows[0] == "A #0|8.8 % #1|$ 13,917 #1 2"
+    // the items of a wrapped row join the cell it goes on with
+    rows = cleaned(sourced_with([
+        "Title #0|Page #1|Dated #2", "Independent Distributors #3|CW-CGL #4|06/01/18 #5", "|FOOD.EXCLPRODUCTS #6|"
+        "Independent Distributors #7|CW-CGL #8|06/01/18 #9", "Other #10|CW-X #11|06/01/18 #12"
+    ], 1)?)
+    assert rows.len() == 4
+    assert rows[1] == "Independent Distributors #3|CW-CGL FOOD.EXCLPRODUCTS #4 6|06/01/18 #5"
+}
+
+test "a sign at the end of a value moves right" {
+    assert cleaned(merged_with(["A|8.8 % $|13,917", "B|4.3|6,630"], 0))[0] == "A|8.8 %|$ 13,917"
+}
+
+test "rows with values of their own do not fold" {
+    assert cleaned(merged_with(["Year|Q|Value", "2022|Q1|5", "|Q2|6", "2023|Q1|7"], 1)).len() == 4
+}
+
+test "a wrapped row folds below cells that span it" {
+    let rows: Vec<Vec<SpanCell>> = [
+        [span_of("Name", 1, 1), span_of("Note", 1, 1), span_of("Year", 1, 1)]
+        [span_of("A", 1, 2), span_of("long", 1, 1), span_of("2024", 1, 2)]
+        [span_of("text", 1, 1)]
+    ]
+    assert cleaned(.MergedTable { rows, header_rows: 1 }) == ["Name|Note|Year", "A|long text|2024"]
+}
+
+test "leaders are stripped" {
+    assert strip_dot_leaders("2022 ......................") == "2022"
+    assert strip_dot_leaders("Total . . . . . .") == "Total"
+    assert strip_dot_leaders("v1.2.3") == "v1.2.3"
+}
+
+priv fn boxed_cell(text: str, x: f32, width: f32, colspan: u16) -> SpanCell {
+    SpanCell { text: text.clone(), colspan, bbox: .Some(Rect { x, width, height: 10.0 }) }
+}
+
+test "a label centred over its group spans it" {
+    let rows: Vec<Vec<SpanCell>> = [
+        [span_of("", 1, 1), boxed_cell("Fiscal 2024", 120.0, 60.0, 1), span_of("", 1, 1)]
+        [boxed_cell("Item", 0.0, 50.0, 1), boxed_cell("Net Sales", 100.0, 40.0, 1), boxed_cell("% of Net Sales", 150.0, 50.0, 1)]
+        [span_of("Bath", 1, 1), span_of("6,485", 1, 1), span_of("4.1", 1, 1)]
+    ]
+    let out = clean_table(.MergedTable { rows, header_rows: 2 })
+    assert (out is .MergedTable { rows: all, .. } && all[0].len() == 2 && all[0][1].colspan == 2)
+}
+
+test "a label reaches back over the first column of its group" {
+    let rows: Vec<Vec<SpanCell>> = [
+        [span_of("", 1, 1), span_of("", 1, 1), boxed_cell("A/9 aperti al pubblico", 738.4, 49.7, 2)]
+        [boxed_cell("Dato", 0.0, 50.0, 1), boxed_cell("Numero", 694.9, 31.4, 1), boxed_cell("Totale", 730.6, 47.8, 1), boxed_cell("Importi", 783.3, 47.7, 1)]
+        [span_of("Calabria", 1, 1), span_of("1", 1, 1), span_of("€ 516.784,76", 1, 1), span_of("€ 516.784,76", 1, 1)]
+    ]
+    let out = clean_table(.MergedTable { rows, header_rows: 2 })
+    assert (out is .MergedTable { rows: all, .. } && all[0].len() == 2 && all[0][1].text == "A/9 aperti al pubblico" && all[0][1].colspan == 3)
+}
+
+test "tables with covered cells wait to be cleaned up" {
+    let all = ["Item||", "Bath|$|5", "Sink|$|6"].to_vec().map { row => row.split("|").map { t => Cell.of(t) } }
+    all[0][2].covered = true
+    let table = clean_table(table_of(all, true))
+    assert has_covered_cells(table)
+    let out = merge_spanned_tables([block_at(table, .None, [])], [])
+    assert (out[0].block is .Table { header: .Some(cells), rows } && cells.len() == 2 && rows[0][1].text == "$ 5")
+    // a part without covered cells is marked instead
+    out = merge_spanned_tables([block_at(defer_table_cleanup(table_with(["Item||No", "Bath|$|5"])), .None, [])], [])
+    assert (out[0].block is .Table { rows, .. } && rows[0].len() == 2 && rows[0][1].text == "$ 5" && !rows[0][1].deferred_fix)
+}
+
+priv fn marked_item(text: str, x: f32, underline: bool, strike: bool) -> TextItem {
+    let it = text_item(text, x, 0.0, 20.0, 10.0)
+    it.underline = underline
+    it.strike = strike
+    it
+}
+
+test "lines under and through text are marked in cells" {
+    let table: Block = .Table { header: .None, rows: [
+        [Cell.sourced("one", Rect { width: 20.0, height: 10.0 }, [0]), Cell.sourced("two old new", Rect { x: 50.0, width: 80.0, height: 10.0 }, [1, 2, 3])]
+    ] }
+    let items = [marked_item("one", 0.0, true, false), marked_item("two", 50.0, false, false), marked_item("old", 75.0, false, true), marked_item("new", 100.0, true, true)].to_vec()
+    let out = decorate_table(table, items)
+    assert (out is .Table { rows, .. } && rows[0][0].text == "<u>one</u>" && rows[0][1].text == "two ~~old <u>new</u>~~")
+}

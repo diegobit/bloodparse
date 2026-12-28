@@ -1,0 +1,247 @@
+/// Repairs to a page's blocks before they are written: paragraphs that were cut in two, and
+/// numbered lists that were read as tables. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+/// Rejoins a paragraph cut by figures. A figure has its place in the order by its top edge, so one
+/// beside a paragraph falls between two of its lines. It goes after the paragraph instead.
+pub fn rejoin_paragraphs_around_figures(move blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    // the last paragraph, while only figures follow it, and how many do since its last part
+    let open: Option<u64> = .None
+    let figures: u64 = 0
+    for pb in move blocks {
+        if pb.block is .Figure { .. } {
+            figures += 1
+            out.push(pb)
+            continue
+        }
+        if open is .Some(at) && figures > 0 && goes_on(out[at].block, pb.block) {
+            join_paragraph(mut out[at], pb)
+            figures = 0
+            continue
+        }
+        open = if pb.block is .Paragraph { .. } { .Some(out.len()) } else { .None }
+        figures = 0
+        out.push(pb)
+    }
+    out
+}
+
+/// Whether both are paragraphs in one style, and the sentence of `a` goes on in `b`.
+priv fn goes_on(a: Block, b: Block) -> bool {
+    a is .Paragraph { text: t, bold: b1, italic: i1 } && b is .Paragraph { text: u, bold: b2, italic: i2 }
+        && b1 == b2 && i1 == i2 && !ends_sentence(t) && starts_continuation(u)
+}
+
+/// Adds the text, box and items of paragraph `more` to `pb`.
+priv fn join_paragraph(mut pb: PositionedBlock, more: PositionedBlock) {
+    let .Paragraph { text, bold, italic } = pb.block else { return }
+    let .Paragraph { text: next, .. } = more.block else { return }
+    let joined = text.clone()
+    append_inline_continuation(mut joined, collapse_whitespace(next), next)
+    pb.block = .Paragraph { text: joined, bold, italic }
+    absorb(mut pb, more)
+}
+
+priv fn absorb(mut pb: PositionedBlock, more: PositionedBlock) {
+    if more.bbox is .Some(r) { Rect.extend(mut pb.bbox, r) }
+    pb.text_item_indices.append_cloned(more.text_item_indices)
+}
+
+/// Whether a paragraph ends a sentence, or a part of one, perhaps with marks or brackets after it.
+priv fn ends_sentence(text: str) -> bool {
+    let cs = to_chars(trim_back(text))
+    let n = cs.len()
+    while n > 0 && is_closing_mark(cs[n - 1]) { n -= 1 }
+    if n == 0 { return true }
+    match cs[n - 1] {
+        '.' | '!' | '?' | ':' | ';' => true
+        _ => false
+    }
+}
+
+priv fn is_closing_mark(c: u32) -> bool {
+    match c {
+        '*' | '_' | '~' | '`' | ')' | '"' | '\'' | '”' | '’' | ']' => true
+        _ => false
+    }
+}
+
+/// Whether a paragraph starts in lowercase, perhaps after marks of emphasis.
+priv fn starts_continuation(text: str) -> bool {
+    let cs = to_chars(trim_front(text))
+    let i: u64 = 0
+    while i < cs.len() && (cs[i] == '*' || cs[i] == '_' || cs[i] == '~') { i += 1 }
+    i < cs.len() && is_lowercase(cs[i])
+}
+
+/// Joins two plain paragraphs that follow each other where a word was cut between them (`dis-` and
+/// `lodged`), without the hyphen. After emphasis the hyphen would not be the last character.
+pub fn splice_soft_hyphens(move blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    for pb in move blocks {
+        if !out.is_empty() && cut_word(out[out.len() - 1].block, pb.block) is .Some(joined) {
+            let last = out.len() - 1
+            out[last].block = .Paragraph { text: joined, bold: false, italic: false }
+            absorb(mut out[last], pb)
+            continue
+        }
+        out.push(pb)
+    }
+    out
+}
+
+/// The text of both, if they are such paragraphs.
+priv fn cut_word(a: Block, b: Block) -> Option<str> {
+    let .Paragraph { text, bold: false, italic: false } = a else { return .None }
+    let .Paragraph { text: next, bold: false, italic: false } = b else { return .None }
+    if !is_soft_hyphen_break(text, next) { return .None }
+    let joined = trim_back(text).to_owned()
+    drop_end(mut joined, 1)
+    joined.push(next)
+    .Some(joined)
+}
+
+/// Turns tables back into lists that are only numbered lists in columns, such as the answers to a
+/// quiz. Between them there may be titles, alone in their row.
+pub fn unwrap_numbered_list_tables(move blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    for pb in move blocks {
+        if numbered_lists(pb) is .Some(items) { out.append_cloned(items) } else { out.push(pb) }
+    }
+    out
+}
+
+/// The titles and list items of such a table.
+priv fn numbered_lists(pb: PositionedBlock) -> Option<Vec<PositionedBlock>> {
+    let rows: Vec<Vec<SpanCell>> = []
+    match pb.block {
+        .Table { header, rows: body } => {
+            if header is .Some(cells) { rows.push(cells.map { c => span_cell(c) }) }
+            for row in body { rows.push(row.map { c => span_cell(c) }) }
+        }
+        .MergedTable { rows: all, .. } => {
+            if (all.any { row => row.any { c => c.rowspan > 1 } }) { return .None }
+            rows = all.clone()
+        }
+        _ => return .None
+    }
+    if rows.len() < 2 { return .None }
+    let out: Vec<PositionedBlock> = []
+    let last: Option<u32> = .None
+    let i: u64 = 0
+    while i < rows.len() {
+        if (rows[i].all { c => is_blank(c.text) }) {
+            i += 1
+            continue
+        }
+        if title_cell(rows[i]) is .Some(k) {
+            let c: view SpanCell = rows[i][k]
+            let title: Block = .Paragraph { text: trim_both(c.text).to_owned(), bold: false, italic: false }
+            out.push(PositionedBlock { block: title, bbox: or_box(c.bbox, pb.bbox), text_item_indices: c.text_item_indices.clone() })
+            i += 1
+            continue
+        }
+        let from = i
+        while i < rows.len() && title_cell(rows[i]).is_none() && !(rows[i].all { c => is_blank(c.text) }) { i += 1 }
+        last = .Some(push_numbered(mut out, rows[from..i], last, pb.bbox)?)
+    }
+    if last.is_some() { .Some(out) } else { .None }
+}
+
+priv fn or_box(own: Option<Rect>, other: Option<Rect>) -> Option<Rect> { if own.is_some() { own } else { other } }
+
+/// The only cell with text in a row, if it is no list item.
+priv fn title_cell(row: Vec<SpanCell>) -> Option<u64> {
+    let only: Option<u64> = .None
+    for k in 0..row.len() {
+        if is_blank(row[k].text) { continue }
+        if only.is_some() { return .None }
+        only = .Some(k)
+    }
+    if numbered_cell(row[only?].text).is_some() { .None } else { only }
+}
+
+/// Adds the list items in `rows`, whose numbers must run down one column after the other: from 1,
+/// or on from `last`. Returns the last number, or `.None` when this is no such list.
+priv fn push_numbered(mut out: Vec<PositionedBlock>, rows: [Vec<SpanCell>], last: Option<u32>, bbox: Option<Rect>) -> Option<u32> {
+    let width: u64 = 0
+    for row in rows { width = std.num.max(width, row.len()) }
+    let before = last
+    let count: u64 = 0
+    let columns: u64 = 0
+    let tallest: u64 = 0
+    for c in 0..width {
+        let height: u64 = 0
+        for row in rows {
+            if c >= row.len() || is_blank(row[c].text) { continue }
+            let item = numbered_cell(row[c].text)?
+            let follows = before is .Some(n) && item.number == n + 1
+            if !follows && !(count == 0 && item.number == 1) { return .None }
+            before = .Some(item.number)
+            count += 1
+            height += 1
+            out.push(PositionedBlock {
+                block: .ListItem { ordered: true, marker: item.marker.clone(), level: 0, text: item.text.clone(), bold: false, italic: false }
+                bbox: or_box(row[c].bbox, bbox)
+                text_item_indices: row[c].text_item_indices.clone()
+            })
+        }
+        if height > 0 { columns += 1 }
+        tallest = std.num.max(tallest, height)
+    }
+    if columns < 2 || tallest < 2 || count < 3 { .None } else { before }
+}
+
+priv struct NumberedCell { number: u32, marker: str, text: str }
+
+/// A cell that starts with a number of up to three digits, `.` or `)`, and a space. So "1.5" has
+/// none.
+priv fn numbered_cell(cell: str) -> Option<NumberedCell> {
+    let t = trim_both(cell)
+    let end: u64 = 0
+    let number: u32 = 0
+    while end < t.len() && std.text.is_ascii_digit(t.byte(end)) {
+        if end == 3 { return .None }
+        number = number * 10 + (t.byte(end) - '0').to_u32()
+        end += 1
+    }
+    if end == 0 || end == t.len() || (t.byte(end) != '.' && t.byte(end) != ')') { return .None }
+    end += 1
+    if !is_whitespace(first_char(t[end..])) { return .None }
+    .Some(NumberedCell { number, marker: t[..end].clone(), text: trim_front(t[end..]).to_owned() })
+}
+
+/// Forgets which items a block was read from, also those of its cells.
+pub fn clear_text_items(move pb: PositionedBlock) -> PositionedBlock {
+    let bbox = pb.bbox
+    let block: Block = match move pb.block {
+        .Table { header, rows } => {
+            let has_header = header.is_some()
+            let all = table_rows(header, rows)
+            for row in mut all { for c in mut row { c.text_item_indices = [] } }
+            table_of(all, has_header)
+        }
+        .MergedTable { rows, header_rows } => {
+            for row in mut rows { for c in mut row { c.text_item_indices = [] } }
+            Block.MergedTable { rows, header_rows }
+        }
+        other => other
+    }
+    PositionedBlock { block, bbox }
+}
+
+/// All rows of a table, its header first.
+priv fn table_rows(move header: Option<Vec<Cell>>, move rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
+    let all: Vec<Vec<Cell>> = []
+    if move header is .Some(cells) { all.push(cells) }
+    all.append_move(move rows)
+    all
+}
+
+/// The table with these rows, the first of them its header if it has one.
+priv fn table_of(move all: Vec<Vec<Cell>>, has_header: bool) -> Block {
+    let header: Option<Vec<Cell>> = if has_header { all.try_remove(0) } else { .None }
+    .Table { header, rows: all }
+}

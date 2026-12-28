@@ -47,7 +47,9 @@ Refused with a message until all of its parts are in (`markdown_layout/`, about 
       arXiv and thousands of generated PDFs and pages. Left out: running lines found by the layout model
 - [ ] Tables without drawn lines (`tables.rs`, to line 4010)
 - [ ] Tables with drawn lines (the rest of `tables.rs`)
-- [ ] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`)
+- [x] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`). Nothing calls it yet. Its output equalled
+      LiteParse's for the blocks LiteParse finds in the fixtures and 32 papers from arXiv, and for thousands of
+      generated ones. Left out: joining the header above a table that the table model found (`absorb_header_band`)
 - [ ] Putting pages together, and turning Markdown on (`classify.rs`, `cross_region.rs`)
 
 ## 3. OCR

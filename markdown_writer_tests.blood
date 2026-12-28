@@ -1,0 +1,111 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+priv fn written(move blocks: Vec<Block>) -> str {
+    let out: Vec<PositionedBlock> = []
+    for b in move blocks { out.push(block_at(b, .None, [])) }
+    render_blocks(out)
+}
+
+priv fn span_of(text: str, colspan: u16, rowspan: u16) -> SpanCell { SpanCell { text: text.clone(), colspan, rowspan } }
+
+priv fn list_item(ordered: bool, marker: str, text: str) -> Block {
+    .ListItem { ordered, marker: marker.clone(), level: 0, text: text.clone(), bold: false, italic: false }
+}
+
+test "headings and paragraphs are written" {
+    let text = written([
+        .Heading { level: 1, text: "Title" }
+        .Paragraph { text: "A paragraph.", bold: false, italic: false }
+        .Heading { level: 2, text: "Sub" }
+    ])
+    assert text == "# Title\n\nA paragraph.\n\n## Sub"
+}
+
+test "a figure names its file" {
+    assert written([.Figure { id: "p1_1", format: "jpg" }]) == "![](img_p1_1.jpg)"
+}
+
+test "list items follow each other closely" {
+    let text = written([
+        .Paragraph { text: "Intro.", bold: false, italic: false }
+        list_item(false, "•", "a")
+        list_item(false, "•", "b")
+        .Paragraph { text: "Outro.", bold: false, italic: false }
+    ])
+    assert text == "Intro.\n\n- a\n- b\n\nOutro."
+    assert written([list_item(true, "138.", "footnote"), list_item(true, "139.", "next footnote")]) == "138. footnote\n139. next footnote"
+}
+
+test "emphasis goes around the text" {
+    assert wrap_emphasis("hi", false, false) == "hi"
+    assert wrap_emphasis("hi", true, false) == "**hi**"
+    assert wrap_emphasis("hi", false, true) == "*hi*"
+    assert wrap_emphasis("hi", true, true) == "***hi***"
+}
+
+test "code with backticks gets another fence" {
+    assert written([.CodeBlock { lines: ["body containing ``` backticks"], lang: .None }]) == "~~~\nbody containing ``` backticks\n~~~"
+}
+
+test "an unclear table is written as plain lines" {
+    assert written([.GridFallback { lines: ["    Name      Qty", "Widget*     4"] }]) == "Name      Qty\nWidget\\*     4"
+}
+
+test "a table is written with pipes" {
+    let text = written([.Table { header: .Some(label_row(["a", "b"])), rows: [label_row(["1", "2"]), label_row(["3", "4"])] }])
+    assert text == "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |"
+}
+
+test "without a header the first row becomes one" {
+    let text = written([.Table { header: .None, rows: [label_row(["h1", "h2"]), label_row(["1", "2"])] }])
+    assert text == "| h1 | h2 |\n|---|---|\n| 1 | 2 |"
+}
+
+test "a merged table without spans is written with pipes" {
+    let merged = written([.MergedTable { rows: [[span_of("a", 1, 1), span_of("b", 1, 1)], [span_of("1", 1, 1), span_of("2", 1, 1)]], header_rows: 1 }])
+    assert merged == written([table_with(["a|b", "1|2"])])
+}
+
+test "a table with spans is written as HTML" {
+    let rows: Vec<Vec<SpanCell>> = [[span_of("wide", 2, 1)], [span_of("tall", 1, 2), span_of("x", 1, 1)], [span_of("y", 1, 1)]]
+    assert written([.MergedTable { rows, header_rows: 1 }])
+        == "<table>\n<tr>\n<th colspan=\"2\">wide</th>\n</tr>\n<tr>\n<td rowspan=\"2\">tall</td>\n<td>x</td>\n</tr>\n<tr>\n<td>y</td>\n</tr>\n</table>"
+}
+
+test "covered cells are written as spans" {
+    let header = label_row(["Rates", "", "Year"])
+    header[1].covered = true
+    let below = label_row(["Low", "High", ""])
+    below[0].header = true
+    assert written([.Table { header: .Some(header), rows: [below, label_row(["1", "2", "3"])] }])
+        == "<table>\n<tr>\n<th colspan=\"2\">Rates</th>\n<th>Year</th>\n</tr>\n<tr>\n<th>Low</th>\n<th>High</th>\n<th></th>\n</tr>\n<tr>\n<td>1</td>\n<td>2</td>\n<td>3</td>\n</tr>\n</table>"
+}
+
+test "cells in HTML are escaped for HTML only" {
+    let text = written([.MergedTable { rows: [[span_of("a|b *c* <d> &e", 1, 1), span_of("f", 2, 1)]], header_rows: 0 }])
+    assert text.contains("<td>a|b *c* &lt;d&gt; &amp;e</td>")
+    assert escape_html_cell("<u>a</u> ~~b~~ ~~c") == "<u>a</u> <s>b</s> ~~c"
+}
+
+test "several header rows need HTML" {
+    let rows: Vec<Vec<SpanCell>> = [
+        [span_of("a", 1, 1), span_of("b", 1, 1)]
+        [span_of("c", 1, 1), span_of("d", 1, 1)]
+        [span_of("1", 1, 1), span_of("2", 1, 1)]
+    ]
+    let text = written([.MergedTable { rows, header_rows: 2 }])
+    assert text.starts_with("<table>")
+    assert text.split("<th>").len() == 5
+    assert text.split("<td>").len() == 3
+}
+
+test "uneven rows need HTML" {
+    let text = written([.MergedTable { rows: [[span_of("a", 1, 1), span_of("b", 1, 1)], [span_of("1", 1, 1)]], header_rows: 1 }])
+    assert text.starts_with("<table>")
+}
+
+test "a span of zero counts as one" {
+    // in HTML it would mean all that is left
+    assert written([.MergedTable { rows: [[span_of("x", 0, 0)]], header_rows: 1 }]) == "| x |\n|---|"
+}

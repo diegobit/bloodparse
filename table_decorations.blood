@@ -1,0 +1,84 @@
+/// Underlines and strikethrough in the cells of tables. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/table_fix.rs.
+namespace bloodparse;
+
+/// A piece of text in one style, by its middle.
+priv struct StyledText { text: str, x: f32, y: f32, underline: bool, strike: bool }
+
+/// Marks what is underlined (`<u>…</u>`) or struck through (`~~…~~`) among a page's `items` in the
+/// cells of a table. It comes after `clean_table`, whose rules expect plain text.
+pub fn decorate_table(move block: Block, items: Vec<TextItem>) -> Block {
+    let is_table = block is .Table { .. } || block is .MergedTable { .. }
+    if !is_table || !(items.any { it => has_decoration(it) }) { return block }
+    let texts: Vec<StyledText> = []
+    for it in items {
+        if it.style_pieces.is_empty() { push_styled(mut texts, it) } else { for p in it.style_pieces { push_styled(mut texts, p) } }
+    }
+    match move block {
+        .Table { header, rows } => {
+            let has_header = header.is_some()
+            let all = table_rows(header, rows)
+            for row in mut all {
+                for c in mut row {
+                    if c.bbox is .Some(b) { c.text = marked_text(c.text, b, texts) }
+                }
+            }
+            table_of(all, has_header)
+        }
+        .MergedTable { rows, header_rows } => {
+            for row in mut rows {
+                for c in mut row {
+                    if c.bbox is .Some(b) { c.text = marked_text(c.text, b, texts) }
+                }
+            }
+            .MergedTable { rows, header_rows }
+        }
+        other => other
+    }
+}
+
+/// Whether an item, or one of the pieces it was merged from, shows a line under or through it.
+priv fn has_decoration(it: TextItem) -> bool {
+    if it.style_pieces.is_empty() { return (it.underline || it.strike) && !is_blank(it.text) }
+    it.style_pieces.any { p => (p.underline || p.strike) && !is_blank(p.text) }
+}
+
+priv fn push_styled(mut out: Vec<StyledText>, it: TextItem) {
+    let text = trim_both(it.text).to_owned()
+    if text.is_empty() { return }
+    out.push(StyledText { text, x: it.x + it.width * 0.5, y: it.y + it.height * 0.5, underline: it.underline, strike: it.strike })
+}
+
+/// The text of the cell at `box` with its marks.
+priv fn marked_text(text: str, box: Rect, texts: Vec<StyledText>) -> str {
+    let plain = trim_both(text).to_owned()
+    let inside: Vec<u64> = []
+    for i in 0..texts.len() {
+        let (x, y) = (texts[i].x, texts[i].y)
+        if x >= box.x - 2.0 && x <= box.x + box.width + 2.0 && y >= box.y - 2.0 && y <= box.y + box.height + 2.0 { inside.push(i) }
+    }
+    if plain.is_empty() || !(inside.any { i => texts[i].underline || texts[i].strike }) { return text.clone() }
+    let first: view StyledText = texts[inside[0]]
+    if (inside.all { i => texts[i].underline == first.underline && texts[i].strike == first.strike }) {
+        return with_marks(plain, first)
+    }
+    // the longest first, or a shorter one could be found within it
+    inside.sort_by { a, b => texts[b].text.len().cmp(texts[a].text.len()) }
+    let out = plain
+    for i in inside {
+        let t: view StyledText = texts[i]
+        if !t.underline && !t.strike { continue }
+        let marked = with_marks(t.text, t)
+        if out.contains(marked) { continue }
+        let .Some(at) = (try out.find(t.text)).ok() else { continue }
+        let next = "${out[..at]}$marked${out[at + t.text.len()..]}"
+        out = next
+    }
+    // marks that close and open again around a space go on instead
+    out.replace("</u> <u>", " ").replace("~~ ~~", " ")
+}
+
+priv fn with_marks(text: str, style: StyledText) -> str {
+    let out = if style.underline { "<u>$text</u>" } else { text.clone() }
+    if style.strike { "~~$out~~" } else { out }
+}

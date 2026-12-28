@@ -1,0 +1,569 @@
+/// Cleans up tables whose cells were read well but fell into the wrong columns or rows: signs of
+/// currency in a column of their own, wrapped cells whose second line became a row, labels over
+/// several columns that stand over one, and dots that lead to a number. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/table_fix.rs, without its part for the table models
+/// (`absorb_header_band`).
+namespace bloodparse;
+
+/// A cell with its place in the grid.
+priv struct GridCell {
+    row: u64
+    col: u64
+    rowspan: u64
+    colspan: u64
+    text: str
+    bbox: Option<Rect>
+    /// Its items, which move along with its text.
+    items: Vec<u64>
+}
+
+/// A table as a full grid: each of its slots belongs to a cell.
+priv struct CellGrid {
+    cells: Vec<GridCell>
+    rows: u64
+    cols: u64
+    header_rows: u64
+}
+
+/// Cleans up a table; other blocks stay as they are. One with covered cells must keep its columns
+/// until `split_repeated_header_tables` is done, so it waits for `merge_spanned_tables`.
+pub fn clean_table(move block: Block) -> Block {
+    if has_covered_cells(block) { return block }
+    match move block {
+        .MergedTable { rows, header_rows } => {
+            let .Some(grid) = CellGrid.of(rows, header_rows) else { return .MergedTable { rows, header_rows } }
+            grid.clean()
+            .MergedTable { rows: grid.span_rows(), header_rows: grid.header_rows }
+        }
+        .Table { header, rows } => {
+            let has_header = header.is_some()
+            let all = table_rows(header, rows)
+            let .Some(grid) = CellGrid.of(all.map { row => row.map { c => span_cell(c) } }, if has_header { 1 } else { 0 }) else {
+                return table_of(all, has_header)
+            }
+            grid.clean()
+            // with at most one header row, nothing makes cells span others
+            if (grid.cells.any { c => c.colspan > 1 || c.rowspan > 1 }) { return table_of(all, has_header) }
+            plain_table(grid.span_rows(), grid.header_rows)
+        }
+        other => other
+    }
+}
+
+/// Whether a plain table has a covered cell.
+pub fn has_covered_cells(block: Block) -> bool {
+    let .Table { header, rows } = block else { return false }
+    if header is .Some(cells) && (cells.any { c => c.covered }) { return true }
+    rows.any { row => row.any { c => c.covered } }
+}
+
+/// Marks a table to be cleaned up by `merge_spanned_tables`, even if it is split until then.
+pub fn defer_table_cleanup(move block: Block) -> Block { with_deferred(block, true) }
+
+priv fn with_deferred(move block: Block, deferred: bool) -> Block {
+    match move block {
+        .Table { header, rows } => {
+            let has_header = header.is_some()
+            let all = table_rows(header, rows)
+            for row in mut all { for c in mut row { c.deferred_fix = deferred } }
+            table_of(all, has_header)
+        }
+        other => other
+    }
+}
+
+/// Turns tables with covered cells into merged ones, and cleans up and decorates these and all
+/// others that waited for it. `items` are the page's.
+pub fn merge_spanned_tables(move blocks: Vec<PositionedBlock>, items: Vec<TextItem>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    for pb in move blocks {
+        let bbox = pb.bbox
+        let indices = pb.text_item_indices.clone()
+        out.push(PositionedBlock { block: merge_spanned(pb.block, items), bbox, text_item_indices: indices })
+    }
+    out
+}
+
+priv fn merge_spanned(move block: Block, items: Vec<TextItem>) -> Block {
+    let spans: Option<SpanRows> = .None
+    let deferred = false
+    if block is .Table { header, rows } {
+        spans = table_span_rows(header, rows)
+        deferred = rows.any { row => row.any { c => c.deferred_fix } }
+        if header is .Some(cells) && (cells.any { c => c.deferred_fix }) { deferred = true }
+    }
+    if move spans is .Some(t) {
+        return decorate_table(unspan_plain_table(clean_table(.MergedTable { rows: t.rows, header_rows: t.header_rows })), items)
+    }
+    if !deferred { return block }
+    decorate_table(clean_table(with_deferred(block, false)), items)
+}
+
+/// Turns a merged table back into a plain one if no cell spans others and at most one row is its
+/// header.
+priv fn unspan_plain_table(move block: Block) -> Block {
+    match move block {
+        .MergedTable { rows, header_rows } => {
+            if header_rows > 1 || (rows.any { row => row.any { c => c.colspan > 1 || c.rowspan > 1 } }) {
+                return .MergedTable { rows, header_rows }
+            }
+            plain_table(rows, header_rows)
+        }
+        other => other
+    }
+}
+
+/// The plain table of rows without spans. The first is the header, unless `header_rows` is 0.
+priv fn plain_table(rows: Vec<Vec<SpanCell>>, header_rows: u64) -> Block {
+    let all = rows.map { row => row.map { c => plain_cell(c) } }
+    table_of(all, header_rows > 0)
+}
+
+priv fn plain_cell(c: SpanCell) -> Cell {
+    Cell { text: c.text.clone(), bbox: c.bbox, text_item_indices: c.text_item_indices.clone() }
+}
+
+/// Places cells as HTML does: each row's go into its next free slots. `.None` for no cells.
+priv fn CellGrid.of(rows: Vec<Vec<SpanCell>>, header_rows: u64) -> Option<CellGrid> {
+    let taken: Vec<Vec<bool>> = Vec.from_fn(rows.len()) { _ => [] }
+    let cells: Vec<GridCell> = []
+    let cols: u64 = 0
+    for r in 0..rows.len() {
+        let c: u64 = 0
+        for cell in rows[r] {
+            while c < taken[r].len() && taken[r][c] { c += 1 }
+            let colspan = std.num.max(cell.colspan.to_u64(), 1)
+            let rowspan = std.num.min(std.num.max(cell.rowspan.to_u64(), 1), rows.len() - r)
+            for i in r..r + rowspan {
+                while taken[i].len() < c + colspan { taken[i].push(false) }
+                for k in c..c + colspan { taken[i][k] = true }
+            }
+            cells.push(GridCell {
+                row: r
+                col: c
+                rowspan
+                colspan
+                text: cell.text.clone()
+                bbox: cell.bbox
+                items: cell.text_item_indices.clone()
+            })
+            c += colspan
+            cols = std.num.max(cols, c)
+        }
+    }
+    if cols == 0 { return .None }
+    // empty cells fill up short rows
+    for r in 0..rows.len() {
+        for c in 0..cols {
+            if c < taken[r].len() && taken[r][c] { continue }
+            cells.push(GridCell { row: r, col: c, rowspan: 1, colspan: 1, text: "", bbox: .None, items: [] })
+        }
+    }
+    .Some(CellGrid { cells, rows: rows.len(), cols, header_rows: std.num.min(header_rows, rows.len()) })
+}
+
+priv fn CellGrid.span_rows(g: CellGrid) -> Vec<Vec<SpanCell>> {
+    let order: Vec<Vec<u64>> = Vec.from_fn(g.rows) { _ => [] }
+    for k in 0..g.cells.len() { order[g.cells[k].row].push(k) }
+    for row in mut order { row.sort_by { a, b => g.cells[a].col.cmp(g.cells[b].col) } }
+    order.map { row => row.map { k => span_cell_of(g.cells[k]) } }
+}
+
+priv fn span_cell_of(c: GridCell) -> SpanCell {
+    SpanCell { text: c.text.clone(), colspan: c.colspan.to_u16(), rowspan: c.rowspan.to_u16(), bbox: c.bbox, text_item_indices: c.items.clone() }
+}
+
+priv fn CellGrid.clean(mut g: CellGrid) {
+    strip_leaders(mut g)
+    let emptied = move_currency(mut g)
+    drop_emptied_columns(mut g, emptied)
+    fold_continuation_rows(mut g)
+    for h in 1..g.header_rows {
+        span_group_labels(mut g, h - 1)
+        reach_back(mut g, h - 1)
+    }
+}
+
+/// The cell that covers a slot, as its place in `cells`.
+priv fn slot_cell(g: CellGrid, r: u64, c: u64) -> Option<u64> {
+    g.cells.find_index { x => x.row <= r && r < x.row + x.rowspan && x.col <= c && c < x.col + x.colspan }
+}
+
+/// The same for a cell of one slot only.
+priv fn single_at(g: CellGrid, r: u64, c: u64) -> Option<u64> {
+    let k = slot_cell(g, r, c)?
+    if g.cells[k].rowspan == 1 && g.cells[k].colspan == 1 { .Some(k) } else { .None }
+}
+
+/// Whether a slot is a cell of its own, and empty.
+priv fn is_empty_single(g: CellGrid, r: u64, c: u64) -> bool { single_at(g, r, c) is .Some(k) && is_blank(g.cells[k].text) }
+
+priv fn has_text_at(g: CellGrid, r: u64, c: u64) -> bool { slot_cell(g, r, c) is .Some(k) && !is_blank(g.cells[k].text) }
+
+priv fn is_currency(s: str) -> bool {
+    match s {
+        "$" | "€" | "£" | "¥" | "US$" | "R$" => true
+        _ => false
+    }
+}
+
+/// Whether a cell starts with a number, perhaps after a sign, bracket or point.
+priv fn starts_numeric(text: str) -> bool {
+    let cs = to_chars(trim_front(text))
+    if cs.is_empty() { return false }
+    if is_ascii_digit(cs[0]) { return true }
+    match cs[0] {
+        '(' | '-' | '−' | '–' | '.' => cs.len() > 1 && is_ascii_digit(cs[1])
+        _ => false
+    }
+}
+
+priv fn has_digit(text: str) -> bool {
+    for i in 0..text.len() {
+        if std.text.is_ascii_digit(text.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn is_dash(c: u32) -> bool { c == '-' || c == '–' || c == '—' }
+
+/// Whether a cell is the dash that accountants write for zero, perhaps with the sign of the next
+/// cell after it (`- €`).
+priv fn is_zero_dash(text: str) -> bool {
+    let words = words_of(text)
+    if words.is_empty() || words.len() > 2 || words[0].char_count() != 1 || !is_dash(first_char(words[0])) { return false }
+    words.len() == 1 || is_currency(words[1])
+}
+
+priv fn is_dot_leader(c: u32) -> bool { c == '.' || c == '_' || c == '·' || c == '…' }
+
+/// `text` without its runs of four or more leaders, which may have spaces between them.
+priv fn strip_dot_leaders(text: str) -> str {
+    let cs = to_chars(text)
+    let kept: Vec<u32> = []
+    let i: u64 = 0
+    while i < cs.len() {
+        let n: u64 = 0
+        let j = i
+        while is_dot_leader(cs[i]) && j < cs.len() && (is_dot_leader(cs[j]) || cs[j] == ' ') {
+            if is_dot_leader(cs[j]) { n += 1 }
+            j += 1
+        }
+        if n >= 4 {
+            kept.push(' ')
+            i = j
+        } else {
+            kept.push(cs[i])
+            i += 1
+        }
+    }
+    collapse_whitespace(from_chars(kept))
+}
+
+priv fn strip_leaders(mut g: CellGrid) {
+    for c in mut g.cells {
+        if c.text.contains("....") || c.text.contains("____") || c.text.contains(". . . .") || c.text.contains("…") {
+            c.text = strip_dot_leaders(c.text)
+        }
+    }
+}
+
+/// Moves signs of currency to the number after them: from a cell of their own (`$ | 14,046`), or
+/// from the end of another value (`8.8 % $ | 13,917`). Returns the columns where it emptied cells.
+priv fn move_currency(mut g: CellGrid) -> Vec<u64> {
+    let emptied: Vec<u64> = []
+    for r in 0..g.rows {
+        for c in 1..g.cols {
+            let .Some(a) = single_at(g, r, c - 1) else { continue }
+            let .Some(b) = single_at(g, r, c) else { continue }
+            if !starts_numeric(g.cells[b].text) && !is_zero_dash(g.cells[b].text) { continue }
+            let text = trim_both(g.cells[a].text).to_owned()
+            let number = trim_both(g.cells[b].text).to_owned()
+            if is_currency(text) {
+                g.cells[b].text = "$text $number"
+                g.cells[a].text = ""
+                let moved = std.mem.take(mut g.cells[a].items)
+                prepend_items(mut g.cells[b].items, moved)
+                if !emptied.contains(c - 1) { emptied.push(c - 1) }
+                continue
+            }
+            let .Some(space) = (try text.rfind(" ")).ok() else { continue }
+            let head = text[..space].clone()
+            let sign = text[space + 1..].clone()
+            if !is_currency(sign) || !(has_digit(head) || is_zero_dash(from_first_dash(head))) { continue }
+            g.cells[a].text = trim_back(head).to_owned()
+            g.cells[b].text = "$sign $number"
+            // the sign was read from the last item, if any
+            let read = g.cells[a].items.len()
+            let last = g.cells[a].items[std.num.max(read, 1) - 1..].to_vec()
+            prepend_items(mut g.cells[b].items, last)
+        }
+    }
+    emptied
+}
+
+priv fn from_first_dash(text: str) -> str {
+    let cs = to_chars(text)
+    let i: u64 = 0
+    while i < cs.len() && !is_dash(cs[i]) { i += 1 }
+    from_chars(cs[i..])
+}
+
+/// Removes those of the `emptied` columns that have nothing left. Columns that never had anything
+/// stay.
+priv fn drop_emptied_columns(mut g: CellGrid, move emptied: Vec<u64>) {
+    emptied.sort()
+    let removed: u64 = 0
+    for c in emptied {
+        if g.cols > 1 && is_removable(g, c - removed) {
+            remove_column(mut g, c - removed)
+            removed += 1
+        }
+    }
+}
+
+/// Whether a column has cells of its own, all empty. Cells that span it and others don't count.
+priv fn is_removable(g: CellGrid, c: u64) -> bool {
+    for r in 0..g.rows {
+        let .Some(k) = slot_cell(g, r, c) else { continue }
+        let x: view GridCell = g.cells[k]
+        if x.colspan == 1 && !(x.rowspan == 1 && is_blank(x.text)) { return false }
+    }
+    g.cells.any { x => x.colspan == 1 && x.col == c }
+}
+
+priv fn remove_column(mut g: CellGrid, c: u64) {
+    g.cells.retain { x => !(x.colspan == 1 && x.col == c) }
+    for x in mut g.cells {
+        if x.col > c { x.col -= 1 } else if x.col + x.colspan > c { x.colspan -= 1 }
+    }
+    g.cols -= 1
+}
+
+/// Removes a row. Cells that span it and others get shorter.
+priv fn remove_row(mut g: CellGrid, r: u64) {
+    g.cells.retain { x => !(x.rowspan == 1 && x.row == r) }
+    for x in mut g.cells {
+        if x.row > r { x.row -= 1 } else if x.row + x.rowspan > r { x.rowspan -= 1 }
+    }
+    g.rows -= 1
+}
+
+/// Folds rows below the header that only go on with cells of the row above them, as wrapped cells
+/// do.
+priv fn fold_continuation_rows(mut g: CellGrid) {
+    if g.cols < 2 { return }
+    // whether its records have labels in the first column
+    let body = g.rows - g.header_rows
+    let labels: u64 = 0
+    for r in g.header_rows..g.rows {
+        if single_at(g, r, 0) is .Some(k) && !is_blank(g.cells[k].text) { labels += 1 }
+    }
+    let labelled = body >= 3 && labels.to_f64() >= 0.6 * body.to_f64()
+    let r = g.header_rows + 1
+    while r < g.rows {
+        let row = singles_of(g, r)
+        let above = singles_of(g, r - 1)
+        let wraps = if row is .Some(cells) && above is .Some(up) { plain_wraps(g, cells, up, labelled) } else { spanned_wraps(g, r) }
+        if wraps.is_empty() {
+            r += 1
+            continue
+        }
+        for w in wraps { join_cells(mut g, w.0, w.1) }
+        remove_row(mut g, r)
+    }
+}
+
+/// The cells of a row, if each has one slot.
+priv fn singles_of(g: CellGrid, r: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for c in 0..g.cols { out.push(single_at(g, r, c)?) }
+    .Some(out)
+}
+
+/// The cells of a wrapped row, each after the cell it goes on with, where the record's other
+/// cells span both rows. Empty when the row is no such wrap.
+priv fn spanned_wraps(g: CellGrid, r: u64) -> Vec<(u64, u64)> {
+    let wraps: Vec<(u64, u64)> = []
+    let spanned: u64 = 0
+    for c in 0..g.cols {
+        let .Some(k) = slot_cell(g, r, c) else { return [] }
+        let x: view GridCell = g.cells[k]
+        if x.row < r {
+            spanned += 1
+            continue
+        }
+        if x.rowspan != 1 || x.colspan != 1 { return [] }
+        if is_blank(x.text) { continue }
+        let .Some(j) = single_at(g, r - 1, c) else { return [] }
+        let up: view str = g.cells[j].text
+        if is_blank(up) || (!ends_joined(up) && is_mostly_digits(x.text)) { return [] }
+        wraps.push((j, k))
+    }
+    // more cells than that are a record of their own, below the label of a group
+    if wraps.len() <= 2 && wraps.len() < spanned { wraps } else { [] }
+}
+
+/// The same between two rows without spans.
+priv fn plain_wraps(g: CellGrid, row: Vec<u64>, above: Vec<u64>, labelled: bool) -> Vec<(u64, u64)> {
+    let wraps: Vec<(u64, u64)> = []
+    let filled_above = (above.filter { k => !is_blank(g.cells[k].text) }).len()
+    for c in 0..row.len() {
+        let text: view str = g.cells[row[c]].text
+        if is_blank(text) { continue }
+        let to = wrap_target(g, c, row, above)
+        let up: view str = g.cells[above[to]].text
+        if is_blank(up) || starts_with_item_marker(trim_both(text)) || (wraps.any { w => w.0 == above[to] }) { return [] }
+        let is_label = !has_digit(text) && labelled && to != 0 && !is_blank(g.cells[above[0]].text)
+        if !ends_joined(up) && !is_label { return [] }
+        wraps.push((above[to], row[c]))
+    }
+    if wraps.len() < filled_above { wraps } else { [] }
+}
+
+/// The column of the cell in the row above that a wrapped cell goes on with: the one it overlaps
+/// most, by more than half, as a line alone may have fallen into the first column.
+priv fn wrap_target(g: CellGrid, c: u64, row: Vec<u64>, above: Vec<u64>) -> u64 {
+    let .Some(b) = g.cells[row[c]].bbox else { return c }
+    let best: Option<(u64, f32)> = .None
+    for i in 0..above.len() {
+        let .Some(a) = g.cells[above[i]].bbox else { continue }
+        let overlap = (b.x + b.width).min(a.x + a.width) - b.x.max(a.x)
+        if !(overlap > 0.5 * b.width.min(a.width)) { continue }
+        if best is .Some(old) && total_cmp(overlap, old.1) == .Less { continue }
+        best = .Some((i, overlap))
+    }
+    if best is .Some(found) { found.0 } else { c }
+}
+
+/// Whether a cell ends in a hyphen or slash, so that more follows without a space.
+priv fn ends_joined(text: str) -> bool {
+    let end = last_char(trim_back(text))
+    end == '-' || end == '/'
+}
+
+/// Whether a cell starts with a bullet, or with a number of up to three digits and a full stop.
+priv fn starts_with_item_marker(text: str) -> bool {
+    match first_char(text) {
+        '•' | '-' | '*' | '–' => return true
+        _ => {}
+    }
+    let n: u64 = 0
+    while n < text.len() && std.text.is_ascii_digit(text.byte(n)) { n += 1 }
+    n >= 1 && n <= 3 && n < text.len() && text.byte(n) == '.'
+}
+
+/// Whether a cell has digits, and as many as letters: a number, share or date.
+priv fn is_mostly_digits(text: str) -> bool {
+    let cs = to_chars(text)
+    let digits = (cs.filter { c => is_ascii_digit(c) }).len()
+    digits > 0 && digits >= (cs.filter { c => is_alphabetic(c) }).len()
+}
+
+/// Adds the text, box and items of cell `from` to cell `to`.
+priv fn join_cells(mut g: CellGrid, to: u64, from: u64) {
+    let more = trim_both(g.cells[from].text).to_owned()
+    let text = trim_back(g.cells[to].text).to_owned()
+    if !ends_joined(text) { text.push(" ") }
+    text.push(more)
+    g.cells[to].text = text
+    if g.cells[to].bbox is .Some(a) && g.cells[from].bbox is .Some(b) { g.cells[to].bbox = .Some(a.union(b)) }
+    let moved = std.mem.take(mut g.cells[from].items)
+    append_items(mut g.cells[to].items, moved)
+}
+
+/// Adds those of `more` that are not in `items` yet.
+priv fn append_items(mut items: Vec<u64>, more: Vec<u64>) {
+    for i in more {
+        if !items.contains(i) { items.push(i) }
+    }
+}
+
+/// The same with `more` first. It also drops repeats within `items`.
+priv fn prepend_items(mut items: Vec<u64>, more: Vec<u64>) {
+    let out = more.clone()
+    append_items(mut out, items)
+    items = out
+}
+
+priv fn centre_x(r: Rect) -> f32 { r.x + r.width / 2.0 }
+
+/// The box around the cells below row `h` from column `from` to `to`. `.None` if any has none.
+priv fn box_below(g: CellGrid, h: u64, from: u64, to: u64) -> Option<Rect> {
+    let out: Option<Rect> = .None
+    for c in from..=to { Rect.extend(mut out, g.cells[slot_cell(g, h + 1, c)?].bbox?) }
+    out
+}
+
+/// In a header of several rows, a label with empty cells to its right that have labels below them
+/// spans them, if it stands over the middle of them all rather than over its own column.
+priv fn span_group_labels(mut g: CellGrid, h: u64) {
+    let c: u64 = 0
+    while c < g.cols {
+        let end = c
+        let label = single_at(g, h, c)
+        if label is .Some(k) && !is_blank(g.cells[k].text) {
+            while end + 1 < g.cols && is_empty_single(g, h, end + 1) && has_text_at(g, h + 1, end + 1) { end += 1 }
+            if end > c && is_centred_over(g, k, h, c, end) {
+                g.cells.retain { x => !(x.row == h && x.rowspan == 1 && x.colspan == 1 && x.col > c && x.col <= end) }
+                if single_at(g, h, c) is .Some(at) { g.cells[at].colspan = end - c + 1 }
+            }
+        }
+        c = end + 1
+    }
+}
+
+/// Whether cell `k` is closer to the middle of the cells below row `h`, from column `from` to
+/// `to`, than to that of the first of them. Cells without a box are left out.
+priv fn is_centred_over(g: CellGrid, k: u64, h: u64, from: u64, to: u64) -> bool {
+    let .Some(label) = g.cells[k].bbox else { return false }
+    let first: Option<Rect> = .None
+    let all: Option<Rect> = .None
+    for c in from..=to {
+        let .Some(j) = slot_cell(g, h + 1, c) else { continue }
+        let .Some(b) = g.cells[j].bbox else { continue }
+        if first.is_none() { first = .Some(b) }
+        Rect.extend(mut all, b)
+    }
+    let .Some(one) = first else { return false }
+    let .Some(group) = all else { return false }
+    (centre_x(label) - centre_x(group)).abs() < (centre_x(label) - centre_x(one)).abs()
+}
+
+/// The mirror case: a label over the last columns of its group reaches back over the empty cells
+/// to its left, as far as that centres it best.
+priv fn reach_back(mut g: CellGrid, h: u64) {
+    let k: u64 = 0
+    while k < g.cells.len() {
+        let .Some(s) = first_column_of(g, k, h) else {
+            k += 1
+            continue
+        }
+        let col = g.cells[k].col
+        g.cells[k].col = s
+        g.cells[k].colspan += col - s
+        g.cells.retain { x => !(x.row == h && x.rowspan == 1 && x.colspan == 1 && x.col >= s && x.col < col) }
+        k = 0
+    }
+}
+
+/// The column further left that the label in cell `k` should start in, if there is one.
+priv fn first_column_of(g: CellGrid, k: u64, h: u64) -> Option<u64> {
+    let x: view GridCell = g.cells[k]
+    if x.row != h || x.rowspan != 1 || is_blank(x.text) { return .None }
+    let centre = centre_x(x.bbox?)
+    let end = x.col + x.colspan - 1
+    let least = (centre - centre_x(box_below(g, h, x.col, end)?)).abs()
+    let best: Option<u64> = .None
+    let s = x.col
+    while s > 0 && is_empty_single(g, h, s - 1) && has_text_at(g, h + 1, s - 1) {
+        s -= 1
+        let .Some(group) = box_below(g, h, s, end) else { continue }
+        let distance = (centre - centre_x(group)).abs()
+        if distance < least {
+            least = distance
+            best = .Some(s)
+        }
+    }
+    best
+}
