@@ -107,7 +107,7 @@ pub fn complexity_of(handle: PageH, page: Page) -> PageComplexity needs { Pdfium
     if !images.is_empty() { reasons.push(.EmbeddedImages) }
     if is_garbled { reasons.push(.Garbled) }
     // A scan inside a form doesn't count here: pages made on a computer often have a background there.
-    if is_scan && text_length >= MIN_NATIVE_TEXT_LEN && has_hidden_text_layer(handle) { reasons.push(.InvisibleTextLayer) }
+    if is_scan && text_length >= MIN_NATIVE_TEXT_LEN && has_hidden_text_layer(handle, g) { reasons.push(.InvisibleTextLayer) }
     let uncovered: Option<f32> = .None
     if reasons.is_empty() {
         let a = uncovered_path_area(filled_path_boxes(handle), page.text_items)
@@ -194,8 +194,8 @@ priv fn sits_beside_text(r: Rect, items: Vec<TextItem>) -> bool {
 }
 
 /// Whether nearly all text is drawn invisibly, or before the scan that then hides it.
-priv fn has_hidden_text_layer(page: PageH) -> bool needs { Pdfium } {
-    invisible_text_share(page) >= INVISIBLE_LAYER_MIN_SHARE || text_under_scan_share(page) >= INVISIBLE_LAYER_MIN_SHARE
+priv fn has_hidden_text_layer(page: PageH, g: PageGeometry) -> bool needs { Pdfium } {
+    invisible_text_share(page) >= INVISIBLE_LAYER_MIN_SHARE || text_under_scan_share(page, g) >= INVISIBLE_LAYER_MIN_SHARE
 }
 
 priv fn invisible_text_share(page: PageH) -> f32 needs { Pdfium } {
@@ -210,9 +210,9 @@ priv fn invisible_text_share(page: PageH) -> f32 needs { Pdfium } {
     if total == 0 { 0.0 } else { invisible.to_f32() / total.to_f32() }
 }
 
-/// The share of the page's text objects that come before its first image of the whole page.
-priv fn text_under_scan_share(page: PageH) -> f32 needs { Pdfium } {
-    let (width, height) = (Pdfium.width(page), Pdfium.height(page))
+/// The share of the page's text objects that come before its first image of the whole page. LiteParse compares the
+/// image with the page as shown without turning it too, and so misses scans on pages that are turned on their side.
+priv fn text_under_scan_share(page: PageH, g: PageGeometry) -> f32 needs { Pdfium } {
     let (before, total) = (0u64, 0u64)
     let seen = false
     for o in page_objects(page) {
@@ -221,7 +221,8 @@ priv fn text_under_scan_share(page: PageH) -> f32 needs { Pdfium } {
             total += 1
             if !seen { before += 1 }
         } else if kind == OBJ_IMAGE && !seen && object_bounds(o) is .Some(b) {
-            seen = covers_size(b.width(), b.tall(), width, height)
+            let r = g.place(b)
+            seen = covers_size(r.width, r.height, g.width, g.height)
         }
     }
     if !seen || total == 0 { 0.0 } else { before.to_f32() / total.to_f32() }

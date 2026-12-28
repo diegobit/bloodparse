@@ -25,6 +25,9 @@ export LD_LIBRARY_PATH=vendor/lib
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
 `-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
 
+It aims to give the output LiteParse gives, but for some bugs of LiteParse that are fixed here: see
+[DIFFERENCES.md](DIFFERENCES.md).
+
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse. LiteParse has an OCR engine built in; this has none, so a parse
 needs `--no-ocr` or `--ocr-server-url URL`, and stops with an error without either. The server is one that works with

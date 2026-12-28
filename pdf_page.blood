@@ -12,6 +12,8 @@ pub struct PageGeometry {
     /// The size on screen in points, turned as shown.
     width: f32
     height: f32
+    /// Points to a unit of the page's.
+    unit: f32
     /// From the page's units (y up) to points on screen (y down).
     view: Matrix
     /// The size in whole pixels that PDFium is asked to map to, and pixels per point.
@@ -21,21 +23,20 @@ pub struct PageGeometry {
 }
 
 pub fn read_geometry(page: PageH) -> PageGeometry needs { Pdfium } {
-    let unit = Pdfium.user_unit(page)
-    let user_unit = if unit >= 1.0 && unit.is_finite() { unit } else { 1.0 }
+    let unit = page_user_unit(page)
     let view_box = RectF {}
     if Pdfium.bounding_box(page, mut view_box) == 0 {
         view_box = RectF { left: 0.0, top: Pdfium.height(page), right: Pdfium.width(page), bottom: 0.0 }
     }
     let rotation = Pdfium.rotation(page)
-    let width = view_box.width().abs() * user_unit
-    let height = view_box.tall() * user_unit
+    let width = view_box.width().abs() * unit
+    let height = view_box.tall() * unit
     if rotation == 1 || rotation == 3 { std.mem.swap(mut width, mut height) }
     // PDFium maps to whole pixels, so ask for a page 1000 times as large, or as large as fits
     let mult = std.f32.min(1000.0, (0x7FFFFFFFi32 / 4).to_f32() / width.max(height).max(1.0))
     let size_x = (width * mult).round().to_i32()
     let size_y = (height * mult).round().to_i32()
-    let g = PageGeometry { view_box, rotation, width, height, view: Matrix {}, size_x, size_y, scale: mult }
+    let g = PageGeometry { view_box, rotation, width, height, unit, view: Matrix {}, size_x, size_y, scale: mult }
     with_view_of(page, g)
 }
 
@@ -47,6 +48,36 @@ pub fn with_view_of(page: PageH, g: PageGeometry) -> PageGeometry needs { Pdfium
     let (xx, xy) = device_point(page, g.size_x, g.size_y, g.scale, 1.0, 0.0)
     let (yx, yy) = device_point(page, g.size_x, g.size_y, g.scale, 0.0, 1.0)
     PageGeometry { view: Matrix { a: xx - ox, b: xy - oy, c: yx - ox, d: yy - oy, e: ox, f: oy }, ..g }
+}
+
+/// A box on the page in viewport points, like `to_viewport` but not rounded to PDFium's pixels. On a page that is
+/// not turned and starts at 0, sizes stay as they are to the last digit.
+pub fn PageGeometry.place(g: PageGeometry, b: RectF) -> Rect {
+    let v = g.view_box
+    let (width, height) = (b.right - b.left, b.top - b.bottom)
+    let r = match g.rotation {
+        1 => Rect { x: b.bottom - v.bottom, y: b.left - v.left, width: height, height: width }
+        2 => Rect { x: v.right - b.right, y: b.bottom - v.bottom, width, height }
+        3 => Rect { x: v.top - b.top, y: v.right - b.right, width: height, height: width }
+        _ => Rect { x: b.left - v.left, y: v.top - b.top, width, height }
+    }
+    Rect { x: r.x * g.unit, y: r.y * g.unit, width: r.width * g.unit, height: r.height * g.unit }
+}
+
+/// Whether heights in the page's units are heights above its foot as shown.
+pub fn PageGeometry.is_plain(g: PageGeometry) -> bool { g.rotation == 0 && g.unit == 1.0 && g.view_box.bottom == 0.0 }
+
+/// How far above the foot of the page, as shown, the point `(x, y)` in the page's units lies, in points. On a page
+/// turned on its side that takes `x` alone, on others `y` alone.
+pub fn PageGeometry.height_of(g: PageGeometry, x: Option<f32>, y: Option<f32>) -> Option<f32> {
+    let v = g.view_box
+    let up = match g.rotation {
+        1 => v.right - x?
+        2 => v.top - y?
+        3 => x? - v.left
+        _ => y? - v.bottom
+    }
+    .Some(up * g.unit)
 }
 
 priv fn device_point(page: PageH, size_x: i32, size_y: i32, mult: f32, x: f64, y: f64) -> (f32, f32) needs { Pdfium } {

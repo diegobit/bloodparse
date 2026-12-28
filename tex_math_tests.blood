@@ -205,7 +205,7 @@ test "a rule between two rows is a fraction" {
         ("x", "CMMI", 10.0, 100.0, 40.0, 45.0)
     ])
     let rule = TexRule { x0: 19.0, x1: 26.0, y: 103.0 }
-    let live = fold_rules(mut p, all_places(p), [rule], 800.0)
+    let live = fold_rules(mut p, all_places(p), [rule], 612.0, 800.0)
     assert live.len() == 2
     assert p.parts[live[1]].tex == r"\frac{a}{b}"
     // words above and below it are cells of a table
@@ -215,7 +215,7 @@ test "a rule between two rows is a fraction" {
         ("e", "CMR", 10.0, 107.0, 30.0, 35.0)
         ("x", "CMMI", 10.0, 93.0, 25.0, 30.0)
     ])
-    assert fold_rules(mut cells, all_places(cells), [TexRule { x0: 19.0, x1: 36.0, y: 103.0 }], 800.0).len() == 4
+    assert fold_rules(mut cells, all_places(cells), [TexRule { x0: 19.0, x1: 36.0, y: 103.0 }], 612.0, 800.0).len() == 4
 }
 
 test "a rule from a radical sign is a root, and one over a letter an overline" {
@@ -224,11 +224,11 @@ test "a rule from a radical sign is a root, and one over a letter an overline" {
         ("x", "CMMI", 10.0, 100.0, 28.0, 33.0)
     ])
     let rule = TexRule { x0: 28.0, x1: 33.0, y: 108.0 }
-    let live = fold_rules(mut p, all_places(p), [rule], 800.0)
+    let live = fold_rules(mut p, all_places(p), [rule], 612.0, 800.0)
     assert live.len() == 1
     assert p.parts[live[0]].tex == r"\sqrt{x}"
     let letter = glyph_line([("x", "CMMI", 10.0, 100.0, 28.0, 33.0)])
-    let over = fold_rules(mut letter, [0], [rule], 800.0)
+    let over = fold_rules(mut letter, [0], [rule], 612.0, 800.0)
     assert letter.parts[over[0]].tex == r"\overline{x}"
 }
 
@@ -238,4 +238,12 @@ test "an accent goes around the letter under it" {
     let kept = attach_accents(mut p, all_places(p))
     assert kept == [1u64]
     assert build_tex(p, kept, 100.0, 10.0) == r"\hat{x}"
+}
+
+test "how long a fraction's rule may be depends on the page, if it is wide" {
+    // 402 points of 612 or 960, and 240 of a slide of 363
+    for (width, end, left) in [(612.0f32, 420.0f32, 2u64), (960.0f32, 420.0f32, 1u64), (363.0f32, 258.0f32, 1u64)] {
+        let p = glyph_line([("a", "CMMI", 10.0, 107.0, 20.0, end), ("b", "CMMI", 10.0, 93.0, 20.0, end)])
+        assert fold_rules(mut p, all_places(p), [TexRule { x0: 19.0, x1: end + 1.0, y: 103.0 }], width, 800.0).len() == left
+    }
 }

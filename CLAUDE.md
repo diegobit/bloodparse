@@ -43,7 +43,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - An option that needs a part not ported yet is refused by `check_ported` in `parser.blood`; take it out there
   when the part lands.
 - Reference: https://github.com/run-llama/liteparse at commit 4ba3c654a1177ed95095e466ad752c1296e0540b.
-- Port behaviour, including odd cases, and port the matching Rust unit tests with it.
+- Port behaviour, including odd cases, and port the matching Rust unit tests with it. Bugs of LiteParse that are fixed
+  here on purpose are in `DIFFERENCES.md`; list each new one there, with a test of its own.
 - Start each ported file with a comment naming its Rust source file.
 - `fixtures/expected` is LiteParse's own output (`--no-ocr`), and `fixtures/items` what it reads before
   layout (made with `scripts/dump_items.rs`); `fixtures/layout` is the pages after layout, gzipped (made with

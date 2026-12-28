@@ -482,13 +482,16 @@ fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sy
     let config = LiteParseConfig { dpi: .Some(c.dpi ?? DEFAULT_DPI), password: c.password.clone(), quiet: c.quiet }
     let shots = try { screenshot_file(c.file, numbers, config)? } catch { e => fail failed(e) }
     for s in shots {
-        // for an empty name this is the root directory, as in LiteParse
-        let path = "${c.output_dir}/page_${s.page_num}.png"
+        let path = screenshot_path(c.output_dir, s.page_num)
         write_bytes(path, s.image_bytes)?
         if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX screenshot page ${s.page_num} → $path") }
     }
     0
 }
+
+/// Where the picture of a page goes. For a `dir` without a name LiteParse makes the current directory, and then writes
+/// to the root.
+priv fn screenshot_path(dir: str, page: u32) -> str { if dir.is_empty() { "page_$page.png" } else { "$dir/page_$page.png" } }
 
 /// The resolution at which `dump --screenshots` reads pages for OCR: one that specks need.
 priv const DUMP_OCR_DPI: f32 = 300.0
@@ -586,8 +589,11 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.
     let doc = try { open_document(data, config)? } catch { e => fail failed(e) }
     defer Pdfium.close(doc)
     let pages: Vec<ParsedPage> = []
+    let geometries: Map<u64, PageGeometry> = Map.new()
     for p in 0..Pdfium.page_count(doc) {
-        let page = try { extract_page(doc, p, options)?.page } catch { e => fail failed(e) }
+        let read = try { extract_page(doc, p, options)? } catch { e => fail failed(e) }
+        geometries.insert(read.page.page_number, read.geometry)
+        let page = move read.page
         if c.signals {
             pages.push(project_page(page, true))
             continue
@@ -604,7 +610,7 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, http.Client, std.
         try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
     }
     if c.signals {
-        for line in signal_lines(pages, read_outline(doc)) {
+        for line in signal_lines(pages, outline_on_pages(read_bookmarks(doc), geometries)) {
             try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
         }
     }

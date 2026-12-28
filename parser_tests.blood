@@ -230,6 +230,87 @@ test "a bookmark under two parents is there twice" {
     }
 }
 
+/// The Markdown of a page with this /MediaBox and more, of which `content` draws three lines of 10 point type, with a
+/// bookmark to the second of them.
+priv fn bookmarked_markdown(page: str, content: str, place: str) -> str needs { Pdfium, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let c = plain()
+    c.output_format = .Markdown
+    parse_bytes(pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R $page /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"
+        stream_of(content)
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        "<< /First 7 0 R /Last 7 0 R >>"
+        "<< /Title (Aims of the plan) /Dest [3 0 R /XYZ $place 0] >>"
+    ]), c)?.markdown
+}
+
+/// Not from LiteParse's tests, which finds the heading on the first page only.
+test "a bookmark finds its heading on pages of every kind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+        let above = "The committee met in the spring and agreed on it."
+        let below = "It will cost less than the plan of the year before."
+        let plain_page = "BT /F1 10 Tf 72 600 Td ($above) Tj 0 -100 Td (Aims of the plan) Tj 0 -100 Td ($below) Tj ET"
+        assert bookmarked_markdown("/MediaBox [0 0 612 792]", plain_page, "72 510")?.contains("# Aims of the plan\n")
+        assert bookmarked_markdown("/MediaBox [0 100 612 892]", plain_page, "72 510")?.contains("# Aims of the plan\n")
+        assert bookmarked_markdown("/MediaBox [0 0 306 396] /UserUnit 2", "0.5 0 0 0.5 0 0 cm $plain_page", "36 255")?.contains("# Aims of the plan\n")
+        // shown 792 wide and 612 high, with the second line 300 from the top
+        let quarter = "BT /F1 10 Tf 0 1 -1 0 200 72 Tm ($above) Tj 0 1 -1 0 300 72 Tm (Aims of the plan) Tj 0 1 -1 0 400 72 Tm ($below) Tj ET"
+        assert bookmarked_markdown("/MediaBox [0 0 612 792] /Rotate 90", quarter, "290 72")?.contains("# Aims of the plan\n")
+        let back = "BT /F1 10 Tf 0 -1 1 0 412 720 Tm ($above) Tj 0 -1 1 0 312 720 Tm (Aims of the plan) Tj 0 -1 1 0 212 720 Tm ($below) Tj ET"
+        assert bookmarked_markdown("/MediaBox [0 0 612 792] /Rotate 270", back, "322 720")?.contains("# Aims of the plan\n")
+        // a bookmark to another place is another heading's
+        assert !bookmarked_markdown("/MediaBox [0 100 612 892]", plain_page, "72 700")?.contains("# Aims of the plan\n")
+    }
+}
+
+/// Not from LiteParse's tests. It finds these, as the bookmark's height in the file is outside the page as shown.
+test "a bookmark to the edge of a turned or shifted page finds its heading" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+        let above = "The committee met in the spring and agreed on it."
+        let below = "It will cost less than the plan of the year before."
+        let quarter = "BT /F1 10 Tf 0 1 -1 0 200 72 Tm ($above) Tj 0 1 -1 0 300 72 Tm (Aims of the plan) Tj 0 1 -1 0 400 72 Tm ($below) Tj ET"
+        // the corner that is the top left of the page unturned, and the left edge, which is the top as shown
+        assert bookmarked_markdown("/MediaBox [0 0 612 792] /Rotate 90", quarter, "0 792")?.contains("# Aims of the plan\n")
+        let back = "BT /F1 10 Tf 0 -1 1 0 412 720 Tm ($above) Tj 0 -1 1 0 312 720 Tm (Aims of the plan) Tj 0 -1 1 0 212 720 Tm ($below) Tj ET"
+        assert bookmarked_markdown("/MediaBox [0 0 612 792] /Rotate 270", back, "0 792")?.contains("# Aims of the plan\n")
+        assert bookmarked_markdown("/MediaBox [0 0 612 792] /Rotate 270", back, "612 792")?.contains("# Aims of the plan\n")
+        let plain_page = "BT /F1 10 Tf 72 600 Td ($above) Tj 0 -100 Td (Aims of the plan) Tj 0 -100 Td ($below) Tj ET"
+        assert bookmarked_markdown("/MediaBox [0 100 612 892]", plain_page, "0 892")?.contains("# Aims of the plan\n")
+        // on a page like most, both want the line to be there
+        assert !bookmarked_markdown("/MediaBox [0 0 612 792]", plain_page, "0 792")?.contains("# Aims of the plan\n")
+    }
+}
+
+/// Not from LiteParse's tests: its stack overflows.
+test "a bookmark that is its own child is read once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"
+            "<< /First 5 0 R >>"
+            "<< /Title (Self) /First 5 0 R /Dest [3 0 R /XYZ 0 700 0] >>"
+        ])
+        assert parse_bytes(data, plain())?.outline.len() == 1
+    }
+}
+
+/// Not from LiteParse's tests: it asks for 12 GB of memory for the drawn line, and aborts when it doesn't get them.
+test "a line on a page 500 metres wide needs no memory to speak of" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 14400 14400] /UserUnit 100 /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"
+            stream_of("1.1 w 176.679 102.139 m 185.539 102.139 l S BT /F1 10 Tf 100 200 Td (Site plan) Tj ET")
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        ])
+        assert format_text(parse_bytes(data, plain())?.pages).contains("Site plan")
+    }
+}
+
 test "bookmarks that go round in a circle are read once" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let data = pdf_of([

@@ -101,7 +101,7 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
     if config.extract_document_metadata { doc_meta = .Some(document_metadata(original ?? data, doc, original.is_some(), config)) }
     let xfa_packets: Option<Vec<XfaPacket>> = if config.extract_xfa_packets { .Some(read_xfa_packets(doc)) } else { .None }
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
-    let outline = read_outline(doc)
+    let bookmarks = read_bookmarks(doc)
     let read = read_page_groups(doc, data, page_groups(data.len(), total_pages, targets, config.max_pages), config)?
     log_time(config, "extract", read.extract_time, " (${read.pages.len()} pages)")
 
@@ -129,7 +129,7 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
     let markdown = ""
     let images = read.images
     if wants_markdown {
-        markdown = write_markdown(mut parsed, outline, config)
+        markdown = write_markdown(mut parsed, outline_on_pages(bookmarks, read.geometries), config)
         canonicalize_image_refs(mut parsed, mut markdown, images)
         log_time(config, "markdown", std.sys.Clock.now() - projected, "")
     }
@@ -143,7 +143,7 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
         pages: parsed
         markdown
         page_errors: read.page_errors
-        outline
+        outline: bookmarks.map { b => b.target.clone() }
         images
         screenshots: read.screenshots
         image_error_count: read.image_error_count
@@ -224,6 +224,8 @@ priv struct ReadPages {
     pages: Vec<Page> = []
     /// The numbers of the pages whose form fields were made part of them.
     flattened: Set<u32> = Set.new()
+    /// Of `pages`, by their numbers.
+    geometries: Map<u64, PageGeometry> = Map.new()
     /// In the order of `pages`, when the configuration asks for it.
     complexity: Vec<PageComplexity> = []
     page_errors: Vec<PageError> = []
@@ -269,6 +271,7 @@ priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: Li
             for number in group {
                 let read = try extract_page_with(doc, (number - 1).to_i32(), options, form, mut cache)
                 if page_or_error(number, move read, config.continue_on_page_error, mut out.page_errors)? is .Some(p) {
+                    out.geometries.insert(number.to_u64(), p.geometry)
                     if p.flattened { let _ = out.flattened.insert(number) }
                     if p.page.auto_upright_turns != 0 { turned = true }
                     out.image_error_count += p.image_errors

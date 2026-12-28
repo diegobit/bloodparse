@@ -83,6 +83,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       `Content-Length` and `Transfer-Encoding` can't be set, an address with characters such as `|` or `[` in its path is
       refused, and a redirect is followed without a `Referer`
 
+## LiteParse's own bugs
+- [x] Those noticed while porting that change no result saved from LiteParse are fixed; see [DIFFERENCES.md](DIFFERENCES.md)
+- [ ] Three that do change such results: form fields on oddly cropped pages, text drawn as shapes on turned pages, and
+      stamps on slanted scans
+
 ## Later
 - [ ] Table models, Office files, Node and Python packages, WebAssembly
 - [ ] Speed comparison with LiteParse (none has been run)

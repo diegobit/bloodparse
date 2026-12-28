@@ -12,10 +12,13 @@ priv const MAX_BOOKMARKS: u64 = 1_000_000
 @derive(Copy)
 priv enum BookmarkStep { Read { bookmark: BookmarkH, level: u8 }, Done { bookmark: BookmarkH } }
 
+/// A bookmark with both numbers of the point on its page that it goes to. The JSON output has only `y`.
+pub struct Bookmark { target: OutlineTarget, x: Option<f32> }
+
 /// The bookmarks that point at a page of this document, parents before children. One that two
 /// others lead to is there twice, as in LiteParse.
-pub fn read_outline(doc: Doc) -> Vec<OutlineTarget> needs { Pdfium } {
-    let out: Vec<OutlineTarget> = []
+pub fn read_bookmarks(doc: Doc) -> Vec<Bookmark> needs { Pdfium } {
+    let out: Vec<Bookmark> = []
     // those that led to the one being read: the ones before it on its level, their parent and so on
     let above: Set<BookmarkH> = Set.new()
     let count: u64 = 0
@@ -29,9 +32,9 @@ pub fn read_outline(doc: Doc) -> Vec<OutlineTarget> needs { Pdfium } {
             .Read { bookmark, level } => {
                 if !above.insert(bookmark) { continue }
                 count += 1
-                let (page, y) = bookmark_target(doc, bookmark)
+                let (page, x, y) = bookmark_target(doc, bookmark)
                 if page is .Some(page_index) {
-                    out.push(OutlineTarget { level, title: bookmark_title(bookmark), page_index, y_pdf: y })
+                    out.push(Bookmark { target: OutlineTarget { level, title: bookmark_title(bookmark), page_index, y_pdf: y }, x })
                 }
                 // the last one in comes first: children, then the next on this level
                 todo.push(.Done { bookmark })
@@ -41,6 +44,29 @@ pub fn read_outline(doc: Doc) -> Vec<OutlineTarget> needs { Pdfium } {
                 }
             }
         }
+    }
+    out
+}
+
+/// How near the edge of a page a bookmark goes to the edge itself.
+const EDGE_PT: f32 = 0.5
+
+/// The bookmarks as the Markdown rules compare them with lines: `y_pdf` is how far above the foot of the page as it
+/// was laid out they go. `geometries` has the pages that were read, by number. LiteParse takes the number in the file
+/// for that, and so misses headings on pages that are turned, start elsewhere than at 0 or have a unit of their own.
+///
+/// On those a bookmark to the edge, as for "top of the page", goes to no height, so it may name any line of the page.
+/// LiteParse finds those headings, as its number tends to lie outside the page. On other pages it wants a line there.
+pub fn outline_on_pages(bookmarks: Vec<Bookmark>, geometries: Map<u64, PageGeometry>) -> Vec<OutlineTarget> {
+    let out: Vec<OutlineTarget> = []
+    for b in bookmarks {
+        let o = b.target.clone()
+        if o.page_index >= 0 && geometries.lookup(o.page_index.to_u64() + 1) is .Some(g) {
+            o.y_pdf = g.height_of(b.x, o.y_pdf)
+            let at_edge = o.y_pdf is .Some(y) && (y < EDGE_PT || y > g.height - EDGE_PT)
+            if at_edge && !g.is_plain() { o.y_pdf = .None }
+        }
+        out.push(move o)
     }
     out
 }
@@ -56,15 +82,15 @@ priv fn bookmark_title(b: BookmarkH) -> str needs { Pdfium } {
     utf16_text(buf[0..written])
 }
 
-/// The page a bookmark goes to, counted from 0, and how far up it.
-priv fn bookmark_target(doc: Doc, b: BookmarkH) -> (Option<i32>, Option<f32>) needs { Pdfium } {
+/// The page a bookmark goes to, counted from 0, and the point on it.
+priv fn bookmark_target(doc: Doc, b: BookmarkH) -> (Option<i32>, Option<f32>, Option<f32>) needs { Pdfium } {
     let dest = Pdfium.bookmark_dest(doc, b)
     if dest.is_none() && Pdfium.bookmark_action(b) is .Some(a) { dest = Pdfium.action_dest(doc, a) }
-    let .Some(d) = dest else { return (.None, .None) }
+    let .Some(d) = dest else { return (.None, .None, .None) }
     let index = Pdfium.dest_page(doc, d)
     let page: Option<i32> = if index >= 0 { .Some(index) } else { .None }
     let (has_x, has_y, has_zoom) = (0i32, 0i32, 0i32)
     let (x, y, zoom) = (0f32, 0f32, 0f32)
     let ok = Pdfium.dest_location(d, mut has_x, mut has_y, mut has_zoom, mut x, mut y, mut zoom) != 0
-    (page, if ok && has_y != 0 { .Some(y) } else { .None })
+    (page, if ok && has_x != 0 { .Some(x) } else { .None }, if ok && has_y != 0 { .Some(y) } else { .None })
 }

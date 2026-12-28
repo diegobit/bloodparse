@@ -120,6 +120,53 @@ test "images are found through nested forms" {
     }
 }
 
+/// `items` of text in points on a page of 792 by 612 (or, for `turn` 0 and 180, 612 by 792) as it is shown, written
+/// for a page with that /Rotate. Each is its place from the left and top, and the text.
+priv fn text_on_turned_page(turn: u64, items: [(u64, u64, str)]) -> str {
+    let out = ""
+    for (x, y, text) in items {
+        let place = match turn {
+            90 => "0 1 -1 0 $y $x"
+            180 => "-1 0 0 -1 ${612 - x} $y"
+            270 => "0 -1 1 0 ${612 - y} ${792 - x}"
+            _ => "1 0 0 1 $x ${792 - y}"
+        }
+        out.push("BT /F1 10 Tf $place Tm ($text) Tj ET\n")
+    }
+    out
+}
+
+/// One page of 612 by 792 with this content, an image `/Im1` and, in the page's dictionary, `more`.
+priv fn letter_pdf(content: str, more: str) -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R $more /Contents 4 0 R /Resources << /Font << /F1 6 0 R >> /XObject << /Im1 5 0 R >> >> >>"
+        stream_of(content)
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\n00FFFF00>\nendstream"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"
+    ])
+}
+
+priv const SEVENTY: str = "Seventy letters and spaces stand in this line of text about a meeting."
+
+priv fn seventies(count: u64) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for i in 0..count { out.push((72, 72 + 16 * i, SEVENTY)) }
+    out
+}
+
+/// Not from LiteParse's tests, which misses this on pages turned on their side.
+test "text under a scan is hidden on a turned page too" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        for turn in [0u64, 90, 180, 270] {
+            let text = text_on_turned_page(turn, seventies(20))
+            let stats = signals_of(letter_pdf("${text}q 612 0 0 792 0 0 cm /Im1 Do Q", "/MediaBox [0 0 612 792] /Rotate $turn"), plain())?
+            assert stats.reasons == [ComplexityReason.InvisibleTextLayer]
+        }
+    }
+}
+
 test "the signals come with a parse when asked for" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let c = plain()

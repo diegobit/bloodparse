@@ -357,8 +357,26 @@ test "a heading that turns out too long becomes a paragraph with all items" {
     let sizes = build_heading_map([page_of(lines.clone())], 10.0)
     let blocks = classify_page(page_of(lines.clone()), BlockOptions { sizes: sizes.clone() })
     assert blocks[0].block is .Paragraph { .. } && blocks[0].text_item_indices == [0, 1]
+    assert blocks[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 80.0
     lines.remove(1)?
     assert classify_page(page_of(lines), BlockOptions { sizes })[0].block is .Heading { .. }
+}
+
+/// Not from LiteParse's tests: there the heading's box takes in the line that doesn't go on with it, and the paragraph
+/// has the box of only the last line that was a heading.
+test "a heading's box has the lines of the heading" {
+    let words = "A heading that has some fifty characters in its line"
+    let sizes: Vec<HeadingSize> = [HeadingSize { size: 14.0, level: 2 }]
+    let lines: Vec<ProjectedLine> = [line_of_item(words, 50.0, 50.0, 14.0, 0), line_of_item("and goes on for about as many in the next one", 50.0, 66.0, 14.0, 1), line_of_item("while the third line makes it far too long", 50.0, 82.0, 14.0, 2)]
+    // only the first line has a level, from its bookmark
+    let outline: Vec<OutlineTarget> = [OutlineTarget { level: 2, title: words, page_index: 0, y_pdf: .None }]
+    let blocks = classify_page(page_of(lines.clone()), BlockOptions { outline })
+    assert blocks.len() == 2 && blocks[0].block is .Heading { .. } && blocks[0].text_item_indices == [0, 1]
+    assert blocks[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 80.0
+    // with a level, all three are a note in larger type
+    let note = classify_page(page_of(lines), BlockOptions { sizes })
+    assert note.len() == 1 && note[0].block is .Paragraph { .. } && note[0].text_item_indices == [0, 1, 2]
+    assert note[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 96.0
 }
 
 test "a line that no cell of a drawn table took keeps its item" {
