@@ -42,6 +42,9 @@ if [ "$(uname -s)" = Darwin ]; then
   # The tests run in a folder of their own, without DYLD_LIBRARY_PATH.
   [ "$(otool -D "vendor/lib/$lib" | tail -1)" = "$PWD/vendor/lib/$lib" ] || install_name_tool -id "$PWD/vendor/lib/$lib" "vendor/lib/$lib"
   export MACOSX_DEPLOYMENT_TARGET=15.0 # what Blood builds for
+  # Cargo strips the libraries it builds for its own use, and macOS 27 refuses some of them after that ("mis-aligned
+  # LINKEDIT string pool"), so that resvg didn't build
+  export CARGO_PROFILE_RELEASE_STRIP=false
 fi
 scripts/build_tesseract.sh # takes a few minutes the first time
 scripts/build_resvg.sh
