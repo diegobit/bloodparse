@@ -1,0 +1,73 @@
+/// The structure a tagged PDF gives its page: headings, figures, tables. Ported from
+/// `Page::struct_tree` in LiteParse crates/pdfium/src/struct_tree.rs.
+namespace bloodparse;
+
+/// The elements of a page's structure, each before what it holds; empty for an untagged page.
+pub fn page_struct_nodes(doc: Doc, page: PageH, view: Matrix) -> Vec<StructNode> needs { Pdfium } {
+    let .Some(tree) = Pdfium.struct_tree(page) else { return [] }
+    defer Pdfium.close_struct_tree(tree)
+    let count = Pdfium.tree_count(tree)
+    if count <= 0 { return [] }
+    let boxes = content_boxes(page, view)
+    let single_page = Pdfium.page_count(doc) == 1
+    let out: Vec<StructNode> = []
+    for i in 0..count {
+        if Pdfium.tree_child(tree, i) is .Some(e) { walk_element(mut out, e, boxes, single_page) }
+    }
+    out
+}
+
+/// Where the objects of each piece of marked content stand, by its id, in viewport points.
+priv fn content_boxes(page: PageH, view: Matrix) -> Map<i32, RectF> needs { Pdfium } {
+    let out: Map<i32, RectF> = Map.new()
+    for obj in page_objects(page) {
+        let id = Pdfium.object_mcid(obj)
+        if id < 0 { continue }
+        let .Some(r) = object_bounds(obj) else { continue }
+        let b = view.bounds(r)
+        out.insert(id, if out.lookup(id) is .Some(a) { around(a, b) } else { b })
+    }
+    out
+}
+
+/// The box around two boxes on screen (y down).
+priv fn around(a: RectF, b: RectF) -> RectF {
+    RectF { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
+priv fn walk_element(mut out: Vec<StructNode>, e: StructElementH, boxes: Map<i32, RectF>, single_page: bool) needs { Pdfium } {
+    let children = Pdfium.element_count(e)
+    let mcids: Vec<i32> = []
+    if single_page {
+        // a document of one page may number its content without saying which page it means
+        for i in 0..Pdfium.element_mcid_count(e) {
+            let id = Pdfium.element_mcid_at(e, i)
+            if id >= 0 { mcids.push(id) }
+        }
+        let own = Pdfium.element_mcid(e)
+        if own >= 0 && !mcids.contains(own) { mcids.push(own) }
+    }
+    for i in 0..children {
+        let id = Pdfium.element_child_mcid(e, i)
+        if id >= 0 && !(single_page && mcids.contains(id)) { mcids.push(id) }
+    }
+    let bbox: Option<RectF> = .None
+    for id in mcids {
+        if boxes.lookup(id) is .Some(b) { bbox = .Some(if bbox is .Some(a) { around(a, b) } else { b }) }
+    }
+    let none: Vec<u8> = []
+    let role = Vec.filled(Pdfium.element_type(e, mut none), 0u8)
+    let _ = Pdfium.element_type(e, mut role)
+    let alt = Vec.filled(Pdfium.element_alt(e, mut none), 0u8)
+    let _ = Pdfium.element_alt(e, mut alt)
+    let alt_text = wide_text(alt)
+    out.push(StructNode {
+        role: wide_text(role)
+        mcids
+        bbox: if bbox is .Some(b) { .Some(b.to_rect()) } else { .None }
+        alt_text: if alt_text.is_empty() { .None } else { .Some(alt_text) }
+    })
+    for i in 0..children {
+        if Pdfium.element_child(e, i) is .Some(child) { walk_element(mut out, child, boxes, single_page) }
+    }
+}

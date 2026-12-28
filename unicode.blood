@@ -1,0 +1,98 @@
+/// Character tests and conversions the other files share. Characters are plain `u32` code
+/// points here, because PDFium reports values that are not valid characters.
+namespace bloodparse;
+
+/// `c` as a valid character, or U+FFFD.
+priv fn as_char(c: u32) -> std.text.Char { std.text.Char.check(c) ?? std.text.Char(0xFFFD) }
+
+priv fn is_valid_char(c: u32) -> bool { std.text.Char.check(c).is_some() }
+
+priv fn to_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+priv fn from_chars(cs: [u32]) -> str {
+    let out = ""
+    for c in cs { out.push_char(as_char(c)) }
+    out
+}
+
+/// Whether `c` lies in a table of `[first, last]` pairs in ascending order.
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > table[2 * mid + 1] {
+            lo = mid + 1
+        } else if c < table[2 * mid] {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_alphabetic(c: u32) -> bool {
+    if c < 128 { return (c | 32) >= 'a' && (c | 32) <= 'z' }
+    is_valid_char(c) && std.text.is_alphabetic(as_char(c))
+}
+
+priv fn is_numeric(c: u32) -> bool {
+    if c < 128 { return is_ascii_digit(c) }
+    in_ranges(NUMBERS, c)
+}
+
+priv fn is_alphanumeric(c: u32) -> bool { is_alphabetic(c) || is_numeric(c) }
+
+priv fn is_whitespace(c: u32) -> bool {
+    if c < 128 { return c == ' ' || (c >= 9 && c <= 13) }
+    is_valid_char(c) && std.text.is_whitespace(as_char(c))
+}
+
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c <= 0x9F) }
+priv fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn is_ascii_lower(c: u32) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_ascii_upper(c: u32) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_ascii_letter(c: u32) -> bool { is_ascii_lower(c) || is_ascii_upper(c) }
+
+priv fn lower_char(c: u32) -> u32 { if is_valid_char(c) { std.text.lower_char(as_char(c)) } else { c } }
+priv fn upper_char(c: u32) -> u32 { if is_valid_char(c) { std.text.upper_char(as_char(c)) } else { c } }
+
+/// A letter with an uppercase form that is not one itself. The few lowercase letters without an
+/// uppercase form ("ĸ", the ordinals) count only below U+0100, where text has them.
+priv fn is_lowercase(c: u32) -> bool {
+    if c < 128 { return is_ascii_lower(c) }
+    c == 0xAA || c == 0xBA || c == 0xDF || (lower_char(c) == c && upper_char(c) != c)
+}
+
+priv fn is_uppercase(c: u32) -> bool {
+    if c < 128 { return is_ascii_upper(c) }
+    lower_char(c) != c
+}
+
+/// `s` without the whitespace around it, as Rust's `str::trim` (Unicode whitespace) sees it.
+priv fn trimmed(cs: [u32]) -> str {
+    let from: u64 = 0
+    let to = cs.len()
+    while from < to && is_whitespace(cs[from]) { from += 1 }
+    while to > from && is_whitespace(cs[to - 1]) { to -= 1 }
+    from_chars(cs[from..to])
+}
+
+/// General category M, which is wider than `is_combining_mark`.
+priv fn is_mark(c: u32) -> bool { c >= 0x300 && in_ranges(MARKS, c) }
+
+priv fn total_key(x: f32) -> i32 {
+    let bits = x.to_bits().to_i32()
+    bits ^ ((bits >> 31).to_u32() >> 1).to_i32()
+}
+
+/// Rust's `f32::total_cmp`.
+priv fn total_cmp(a: f32, b: f32) -> Ordering { total_key(a).cmp(total_key(b)) }

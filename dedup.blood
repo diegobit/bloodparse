@@ -1,0 +1,237 @@
+/// Text painted twice. Ported from LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+const DEDUP_MIN_CELL: f32 = 8.0
+const DEDUP_MAX_CELL: f32 = 256.0
+/// An item over more cells than this is compared with every item instead.
+const DEDUP_MAX_CELLS: i64 = 64
+
+/// The items by the squares of the page they lie on, so only near ones are compared.
+priv struct ItemGrid { cell: f32, cells: Map<(i32, i32), Vec<u64>>, large: Vec<u64>, all: Vec<u64> }
+
+priv fn cells_of(g: ItemGrid, it: TextItem) -> (i32, i32, i32, i32) {
+    ((it.x / g.cell).floor().to_i32(), ((it.x + it.width) / g.cell).floor().to_i32(),
+        (it.y / g.cell).floor().to_i32(), ((it.y + it.height) / g.cell).floor().to_i32())
+}
+
+priv fn cell_count(c: (i32, i32, i32, i32)) -> i64 {
+    (c.1.to_i64() - c.0.to_i64() + 1) * (c.3.to_i64() - c.2.to_i64() + 1)
+}
+
+/// Whether `holds` is true for `i` and any item that may overlap it.
+priv fn any_near(g: ItemGrid, items: [TextItem], i: u64, holds: fn([TextItem], u64, u64) -> bool) -> bool {
+    let c = cells_of(g, items[i])
+    if cell_count(c) > DEDUP_MAX_CELLS { return g.all.any { j => holds(items, i, j) } }
+    for x in c.0..=c.1 {
+        for y in c.2..=c.3 {
+            if g.cells.get_view((x, y)) is .Some(near) && (near.any { j => holds(items, i, j) }) { return true }
+        }
+    }
+    g.large.any { j => holds(items, i, j) }
+}
+
+/// Removes items that a later one repeats or paints over, and dots painted under a value.
+///
+/// Diagonal text stays out of it: the upright box around a slanted run is far larger than its
+/// ink, so two lines of a slanted block would seem to overlap.
+pub fn dedup_overlapping_items(mut items: Vec<TextItem>) {
+    let g = ItemGrid { cell: 1.0, cells: Map.new(), large: [], all: [] }
+    let sum: f64 = 0.0
+    for i in 0..items.len() {
+        if is_diagonal_rotation(items[i].rotation) { continue }
+        g.all.push(i)
+        sum += items[i].width.max(0.0).to_f64() + items[i].height.max(0.0).to_f64()
+    }
+    if g.all.len() < 2 { return }
+    g.cell = (sum / (2 * g.all.len()).to_f64()).to_f32().clamp(DEDUP_MIN_CELL, DEDUP_MAX_CELL)
+    for i in g.all.clone() {
+        let c = cells_of(g, items[i])
+        if cell_count(c) > DEDUP_MAX_CELLS { g.large.push(i); continue }
+        for x in c.0..=c.1 {
+            for y in c.2..=c.3 { g.cells.push_entry((x, y), i) }
+        }
+    }
+    let keep = Vec.filled(items.len(), true)
+    for i in g.all {
+        if any_near(g, items, i, is_dropped_for) { keep[i] = false }
+    }
+    for i in g.all {
+        if keep[i] && is_pure_leader(items[i].text) && any_near(g, items, i, is_leader_under) { keep[i] = false }
+    }
+    if (keep.all { k => k }) { return }
+    let all = std.mem.take(mut items)
+    let i: u64 = 0
+    for it in move all {
+        if keep[i] { items.push(it) }
+        i += 1
+    }
+}
+
+/// Whether item `i` goes in favour of the later item `j`, which is painted over it.
+priv fn is_dropped_for(items: [TextItem], i: u64, j: u64) -> bool {
+    if j <= i { return false }
+    let w = (items[i].x + items[i].width).min(items[j].x + items[j].width) - items[i].x.max(items[j].x)
+    let h = (items[i].y + items[i].height).min(items[j].y + items[j].height) - items[i].y.max(items[j].y)
+    if !(w > 0.0 && h > 0.0) { return false }
+    // copies overlap almost fully; the same word next to itself shares a sliver at most
+    let area_i = items[i].width * items[i].height
+    let area_j = items[j].width * items[j].height
+    let smaller = area_i.min(area_j)
+    if !(smaller > 0.0 && w * h / smaller > 0.5) { return false }
+    // a box several times as tall as the other comes from broken metrics, and may just reach
+    // over a neighbouring line
+    let tall_i = items[i].height.abs().max(0.000001)
+    let tall_j = items[j].height.abs().max(0.000001)
+    if tall_i.max(tall_j) > 2.5 * tall_i.min(tall_j) && !is_same_line(items[i], items[j]) { return false }
+    if items[i].text == items[j].text { return true }
+    // leader dots are decoration: items that differ without them are different content
+    let a = strip_leader_runs(items[i].text)
+    let b = strip_leader_runs(items[j].text)
+    if (a != items[i].text || b != items[j].text) && a != b { return false }
+    // a small value inside a long leader is content of its own, not a layer
+    area_i.max(area_j) / smaller <= 5.0
+}
+
+/// Whether item `l`, a leader, is painted under the item `c` on its line.
+priv fn is_leader_under(items: [TextItem], l: u64, c: u64) -> bool {
+    if c == l || trimmed(to_chars(items[c].text)).is_empty() || is_pure_leader(items[c].text) { return false }
+    if !is_same_line(items[l], items[c]) { return false }
+    let w = (items[l].x + items[l].width).min(items[c].x + items[c].width) - items[l].x.max(items[c].x)
+    let h = (items[l].y + items[l].height).min(items[c].y + items[c].height) - items[l].y.max(items[c].y)
+    let smaller = (items[l].width * items[l].height).min(items[c].width * items[c].height)
+    w > 0.0 && h > 0.0 && smaller > 0.0 && w * h / smaller > 0.5
+}
+
+@derive(Copy, Eq)
+priv enum Orientation { Horizontal, Vertical, Neither }
+
+priv fn orientation(rotation: f32) -> Orientation {
+    let r = rotation.rem_euclid(360.0)
+    let flat = r.min(360.0 - r).min((r - 180.0).abs())
+    let upright = (r - 90.0).abs().min((r - 270.0).abs())
+    if flat <= 45.0 && flat <= upright { .Horizontal } else if upright < 45.0 { .Vertical } else { .Neither }
+}
+
+/// Whether two items print on one line: their middles are within half the smaller one's height.
+priv fn is_same_line(a: TextItem, b: TextItem) -> bool {
+    let (oa, ob) = (orientation(a.rotation), orientation(b.rotation))
+    if oa == .Neither || ob == .Neither { return true }
+    if oa != ob { return false }
+    let (size_a, size_b, mid_a, mid_b) = if oa == .Horizontal {
+        (a.height.abs(), b.height.abs(), a.y + a.height / 2.0, b.y + b.height / 2.0)
+    } else {
+        (a.width.abs(), b.width.abs(), a.x + a.width / 2.0, b.x + b.width / 2.0)
+    }
+    let smaller = size_a.min(size_b)
+    !(smaller > 0.0) || (mid_a - mid_b).abs() <= 0.5 * smaller
+}
+
+priv fn is_leader_dot(c: u32) -> bool { c == '.' || c == '_' || c == 0xB7 || c == 0x2026 }
+
+/// The text without its runs of four or more leader characters, spaces between them included.
+/// The text itself when it has none.
+priv fn strip_leader_runs(t: str) -> str {
+    let cs = to_chars(t)
+    if !(cs.any { c => is_leader_dot(c) }) { return t.clone() }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let found = false
+    while i < cs.len() {
+        if is_leader_dot(cs[i]) {
+            let j = i
+            let n: u64 = 0
+            while j < cs.len() && (is_leader_dot(cs[j]) || cs[j] == ' ') {
+                if is_leader_dot(cs[j]) { n += 1 }
+                j += 1
+            }
+            if n >= 4 {
+                out.push(' ')
+                found = true
+                i = j
+                continue
+            }
+        }
+        out.push(cs[i])
+        i += 1
+    }
+    if !found { return t.clone() }
+    // words with single spaces between them
+    let packed: Vec<u32> = []
+    for c in out {
+        if !is_whitespace(c) { packed.push(c) } else if !packed.is_empty() && packed[packed.len() - 1] != ' ' { packed.push(' ') }
+    }
+    trimmed(packed)
+}
+
+priv fn is_pure_leader(t: str) -> bool {
+    !trimmed(to_chars(t)).is_empty() && strip_leader_runs(t).is_empty()
+}
+
+/// Brackets a line in reverse order mirrors, ASCII and full-width: opening, closing.
+const LONE_BRACKETS: [u32; 12] = ['(', ')', '[', ']', '{', '}', 0xFF08, 0xFF09, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D]
+
+/// Cleans up the items split off a line that PDFium gave back to front. A space follows one only
+/// when the next on its line starts a visible gap away, and a lone bracket is turned to face
+/// the text it touches.
+priv fn fix_reversed_runs(mut items: Vec<TextItem>, reversed: [u64]) {
+    if reversed.is_empty() { return }
+    // upright items by their top, so each run looks only at those near its line
+    let upright: Vec<(f32, u64)> = []
+    let tallest: f32 = 0.0
+    for i in 0..items.len() {
+        if items[i].rotation == 0.0 {
+            upright.push((items[i].y, i))
+            tallest = tallest.max(items[i].height)
+        }
+    }
+    upright.sort_by { a, b => total_cmp(a.0, b.0) }
+    for i in reversed {
+        let (x, y, h) = (items[i].x, items[i].y, items[i].height)
+        let right = x + items[i].width
+        // a narrower gap is kerning or overhang
+        let tol = 0.12 * h.max(1.0)
+        let next_gap: Option<f32> = .None
+        let abuts_left = false
+        let lo: u64 = 0
+        let hi = upright.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if upright[mid].0 <= y - tallest { lo = mid + 1 } else { hi = mid }
+        }
+        for k in lo..upright.len() {
+            let j = upright[k].1
+            if items[j].y >= y + h { break }
+            let overlap = (items[j].y + items[j].height).min(y + h) - items[j].y.max(y)
+            if j == i || overlap <= 0.5 * items[j].height.min(h) { continue }
+            let end = items[j].x + items[j].width
+            if end > right && items[j].x > x {
+                let gap = items[j].x - right
+                next_gap = .Some(if next_gap is .Some(g) { g.min(gap) } else { gap })
+            }
+            if items[j].x < x && (end - x).abs() <= tol { abuts_left = true }
+        }
+        let abuts_right = if next_gap is .Some(g) { g.abs() <= tol } else { false }
+        items[i].followed_by_space = if next_gap is .Some(g) { g > tol } else { false }
+        let cs = to_chars(items[i].text)
+        if cs.len() != 1 || abuts_left == abuts_right { continue }
+        for k in 0u64..12 {
+            if LONE_BRACKETS[k] == cs[0] {
+                items[i].text = from_chars([LONE_BRACKETS[(k / 2) * 2 + (if abuts_left { 1 } else { 0 })]])
+                break
+            }
+        }
+    }
+}
+
+/// Drops the text the caller doesn't want: `skip_diagonal` what is turned off the right angles,
+/// such as a watermark, and `crop` (shares of the page cut off each side) what is not wholly
+/// inside the rest. Runs before layout.
+pub fn apply_content_filters(mut page: Page, crop: Option<CropBox>, skip_diagonal: bool) {
+    if skip_diagonal { page.text_items.retain { it => !is_diagonal_rotation(it.rotation) } }
+    let .Some(cut) = crop else { return }
+    let (w, h) = (page.page_width, page.page_height)
+    page.text_items.retain { it =>
+        it.x >= cut.left * w && it.x + it.width <= (1.0 - cut.right) * w
+            && it.y >= cut.top * h && it.y + it.height <= (1.0 - cut.bottom) * h
+    }
+}

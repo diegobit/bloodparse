@@ -1,0 +1,145 @@
+/// Ported from LiteParse crates/liteparse/src/bidi.rs.
+///
+/// PDFs store right-to-left text in reading order already, so nothing is reversed here. What
+/// has to go is the assumption that left to right on the page means first to last: extraction
+/// measures gaps along the writing direction, and a line's pieces are joined in reading order.
+namespace bloodparse;
+
+/// A letter of a right-to-left script (bidi class R or AL). Not Arabic-Indic or Persian digits:
+/// numbers run left to right in right-to-left text too.
+priv fn is_rtl_char(c: u32) -> bool {
+    if c < 0x0590 || is_arabic_digit(c) { return false }
+    c <= 0x05FF // Hebrew
+        || (c >= 0x0600 && c <= 0x07BF) // Arabic, Syriac, Thaana, N'Ko
+        || (c >= 0x0800 && c <= 0x08FF) // Samaritan, Mandaic, Arabic Extended
+        || (c >= 0xFB1D && c <= 0xFDFF) // presentation forms A
+        || (c >= 0xFE70 && c <= 0xFEFF) // presentation forms B
+        || (c >= 0x10800 && c <= 0x10FFF) // Cypriot to Old Hungarian
+        || (c >= 0x1E800 && c <= 0x1EFFF) // Mende Kikakui, Adlam, Arabic Math
+}
+
+/// Arabic-Indic and Persian digits, and the Arabic percent sign and number separators.
+priv fn is_arabic_digit(c: u32) -> bool { (c >= 0x0660 && c <= 0x066C) || (c >= 0x06F0 && c <= 0x06F9) }
+
+/// Characters of the Arabic blocks that are not letters of a word: digits, number signs, the
+/// comma, and a few religious and poetic signs.
+priv fn is_arabic_weak(c: u32) -> bool {
+    (c >= 0x0600 && c <= 0x0607)
+        || c == 0x0609
+        || c == 0x060A
+        || c == 0x060C
+        || c == 0x060E
+        || c == 0x060F
+        || is_arabic_digit(c)
+        || c == 0x06DD
+        || c == 0x06DE
+        || c == 0x06E9
+        || c == 0x0890
+        || c == 0x0891
+        || c == 0x08E2
+}
+
+/// A letter of a left-to-right script. Digits, punctuation and spaces are neither: if they
+/// counted, "12.34 SAR" would turn its Arabic line around.
+priv fn is_strong_ltr_char(c: u32) -> bool { is_alphabetic(c) && !is_rtl_char(c) }
+
+/// Which way text runs, by the majority of its letters. Text without letters is left to right.
+priv fn is_rtl_chars(cs: [u32]) -> bool {
+    let rtl: u64 = 0
+    let ltr: u64 = 0
+    for c in cs {
+        if is_rtl_char(c) { rtl += 1 } else if is_strong_ltr_char(c) { ltr += 1 }
+    }
+    rtl > ltr
+}
+
+priv fn is_rtl_text(s: str) -> bool { !s.is_ascii() && is_rtl_chars(to_chars(s)) }
+
+/// `is_rtl_text` for a line still in pieces.
+priv fn is_rtl_pieces(pieces: Vec<Piece>) -> bool {
+    if (pieces.all { p => p.text.is_ascii() }) { return false }
+    let all: Vec<u32> = []
+    for p in pieces {
+        all.append_copy(to_chars(p.text))
+    }
+    is_rtl_chars(all)
+}
+
+/// One piece of a line: its text and where it stands.
+pub struct Piece {
+    text: str
+    left: f32
+    right: f32
+    /// The line's height, which gaps are judged by.
+    height: f32
+}
+
+/// Whether text holds a right-to-left letter that belongs to right-to-left text. A font with a
+/// broken mapping turns odd glyphs of a Latin page into Arabic letters, which then stand
+/// against Latin letters, control characters or U+FFFD; those do not count.
+priv fn has_rtl_word(cs: [u32]) -> bool {
+    let before_broken = false
+    // a right-to-left letter whose left neighbour is fine, waiting for its right one
+    let open = false
+    for c in cs {
+        let line_end = c == '\r' || c == '\n' || c == '\t'
+        let broken = !line_end && (is_strong_ltr_char(c) || is_control(c) || c == 0xFFFD)
+        if open && !broken { return true }
+        open = is_rtl_char(c) && is_alphabetic(c) && !before_broken
+        before_broken = broken
+    }
+    open
+}
+
+/// Which way one piece runs. `.None` for digits and punctuation.
+priv fn piece_rtl(s: str) -> Option<bool> {
+    let cs = to_chars(s)
+    if !(cs.any { c => is_rtl_char(c) || is_strong_ltr_char(c) }) { return .None }
+    .Some(!s.is_ascii() && is_rtl_chars(cs))
+}
+
+/// The reading order of a line's pieces, given sorted by x: their indices, each with whether it
+/// stands in a run that reads against the line's direction `rtl`.
+///
+/// A run of pieces of the other direction, with the digits and punctuation inside it, keeps its
+/// own order: "Microsoft" "Excel" in an Arabic line. Digits at its edge follow the line. A run
+/// ends at a gap wider than the line is high, so table cells always follow the line.
+priv fn reading_order(pieces: Vec<Piece>, rtl: bool) -> Vec<(u64, bool)> {
+    let order: Vec<(u64, bool)> = []
+    for i in 0..pieces.len() { order.push((i, false)) }
+    if rtl { order.reverse() }
+    if !rtl && (pieces.all { p => p.text.is_ascii() }) { return order }
+    let against: Vec<Option<bool>> = []
+    for o in order {
+        against.push(if piece_rtl(pieces[o.0].text) is .Some(d) { .Some(d != rtl) } else { .None })
+    }
+    let start: u64 = 0
+    while start < order.len() {
+        if !(against[start] is .Some(true)) {
+            start += 1
+            continue
+        }
+        let last = start
+        let next = start + 1
+        while next < order.len() && !(against[next] is .Some(false))
+            && are_near(pieces, order[next - 1].0, order[next].0) {
+            if against[next] is .Some(true) { last = next }
+            next += 1
+        }
+        let (a, b) = (start, last)
+        while a < b {
+            order.swap(a, b)
+            a += 1
+            b -= 1
+        }
+        for k in start..=last { order[k] = (order[k].0, true) }
+        start = last + 1
+    }
+    order
+}
+
+priv fn are_near(pieces: Vec<Piece>, a: u64, b: u64) -> bool {
+    let l = std.num.min(a, b)
+    let r = std.num.max(a, b)
+    pieces[r].left - pieces[l].right <= pieces[l].height.max(pieces[r].height)
+}

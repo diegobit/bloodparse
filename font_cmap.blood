@@ -1,0 +1,153 @@
+/// Ported from LiteParse crates/liteparse/src/font_cmap.rs.
+///
+/// Turns an embedded TrueType or OpenType font's own `cmap` table around, into glyph index to
+/// character. It is the last source of text when a font's /ToUnicode map is missing or wrong
+/// and its glyphs have no names. Formats 0, 4, 6 and 12 are read.
+namespace bloodparse;
+
+/// Glyph index to character. `.None` for data that is not such a font, or has no Unicode map.
+priv fn reverse_cmap(data: [u8]) -> Option<Map<u32, u32>> {
+    let font = sfnt_start(data)?
+    let (cmap, cmap_end) = find_cmap(data, font)?
+    let t = CmapTable { data, start: cmap, end: cmap_end }
+    let best: (u32, u32) = (0, 0)
+    for i in 0..read_u16(t, 2)?.to_u64() {
+        let rec = 4 + i * 8
+        let platform = read_u16(t, rec)?
+        let encoding = read_u16(t, rec + 2)?
+        let offset = read_u32(t, rec + 4)?
+        // Only maps keyed by Unicode. Mac Roman and symbol maps are keyed by character code,
+        // so turning them around gives garbage (a Wingdings checkmark back as "ü").
+        let score: u32 = if (platform == 3 && encoding == 10) || (platform == 0 && (encoding == 4 || encoding == 6)) {
+            4
+        } else if (platform == 3 && encoding == 1) || (platform == 0 && encoding <= 3) {
+            3
+        } else {
+            0
+        }
+        if score > best.0 { best = (score, offset) }
+    }
+    if best.0 == 0 || cmap + best.1.to_u64() > cmap_end { return .None }
+    let sub = CmapTable { data, start: cmap + best.1.to_u64(), end: cmap_end }
+    let map: Map<u32, u32> = Map.new()
+    match read_u16(sub, 0)? {
+        0 => read_format0(sub, mut map)?
+        4 => read_format4(sub, mut map)?
+        6 => read_format6(sub, mut map)?
+        12 => read_format12(sub, mut map)?
+        _ => return .None
+    }
+    if map.is_empty() { .None } else { .Some(map) }
+}
+
+/// Bytes `start..end` of a font file. Reads past the end give `.None`.
+@derive(Copy)
+priv struct CmapTable { data: [u8], start: u64, end: u64 }
+
+priv fn read_format0(t: CmapTable, mut map: Map<u32, u32>) -> Option<()> {
+    for code in 0u64..256 {
+        let g = read_u8(t, 6 + code)?
+        add_glyph(mut map, g, code.to_u32())
+    }
+    .Some(())
+}
+
+priv fn read_format4(t: CmapTable, mut map: Map<u32, u32>) -> Option<()> {
+    let segments = (read_u16(t, 6)? / 2).to_u64()
+    let end_codes: u64 = 14
+    let start_codes = end_codes + segments * 2 + 2
+    let deltas = start_codes + segments * 2
+    let range_offsets = deltas + segments * 2
+    for seg in 0..segments {
+        let end = read_u16(t, end_codes + seg * 2)?
+        let start = read_u16(t, start_codes + seg * 2)?
+        let delta = read_u16(t, deltas + seg * 2)?
+        let range_offset = read_u16(t, range_offsets + seg * 2)?.to_u64()
+        if start == 0xFFFF && end == 0xFFFF { continue }
+        let code = start
+        while code <= std.num.min(end, 0xFFFE) {
+            let glyph = (code + delta) & 0xFFFF
+            if range_offset != 0 {
+                // counted from this segment's own range offset
+                let g = read_u16(t, range_offsets + seg * 2 + range_offset + (code - start).to_u64() * 2)?
+                glyph = if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+            }
+            add_glyph(mut map, glyph, code)
+            code += 1
+        }
+    }
+    .Some(())
+}
+
+priv fn read_format6(t: CmapTable, mut map: Map<u32, u32>) -> Option<()> {
+    let first = read_u16(t, 6)?
+    for i in 0..read_u16(t, 8)? {
+        let g = read_u16(t, 10 + i.to_u64() * 2)?
+        add_glyph(mut map, g, first + i)
+    }
+    .Some(())
+}
+
+priv fn read_format12(t: CmapTable, mut map: Map<u32, u32>) -> Option<()> {
+    for i in 0..std.num.min(read_u32(t, 12)?, 100_000) {
+        let rec = 16 + i.to_u64() * 12
+        let start = read_u32(t, rec)?
+        let end = read_u32(t, rec + 4)?
+        let start_glyph = read_u32(t, rec + 8)?
+        if end < start || end - start > 0x10000 { continue }
+        for off in 0..=(end - start) { add_glyph(mut map, start_glyph.wrapping_add(off), start + off) }
+    }
+    .Some(())
+}
+
+/// Several characters can share a glyph. The one kept is not private use, then not a CJK
+/// radical (fonts give U+2F47 and "日" one glyph, and the radical has the smaller number), then
+/// the smallest.
+priv fn add_glyph(mut map: Map<u32, u32>, glyph: u32, unicode: u32) {
+    if glyph == 0 || unicode == 0 { return }
+    if map.get_view(glyph) is .Some(cur) {
+        let new_rank = cmap_rank(unicode)
+        let old_rank = cmap_rank(cur)
+        if new_rank > old_rank || (new_rank == old_rank && unicode >= cur) { return }
+    }
+    map.insert(glyph, unicode)
+}
+
+priv fn cmap_rank(u: u32) -> u32 {
+    if u >= 0xE000 && u <= 0xF8FF { 2 } else if u >= 0x2E80 && u <= 0x2FDF { 1 } else { 0 }
+}
+
+/// Where the font starts, which in a collection is where its first font does.
+priv fn sfnt_start(data: [u8]) -> Option<u64> {
+    let all = CmapTable { data, start: 0, end: data.len() }
+    let tag = read_u32(all, 0)?
+    if tag != 0x74746366 { return if is_sfnt_tag(tag) { .Some(0) } else { .None } }
+    let first = read_u32(all, 12)?.to_u64()
+    if is_sfnt_tag(read_u32(all, first)?) { .Some(first) } else { .None }
+}
+
+/// Version 1.0, "OTTO" or "true".
+priv fn is_sfnt_tag(tag: u32) -> bool { tag == 0x00010000 || tag == 0x4F54544F || tag == 0x74727565 }
+
+priv fn find_cmap(data: [u8], font: u64) -> Option<(u64, u64)> {
+    let t = CmapTable { data, start: font, end: data.len() }
+    for i in 0..read_u16(t, 4)?.to_u64() {
+        let rec = 12 + i * 16
+        if read_u32(t, rec)? == 0x636D6170 {
+            let start = font + read_u32(t, rec + 8)?.to_u64()
+            let end = start + read_u32(t, rec + 12)?.to_u64()
+            return if end <= data.len() { .Some((start, end)) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn read_u8(t: CmapTable, at: u64) -> Option<u32> {
+    let i = t.start + at
+    if i >= t.end { return .None }
+    .Some(t.data[i].to_u32())
+}
+
+priv fn read_u16(t: CmapTable, at: u64) -> Option<u32> { .Some(read_u8(t, at)? * 256 + read_u8(t, at + 1)?) }
+
+priv fn read_u32(t: CmapTable, at: u64) -> Option<u32> { .Some(read_u16(t, at)? * 65536 + read_u16(t, at + 2)?) }

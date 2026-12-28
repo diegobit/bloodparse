@@ -1,0 +1,115 @@
+/// A whole page: its text and what goes with it. Ported from `extract_single_page` in LiteParse
+/// crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+/// What to read from a page. `from_config` gives what a parse with that configuration needs.
+@derive(Copy)
+pub struct PageOptions {
+    text: ExtractOptions = ExtractOptions {}
+    links: bool = false
+    content_bounds: bool = false
+    /// Shares of the page to cut off each side.
+    crop_box: Option<CropBox> = .None
+    skip_diagonal: bool = false
+}
+
+pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
+    let markdown = c.output_format == .Markdown
+    PageOptions {
+        text: ExtractOptions {
+            emit_word_boxes: c.effective_emit_word_boxes()
+            text_metadata: c.extract_text_metadata
+            split_scripts: markdown
+            keep_clipped_text: c.keep_clipped_text
+            preserve_punctuation: !c.normalize_punctuation
+        }
+        links: markdown && c.extract_links
+        content_bounds: c.extract_content_bounds
+        crop_box: c.crop_box
+        skip_diagonal: c.skip_diagonal_text
+    }
+}
+
+/// Reads page `index`, counted from 0. A page whose text reads sideways is turned upright, in
+/// the open document too.
+pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> Page needs { Pdfium } fails { ParseError } {
+    let .Some(page) = Pdfium.load_page(doc, index) else { fail .BadPage }
+    let turns = upright_turns(page)
+    if turns != 0 {
+        Pdfium.set_rotation(page, (Pdfium.rotation(page) + turns.to_i32()) % 4)
+        Pdfium.close_page(page)
+        let .Some(turned) = Pdfium.load_page(doc, index) else { fail .BadPage }
+        page = turned
+    }
+    // closed before the page is flattened, and at the end otherwise
+    let open = true
+    defer { if open { Pdfium.close_page(page) } }
+
+    let g = read_geometry(page)
+    let links = if options.links { page_links(doc, page, g) } else { [] }
+    let bounds: Option<Rect> = if options.content_bounds { content_bounds(page, g) } else { .None }
+    let graphics = page_graphics(page, g.view)
+    let struct_nodes = page_struct_nodes(doc, page, g.view)
+    let image_refs = page_image_refs(page, g, index.to_u64() + 1)
+    // lines and links are matched to words, so read those even if the caller doesn't want them
+    let text = options.text
+    let extra_words = !text.emit_word_boxes && (has_text_lines(graphics) || !links.is_empty())
+    if extra_words { text.emit_word_boxes = true }
+
+    let rects = widget_text_rects(page, g)
+    let items: Vec<TextItem> = []
+    if rects.is_empty() {
+        items = read_items(doc, page, g, text)?
+    } else {
+        // PDFium keeps only one of two texts that start at the same point, so a field's value can
+        // knock out the page's own text under it: read that first
+        let before = if text_lies_under(page, g, rects) { read_items(doc, page, g, text)? } else { [] }
+        let _ = flatten_widgets(page)
+        Pdfium.close_page(page)
+        open = false
+        let .Some(flat) = Pdfium.load_page(doc, index) else { fail .BadPage }
+        defer Pdfium.close_page(flat)
+        items = read_items(doc, flat, with_view_of(flat, g), text)?
+        restore_covered_text(mut items, before, rects)
+    }
+    let _ = repair_text_items(mut items)
+    let styles = assign_links(mut items, links)
+    assign_text_decorations(mut items, graphics, move styles)
+    if extra_words {
+        for it in mut items { it.words = [] }
+    }
+    // the rest of the page stays upright for layout; what the caller gets as it is, is turned back
+    if turns != 0 && bounds is .Some(b) { bounds = .Some(turned_back(turns, (g.width, g.height), b)) }
+    let out = Page {
+        page_number: index.to_u64() + 1
+        auto_upright_turns: turns
+        page_label: read_page_label(doc, index)
+        page_width: g.width
+        page_height: g.height
+        content_bounds: bounds
+        text_items: items
+        graphics
+        struct_nodes
+        image_refs
+    }
+    apply_content_filters(mut out, options.crop_box, options.skip_diagonal)
+    out
+}
+
+priv fn read_items(doc: Doc, page: PageH, g: PageGeometry, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } fails { ParseError } {
+    let .Some(text) = Pdfium.load_text(page) else { fail .BadPage }
+    defer Pdfium.close_text(text)
+    page_text_items(page, text, g, reads_right_to_left(doc), options)
+}
+
+/// Puts back the page's own text that a form field's value knocked out. Text that is still
+/// there, on its own or as the same value in the field, is left alone.
+priv fn restore_covered_text(mut items: Vec<TextItem>, before: [TextItem], rects: [RectF]) {
+    let there: Set<str> = Set.new()
+    for it in items { let _ = there.insert(trimmed(to_chars(it.text))) }
+    for it in before {
+        let text = trimmed(to_chars(it.text))
+        if text.is_empty() || there.contains(text) { continue }
+        if (rects.any { r => covers_middle(r, it.x, it.y, it.width, it.height) }) { items.push(it.clone()) }
+    }
+}

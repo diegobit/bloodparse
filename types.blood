@@ -1,0 +1,472 @@
+/// Ported from LiteParse crates/liteparse/src/types.rs.
+///
+/// The data every stage passes on. Coordinates are viewport points (origin top left, 72 DPI)
+/// unless a field says otherwise. `std.Json` writes the stage form of these types; the public
+/// JSON output has its own shape. LiteParse leaves out a flag that is false; here it is written
+/// as `false`, and both are read back the same.
+///
+/// Fields that need a module not ported yet are left out: the table model's
+/// (`model_tables`, `model_classes`, `model_blocks`), `complexity` and `blocks`.
+namespace bloodparse;
+
+@derive(Copy, Eq, Default, Show, std.Json)
+pub struct Rect { x: f32 = 0.0, y: f32 = 0.0, width: f32 = 0.0, height: f32 = 0.0 }
+
+/// The smallest rectangle holding both.
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x)
+    let y = a.y.min(b.y)
+    let right = (a.x + a.width).max(b.x + b.width)
+    let bottom = (a.y + a.height).max(b.y + b.height)
+    Rect { x, y, width: right - x, height: bottom - y }
+}
+
+/// Folds `rect` into `acc`: `.None` takes it over, `.Some` grows to hold it.
+pub fn Rect.extend(mut acc: Option<Rect>, rect: Rect) {
+    acc = .Some(if acc is .Some(old) { old.union(rect) } else { rect })
+}
+
+/// One word's box within a `TextItem`, without the spaces around it.
+@derive(Default, std.Json)
+pub struct WordBox {
+    text: str
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    @std.Json(omit_empty) confidence: Option<f32> = .None
+}
+
+/// A script run's own glyph box, kept when `y` and `height` hold its host text's band.
+@derive(Copy, Eq, Default, std.Json)
+pub struct ScriptGeom { y: f32, height: f32 }
+
+/// A run of text on a page, with its box and font.
+@derive(Default, std.Json)
+pub struct TextItem {
+    text: str = ""
+    x: f32 = 0.0
+    y: f32 = 0.0
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// Degrees, counter-clockwise, adjusted for the page's rotation.
+    rotation: f32 = 0.0
+    font_name: Option<str> = .None
+    font_size: Option<f32> = .None
+    /// Font size times the text matrix's vertical scale.
+    @std.Json(omit_empty) font_height: Option<f32> = .None
+    @std.Json(omit_empty) font_ascent: Option<f32> = .None
+    @std.Json(omit_empty) font_descent: Option<f32> = .None
+    @std.Json(omit_empty) font_weight: Option<i32> = .None
+    @std.Json(omit_empty) font_flags: Option<i32> = .None
+    /// Sum of the glyph widths.
+    @std.Json(omit_empty) text_width: Option<f32> = .None
+    /// The font has a broken encoding (private-use code points, a TrueType subset, ...).
+    font_is_buggy: bool = false
+    /// Most characters had no Unicode mapping, so the text is PDFium's char-code fallback.
+    has_unicode_map_error: bool = false
+    /// Marked content id from the structure tree.
+    @std.Json(omit_empty) mcid: Option<i32> = .None
+    /// ARGB hex, such as "ff000000".
+    @std.Json(omit_empty) fill_color: Option<str> = .None
+    @std.Json(omit_empty) stroke_color: Option<str> = .None
+    /// Character codes from the content stream: one per source glyph, so a ligature has fewer
+    /// codes than characters.
+    @std.Json(omit_empty) char_codes: Vec<u32> = []
+    /// PDFium made up the trailing space.
+    trailing_space_generated: bool = false
+    /// A space, real or made up, followed this left-to-right item's last glyph.
+    followed_by_space: bool = false
+    /// OCR confidence, 0 to 1. `.None` for the PDF's own text.
+    @std.Json(omit_empty) confidence: Option<f32> = .None
+    /// Where the hyperlink over this item points.
+    @std.Json(omit_empty) link: Option<str> = .None
+    strike: bool = false
+    underline: bool = false
+    /// Raised or lowered small text; set in projection.
+    sup: bool = false
+    sub: bool = false
+    /// The pieces this item was merged from when their emphasis differs.
+    @std.Json(omit_empty) style_pieces: Vec<TextItem> = []
+    @std.Json(omit_empty) script_geom: Option<ScriptGeom> = .None
+    /// LaTeX rebuilt from TeX math fonts.
+    math: bool = false
+    /// Word boxes, only when asked for.
+    @std.Json(omit_empty) words: Vec<WordBox> = []
+    ocr_faint: bool = false
+}
+
+/// The `TextItem` fields that `extract_text_metadata` turns on. All absent when it is off.
+@derive(Default)
+pub struct TextMetadata {
+    font_height: Option<f32> = .None
+    font_ascent: Option<f32> = .None
+    font_descent: Option<f32> = .None
+    font_weight: Option<i32> = .None
+    text_width: Option<f32> = .None
+    font_is_buggy: Option<bool> = .None
+    mcid: Option<i32> = .None
+    fill_color: Option<str> = .None
+    stroke_color: Option<str> = .None
+    char_codes: Option<Vec<u32>> = .None
+    trailing_space_generated: Option<bool> = .None
+}
+
+pub fn TextItem.text_metadata(item: TextItem, enabled: bool) -> TextMetadata {
+    if !enabled { return TextMetadata {} }
+    TextMetadata {
+        font_height: item.font_height
+        font_ascent: item.font_ascent
+        font_descent: item.font_descent
+        font_weight: item.font_weight
+        text_width: item.text_width
+        font_is_buggy: .Some(item.font_is_buggy)
+        mcid: item.mcid
+        fill_color: item.fill_color.clone()
+        stroke_color: item.stroke_color.clone()
+        char_codes: .Some(item.char_codes.clone())
+        trailing_space_generated: .Some(item.trailing_space_generated)
+    }
+}
+
+/// A page as extraction leaves it, before layout.
+@derive(Default, std.Json)
+pub struct Page {
+    /// Counted from 1.
+    page_number: u64
+    /// Tilt in degrees the OCR merge took out of this page's OCR items.
+    @std.Json(omit_empty) ocr_deskew: Option<f32> = .None
+    /// Clockwise quarter turns (0 to 3) applied to set a wholly turned page upright.
+    auto_upright_turns: u8 = 0
+    /// The document's own label for the page ("iv", "A-1").
+    @std.Json(omit_empty) page_label: Option<str> = .None
+    page_width: f32
+    page_height: f32
+    /// Union of the page's top-level objects. `.None` for an empty page.
+    @std.Json(omit_empty) content_bounds: Option<Rect> = .None
+    text_items: Vec<TextItem>
+    @std.Json(omit_empty) graphics: Vec<GraphicPrimitive> = []
+    @std.Json(omit_empty) vector_graphics: Option<VectorGraphics> = .None
+    @std.Json(omit_empty) struct_nodes: Vec<StructNode> = []
+    @std.Json(omit_empty) image_refs: Vec<ImageRef> = []
+    /// `.None` when not asked for, as opposed to a page without any.
+    @std.Json(omit_empty) annotations: Option<Vec<DocumentAnnotation>> = .None
+    @std.Json(omit_empty) form_fields: Option<Vec<FormField>> = .None
+    @std.Json(omit_empty) structure_tree: Option<StructureTree> = .None
+}
+
+/// Facts about the document and its file. Every field is optional, so bad metadata never stops
+/// a parse.
+@derive(Default, std.Json)
+pub struct DocumentMetadata {
+    @std.Json(omit_empty) creation_date: Option<str> = .None
+    @std.Json(omit_empty) mod_date: Option<str> = .None
+    @std.Json(omit_empty) file_version: Option<i32> = .None
+    @std.Json(omit_empty) is_encrypted: Option<bool> = .None
+    @std.Json(omit_empty) security_handler_revision: Option<i32> = .None
+    @std.Json(omit_empty) permissions: Option<u64> = .None
+    /// `%%EOF` markers in the file, a rough sign of incremental updates.
+    @std.Json(omit_empty) eof_section_count: Option<u32> = .None
+    @std.Json(omit_empty) startxref_count: Option<u32> = .None
+    /// Whether the halves of the last trailer's `/ID` differ.
+    @std.Json(omit_empty) trailer_id_pair_differs: Option<bool> = .None
+    @std.Json(omit_empty) raw_file_size: Option<u64> = .None
+    /// The catalog's XMP packet, at most 64 KiB.
+    @std.Json(omit_empty) xmp: Option<str> = .None
+    @std.Json(omit_empty) xmp_truncated: Option<bool> = .None
+    @std.Json(omit_empty) signature_count: Option<u32> = .None
+    @std.Json(omit_empty) signature_byte_range_reaches_eof: Option<bool> = .None
+}
+
+/// A page that failed while `continue_on_page_error` was on.
+@derive(Eq, std.Json)
+pub struct PageError {
+    @std.Json(rename: "page") page_number: u32
+    message: str
+}
+
+@derive(std.Json)
+pub struct DocumentAnnotation {
+    subtype: str
+    @std.Json(omit_empty) contents: Option<str> = .None
+    @std.Json(omit_empty) created: Option<str> = .None
+    @std.Json(omit_empty) modified: Option<str> = .None
+    @std.Json(omit_empty) title: Option<str> = .None
+    @std.Json(omit_empty) rect: Option<Rect> = .None
+    @std.Json(omit_empty) quadpoint_rects: Vec<Rect> = []
+    @std.Json(omit_empty) uri: Option<str> = .None
+}
+
+/// The tagged PDF's structure for one page.
+@derive(std.Json)
+pub struct StructureTree { roots: Vec<StructureTreeElement> }
+
+@derive(std.Json)
+pub struct StructureTreeElement {
+    @std.Json(rename: "type") element_type: str
+    @std.Json(omit_empty) id: Option<str> = .None
+    @std.Json(omit_empty) actual_text: Option<str> = .None
+    @std.Json(omit_empty) alt_text: Option<str> = .None
+    @std.Json(omit_empty) title: Option<str> = .None
+    /// Booleans, numbers and strings from the element's `/A` dictionary.
+    @std.Json(omit_empty) attributes: Map<str, std.json.Value> = []
+    marked_content_ids: Vec<i32>
+    children: Vec<StructureTreeElement>
+    annotations: Vec<DocumentAnnotation>
+}
+
+/// One AcroForm widget and its field.
+@derive(std.Json)
+pub struct FormField {
+    id: str
+    @std.Json(rename: "type") field_type: str
+    page: u32
+    annotation_index: i32
+    widget_index: i32
+    @std.Json(omit_empty) object_number: Option<i32> = .None
+    @std.Json(omit_empty) name: Option<str> = .None
+    @std.Json(omit_empty) alternate_name: Option<str> = .None
+    @std.Json(omit_empty) value: Option<str> = .None
+    @std.Json(omit_empty) export_value: Option<str> = .None
+    field_flags: i32
+    @std.Json(omit_empty) control_count: Option<i32> = .None
+    @std.Json(omit_empty) control_index: Option<i32> = .None
+    @std.Json(omit_empty) checked: Option<bool> = .None
+    @std.Json(omit_empty) rect: Option<Rect> = .None
+    @std.Json(omit_empty) options: Vec<str> = []
+    @std.Json(omit_empty) selected_options: Vec<str> = []
+}
+
+/// One packet of an XFA form's `/XFA` array.
+@derive(std.Json)
+pub struct XfaPacket {
+    index: u32
+    @std.Json(omit_empty) name: Option<str> = .None
+    content_length: u32
+    @std.Json(omit_empty) content: Option<str> = .None
+}
+
+/// A solid rectangle or thick line found in a rendered page.
+@derive(std.Json)
+pub struct ScreenshotRect {
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    color: str
+    is_line: bool
+}
+
+/// One bookmark. `y_pdf` is in PDF user space (origin bottom left).
+@derive(std.Json)
+pub struct OutlineTarget {
+    /// Depth, from 1.
+    level: u8
+    title: str
+    /// Counted from 0.
+    page_index: i32
+    y_pdf: Option<f32>
+}
+
+/// One node of the page's structure tree, parents before children.
+@derive(std.Json)
+pub struct StructNode {
+    role: str
+    mcids: Vec<i32>
+    bbox: Option<Rect>
+    alt_text: Option<str>
+}
+
+/// One raster image on a page.
+@derive(std.Json)
+pub struct ImageRef {
+    /// Such as "p1_1", used as the Markdown link target.
+    id: str
+    bbox: Rect
+    /// The image's place among the page's image objects.
+    obj_index: u64
+    format: str
+    pixel_width: u32
+    pixel_height: u32
+    rotation: f32
+    bits_per_pixel: u32
+    colorspace: i32
+}
+
+/// An image with its bytes. `bytes` is empty for a duplicate, which names the original.
+@derive(std.Json)
+pub struct ExtractedImage {
+    id: str
+    name: str
+    @std.Json(omit_empty) path: Option<str> = .None
+    page: u32
+    bbox: Rect
+    width: u32
+    height: u32
+    rotation: f32
+    format: str
+    @std.Json(omit_empty) duplicate_of: Option<str> = .None
+    @std.Json(omit_empty) bytes: Vec<u8> = []
+}
+
+/// The page's paths, for the caller.
+@derive(Default, std.Json)
+pub struct VectorGraphics {
+    shapes: Vec<VectorShape> = []
+    lines: Vec<VectorLine> = []
+    /// The regions layout treats as figures.
+    @std.Json(omit_empty) figures: Vec<Rect> = []
+}
+
+@derive(std.Json)
+pub struct VectorShape {
+    bbox: Rect
+    stroke: bool
+    @std.Json(omit_empty) stroke_color: Option<str> = .None
+    fill: bool
+    @std.Json(omit_empty) fill_color: Option<str> = .None
+    has_curve: bool
+}
+
+/// A horizontal or vertical segment, joined with its neighbours where they agree.
+@derive(std.Json)
+pub struct VectorLine {
+    x1: f32
+    y1: f32
+    x2: f32
+    y2: f32
+    stroke: bool
+    @std.Json(omit_empty) stroke_width: Option<f32> = .None
+    @std.Json(omit_empty) stroke_color: Option<str> = .None
+    fill: bool
+    @std.Json(omit_empty) fill_color: Option<str> = .None
+}
+
+/// What layout needs of the page's paths.
+@derive(std.Json)
+pub enum GraphicPrimitive {
+    /// A straight segment.
+    Stroke { x1: f32, y1: f32, x2: f32, y2: f32, color: Option<str>, width: f32 }
+    /// A box: a filled cell, a banner, or a border drawn as one path.
+    Rect { bbox: Rect, fill: Option<str>, stroke: Option<str> }
+}
+
+pub fn GraphicPrimitive.bbox(g: GraphicPrimitive) -> Rect {
+    match g {
+        .Stroke { x1, y1, x2, y2, .. } => Rect {
+            x: x1.min(x2)
+            y: y1.min(y2)
+            width: (x2 - x1).abs()
+            height: (y2 - y1).abs()
+        }
+        .Rect { bbox, .. } => bbox
+    }
+}
+
+/// An item's box in the projected frame and on the page.
+@derive(Copy, std.Json)
+pub struct ItemFrame { projected: Rect, original: Rect }
+
+/// A page after layout.
+@derive(Default, std.Json)
+pub struct ParsedPage {
+    page_number: u64
+    @std.Json(omit_empty) page_label: Option<str> = .None
+    page_width: f32
+    page_height: f32
+    @std.Json(omit_empty) content_bounds: Option<Rect> = .None
+    text: str
+    @std.Json(omit_empty) markdown: str = ""
+    text_items: Vec<TextItem>
+    @std.Json(omit_empty) projected_lines: Vec<ProjectedLine> = []
+    regions: Region = empty_region()
+    @std.Json(omit_empty) graphics: Vec<GraphicPrimitive> = []
+    @std.Json(omit_empty) vector_graphics: Option<VectorGraphics> = .None
+    @std.Json(omit_empty) figures: Vec<Rect> = []
+    /// Only when some item's projected box differs from its own.
+    @std.Json(omit_empty) projected_item_frames: Vec<ItemFrame> = []
+    @std.Json(omit_empty) struct_nodes: Vec<StructNode> = []
+    @std.Json(omit_empty) image_refs: Vec<ImageRef> = []
+    @std.Json(omit_empty) annotations: Option<Vec<DocumentAnnotation>> = .None
+    @std.Json(omit_empty) form_fields: Option<Vec<FormField>> = .None
+    @std.Json(omit_empty) structure_tree: Option<StructureTree> = .None
+    @std.Json(omit_empty) ocr_deskew: Option<f32> = .None
+    auto_upright_turns: u8 = 0
+}
+
+/// One line of the projected page, for the Markdown stage.
+@derive(std.Json)
+pub struct ProjectedLine {
+    text: str
+    bbox: Rect
+    anchor: Anchor
+    indent_x: f32
+    dominant_font_size: f32
+    /// The size came from box heights, which vary by a point or so between lines.
+    font_size_is_estimated: bool
+    /// The size from the text matrix, for finding headings only.
+    heading_font_size: Option<f32>
+    dominant_font_name: Option<str>
+    all_bold: bool
+    all_italic: bool
+    all_mono: bool
+    all_strike: bool
+    spans: Vec<TextItem>
+    /// Each span's index in the page's `text_items`; keep it in step with `spans`.
+    span_item_indices: Vec<u64> = []
+    /// The line reads right to left. `spans` still runs left to right.
+    rtl: bool
+    /// Path from the region tree's root to this line's leaf.
+    region_path: Vec<u16>
+    mcid: Option<i32>
+    /// The line lies in a figure, so its size says nothing about headings.
+    in_figure: bool
+}
+
+/// A node of the page's region tree.
+@derive(std.Json)
+pub struct Region { bbox: Rect, kind: RegionKind }
+
+priv fn empty_region() -> Region { Region { bbox: Rect {}, kind: RegionKind.Leaf([]) } }
+
+impl std.Default for Region {
+    fn default() -> Region { empty_region() }
+}
+
+@derive(std.Json)
+pub enum RegionKind {
+    Leaf { item_indices: Vec<u64> }
+    Split { axis: CutAxis, children: Vec<Region> }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum CutAxis { Horizontal, Vertical }
+
+@derive(Copy, Eq, std.Json)
+pub enum Snap { Left, Right, Center }
+
+/// `Floating` is for text that lines up with no column edge.
+@derive(Copy, Eq, std.Json)
+pub enum Anchor { Left, Right, Center, Floating }
+
+/// An item while layout works on it.
+@derive(std.Json)
+pub struct ProjectedTextItem {
+    item: TextItem
+    snap: Snap
+    anchor: Anchor
+    is_dup: bool = false
+    rendered: bool = false
+    num_spaces: u64 = 0
+    force_unsnapped: bool = false
+    is_margin_line_number: bool = false
+    rotated: bool = false
+    d: f32 = 0.0
+    orig_x: f32 = 0.0
+    orig_y: f32 = 0.0
+    orig_width: f32 = 0.0
+    orig_height: f32 = 0.0
+    orig_rotation: f32 = 0.0
+    /// The item's place in the order extraction gave.
+    stream_index: u64 = 0
+}

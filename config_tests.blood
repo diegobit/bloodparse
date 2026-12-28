@@ -1,0 +1,91 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/config.rs.
+namespace bloodparse;
+
+priv fn refused(s: str) -> bool { (try parse_target_pages(s)).is_err() }
+
+test "parse target pages" {
+    let want: Vec<u32> = [1, 2, 3, 4, 5, 10, 15, 16, 17, 18, 19, 20]
+    assert parse_target_pages("1-5,10,15-20")? == want
+    let three: Vec<u32> = [3]
+    assert parse_target_pages("3")? == three
+    let two: Vec<u32> = [1, 2]
+    assert parse_target_pages("1,1,2")? == two
+    assert refused("5-3")
+    assert refused("abc")
+}
+
+test "parse target pages with whitespace" {
+    let want: Vec<u32> = [1, 2, 3, 4]
+    assert parse_target_pages(" 1 , 2 - 4 ")? == want
+}
+
+test "parse target pages single range" {
+    let want: Vec<u32> = [2]
+    assert parse_target_pages("2-2")? == want
+}
+
+test "parse target pages rejects oversized range" {
+    assert refused("1-4294967295")
+    assert refused("0-4294967295")
+    // The limit is on the total, over all ranges.
+    assert refused("1-60000,60001-120000")
+    assert parse_target_pages("1-1000")?.len() == 1000
+}
+
+test "default config" {
+    let c = LiteParseConfig {}
+    assert c.ocr_language == "eng"
+    assert !c.ocr_enabled
+    assert c.max_pages == 1000
+    assert !c.extract_screenshots
+    assert !c.continue_on_page_error
+    assert c.dpi.is_none()
+    let tess = LiteParseConfig { ocr_backend: .Some(.Tesseract) }
+    assert tess.effective_dpi() == DEFAULT_DPI
+    let nano = LiteParseConfig { ocr_backend: .Some(.OcriaNano) }
+    assert nano.effective_dpi() == OCRIA_NANO_DPI
+    assert c.output_format == .Json
+    assert !c.preserve_very_small_text
+    assert !c.quiet
+    assert !c.extract_text_metadata
+    assert c.password.is_none()
+    assert !c.extract_images
+    assert !c.extract_structure_tree
+}
+
+test "extract_blocks extracts word boxes" {
+    let c = LiteParseConfig { extract_blocks: true }
+    assert c.effective_emit_word_boxes()
+}
+
+test "word boxes extracted only for blocks are not output" {
+    let c = LiteParseConfig { extract_blocks: true }
+    assert !c.output_word_boxes()
+    c.emit_word_boxes = true
+    assert c.output_word_boxes()
+    c.emit_word_boxes = false
+    c.output_format = .Markdown
+    assert c.output_word_boxes()
+}
+
+test "output format is lowercase in JSON" {
+    assert std.json.encode(OutputFormat.Json) == "\"json\""
+    assert std.json.decode<OutputFormat>("\"text\"")? == OutputFormat.Text
+}
+
+test "config round trip" {
+    let c = LiteParseConfig {}
+    let back = std.json.decode<LiteParseConfig>(std.json.encode(c))?
+    assert back.ocr_language == c.ocr_language
+    assert back.output_format == c.output_format
+}
+
+// Not in the Rust tests, which leave these two to the callers.
+test "orientation corrections and backend names" {
+    let turns = PageOrientationCorrection { page: 1, angle: 90 }
+    assert turns.quarter_turns_to_apply()? == 3
+    let odd = PageOrientationCorrection { page: 1, angle: 45 }
+    assert (try odd.quarter_turns_to_apply()).is_err()
+    assert OcrBackend.from_name("Ocria_Nano")? == OcrBackend.OcriaNano
+    assert (try OcrBackend.from_name("x")).is_err()
+}

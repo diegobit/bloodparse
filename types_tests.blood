@@ -1,0 +1,85 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/types.rs.
+namespace bloodparse;
+
+priv fn sample_item() -> TextItem {
+    TextItem {
+        text: "hi"
+        x: 1.0
+        y: 2.0
+        width: 10.0
+        height: 4.0
+        font_name: .Some("Arial")
+        font_size: .Some(12.0)
+    }
+}
+
+test "text item skips absent fields" {
+    let s = std.json.encode(sample_item())
+    assert !s.contains("font_height")
+    assert !s.contains("confidence")
+    assert !s.contains("style_pieces")
+    assert s.contains("\"text\":\"hi\"")
+}
+
+test "text item includes the buggy flag when true" {
+    let item = sample_item()
+    item.font_is_buggy = true
+    assert std.json.encode(item).contains("\"font_is_buggy\":true")
+}
+
+test "projected spans keep style pieces across stage serialization" {
+    let bold = sample_item()
+    bold.text = "bold"
+    bold.font_weight = .Some(700)
+    bold.style_pieces = [sample_item()]
+    let mixed = sample_item()
+    mixed.text = "hibold"
+    mixed.style_pieces = [sample_item(), bold]
+    let line = ProjectedLine {
+        text: "hibold"
+        bbox: Rect {}
+        anchor: .Left
+        indent_x: 0.0
+        dominant_font_size: 12.0
+        font_size_is_estimated: false
+        heading_font_size: .None
+        dominant_font_name: .None
+        all_bold: false
+        all_italic: false
+        all_mono: false
+        all_strike: false
+        spans: [mixed]
+        span_item_indices: [0]
+        rtl: false
+        region_path: []
+        mcid: .None
+        in_figure: false
+    }
+    let back = std.json.decode<ProjectedLine>(std.json.encode(line))?
+    assert back.spans[0].style_pieces.len() == 2
+    assert back.spans[0].style_pieces[1].text == "bold"
+    assert back.spans[0].style_pieces[1].font_weight is .Some(700)
+    assert back.spans[0].style_pieces[1].style_pieces[0].text == "hi"
+}
+
+test "page serializes" {
+    let p = Page { page_number: 1, page_width: 100.0, page_height: 200.0, text_items: [sample_item()] }
+    let s = std.json.encode(p)
+    assert s.contains("\"page_number\":1")
+    let back = std.json.decode<Page>(s)?
+    assert back.text_items[0].text == "hi"
+}
+
+// `anchor_map_basic` only tests a type alias, which Blood doesn't have.
+
+// Not in the Rust tests: the two box helpers the later stages lean on.
+test "rect union and extend" {
+    let a = Rect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 }
+    let b = Rect { x: 0.0, y: 5.0, width: 2.0, height: 6.0 }
+    assert a.union(b) == Rect { x: 0.0, y: 2.0, width: 4.0, height: 9.0 }
+    let acc: Option<Rect> = .None
+    Rect.extend(mut acc, a)
+    assert acc is .Some(r) && r == a
+    Rect.extend(mut acc, b)
+    assert acc is .Some(r) && r == a.union(b)
+}

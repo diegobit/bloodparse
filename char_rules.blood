@@ -1,0 +1,184 @@
+/// What single characters read as. Ported from LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+/// Combining marks that PDFs draw as glyphs of their own over a letter: Latin diacritics, Thai
+/// and Lao vowels and tones, Arabic and Hebrew points, Indic signs.
+const COMBINING_MARKS: [u32; 58] = [
+    0x0300, 0x036F, 0x0591, 0x05BD, 0x05BF, 0x05BF, 0x05C1, 0x05C2, 0x05C4, 0x05C5, 0x05C7, 0x05C7,
+    0x0610, 0x061A, 0x064B, 0x065F, 0x0670, 0x0670, 0x06D6, 0x06DC, 0x06DF, 0x06E4, 0x06E7, 0x06E8,
+    0x06EA, 0x06ED, 0x0900, 0x0902, 0x093C, 0x093C, 0x0941, 0x0948, 0x094D, 0x094D, 0x0951, 0x0957,
+    0x0962, 0x0963, 0x0E31, 0x0E31, 0x0E34, 0x0E3A, 0x0E47, 0x0E4E, 0x0EB1, 0x0EB1, 0x0EB4, 0x0EBC,
+    0x0EC8, 0x0ECD, 0x1AB0, 0x1AFF, 0x1DC0, 0x1DFF, 0x20D0, 0x20FF, 0xFE20, 0xFE2F,
+]
+
+priv fn is_combining_mark(c: u32) -> bool { c >= 0x0300 && in_ranges(COMBINING_MARKS, c) }
+
+/// The combining marks of the Hebrew and Arabic blocks.
+priv fn is_rtl_combining_mark(c: u32) -> bool { c >= 0x0591 && c <= 0x06ED && is_combining_mark(c) }
+
+/// Curly quotes and dashes as their ASCII equals, so text matches plain transcriptions, unless
+/// the caller keeps them. Mathematical letters always become plain ones.
+priv fn normalize_punct(c: u32, keep_typographic: bool) -> u32 {
+    if c >= 0x1D400 && c <= 0x1D7FF { return fold_math_alphanumeric(c) }
+    if keep_typographic { return c }
+    match c {
+        0x2018 | 0x2019 | 0x201A | 0x2032 => '\''
+        0x201C | 0x201D | 0x201E | 0x2033 => '"'
+        0x2010 | 0x2011 | 0x2012 | 0x2013 | 0x2014 | 0x2015 | 0x2212 => '-'
+        _ => c
+    }
+}
+
+/// Mathematical letters and digits (Cambria Math's italic and bold) as the plain ones, the way
+/// a reader sees them. The block repeats alphabets of a fixed size.
+priv fn fold_math_alphanumeric(u: u32) -> u32 {
+    if u >= 0x1D400 && u <= 0x1D6A3 {
+        // 13 Latin alphabets of 52
+        let k = (u - 0x1D400) % 52
+        return if k < 26 { 'A' + k } else { 'a' + k - 26 }
+    }
+    if u == 0x1D6A4 { return 'i' }
+    if u == 0x1D6A5 { return 'j' }
+    if u >= 0x1D6A8 && u <= 0x1D7C9 {
+        // 5 Greek alphabets of 58: 25 capitals, nabla, 25 small letters, partial, 6 variants
+        let k = (u - 0x1D6A8) % 58
+        if k == 17 { return 0x0398 }
+        if k < 25 { return 0x391 + k }
+        if k == 25 { return 0x2207 }
+        if k <= 50 { return 0x3B1 + k - 26 }
+        if k == 51 { return 0x2202 }
+        let variants: [u32; 6] = [0x03F5, 0x03D1, 0x03F0, 0x03D5, 0x03F1, 0x03D6]
+        return variants[(k - 52).to_u64()]
+    }
+    if u == 0x1D7CA { return 0x03DC }
+    if u == 0x1D7CB { return 0x03DD }
+    if u >= 0x1D7CE && u <= 0x1D7FF { return '0' + (u - 0x1D7CE) % 10 }
+    u
+}
+
+/// Spaces inside a token, not between words: thin, hair, six-per-em and narrow no-break.
+priv fn is_thin_space(c: u32) -> bool { c == 0x2006 || c == 0x2009 || c == 0x200A || c == 0x202F }
+
+/// The part of a font's name after the subset tag ("ABCDEE+").
+priv fn after_subset_tag(name: str) -> str {
+    let at = name.rfind("+") catch { std.NotFound { .. } => return name.clone() }
+    let rest: view str = name[at + 1..]
+    rest.to_owned()
+}
+
+/// The character Wingdings draws at `c`'s code, for the codes documents use as bullets, arrows
+/// and checkboxes. The font has no Unicode map, so PDFium reports the code itself, or its
+/// private-use alias. `.None` for codes not listed.
+priv fn wingdings_char(c: u32) -> Option<u32> {
+    let code = if c >= 0xF020 && c <= 0xF0FF { c - 0xF000 } else { c }
+    if code < 0x20 || code > 0xFF { return .None }
+    match code {
+        0x20 => .Some(' ')
+        0x6C => .Some(0x25CF)
+        0x6E => .Some(0x25A0)
+        0x6F => .Some(0x25A1)
+        0x71 => .Some(0x2751)
+        0x75 => .Some(0x25C6)
+        0x76 => .Some(0x2756)
+        0x77 => .Some(0x2B25)
+        0x9F => .Some(0x2022)
+        0xA1 => .Some(0x25CB)
+        0xA7 => .Some(0x25AA)
+        0xA8 => .Some(0x25FB)
+        0xD8 => .Some(0x27A2)
+        0xE8 => .Some(0x2794)
+        0xF0 => .Some(0x21E8)
+        0xFB => .Some(0x2717)
+        0xFC => .Some(0x2713)
+        0xFD => .Some(0x2612)
+        0xFE => .Some(0x2611)
+        _ => .None
+    }
+}
+
+/// Wingdings itself, not Wingdings 2 or 3.
+priv fn is_wingdings_font(name: str) -> bool {
+    let base = after_subset_tag(name)
+    if !base.starts_with("Wingdings") { return false }
+    let rest = base[9..]
+    !(rest.starts_with("2") || rest.starts_with("3") || rest.starts_with(" 2") || rest.starts_with(" 3"))
+}
+
+/// The same for ZapfDingbats, whose subsets turn every bullet into a stray digit or letter.
+priv fn zapf_dingbats_char(c: u32) -> Option<u32> {
+    if c == 0xF020 { return .Some(' ') }
+    let code = if c >= 0xF021 && c <= 0xF0FF { c - 0xF000 } else { c }
+    if code < 0x21 || code > 0xFF { return .None }
+    // runs whose characters follow each other
+    if code >= 0x33 && code <= 0x38 { return .Some(0x2713 + code - 0x33) }
+    if code >= 0xD7 && code <= 0xE0 { return .Some(0x2798 + code - 0xD7) }
+    if code >= 0xE2 && code <= 0xE4 { return .Some(0x27A2 + code - 0xE2) }
+    if code >= 0x6F && code <= 0x72 { return .Some(0x274F + code - 0x6F) }
+    match code {
+        0x48 => .Some(0x2605)
+        0x49 => .Some(0x2729)
+        0x6C => .Some(0x25CF)
+        0x6D => .Some(0x274D)
+        0x6E => .Some(0x25A0)
+        0x73 => .Some(0x25B2)
+        0x74 => .Some(0x25BC)
+        0x75 => .Some(0x25C6)
+        0x76 => .Some(0x2756)
+        0x77 => .Some(0x25D7)
+        0xA8 => .Some(0x2663)
+        0xA9 => .Some(0x2666)
+        0xAA => .Some(0x2665)
+        0xAB => .Some(0x2660)
+        0xD4 => .Some(0x2192)
+        0xD5 => .Some(0x2194)
+        0xD6 => .Some(0x2195)
+        _ => .None
+    }
+}
+
+priv fn is_zapf_dingbats_font(name: str) -> bool {
+    let base = after_subset_tag(name)
+    std.text.ascii_lower_str(base).contains("dingbats")
+}
+
+/// Greek and Greek Extended.
+priv fn is_greek(c: u32) -> bool { (c >= 0x0370 && c <= 0x03FF) || (c >= 0x1F00 && c <= 0x1FFF) }
+
+/// Whether a font's name and type mark it as a subset that often lies about its encoding.
+priv fn is_buggy_font(name: str, font_type: FontType) -> bool {
+    // TrueType subsets: "TT..." or "+TT"
+    if name.starts_with("TT") || name.contains("+TT") { return true }
+    // Type1 fonts named "ABCDEF_..."
+    font_type == .Type1 && name.len() >= 7 && name.byte(6) == '_'
+}
+
+/// Codes that never stand for visible text: controls and private use.
+priv fn is_buggy_codepoint(c: u32) -> bool { is_control(c) || (c > 0xE000 && c <= 0xF8FF) }
+
+/// Codes that point to a wrong /ToUnicode map.
+priv fn is_suspicious_unicode(c: u32) -> bool {
+    c < 0x20 || c == 0xFFFE || c == 0xFFFF || (c >= 0xE000 && c <= 0xF8FF)
+}
+
+/// How a font is stored. Fonts of the last three kinds use codes that mean nothing by themselves.
+@derive(Copy, Eq, Show)
+pub enum FontType { Unknown, Type1, Type3, TrueType, Type0, CidType0, CidType2 }
+
+pub fn FontType.is_composite(t: FontType) -> bool { t is .Type0 | .CidType0 | .CidType2 }
+
+/// Bold by the font's flags or its name. From crates/liteparse/src/projection.rs.
+priv fn font_is_bold(name: Option<str>, flags: Option<i32>) -> bool {
+    if flags is .Some(f) && f & 262144 != 0 { return true }
+    let .Some(n) = name else { return false }
+    for hint in ["Bold", "Black", "Heavy", "Semibold", "Demibold"] {
+        if n.contains(hint) { return true }
+    }
+    is_tex_bold_name(n)
+}
+
+/// Bold faces whose names never say so: URW's "-Medi" cuts, and Computer Modern bold extended.
+priv fn is_tex_bold_name(name: str) -> bool {
+    let base = after_subset_tag(name)
+    base.ends_with("-Medi") || base.ends_with("-MediItal") || base.starts_with("CMBX")
+        || base.starts_with("CMSSBX") || base.starts_with("SFBX")
+}

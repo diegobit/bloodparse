@@ -1,0 +1,47 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/glyph_names.rs.
+namespace bloodparse;
+
+priv fn named(name: str) -> str { resolve_glyph_name(name) ?? "none" }
+
+test "the glyph list is sorted and unique" {
+    let last = ""
+    let n: u64 = 0
+    for line in AGL.trim().split("\n") {
+        let name = line.splitn("=", 2)[0].clone()
+        assert last < name
+        last = name
+        n += 1
+    }
+    assert n > 300
+}
+
+test "resolves plain glyph names" {
+    assert named("germandbls") == "ß"
+    assert named("adieresis") == "ä"
+    assert named("fl") == "fl"
+    assert named("ffi") == "ffi"
+    assert named("A") == "A"
+    assert named("space") == " "
+}
+
+test "resolves uni and u glyph names" {
+    assert named("uni0041") == "A"
+    assert named("uniFB01") == "fi"
+    assert named("uni00410042") == "AB"
+    assert named("u1F600") == "😀"
+    assert named("u0041") == "A"
+    // lowercase hex is not valid here, nor are halves of surrogate pairs
+    assert named("uni00e9") == "none"
+    assert named("uniD800") == "none"
+}
+
+test "resolves compound glyph names and suffixes" {
+    assert named("f_i") == "fi"
+    assert named("f_f_l") == "ffl"
+    assert named("fi.alt") == "fi"
+    assert named("uni0041.sc") == "A"
+}
+
+test "rejects meaningless glyph names" {
+    for name in ["g42", "cid1234", "glyph7", "", ".notdef"] { assert named(name) == "none" }
+}

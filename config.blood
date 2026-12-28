@@ -1,0 +1,202 @@
+/// Ported from LiteParse crates/liteparse/src/config.rs.
+///
+/// Differences from the Rust file: no OCR engine is built in yet, so OCR is off by default, as in
+/// a LiteParse build without one; page numbers that key a map are written in decimal, as they are
+/// in LiteParse's JSON; and `num_workers` defaults to 1 because reading the CPU count needs a
+/// service (`default_num_workers` turns a count into LiteParse's default).
+namespace bloodparse;
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum OcrBackend { Tesseract, OcriaNano }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum ImageMode {
+    /// No image references in Markdown.
+    Off
+    /// References at each image's place, without its bytes.
+    Placeholder
+    /// References, and the bytes in the result.
+    Embed
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum OutputFormat { Json, Text, Markdown }
+
+/// A setting LiteParse would refuse, with its message.
+@derive(Eq, Show)
+pub struct ConfigError { message: str }
+
+pub fn OcrBackend.from_name(s: str) -> OcrBackend fails { ConfigError } {
+    let name = std.text.ascii_lower_str(s)
+    if name == "tesseract" { return .Tesseract }
+    if name == "ocria-nano" || name == "ocria_nano" { return .OcriaNano }
+    fail ConfigError { message: "unknown OCR backend \"$name\" (expected tesseract or ocria-nano)" }
+}
+
+@derive(std.Json)
+pub struct HttpHeader { name: str, value: str }
+
+/// How far a page's content is turned, from the caller. LiteParse turns the page back before
+/// extraction, on top of its own `/Rotate`.
+@derive(Copy, Eq, std.Json)
+pub struct PageOrientationCorrection {
+    /// Counted from 1.
+    page: u32
+    /// Clockwise degrees: 0, 90, 180 or 270.
+    angle: u16
+}
+
+/// Quarter turns to add to the page's `/Rotate` so it reads upright.
+pub fn PageOrientationCorrection.quarter_turns_to_apply(c: PageOrientationCorrection) -> i32 fails { ConfigError } {
+    match c.angle {
+        0 => 0
+        90 => 3
+        180 => 2
+        270 => 1
+        other => fail ConfigError {
+            message: "page_orientation_corrections: page ${c.page} has angle $other; expected 0, 90, 180 or 270"
+        }
+    }
+}
+
+/// The share of the page to cut from each side, 0 to 1.
+@derive(Copy, Eq, std.Json)
+pub struct CropBox { top: f32, right: f32, bottom: f32, left: f32 }
+
+@derive(std.Json)
+pub struct LiteParseConfig {
+    ocr_language: str = "eng"
+    ocr_enabled: bool = false
+    /// Page number to the path of an image to read instead of a rendering.
+    @std.Json(omit_empty) ocr_page_images: Map<str, str> = []
+    ocr_server_url: Option<str> = .None
+    ocr_server_headers: Vec<HttpHeader> = []
+    /// Form fields sent with every OCR request.
+    ocr_request_fields: Map<str, str> = []
+    /// Page number to form fields that go over `ocr_request_fields`.
+    ocr_page_request_fields: Map<str, Map<str, str>> = []
+    tessdata_path: Option<str> = .None
+    ocr_backend: Option<OcrBackend> = .None
+    ocr_tiling: bool = false
+    max_pages: u64 = 1000
+    /// Such as "1-5,10,15-20". `.None` is every page.
+    target_pages: Option<str> = .None
+    extract_screenshots: bool = false
+    /// Report a page that fails and go on, instead of stopping.
+    continue_on_page_error: bool = false
+    /// `.None` follows the OCR engine; see `effective_dpi`.
+    dpi: Option<f32> = .None
+    output_format: OutputFormat = OutputFormat.Json
+    preserve_very_small_text: bool = false
+    /// Turn typographic quotes and dashes into ASCII.
+    normalize_punctuation: bool = true
+    password: Option<str> = .None
+    quiet: bool = false
+    num_workers: u64 = 1
+    image_mode: ImageMode = ImageMode.Placeholder
+    extract_images: bool = false
+    image_output_dir: Option<str> = .None
+    extract_links: bool = true
+    keep_headers_footers: bool = false
+    table_model: Option<str> = .None
+    /// Keep words that a clip hides entirely.
+    keep_clipped_text: bool = false
+    extract_annotations: bool = false
+    extract_form_fields: bool = false
+    extract_structure_tree: bool = false
+    extract_blocks: bool = false
+    extract_content_bounds: bool = false
+    extract_xfa_packets: bool = false
+    extract_document_metadata: bool = false
+    detect_screenshot_rects: bool = false
+    render_form_fields: bool = false
+    /// Stop when every OCR task failed on pages that needed it.
+    ocr_failure_fatal: bool = true
+    ocr_despeckle_scans: bool = true
+    /// When to send duplicates of a slow OCR request, in milliseconds.
+    ocr_hedge_delays_ms: Vec<u64> = []
+    emit_word_boxes: bool = false
+    extract_text_metadata: bool = false
+    crop_box: Option<CropBox> = .None
+    /// Drop text turned more than 2 degrees from a right angle.
+    skip_diagonal_text: bool = false
+    page_orientation_corrections: Vec<PageOrientationCorrection> = []
+    include_complexity: bool = false
+    extract_vector_graphics: bool = false
+}
+
+/// Pages per batch when the caller doesn't say.
+pub const DEFAULT_PAGE_BATCH_SIZE: u64 = 25
+pub const DEFAULT_DPI: f32 = 150.0
+pub const OCRIA_NANO_DPI: f32 = 250.0
+
+/// The most pages `--target-pages` may name. Ranges are written out in full, so without a limit
+/// "1-4294967295" would ask for 17 GB.
+priv const MAX_TARGET_PAGES: u64 = 100_000
+
+pub fn LiteParseConfig.effective_table_model(c: LiteParseConfig) -> Option<str> {
+    if c.table_model is .Some(p) && !p.is_empty() { .Some(p.clone()) } else { .None }
+}
+
+pub fn LiteParseConfig.effective_extract_images(c: LiteParseConfig) -> bool {
+    c.extract_images || c.image_mode == .Embed
+}
+
+/// Whether this run needs word boxes: asked for, or for the table detector.
+pub fn LiteParseConfig.effective_emit_word_boxes(c: LiteParseConfig) -> bool {
+    c.emit_word_boxes || c.output_format == .Markdown || c.extract_blocks
+}
+
+/// Whether the caller gets the word boxes.
+pub fn LiteParseConfig.output_word_boxes(c: LiteParseConfig) -> bool {
+    c.emit_word_boxes || c.output_format == .Markdown
+}
+
+pub fn LiteParseConfig.effective_ocr_backend(c: LiteParseConfig) -> OcrBackend {
+    c.ocr_backend ?? .Tesseract
+}
+
+pub fn LiteParseConfig.effective_dpi(c: LiteParseConfig) -> f32 {
+    let nano = c.ocr_server_url.is_none() && c.effective_ocr_backend() == .OcriaNano
+    c.dpi ?? (if nano { OCRIA_NANO_DPI } else { DEFAULT_DPI })
+}
+
+/// OCR workers for a machine with `cpus` cores: all but one, and at least one.
+pub fn default_num_workers(cpus: u64) -> u64 { if cpus > 2 { cpus - 1 } else { 1 } }
+
+priv fn page_number(s: str) -> u32 fails { ConfigError } {
+    try { std.num.parse_u32(s.trim())? } catch {
+        _ => fail ConfigError { message: "invalid page number: $s" }
+    }
+}
+
+/// Reads "1-5,10,15-20" into sorted page numbers without repeats.
+pub fn parse_target_pages(s: str) -> Vec<u32> fails { ConfigError } {
+    let pages: Vec<u32> = []
+    for raw in s.split(",") {
+        let part = raw.trim()
+        if !part.contains("-") {
+            let p = page_number(part)?
+            if pages.len() + 1 > MAX_TARGET_PAGES {
+                fail ConfigError { message: "too many target pages: exceeds the limit of $MAX_TARGET_PAGES" }
+            }
+            pages.push(p)
+            continue
+        }
+        let bounds = part.splitn("-", 2)
+        let start = page_number(bounds[0])?
+        let end = page_number(bounds[1])?
+        if start > end { fail ConfigError { message: "invalid range: $start-$end" } }
+        // Checked before the range is written out.
+        let span = end.to_u64() - start.to_u64() + 1
+        if pages.len() + span > MAX_TARGET_PAGES {
+            fail ConfigError {
+                message: "too many target pages: $start-$end exceeds the limit of $MAX_TARGET_PAGES"
+            }
+        }
+        for p in 0..span { pages.push(start + p.to_u32()) }
+    }
+    pages.sort()
+    pages.dedup()
+    pages
+}

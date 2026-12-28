@@ -1,0 +1,88 @@
+/// Ported from LiteParse crates/liteparse/src/glyph_names.rs.
+///
+/// PostScript glyph names to text, by the Adobe Glyph List's rules: drop what follows the first
+/// ".", split on "_", and read each part as `uniXXXX...`, `uXXXX` or a name in the list. This
+/// recovers text from fonts without a usable /ToUnicode map.
+namespace bloodparse;
+
+/// The text a glyph name stands for. `.None` for a made-up name ("g42", "cid1234").
+priv fn resolve_glyph_name(name: str) -> Option<str> {
+    let out = ""
+    for part in name.splitn(".", 2)[0].split("_") {
+        for c in to_chars(resolve_component(part)?) {
+            if presentation_form_expansion(c) is .Some(s) { out.push(s) } else { out.push_char(as_char(c)) }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The letters of a Latin ligature character.
+priv fn presentation_form_expansion(c: u32) -> Option<str> {
+    match c {
+        0xFB00 => .Some("ff")
+        0xFB01 => .Some("fi")
+        0xFB02 => .Some("fl")
+        0xFB03 => .Some("ffi")
+        0xFB04 => .Some("ffl")
+        0xFB05 | 0xFB06 => .Some("st")
+        _ => .None
+    }
+}
+
+priv fn resolve_component(part: str) -> Option<str> {
+    if part.is_empty() { return .None }
+    // "uni" and groups of exactly 4 uppercase hex digits
+    if part.starts_with("uni") && part.len() > 3 && (part.len() - 3) % 4 == 0 && is_agl_hex(part, 3) {
+        let out = ""
+        let at: u64 = 3
+        while at < part.len() {
+            let v = hex_value(part, at, at + 4)
+            if !is_valid_char(v) { return .None }
+            out.push_char(as_char(v))
+            at += 4
+        }
+        return .Some(out)
+    }
+    // "u" and 4 to 6 of them
+    if part.starts_with("u") && part.len() >= 5 && part.len() <= 7 && is_agl_hex(part, 1) {
+        let v = hex_value(part, 1, part.len())
+        return if is_valid_char(v) { .Some(std.text.from_scalar(v)) } else { .None }
+    }
+    agl_lookup(part)
+}
+
+priv fn agl_lookup(name: str) -> Option<str> {
+    if name.contains("=") || name.contains("\n") { return .None }
+    .Some(from_chars(table_lookup(AGL, name)?))
+}
+
+/// The characters after `key=` in a table of such lines, given there in hex.
+priv fn table_lookup(table: str, key: str) -> Option<Vec<u32>> {
+    let mark = "\n$key="
+    let at = (table.find(mark) catch { std.NotFound { .. } => return .None }) + mark.len()
+    let to = table.find_from("\n", at) ?? table.len()
+    let out: Vec<u32> = []
+    while at < to {
+        out.push(hex_value(table, at, at + 4))
+        at += 5
+    }
+    .Some(out)
+}
+
+/// Whether every byte from `from` on is a digit or A to F.
+priv fn is_agl_hex(s: str, from: u64) -> bool {
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn hex_value(s: str, from: u64, to: u64) -> u32 {
+    let v: u32 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        v = v * 16 + (if b >= 'A' { b - 'A' + 10 } else { b - '0' }).to_u32()
+    }
+    v
+}

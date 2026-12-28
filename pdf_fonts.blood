@@ -1,0 +1,288 @@
+/// A page's fonts and text objects as PDFium knows them. Ported from `ObjMetaCache` and
+/// `GlyphDecoder` in LiteParse crates/liteparse/src/extract.rs, and crates/pdfium/src/font.rs.
+namespace bloodparse;
+
+pub struct PdfFont {
+    handle: FontH
+    base_name: Option<str>
+    kind: FontType
+    /// Known only for a font with a base name.
+    embedded: bool
+    /// Embedded, under a name that marks a font whose encoding lies.
+    buggy_name: bool
+    /// The advance of its space per em.
+    space_width: Option<f32>
+    /// Its ascent and descent per em.
+    em_metrics: Option<(f32, f32)>
+    /// Name, flags and weight as the text page gives them, once asked for.
+    info: Option<FontInfo>
+    decoder: FontDecoder
+}
+
+pub struct FontInfo { name: Option<str>, flags: Option<i32>, weight: Option<i32> }
+
+/// How to read a font's glyphs where PDFium's Unicode values can't be trusted.
+@derive(Default)
+pub struct FontDecoder {
+    /// Every glyph needs a look, not only those with an odd value. `.None` until worked out.
+    untrusted: Option<bool> = .None
+    /// Text for each character code looked at so far; `.None` where there is no better one.
+    known: Map<u32, Option<str>> = Map.new()
+    /// From the embedded font's own character table: glyph number to character.
+    glyph_chars: Option<Map<u32, u32>> = .None
+    glyph_chars_read: bool = false
+}
+
+@derive(Default)
+pub struct FontTable {
+    fonts: Vec<PdfFont> = []
+    /// The place of each font in `fonts`, by its handle, and of each text object's font.
+    by_handle: Map<u64, u64> = Map.new()
+    by_object: Map<u64, Option<u64>> = Map.new()
+}
+
+/// The text of a C string that a call wrote to `buf`, without the zero at its end.
+priv fn c_text(buf: [u8], written: u64) -> Option<str> {
+    if written == 0 || written > buf.len() { return .None }
+    let end = if buf[written - 1] == 0 { written - 1 } else { written }
+    .Some(std.text.from_utf8_lossy(buf[..end]))
+}
+
+priv fn font_type_of(t: i32) -> FontType {
+    match t {
+        1 => .Type1
+        2 => .TrueType
+        3 => .Type0
+        4 => .Type3
+        5 => .CidType0
+        6 => .CidType2
+        _ => .Unknown
+    }
+}
+
+priv fn read_font_name(font: FontH) -> Option<str> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len = Pdfium.font_base_name(font, mut none)
+    let buf = Vec.filled(len, 0u8)
+    if len == 0 { return .None }
+    let written = Pdfium.font_base_name(font, mut buf)
+    c_text(buf, written)
+}
+
+priv fn read_font_encoding(font: FontH) -> Option<str> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len = Pdfium.font_encoding(font, mut none)
+    if len == 0 { return .None }
+    let buf = Vec.filled(len, 0u8)
+    let written = Pdfium.font_encoding(font, mut buf)
+    c_text(buf, written)
+}
+
+priv fn read_glyph_name(font: FontH, code: u32) -> Option<str> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let len = Pdfium.font_glyph_name(font, code, mut none)
+    if len == 0 { return .None }
+    let buf = Vec.filled(len, 0u8)
+    let written = Pdfium.font_glyph_name(font, code, mut buf)
+    c_text(buf, written)
+}
+
+/// Character by glyph number, from the font program inside the PDF.
+priv fn read_glyph_chars(font: FontH) -> Option<Map<u32, u32>> needs { Pdfium } {
+    let none: Vec<u8> = []
+    let size: u64 = 0
+    if Pdfium.font_data(font, mut none, mut size) == 0 || size == 0 { return .None }
+    let data = Vec.filled(size, 0u8)
+    let written: u64 = 0
+    if Pdfium.font_data(font, mut data, mut written) == 0 || written == 0 { return .None }
+    data.truncate(written)
+    reverse_cmap(data)
+}
+
+priv fn code_width(font: FontH, code: u32, size: f32) -> Option<f32> needs { Pdfium } {
+    let w: f32 = 0.0
+    if Pdfium.font_code_width(font, code, size, mut w) != 0 { .Some(w) } else { .None }
+}
+
+priv fn font_ascent(font: FontH, size: f32) -> Option<f32> needs { Pdfium } {
+    let v: f32 = 0.0
+    if Pdfium.font_ascent(font, size, mut v) != 0 { .Some(v) } else { .None }
+}
+
+priv fn font_descent(font: FontH, size: f32) -> Option<f32> needs { Pdfium } {
+    let v: f32 = 0.0
+    if Pdfium.font_descent(font, size, mut v) != 0 { .Some(v) } else { .None }
+}
+
+/// The advance of the font's space per em, by its code or else its character.
+priv fn space_width(font: FontH) -> Option<f32> needs { Pdfium } {
+    if code_width(font, 0x20, 1.0) is .Some(w) && w > 0.0 { return .Some(w) }
+    let w: f32 = 0.0
+    if Pdfium.font_char_width(font, 0x20, 1.0, mut w) != 0 && w > 0.0 { .Some(w) } else { .None }
+}
+
+/// The place in the table of the font that draws character `i`, whose text object is `object`.
+pub fn FontTable.of_char(mut t: FontTable, text: TextH, i: i32, object: u64) -> Option<u64> needs { Pdfium } {
+    if object == 0 { return .None }
+    if t.by_object.lookup(object) is .Some(known) { return known }
+    let found: Option<u64> = .None
+    if Pdfium.char_object(text, i) is .Some(obj) { found = t.of_object(obj) }
+    t.by_object.insert(object, found)
+    found
+}
+
+/// The place in the table of a text object's font.
+pub fn FontTable.of_object(mut t: FontTable, obj: ObjH) -> Option<u64> needs { Pdfium } {
+    let font = Pdfium.text_font(obj)?
+    if t.by_handle.lookup(font.id()) is .Some(at) { return .Some(at) }
+    let base_name = read_font_name(font)
+    let kind = font_type_of(Pdfium.font_type(font))
+    let embedded = base_name.is_some() && Pdfium.font_embedded(font) != 0
+    let buggy_name = if base_name is .Some(n) { embedded && is_buggy_font(n, kind) } else { false }
+    let em_metrics: Option<(f32, f32)> = .None
+    if font_ascent(font, 1.0) is .Some(a) && font_descent(font, 1.0) is .Some(d) {
+        if a.is_finite() && d.is_finite() { em_metrics = .Some((a, d)) }
+    }
+    let at = t.fonts.len()
+    t.fonts.push(PdfFont {
+        handle: font
+        base_name
+        kind
+        embedded
+        buggy_name
+        space_width: space_width(font)
+        em_metrics
+        info: .None
+        decoder: FontDecoder {}
+    })
+    t.by_handle.insert(font.id(), at)
+    .Some(at)
+}
+
+/// The width of a glyph at `size`, 0 without a font.
+pub fn FontTable.advance(t: FontTable, font: Option<u64>, code: u32, size: f32) -> f32 needs { Pdfium } {
+    let .Some(at) = font else { return 0.0 }
+    code_width(t.fonts[at].handle, code, size) ?? 0.0
+}
+
+/// The text of a glyph whose Unicode value is suspect (a control or private-use code, or none
+/// at all), or whose font can't be trusted: from the glyph's name, or the embedded font's own
+/// character table. `.None` to keep PDFium's value.
+///
+/// `garbage` holds the fonts that `garbage_fonts` found.
+pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, ch: RawChar, unicode: u32) -> Option<str> needs { Pdfium } {
+    // 0xA4 (the currency sign) is what older PDFs write for a glyph named "Euro"
+    let odd = unicode == 0 || unicode == 0xA4 || unicode == 0xFFFE || unicode == 0xFFFF
+        || (unicode < 0x20 && unicode != 0x09 && unicode != 0x0A && unicode != 0x0D)
+        || (unicode >= 0xE000 && unicode <= 0xF8FF)
+    let at = font?
+    let handle = t.fonts[at].handle
+    let lies = t.fonts[at].buggy_name
+    if t.fonts[at].decoder.untrusted.is_none() {
+        let untrusted = garbage.contains(at) || lies
+        if !untrusted && Pdfium.font_has_unicode(handle) == 0 {
+            let encoding = read_font_encoding(handle) ?? ""
+            untrusted = encoding != "WinAnsiEncoding" && encoding != "MacRomanEncoding"
+                && encoding != "MacExpertEncoding" && encoding != "StandardEncoding"
+        }
+        t.fonts[at].decoder.untrusted = .Some(untrusted)
+    }
+    if t.fonts[at].decoder.untrusted is .Some(false) && !odd && ch.kind != 2 { return .None }
+    let text: Option<str> = .None
+    if t.fonts[at].decoder.known.lookup(ch.code) is .Some(known) { text = known } else {
+        text = recover_glyph(mut t.fonts[at].decoder, handle, lies, ch.code, unicode)
+        t.fonts[at].decoder.known.insert(ch.code, text.clone())
+    }
+    // PDFium splits a ligature glyph into its letters by itself, each with the glyph's code: a
+    // letter that is part of the glyph's text is already what it should be.
+    if text is .Some(s) && !odd {
+        let cs = to_chars(s)
+        if cs.len() > 1 && cs.contains(unicode) { return .None }
+    }
+    text
+}
+
+priv fn recover_glyph(mut d: FontDecoder, font: FontH, lies: bool, code: u32, unicode: u32) -> Option<str> needs { Pdfium } {
+    // the names of a font that lies about its encoding come from that encoding
+    if !lies && read_glyph_name(font, code) is .Some(name) && resolve_glyph_name(name) is .Some(s) {
+        if (to_chars(s).all { c => !is_control(c) }) { return .Some(s.clone()) }
+    }
+    let glyph = Pdfium.font_glyph_index(font, code)
+    if glyph < 0 { return .None }
+    if !d.glyph_chars_read {
+        d.glyph_chars = read_glyph_chars(font)
+        d.glyph_chars_read = true
+    }
+    let .Some(chars) = d.glyph_chars else { return .None }
+    let u = chars.lookup(glyph.to_u32())?
+    if u >= 0xE000 && u <= 0xF8FF { return .None }
+    // a table that only gives the code back says nothing about the character
+    if u == code && u != unicode { return .None }
+    if !is_valid_char(u) || is_control(u) { return .None }
+    .Some(presentation_form_expansion(u) ?? from_chars([u]))
+}
+
+/// The metadata of the text object last asked for.
+@derive(Default)
+pub struct MetaCache { object: u64 = 0, meta: ObjTextMeta = ObjTextMeta {} }
+
+/// Makes `cache.meta` that of character `i`.
+pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32, object: u64) needs { Pdfium } {
+    if object != 0 && object == cache.object { return }
+    let font = fonts.of_char(text, i, object)
+    let size = Pdfium.char_font_size(text, i).to_f32()
+    let m = ObjTextMeta { font_size: size, font }
+    if font is .Some(at) {
+        if fonts.fonts[at].info.is_none() { fonts.fonts[at].info = .Some(read_font_info(text, i)) }
+        let handle = fonts.fonts[at].handle
+        if fonts.fonts[at].info is .Some(info) {
+            m.font_name = if fonts.fonts[at].base_name.is_some() { fonts.fonts[at].base_name.clone() } else { info.name.clone() }
+            m.font_flags = info.flags
+            m.font_weight = info.weight
+        }
+        m.font_is_embedded = fonts.fonts[at].embedded
+        m.font_name_is_buggy = fonts.fonts[at].buggy_name
+        m.font_space_width = fonts.fonts[at].space_width
+        m.font_em_metrics = fonts.fonts[at].em_metrics
+        if size > 0.0 {
+            m.font_ascent = font_ascent(handle, size)
+            m.font_descent = font_descent(handle, size)
+        }
+    } else {
+        let info = read_font_info(text, i)
+        m.font_name = info.name.clone()
+        m.font_flags = info.flags
+        m.font_weight = info.weight
+    }
+    let matrix = Matrix {}
+    if object != 0 && Pdfium.char_matrix(text, i, mut matrix) != 0 { m.scale_y = .Some(decompose_scale(matrix).1) }
+    let (r, g, b, a) = (0u32, 0u32, 0u32, 0u32)
+    if Pdfium.char_stroke(text, i, mut r, mut g, mut b, mut a) != 0 { m.stroke_color = .Some(argb_hex(r, g, b, a)) }
+    if Pdfium.char_fill(text, i, mut r, mut g, mut b, mut a) != 0 { m.fill_color = .Some(argb_hex(r, g, b, a)) }
+    if Pdfium.char_object(text, i) is .Some(obj) {
+        let id = Pdfium.object_mcid(obj)
+        if id >= 0 { m.mcid = .Some(id) }
+    }
+    cache.object = object
+    cache.meta = m
+}
+
+priv fn read_font_info(text: TextH, i: i32) -> FontInfo needs { Pdfium } {
+    let weight = Pdfium.char_font_weight(text, i)
+    let info = FontInfo { name: .None, flags: .None, weight: if weight > 0 { .Some(weight) } else { .None } }
+    let none: Vec<u8> = []
+    let flags: i32 = 0
+    let len = Pdfium.char_font_info(text, i, mut none, mut flags)
+    if len == 0 { return info }
+    let buf = Vec.filled(len, 0u8)
+    let written = Pdfium.char_font_info(text, i, mut buf, mut flags)
+    if written == 0 { return info }
+    info.name = c_text(buf, written)
+    info.flags = .Some(flags)
+    info
+}
+
+/// A colour as "aarrggbb".
+priv fn argb_hex(r: u32, g: u32, b: u32, a: u32) -> str {
+    std.text.fmt_hex_u64((((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)).to_u64(), 8)
+}

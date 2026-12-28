@@ -1,0 +1,182 @@
+/// Ported from LiteParse crates/liteparse/src/encoding_repair.rs.
+///
+/// Exact repairs for text stored in the wrong code page:
+/// - Windows-1251 Cyrillic read as Latin-1 ("Ìîíòàæ" for "Монтаж");
+/// - Greek capitals shifted by one from sigma on ("Σ" for "Τ", "Τ" for "Υ");
+/// - Windows-1252 read as Mac Roman ("AndrÈ" for "André").
+///
+/// A wrong mapping belongs to a font, so each repair is judged per font, by a check that good
+/// text fails. What these cannot restore is left for OCR.
+namespace bloodparse;
+
+/// Windows-1251 for bytes 0x80 to 0xBF. 0xC0 to 0xFF are U+0410 to U+044F in order.
+const CP1251_HIGH: str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{A0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{AD}®Ї°±Ііґµ¶·ё№є»јЅѕї"
+/// Windows-1252 for bytes 0x80 to 0x9F. The rest is Latin-1.
+const CP1252_C1: str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8D}Ž\u{8F}\u{90}‘’“”•–—˜™š›œ\u{9D}žŸ"
+/// Mac Roman for bytes 0x80 to 0xFF.
+const MACROMAN_HIGH: str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{A0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{F8FF}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
+
+/// Fewest high Latin-1 letters in a font's text, and their least share of its letters, for the
+/// Windows-1251 reading to be tried.
+const MOJIBAKE_MIN: u64 = 30
+const MOJIBAKE_MIN_SHARE: f32 = 0.5
+/// About 0.42 of the letters are vowels in Russian, Ukrainian, Bulgarian and Serbian text.
+/// Another code page read as Windows-1251 lands far outside this range.
+const CYRILLIC_VOWELS: str = "аеёиоуыэюяіїєАЕЁИОУЫЭЮЯІЇЄ"
+const CYRILLIC_VOWELS_LOW: f32 = 0.33
+const CYRILLIC_VOWELS_HIGH: f32 = 0.52
+/// Fewest U+03A2 in a font's text for the Greek shift to be undone.
+const GREEK_SHIFT_MIN: u64 = 3
+/// Capitals that Windows-1252's "å" to "ô" become in Mac Roman.
+const MACROMAN_HUMPS: str = "ÂÊÁËÈÍÎÏÌÓÔÒÚÛÙ"
+/// Fewest clear signs of Mac Roman in a font's text for it to be repaired.
+const MACROMAN_CP1252_MIN: u64 = 3
+
+@derive(Copy, Eq)
+priv enum EncodingFix { Cp1251, GreekShift, MacRoman }
+
+/// The code page's characters by byte, and the byte each character stands for.
+priv struct EncodingTables { cp1251: Vec<u32>, c1: Vec<u32>, macroman: Vec<u32> }
+
+priv fn encoding_tables() -> EncodingTables {
+    EncodingTables {
+        cp1251: to_chars(CP1251_HIGH)
+        c1: to_chars(CP1252_C1)
+        macroman: to_chars(MACROMAN_HIGH)
+    }
+}
+
+/// `c`, a byte of Latin-1 or Windows-1252 text, read as Windows-1251.
+priv fn cp1251_from_latin1(t: EncodingTables, c: u32) -> u32 {
+    let b = c
+    if c < 0x80 || c > 0xFF {
+        let .Some(i) = t.c1.find_index({ x => x == c }) else { return c }
+        b = 0x80 + i.to_u32()
+    }
+    if b < 0xC0 { t.cp1251[(b - 0x80).to_u64()] } else { 0x0410 + b - 0xC0 }
+}
+
+priv fn cp1252_from_macroman(t: EncodingTables, c: u32) -> u32 {
+    let .Some(i) = t.macroman.find_index({ x => x == c }) else { return c }
+    if i < 32 { t.c1[i] } else { 0x80 + i.to_u32() }
+}
+
+priv fn unshift_greek(c: u32) -> u32 {
+    match c {
+        0x3A2 => 0x3A3
+        0x3A3 => 0x3A4
+        0x3A4 => 0x3A5
+        _ => c
+    }
+}
+
+priv fn apply_encoding_fix(t: EncodingTables, fix: EncodingFix, text: str) -> str {
+    let out: Vec<u32> = []
+    for c in to_chars(text) {
+        out.push(match fix {
+            .Cp1251 => cp1251_from_latin1(t, c)
+            .GreekShift => unshift_greek(c)
+            .MacRoman => cp1252_from_macroman(t, c)
+        })
+    }
+    from_chars(out)
+}
+
+priv fn is_cyrillic(c: u32) -> bool { c >= 0x0400 && c <= 0x04FF }
+
+/// Whether `text` is Windows-1251 Cyrillic read as Latin-1: mostly high Latin-1 letters, and
+/// natural Cyrillic once read again.
+priv fn is_cp1251_mojibake(t: EncodingTables, text: str) -> bool {
+    let cs = to_chars(text)
+    let letters = cs.count { c => is_alphabetic(c) }
+    let high = cs.count { c => c >= 0xC0 && c <= 0xFF && c != 0xD7 && c != 0xF7 }
+    if high < MOJIBAKE_MIN || high.to_f32() < letters.to_f32() * MOJIBAKE_MIN_SHARE { return false }
+    let fixed: Vec<u32> = []
+    for c in cs { fixed.push(cp1251_from_latin1(t, c)) }
+    let vowel_list = to_chars(CYRILLIC_VOWELS)
+    let cyrillic = fixed.count { c => is_cyrillic(c) }
+    let vowels = fixed.count { c => vowel_list.contains(c) }
+    let share = vowels.to_f32() / std.num.max(cyrillic, 1).to_f32()
+    if share < CYRILLIC_VOWELS_LOW || share > CYRILLIC_VOWELS_HIGH { return false }
+    // Another code page (Armenian, say) can land in the vowel range by leaning on one letter.
+    // No Cyrillic language gives one letter a fifth of its text, or has capitals after small
+    // letters inside its words.
+    let counts: Map<u32, u64> = Map.new()
+    let humps: u64 = 0
+    for i in 0..fixed.len() {
+        let c = fixed[i]
+        if !is_cyrillic(c) { continue }
+        let low = lower_char(c)
+        counts.insert(low, (counts.lookup(low) ?? 0) + 1)
+        if i + 1 < fixed.len() && is_lowercase(c) && is_cyrillic(fixed[i + 1]) && is_uppercase(fixed[i + 1]) {
+            humps += 1
+        }
+    }
+    let top: u64 = 0
+    for n in counts.values_view() { top = std.num.max(top, n) }
+    top * 5 <= cyrillic && humps * 50 <= cyrillic
+}
+
+/// Whether Greek capitals are shifted by one from sigma on: the unassigned U+03A2 stands for
+/// "Σ", so the text has it, and no "Υ" at all.
+priv fn is_greek_shifted(text: str) -> bool {
+    let cs = to_chars(text)
+    (cs.count { c => c == 0x3A2 }) >= GREEK_SHIFT_MIN && !cs.contains(0x3A5)
+}
+
+/// Whether `text` is Windows-1252 read as Mac Roman. Small accented letters become accented
+/// capitals inside small-letter words ("FranÁois"), and the apostrophe becomes "í" in
+/// "OíBrien" and "Líhon.".
+priv fn is_cp1252_as_macroman(text: str) -> bool {
+    let cs = to_chars(text)
+    let humps = to_chars(MACROMAN_HUMPS)
+    let hits: u64 = 0
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let prev = if i > 0 { cs[i - 1] } else { 0 }
+        let next = if i + 1 < cs.len() { cs[i + 1] } else { 0 }
+        if humps.contains(c) {
+            if is_ascii_lower(prev) || (is_ascii_upper(prev) && is_ascii_lower(next)) { hits += 1 }
+        } else if c == 0xED {
+            let elision = prev == 'O' || prev == 'L' || prev == 'l' || prev == 'D' || prev == 'd'
+            if elision && (i < 2 || !is_alphabetic(cs[i - 2])) && is_ascii_letter(next) { hits += 1 }
+        }
+    }
+    // a font with a good "é" or "ç" is not read as Mac Roman throughout
+    hits >= MACROMAN_CP1252_MIN && !cs.contains(0xE9) && !cs.contains(0xE7)
+}
+
+/// Restores the text of fonts with one of the mistakes above, and says how many items changed.
+priv fn repair_text_items(mut items: Vec<TextItem>) -> u64 {
+    let by_font: Map<str, str> = Map.new()
+    for it in items {
+        let text = "${it.text}\n"
+        let _ = by_font.update_or_insert(font_key(it), { => text.clone() }, { t => t.push(text) })
+    }
+    let t = encoding_tables()
+    let fixes: Map<str, EncodingFix> = Map.new()
+    for e in by_font.into_entries() {
+        if is_cp1251_mojibake(t, e.1) {
+            fixes.insert(e.0.clone(), .Cp1251)
+        } else if is_greek_shifted(e.1) {
+            fixes.insert(e.0.clone(), .GreekShift)
+        } else if is_cp1252_as_macroman(e.1) {
+            fixes.insert(e.0.clone(), .MacRoman)
+        }
+    }
+    let changed: u64 = 0
+    if fixes.is_empty() { return changed }
+    for it in mut items {
+        let .Some(fix) = fixes.lookup(font_key(it)) else { continue }
+        let fixed = apply_encoding_fix(t, fix, it.text)
+        if fixed != it.text {
+            it.text = fixed
+            changed += 1
+        }
+        for w in mut it.words { w.text = apply_encoding_fix(t, fix, w.text) }
+    }
+    changed
+}
+
+/// The item's font, with items without one kept apart from a font named "".
+priv fn font_key(it: TextItem) -> str { if it.font_name is .Some(name) { "=$name" } else { "" } }

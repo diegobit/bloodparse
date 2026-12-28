@@ -1,0 +1,568 @@
+/// Joins characters into text items. Ported from `SegmentBuilder` in LiteParse
+/// crates/liteparse/src/extract.rs.
+///
+/// Boxes are held in the run's own frame (see `RunFrame`) until `flush`. Positions in `text`
+/// count characters, where LiteParse's count bytes.
+namespace bloodparse;
+
+/// How far, in points, past a word's rightmost letter a combining mark may sit and still belong
+/// to the letter just before the word.
+const RTL_MARK_REACH: f32 = 3.0
+
+/// What is the same for every character of one text object. Metrics are at `font_size`.
+@derive(Default)
+pub struct ObjTextMeta {
+    font_name: Option<str> = .None
+    font_flags: Option<i32> = .None
+    font_weight: Option<i32> = .None
+    /// 0 or less when PDFium has none; the run then uses its line height.
+    font_size: f32 = 0.0
+    font_ascent: Option<f32> = .None
+    font_descent: Option<f32> = .None
+    /// The font's ascent and descent per em.
+    font_em_metrics: Option<(f32, f32)> = .None
+    /// The vertical scale of the character matrix.
+    scale_y: Option<f32> = .None
+    font_is_embedded: bool = false
+    /// The font's name marks it as one that lies about its encoding.
+    font_name_is_buggy: bool = false
+    /// The font's place in the page's font table.
+    font: Option<u64> = .None
+    fill_color: Option<str> = .None
+    stroke_color: Option<str> = .None
+    mcid: Option<i32> = .None
+    /// The width of the font's space, per em.
+    font_space_width: Option<f32> = .None
+}
+
+/// One character as the builder takes it.
+@derive(Copy)
+pub struct SegChar {
+    c: u32
+    /// The advance (line) box and the ink box, in the run's frame.
+    loose: RectF
+    strict: RectF
+    baseline: Option<f32>
+    /// The character's own Unicode value and code, before any recovery.
+    unicode: u32
+    code: u32
+    /// The text object that drew it, 0 for none.
+    object: u64
+    /// The text is PDFium's char-code fallback, and nothing recovered it.
+    unmapped: bool
+    /// The glyph's width at the run's font size.
+    advance: f32
+    rotation: f32
+}
+
+/// A right-to-left letter in a run: where it ends in `text`, and its edges.
+@derive(Copy)
+pub struct RtlSpan { end: u64, left: f32, right: f32 }
+
+/// A stretch of one weight inside a run: where it starts in `text`, its left edge, the right
+/// edge of the stretch before it, and its font.
+pub struct WeightRun {
+    start: u64
+    left: f32
+    prev_right: f32
+    font_name: Option<str>
+    font_weight: Option<i32>
+    font_flags: Option<i32>
+}
+
+/// The run being put together.
+@derive(Default)
+pub struct SegmentBuilder {
+    /// Whether to collect word boxes, and character codes and made-up spaces.
+    emit_words: bool = false
+    metadata: bool = false
+    text: Vec<u32> = []
+    left: f32 = std.f32.MAX
+    right: f32 = std.f32.MIN
+    top: f32 = std.f32.MAX
+    bottom: f32 = std.f32.MIN
+    /// The last character's ink and line boxes, its object, baseline and line height.
+    last_strict: RectF = RectF { left: std.f32.MAX, top: 0.0, right: std.f32.MIN, bottom: std.f32.MIN }
+    last_loose: RectF = RectF { left: std.f32.MAX, top: 0.0, right: std.f32.MIN, bottom: 0.0 }
+    last_object: u64 = 0
+    last_baseline: Option<f32> = .None
+    last_height: f32 = 0.0
+    /// Which way the run reads, from its first letter on. Digits and punctuation leave it open.
+    dir_rtl: Option<bool> = .None
+    char_count: u64 = 0
+    unmapped_count: u64 = 0
+    font_name: Option<str> = .None
+    font_size: f32 = 0.0
+    font_height: Option<f32> = .None
+    font_ascent: Option<f32> = .None
+    font_descent: Option<f32> = .None
+    font_weight: Option<i32> = .None
+    font_flags: Option<i32> = .None
+    font_is_buggy: bool = false
+    font_is_embedded: bool = false
+    font: Option<u64> = .None
+    rotation: f32 = 0.0
+    frame: RunFrame = RunFrame.Viewport
+    text_width: f32 = 0.0
+    mcid: Option<i32> = .None
+    fill_color: Option<str> = .None
+    stroke_color: Option<str> = .None
+    char_codes: Vec<u32> = []
+    space_codes: Vec<u32> = []
+    space_generated: bool = false
+    has_content: bool = false
+    pending_space: bool = false
+    /// This run was split off a line PDFium handed back in reverse, and the items that were.
+    reversed: bool = false
+    reversed_items: Vec<u64> = []
+    words: Vec<WordBox> = []
+    cur_word: Vec<u32> = []
+    word_box: RectF = RectF {}
+    word_has: bool = false
+    rtl_spans: Vec<RtlSpan> = []
+    /// For a run split off at a step to smaller raised or lowered type: its host's top and
+    /// bottom, which the item takes as its own.
+    host_band: Option<(f32, f32)> = .None
+    weight_runs: Vec<WeightRun> = []
+    pending_weight_run: Option<WeightRun> = .None
+}
+
+pub fn SegmentBuilder.new(emit_words: bool, metadata: bool) -> SegmentBuilder {
+    SegmentBuilder { emit_words, metadata }
+}
+
+/// Whether the font of the stretch the run is in differs from `m` in weight.
+pub fn SegmentBuilder.switches_weight(s: SegmentBuilder, m: ObjTextMeta) -> bool {
+    if s.weight_runs.is_empty() { return is_weight_switch(s.font_name, s.font_weight, s.font_flags, m) }
+    let i = s.weight_runs.len() - 1
+    is_weight_switch(s.weight_runs[i].font_name, s.weight_runs[i].font_weight, s.weight_runs[i].font_flags, m)
+}
+
+priv fn is_weight_switch(name: Option<str>, weight: Option<i32>, flags: Option<i32>, m: ObjTextMeta) -> bool {
+    if name == m.font_name && weight == m.font_weight && flags == m.font_flags { return false }
+    font_is_bold(name, flags) != font_is_bold(m.font_name, m.font_flags)
+}
+
+/// The item cut where its weight changes. Upright left-to-right runs only: pieces go by x.
+priv fn weight_pieces(s: SegmentBuilder, item: TextItem) -> Vec<TextItem> {
+    if s.weight_runs.is_empty() || s.frame != .Viewport || s.dir_rtl is .Some(true) || !s.rtl_spans.is_empty() {
+        return []
+    }
+    let pieces: Vec<TextItem> = []
+    let n = s.weight_runs.len()
+    for i in 0..=n {
+        let start = if i == 0 { 0 } else { s.weight_runs[i - 1].start }
+        let end = if i == n { s.text.len() } else { s.weight_runs[i].start }
+        let text = trimmed(s.text.view_of()[start..end])
+        if text.is_empty() { continue }
+        let left = if i == 0 { s.left } else { s.weight_runs[i - 1].left }
+        let right = if i == n { s.right } else { s.weight_runs[i].prev_right }
+        let piece = item.clone()
+        piece.text = text
+        piece.x = left
+        piece.width = (right - left).max(0.0)
+        if i > 0 {
+            piece.font_name = s.weight_runs[i - 1].font_name.clone()
+            piece.font_weight = s.weight_runs[i - 1].font_weight
+            piece.font_flags = s.weight_runs[i - 1].font_flags
+        }
+        piece.words = []
+        piece.char_codes = []
+        pieces.push(piece)
+    }
+    if pieces.len() < 2 { return [] }
+    let first = font_is_bold(pieces[0].font_name, pieces[0].font_flags)
+    if (pieces.all { p => font_is_bold(p.font_name, p.font_flags) == first }) { return [] }
+    pieces
+}
+
+/// Adds a character's box to the open word, or opens one.
+priv fn add_word_char(mut s: SegmentBuilder, c: u32, box: RectF) {
+    if !s.emit_words { return }
+    if s.word_has {
+        s.word_box.left = s.word_box.left.min(box.left)
+        s.word_box.right = s.word_box.right.max(box.right)
+        s.word_box.top = s.word_box.top.min(box.top)
+        s.word_box.bottom = s.word_box.bottom.max(box.bottom)
+    } else {
+        s.cur_word.clear()
+        s.word_box = box
+        s.word_has = true
+    }
+    s.cur_word.push(c)
+}
+
+/// Ends the open word, at each space and at the end of the run.
+pub fn SegmentBuilder.break_word(mut s: SegmentBuilder) {
+    if !s.word_has { return }
+    let text = trimmed(s.cur_word)
+    if !text.is_empty() {
+        let b = s.word_box
+        s.words.push(WordBox { text, x: b.left, y: b.top, width: b.right - b.left, height: b.bottom - b.top })
+    }
+    s.cur_word.clear()
+    s.word_has = false
+}
+
+/// The room between the run's last character and a new one, along the writing direction. It is
+/// negative when the new one goes back, in either direction.
+pub fn SegmentBuilder.gap_to(s: SegmentBuilder, box: RectF, c: u32) -> f32 {
+    if s.dir_is_rtl(c) { s.last_strict.left - box.right } else { box.left - s.last_strict.right }
+}
+
+/// The same from the last character's line box, which leaves out kerning and overhang.
+pub fn SegmentBuilder.loose_gap_to(s: SegmentBuilder, box: RectF, c: u32) -> f32 {
+    if s.dir_is_rtl(c) { s.last_loose.left - box.right } else { box.left - s.last_loose.right }
+}
+
+/// The run's direction, or `c`'s own while the run has no letters.
+pub fn SegmentBuilder.dir_is_rtl(s: SegmentBuilder, c: u32) -> bool { s.dir_rtl ?? is_rtl_char(c) }
+
+priv fn note_direction(mut s: SegmentBuilder, c: u32) {
+    if is_rtl_char(c) { s.dir_rtl = .Some(true) } else if is_alphabetic(c) { s.dir_rtl = .Some(false) }
+}
+
+/// The average width of the run's characters, from the glyph widths where there are any: the
+/// run's box also holds the room between them.
+pub fn SegmentBuilder.avg_char_width(s: SegmentBuilder) -> f32 {
+    if s.char_count == 0 { return 5.0 }
+    let n = s.char_count.to_f32()
+    if s.text_width <= 0.0 { return (s.right - s.left) / n }
+    // widths are at the font size, which is about 1 when the matrix holds the real size
+    let em = s.last_height.max((s.bottom - s.top).abs())
+    let raw = s.text_width / n
+    if s.font_size > 0.0 && s.font_size <= 2.5 && em > s.font_size * 2.5 { raw * (em / s.font_size) } else { raw }
+}
+
+/// Starts a run with `ch`.
+pub fn SegmentBuilder.start(mut s: SegmentBuilder, ch: SegChar, meta: ObjTextMeta) {
+    s.text.clear()
+    s.text.push(ch.c)
+    s.rtl_spans.clear()
+    if is_rtl_char(ch.c) { s.rtl_spans.push(RtlSpan { end: 1, left: ch.loose.left, right: ch.loose.right }) }
+    // The first glyph keeps its line box even when that is odd: cut to its ink, a lone period
+    // would drop out of the line its neighbours define.
+    let em: Option<f32> = if meta.scale_y is .Some(sy) { .Some((meta.font_size * sy).abs()) } else { .None }
+    let (top, bottom) = em_clamped_bounds(ch.loose.top, ch.loose.bottom, em, ch.baseline)
+    s.left = ch.loose.left
+    s.right = ch.loose.right
+    s.top = top
+    s.bottom = bottom
+    s.last_strict = ch.strict
+    s.last_loose = ch.loose
+    s.last_object = ch.object
+    s.last_baseline = ch.baseline
+    s.last_height = ch.loose.tall()
+    s.dir_rtl = .None
+    note_direction(mut s, ch.c)
+    s.char_count = 1
+    s.unmapped_count = if ch.unmapped { 1 } else { 0 }
+    s.has_content = true
+    s.pending_space = false
+    s.space_codes.clear()
+    s.space_generated = false
+    s.words.clear()
+    s.word_has = false
+    add_word_char(mut s, ch.c, RectF { left: ch.loose.left, top, right: ch.loose.right, bottom })
+    s.char_codes.clear()
+    if s.metadata { s.char_codes.push(ch.code) }
+    s.font_name = meta.font_name.clone()
+    s.font_flags = meta.font_flags
+    s.font_weight = meta.font_weight
+    s.font_size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
+    s.rotation = ch.rotation
+    s.frame = RunFrame.of(ch.rotation)
+    s.font = meta.font
+    s.font_is_embedded = meta.font.is_some() && meta.font_is_embedded
+    s.font_is_buggy = meta.font.is_some() && meta.font_name_is_buggy
+    s.font_ascent = meta.font_ascent
+    s.font_descent = meta.font_descent
+    if meta.font_size <= 0.0 && meta.font_em_metrics is .Some(em) {
+        s.font_ascent = .Some(em.0 * s.font_size)
+        s.font_descent = .Some(em.1 * s.font_size)
+    }
+    s.text_width = ch.advance
+    if meta.scale_y is .Some(sy) { s.font_height = .Some(s.font_size * sy) }
+    s.stroke_color = meta.stroke_color.clone()
+    s.fill_color = meta.fill_color.clone()
+    s.mcid = meta.mcid
+    if s.font_is_embedded && is_buggy_codepoint(ch.unicode) { s.font_is_buggy = true }
+}
+
+/// Adds a visible character to the run.
+pub fn SegmentBuilder.push_char(mut s: SegmentBuilder, ch: SegChar) {
+    let c = ch.c
+    if place_rtl_mark(mut s, c, ch.loose) {
+        // the run's box covers the mark; the next gap is still measured from the last letter
+        s.left = s.left.min(ch.loose.left)
+        s.right = s.right.max(ch.loose.right)
+        s.top = s.top.min(ch.loose.top)
+        s.bottom = s.bottom.max(ch.loose.bottom)
+        s.char_count += 1
+        return
+    }
+    let opened: Option<WeightRun> = std.mem.replace(mut s.pending_weight_run, .None)
+    if opened is .Some(run) {
+        s.weight_runs.push(WeightRun {
+            start: s.text.len()
+            left: run.left
+            prev_right: s.last_loose.right
+            font_name: run.font_name.clone()
+            font_weight: run.font_weight
+            font_flags: run.font_flags
+        })
+    }
+    s.text.push(c)
+    if is_rtl_char(c) {
+        s.rtl_spans.push(RtlSpan { end: s.text.len(), left: ch.loose.left, right: ch.loose.right })
+    }
+    let (clamped_top, clamped_bottom) = clamped_vertical_bounds(ch.loose, ch.strict)
+    let em: Option<f32> = if s.font_height is .Some(h) { .Some(h.abs()) } else { .None }
+    let (top, bottom) = em_clamped_bounds(clamped_top, clamped_bottom, em, ch.baseline)
+    add_word_char(mut s, c, RectF { left: ch.loose.left, top, right: ch.loose.right, bottom })
+    s.left = s.left.min(ch.loose.left)
+    s.right = s.right.max(ch.loose.right)
+    s.top = s.top.min(top)
+    s.bottom = s.bottom.max(bottom)
+    if is_combining_mark(c) {
+        // drawn over its base, whose line and edges stay
+        s.last_strict.right = s.last_strict.right.max(ch.strict.right)
+        s.last_loose.right = s.last_loose.right.max(ch.loose.right)
+    } else {
+        s.last_strict = ch.strict
+        s.last_loose = ch.loose
+        s.last_object = ch.object
+        s.last_baseline = ch.baseline
+        s.last_height = ch.loose.tall()
+    }
+    note_direction(mut s, c)
+    s.char_count += 1
+    if s.metadata { s.char_codes.push(ch.code) }
+    if ch.unmapped { s.unmapped_count += 1 }
+    s.text_width += ch.advance
+    if s.font_is_embedded && is_buggy_codepoint(ch.unicode) { s.font_is_buggy = true }
+}
+
+/// Puts back in order the words of a run whose letters come left to right while the words
+/// themselves are in reading order. A word already in reading order steps left, so it stays.
+priv fn reverse_visual_words(mut s: SegmentBuilder) {
+    let out: Vec<u32> = []
+    let changed: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < s.text.len() {
+        let end = at
+        while end < s.text.len() && is_rtl_word_char(s.text[end]) { end += 1 }
+        if end == at {
+            out.push(s.text[at])
+            at += 1
+            continue
+        }
+        // the middles of the word's letters, without its marks
+        let letters: Vec<f32> = []
+        for r in s.rtl_spans {
+            if r.end > at && r.end <= end && !is_combining_mark(s.text[r.end - 1]) {
+                letters.push(0.5 * (r.left + r.right))
+            }
+        }
+        let ascending = letters.len() >= 2
+        for i in 1..std.num.max(letters.len(), 1) {
+            if !(letters[i] > letters[i - 1] + 0.5) { ascending = false }
+        }
+        let word: view [u32] = s.text.view_of()[at..end]
+        if ascending {
+            let turned = reverse_clusters(word)
+            changed.push((from_chars(word), from_chars(turned)))
+            out.append_copy(turned)
+        } else {
+            for c in word { out.push(c) }
+        }
+        at = end
+    }
+    if changed.is_empty() { return }
+    s.text = out
+    for w in mut s.words {
+        for c in changed {
+            if c.0 == w.text {
+                w.text = c.1.clone()
+                break
+            }
+        }
+    }
+}
+
+priv fn is_rtl_word_char(c: u32) -> bool {
+    (is_rtl_char(c) || is_combining_mark(c)) && !is_arabic_weak(c) && !is_whitespace(c)
+}
+
+/// The text with its letters, each with the marks after it, in reverse order.
+priv fn reverse_clusters(cs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let end = cs.len()
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && is_combining_mark(cs[start]) { start -= 1 }
+        for i in start..end { out.push(cs[i]) }
+        end = start
+    }
+    out
+}
+
+/// Puts a right-to-left mark that comes after the rest of its word behind the letter its box
+/// sits over. False when it already follows its letter, or no letter lies under it.
+priv fn place_rtl_mark(mut s: SegmentBuilder, c: u32, box: RectF) -> bool {
+    if !(s.dir_rtl is .Some(true)) || !is_rtl_combining_mark(c) || s.rtl_spans.len() < 2 { return false }
+    // a mark from the same glyph as the letter before it shares its box and is in place
+    let last = s.rtl_spans[s.rtl_spans.len() - 1]
+    if last.left == box.left && last.right == box.right { return false }
+    let word_start = s.text.len()
+    while word_start > 0 && !is_whitespace(s.text[word_start - 1]) { word_start -= 1 }
+    let cx = (box.left + box.right) / 2.0
+    let at = word_start
+    let found = false
+    let first_span: u64 = 0
+    for i in 0..s.rtl_spans.len() {
+        let r = s.rtl_spans[i]
+        if r.end > word_start && cx >= r.left - 0.5 && cx <= r.right + 0.5 {
+            if i + 1 == s.rtl_spans.len() { return false }
+            at = r.end
+            first_span = i
+            found = true
+            break
+        }
+    }
+    let old_len = s.text.len()
+    if !found {
+        // Just past the word's first letter: the mark belongs to the letter before the word,
+        // which comes separately and is put back in front when the line is joined.
+        let word_right = std.f32.MIN
+        for r in s.rtl_spans {
+            if r.end > word_start { word_right = word_right.max(r.right) }
+        }
+        if !(word_right > std.f32.MIN && cx > word_right && cx - word_right < RTL_MARK_REACH) { return false }
+        if s.emit_words && s.word_has { let _ = try s.cur_word.insert(0, c) }
+        for r in mut s.rtl_spans {
+            if r.end > word_start { r.end += 1 }
+        }
+    } else {
+        // where that is in the open word, which ends where the text does
+        let in_word = s.cur_word.len() + at
+        if s.emit_words && s.word_has && in_word >= old_len { let _ = try s.cur_word.insert(in_word - old_len, c) }
+        for i in first_span..s.rtl_spans.len() { s.rtl_spans[i].end += 1 }
+    }
+    let _ = try s.text.insert(at, c)
+    true
+}
+
+/// Adds the letters after the first of a ligature. They have no box of their own.
+pub fn SegmentBuilder.append_tail(mut s: SegmentBuilder, tail: [u32]) {
+    for c in tail {
+        s.text.push(c)
+        if s.word_has { s.cur_word.push(c) }
+    }
+}
+
+/// Whether the run holds anything but dots and spaces.
+pub fn SegmentBuilder.has_non_dot_content(s: SegmentBuilder) -> bool {
+    s.text.any { c => c != '.' && c != ' ' && c != 0xB7 && c != 0x2022 }
+}
+
+pub fn SegmentBuilder.mark_pending_space(mut s: SegmentBuilder, generated: bool, code: u32) {
+    if !s.has_content { return }
+    s.pending_space = true
+    if s.metadata {
+        s.space_generated = generated
+        s.space_codes.push(code)
+    }
+}
+
+pub fn SegmentBuilder.commit_pending_space(mut s: SegmentBuilder) {
+    if !s.pending_space { return }
+    s.break_word()
+    s.text.push(' ')
+    s.char_codes.append_copy(s.space_codes)
+    s.space_codes.clear()
+    s.pending_space = false
+    s.space_generated = false
+}
+
+/// Turns around a purely right-to-left run whose letters all come left to right, or the words
+/// in it that do.
+priv fn restore_visual_order(mut s: SegmentBuilder) {
+    if !(s.dir_rtl is .Some(true)) || s.rtl_spans.len() < 2 { return }
+    if (s.text.any { c => is_strong_ltr_char(c) }) { return }
+    let rightward = false
+    let leftward = false
+    for i in 1..s.rtl_spans.len() {
+        let before = 0.5 * (s.rtl_spans[i - 1].left + s.rtl_spans[i - 1].right)
+        let here = 0.5 * (s.rtl_spans[i].left + s.rtl_spans[i].right)
+        if here > before + 0.5 { rightward = true } else if here < before - 0.5 { leftward = true }
+    }
+    if !rightward { return }
+    if leftward {
+        reverse_visual_words(mut s)
+        return
+    }
+    s.text = reverse_clusters(s.text)
+    for w in mut s.words { w.text = from_chars(reverse_clusters(to_chars(w.text))) }
+    s.words.reverse()
+}
+
+/// Ends the run: adds its item to `items` and starts over.
+pub fn SegmentBuilder.flush(mut s: SegmentBuilder, mut items: Vec<TextItem>) {
+    if !s.has_content { return }
+    s.break_word()
+    s.char_codes.append_copy(s.space_codes)
+    restore_visual_order(mut s)
+    let text = trimmed(s.text)
+    let reversed_items = std.mem.take(mut s.reversed_items)
+    if !text.is_empty() {
+        let band = s.host_band ?? (s.top, s.bottom)
+        let script_geom: Option<ScriptGeom> = if s.host_band.is_some() && s.frame == .Viewport {
+            .Some(ScriptGeom { y: s.top, height: s.bottom - s.top })
+        } else {
+            .None
+        }
+        let box = s.frame.to_viewport(RectF { left: s.left, top: band.0, right: s.right, bottom: band.1 })
+        let frame = s.frame
+        if frame != .Viewport {
+            for w in mut s.words {
+                let b = frame.to_viewport(RectF { left: w.x, top: w.y, right: w.x + w.width, bottom: w.y + w.height })
+                w.x = b.left
+                w.y = b.top
+                w.width = b.right - b.left
+                w.height = b.bottom - b.top
+            }
+        }
+        let item = TextItem {
+            text
+            x: box.left
+            y: box.top
+            width: box.right - box.left
+            height: box.bottom - box.top
+            rotation: s.rotation
+            font_name: s.font_name.clone()
+            font_size: .Some(if s.font_size > 0.0 { s.font_size } else { band.1 - band.0 })
+            font_height: s.font_height
+            font_ascent: s.font_ascent
+            font_descent: s.font_descent
+            font_weight: s.font_weight
+            font_flags: s.font_flags
+            text_width: if s.text_width > 0.0 { .Some(s.text_width) } else { .None }
+            font_is_buggy: s.font_is_buggy
+            // by majority: one mapped space must not clear a run without any mapping
+            has_unicode_map_error: s.unmapped_count * 2 >= std.num.max(s.char_count, 1)
+            mcid: s.mcid
+            fill_color: s.fill_color.clone()
+            stroke_color: s.stroke_color.clone()
+            char_codes: std.mem.take(mut s.char_codes)
+            trailing_space_generated: s.space_generated
+            followed_by_space: s.pending_space && !(s.dir_rtl is .Some(true))
+            script_geom
+            words: std.mem.take(mut s.words)
+        }
+        item.style_pieces = weight_pieces(s, item)
+        if s.reversed { reversed_items.push(items.len()) }
+        items.push(item)
+    }
+    s = SegmentBuilder { emit_words: s.emit_words, metadata: s.metadata, reversed_items }
+}

@@ -1,0 +1,42 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/font_cmap.rs.
+namespace bloodparse;
+
+/// The smallest font file with one `cmap` subtable.
+priv fn font_with_cmap(encoding: u8, sub: Vec<u8>) -> Vec<u8> {
+    let cmap: Vec<u8> = [0, 0, 0, 1, 0, 3, 0, encoding]
+    cmap.push_u32_be(12)
+    cmap.append_copy(sub)
+    let font: Vec<u8> = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 'c', 'm', 'a', 'p', 0, 0, 0, 0]
+    font.push_u32_be(28)
+    font.push_u32_be(cmap.len().to_u32())
+    font.append_copy(cmap)
+    font
+}
+
+test "reads format 4 and turns it around" {
+    // "A" to "C" as glyphs 10 to 12, then the closing segment
+    let sub: Vec<u8> = [
+        0, 4, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0,
+        0x00, 0x43, 0xFF, 0xFF, 0, 0, 0x00, 0x41, 0xFF, 0xFF,
+        0xFF, 0xC9, 0x00, 0x01, 0, 0, 0, 0
+    ]
+    let .Some(map) = reverse_cmap(font_with_cmap(1, sub)) else { assert false; return }
+    assert map.lookup(10) == .Some(0x41u32)
+    assert map.lookup(11) == .Some(0x42u32)
+    assert map.lookup(12) == .Some(0x43u32)
+    assert !map.contains(0)
+}
+
+test "prefers the unified ideograph over the radical" {
+    // U+2F00 and U+4E00 share glyph 7, as in Noto Serif CJK
+    let sub: Vec<u8> = [0, 12, 0, 0]
+    for x in [40u32, 0, 2, 0x2F00, 0x2F00, 7, 0x4E00, 0x4E00, 7] { sub.push_u32_be(x) }
+    let .Some(map) = reverse_cmap(font_with_cmap(10, sub)) else { assert false; return }
+    assert map.lookup(7) == .Some(0x4E00u32)
+}
+
+test "rejects data that is not such a font" {
+    assert reverse_cmap(b"%!PS-AdobeFont").is_none()
+    assert reverse_cmap(b"\x01\x00\x00\x00").is_none()
+    assert reverse_cmap(b"").is_none()
+}

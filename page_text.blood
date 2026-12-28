@@ -1,0 +1,382 @@
+/// What a page's characters say about each other, before they are joined into items. Ported from
+/// LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+const CHAR_GENERATED: i32 = 1
+const CHAR_UNMAPPED: i32 = 2
+const CHAR_ACTUAL_TEXT: i32 = 5
+
+pub fn RawChar.is_generated(c: RawChar) -> bool { c.kind == CHAR_GENERATED }
+pub fn RawChar.is_unmapped(c: RawChar) -> bool { c.kind == CHAR_UNMAPPED }
+
+/// The box of the character's ink, on the page as PDF has it.
+pub fn RawChar.ink(c: RawChar) -> RectF {
+    RectF { left: c.left.to_f32(), top: c.top.to_f32(), right: c.right.to_f32(), bottom: c.bottom.to_f32() }
+}
+
+/// No character at all: a gap PDFium leaves for a glyph it can't read.
+priv fn is_sentinel(u: u32) -> bool { u == 0 || u == 0xFFFE || u == 0xFFFF }
+
+priv fn is_space_code(u: u32) -> bool { u == 0x09 || u == 0x0A || u == 0x0D || u == 0x20 }
+
+/// Whether invisible text (render mode 3) is to be left out: only where visible text clearly
+/// makes up most of the page. Else it is what a scan's text recognition found, or half the text.
+priv fn skips_invisible(chars: [RawChar]) -> bool {
+    let visible: u64 = 0
+    let invisible: u64 = 0
+    for c in chars {
+        if is_sentinel(c.unicode) || c.is_generated() || is_whitespace(c.unicode) || is_control(c.unicode) { continue }
+        if c.render_mode == 3 { invisible += 1 } else { visible += 1 }
+    }
+    visible > 0 && invisible > 0 && invisible.to_f64() / (visible + invisible).to_f64() < 0.3
+}
+
+/// The fonts whose Unicode map is garbage: a tenth or more of at least 20 characters are
+/// control or private-use codes. `fonts` holds each character's font.
+priv fn garbage_fonts(chars: [RawChar], fonts: [Option<u64>]) -> Set<u64> {
+    let total: Map<u64, u64> = Map.new()
+    let bad: Map<u64, u64> = Map.new()
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c.is_generated() || is_space_code(c.unicode) { continue }
+        let .Some(f) = fonts[i] else { continue }
+        total.insert(f, (total.lookup(f) ?? 0) + 1)
+        if is_suspicious_unicode(c.unicode) { bad.insert(f, (bad.lookup(f) ?? 0) + 1) }
+    }
+    let out: Set<u64> = Set.new()
+    for f in total.keys_view() {
+        let n = total.lookup(f) ?? 0
+        if n >= 20 && (bad.lookup(f) ?? 0) * 10 >= n { let _ = out.insert(f) }
+    }
+    out
+}
+
+/// The composite fonts whose codes are Unicode themselves (the text layer Tesseract writes):
+/// nine tenths of the glyphs with a mapping map to their own code. `fonts` holds the font of
+/// each character that has a composite one.
+priv fn unicode_coded_fonts(chars: [RawChar], fonts: [Option<u64>]) -> Set<u64> {
+    let mapped: Map<u64, u64> = Map.new()
+    let same: Map<u64, u64> = Map.new()
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c.is_generated() || c.is_unmapped() || c.unicode <= 0x20 { continue }
+        let .Some(f) = fonts[i] else { continue }
+        mapped.insert(f, (mapped.lookup(f) ?? 0) + 1)
+        if c.unicode == c.code { same.insert(f, (same.lookup(f) ?? 0) + 1) }
+    }
+    let out: Set<u64> = Set.new()
+    for f in mapped.keys_view() {
+        let n = mapped.lookup(f) ?? 0
+        if n >= 3 && (same.lookup(f) ?? 0) * 10 >= n * 9 { let _ = out.insert(f) }
+    }
+    out
+}
+
+/// A character outside the 16-bit range comes as two halves; this puts the pair at `i` together.
+/// `.None` when `u` is no valid character either way.
+priv fn whole_char(chars: [RawChar], i: u64, u: u32) -> Option<u32> {
+    if is_valid_char(u) { return .Some(u) }
+    if u < 0xD800 || u >= 0xDC00 || i + 1 >= chars.len() { return .None }
+    let low = chars[i + 1].unicode
+    if low < 0xDC00 || low >= 0xE000 { return .None }
+    .Some(0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00))
+}
+
+/// Whether the character's advance is as wide as a ligature's, against a real colon's.
+priv fn is_ligature_wide(c: RawChar) -> bool {
+    let h = c.loose.tall()
+    h > 0.0 && c.loose.width().abs() / h > 0.38
+}
+
+/// Word's Calibri and Cambria subsets map their "ti" glyph to ":", "^" or "9" ("fes:val"). It is
+/// read as "ti" inside a lowercase word: for the punctuation when it is as wide as a ligature,
+/// for the "9" when no other digit is near, as in hexadecimal codes.
+priv fn is_misread_ti(chars: [RawChar], i: u64, c: u32) -> bool {
+    if !(c == ':' || c == '^' || c == '9') || i == 0 || i + 1 >= chars.len() { return false }
+    if !is_lowercase(chars[i + 1].unicode) { return false }
+    let prev = chars[i - 1].unicode
+    if c != '9' { return (is_lowercase(prev) || is_whitespace(prev)) && is_ligature_wide(chars[i]) }
+    is_lowercase(prev) && !has_digit_near(chars, i, true) && !has_digit_near(chars, i, false)
+}
+
+/// Whether the letters and digits on one side of `i` have a digit among the first 32.
+priv fn has_digit_near(chars: [RawChar], i: u64, forward: bool) -> bool {
+    for n in 1u64..=32 {
+        if (forward && i + n >= chars.len()) || (!forward && n > i) { return false }
+        let u = chars[if forward { i + n } else { i - n }].unicode
+        if is_ascii_digit(u) { return true }
+        if !is_valid_char(u) || !is_alphanumeric(u) { return false }
+    }
+    false
+}
+
+/// The same subsets' "ft" glyph reads as ">".
+priv fn is_misread_ft(chars: [RawChar], i: u64, c: u32) -> bool {
+    c == '>' && i > 0 && i + 1 < chars.len() && is_lowercase(chars[i - 1].unicode)
+        && is_lowercase(chars[i + 1].unicode) && is_ligature_wide(chars[i])
+}
+
+/// Greek fonts often map mu to the micro sign; next to a Greek letter it is the letter.
+priv fn greek_mu(chars: [RawChar], i: u64, c: u32) -> u32 {
+    if c != 0xB5 { return c }
+    let near = (i > 0 && is_greek(chars[i - 1].unicode)) || (i + 1 < chars.len() && is_greek(chars[i + 1].unicode))
+    if near { 0x3BC } else { c }
+}
+
+/// Letter-spaced text: PDFium puts a made-up space wherever a gap is wide enough, so it breaks
+/// words up ("P h o n e").
+pub struct Tracking {
+    /// The made-up spaces to leave out.
+    dropped: Set<u64>
+    /// How far apart the glyphs of each character's line stand, per em; empty for a page
+    /// without such lines.
+    spacing: Map<u64, f32>
+}
+
+pub fn find_tracking(chars: [RawChar]) -> Tracking {
+    let t = Tracking { dropped: Set.new(), spacing: Map.new() }
+    let start: u64 = 0
+    while start < chars.len() {
+        let end = start
+        let generated: u64 = 0
+        while end < chars.len() && chars[end].unicode != 0x0A && chars[end].unicode != 0x0D {
+            if chars[end].unicode == 0x20 && chars[end].is_generated() { generated += 1 }
+            end += 1
+        }
+        if generated >= 3 { track_line(chars, start, end, mut t) }
+        start = end + 1
+    }
+    t
+}
+
+/// The gap between a glyph and the next on its row, with the made-up space between them.
+@derive(Copy)
+priv struct GlyphGap { gap: f32, space: Option<u64>, em: f32 }
+
+priv fn track_line(chars: [RawChar], start: u64, end: u64, mut t: Tracking) {
+    let gaps: Vec<GlyphGap> = []
+    let last: Option<RectF> = .None
+    let pending: Option<u64> = .None
+    let drawn_space = false
+    for k in start..end {
+        let c = chars[k]
+        if is_whitespace(c.unicode) {
+            if c.is_generated() { pending = .Some(k) } else { drawn_space = true }
+            continue
+        }
+        let b = c.loose
+        let h = b.tall()
+        if last is .Some(p) {
+            let em = p.tall().max(h)
+            let same_row = ((p.top + p.bottom) / 2.0 - (b.top + b.bottom) / 2.0).abs() < 0.3 * em
+            if same_row && b.left >= p.left && !drawn_space && h > 0.0 {
+                gaps.push(GlyphGap { gap: b.left - p.right, space: pending, em })
+            } else if !same_row || b.left < p.left {
+                gaps.push(GlyphGap { gap: std.f32.INFINITY, space: .None, em: 0.0 })
+            }
+        }
+        last = .Some(b)
+        pending = .None
+        drawn_space = false
+    }
+    let tight: Vec<f32> = []
+    let spaced: Vec<f32> = []
+    for g in gaps {
+        if !g.gap.is_finite() || g.em <= 0.0 { continue }
+        if g.space.is_some() { spaced.push(g.gap / g.em) } else { tight.push(g.gap / g.em) }
+    }
+    // a space after every glyph ("E - m a i l"): the spaced gaps are the letter spacing
+    if tight.len() < 3 && gaps.len() >= 6 && spaced.len() * 10 >= gaps.len() * 6 { tight = spaced }
+    if tight.len() < 3 { return }
+    tight.sort_by { a, b => total_cmp(a, b) }
+    let tracking = tight[tight.len() / 2]
+    if tracking < 0.1 { return }
+    for g in gaps {
+        if g.space is .Some(k) && g.gap.is_finite() && g.gap / g.em <= tracking + 0.12 { let _ = t.dropped.insert(k) }
+    }
+    for k in start..end { t.spacing.insert(k, tracking) }
+}
+
+const ARABIC_LAM: u32 = 0x0644
+/// The longest glyph, in characters, that is put in order. A real one stays well under it.
+const MAX_GLYPH_CHARS: u64 = 32
+
+priv fn is_alef(u: u32) -> bool { u == 0x0622 || u == 0x0623 || u == 0x0625 || u == 0x0627 }
+
+/// Whether `j` is a character of the same object with the same code as `i`.
+priv fn shares_object_and_code(chars: [RawChar], i: u64, j: u64) -> bool {
+    chars[j].code == chars[i].code && chars[j].object == chars[i].object
+}
+
+/// Lam and alef that share a code but no box, which PDFium can give alef first.
+priv fn lam_alef_order(chars: [RawChar], i: u64, unicode: u32) -> u32 {
+    if is_alef(unicode) && i + 1 < chars.len() && shares_object_and_code(chars, i, i + 1) && chars[i + 1].unicode == ARABIC_LAM {
+        return ARABIC_LAM
+    }
+    if unicode == ARABIC_LAM && i > 0 && shares_object_and_code(chars, i, i - 1) && is_alef(chars[i - 1].unicode) {
+        return chars[i - 1].unicode
+    }
+    unicode
+}
+
+/// How PDFium's own reordering classes a character: runs of `Right`, and of `Neutral`, are
+/// reversed one character at a time, the others keep their order.
+@derive(Copy, Eq)
+priv enum BidiClass { Left, LeftWeak, Right, Neutral }
+
+priv fn bidi_class(u: u32) -> BidiClass {
+    if !is_valid_char(u) { return .Neutral }
+    let sign = u < 0x80 && "#$%+-,./:".contains(from_chars([u]))
+    let weak = is_mark(u) || is_ascii_digit(u) || sign
+        || (u >= 0x0600 && u <= 0x0605) || (u >= 0x0660 && u <= 0x066C) || u == 0x06DD
+        || (u >= 0x06F0 && u <= 0x06F9) || u == 0x08E2
+        || u == 0xA0 || u == 0xB0 || u == 0x2030 || u == 0x2212 || u == 0x060C
+        || u == 0xAD || (u >= 0x200B && u <= 0x200D) || (u >= 0x2060 && u <= 0x2064) || u == 0xFEFF
+    if weak { return .LeftWeak }
+    if is_rtl_char(u) && u != 0xFD3E && u != 0xFD3F { return .Right }
+    if is_alphabetic(u) { .Left } else { .Neutral }
+}
+
+/// The bracket PDFium puts in place of `u` in a right-to-left run.
+priv fn bidi_mirror(u: u32) -> u32 {
+    match u {
+        '(' => ')'
+        ')' => '('
+        '[' => ']'
+        ']' => '['
+        '{' => '}'
+        '}' => '{'
+        '<' => '>'
+        '>' => '<'
+        0xAB => 0xBB
+        0xBB => 0xAB
+        0x2039 => 0x203A
+        0x203A => 0x2039
+        _ => u
+    }
+}
+
+/// Whether these are the letters of one presentation-form ligature, which PDFium writes out in
+/// reading order already.
+priv fn is_presentation_ligature(units: [u32]) -> bool {
+    let line = "\n"
+    for i in 0..units.len() {
+        if i > 0 { line.push(" ") }
+        line.push(std.text.fmt_hex_u64_upper(units[i].to_u64(), 4))
+    }
+    line.push("\n")
+    LIGATURE_LETTERS.contains(line)
+}
+
+/// The characters of one glyph in reading order, given in PDFium's; `.None` when that is right
+/// already. PDFium splits a glyph into its characters and then reorders the line without regard
+/// to glyphs, so the runs inside the glyph come back in reverse; this undoes it.
+priv fn glyph_logical_order(units: [u32]) -> Option<Vec<u32>> {
+    if units.len() < 2 || !(units.any { u => bidi_class(u) == .Right }) || is_presentation_ligature(units) { return .None }
+    let out: Vec<u32> = []
+    let end = units.len()
+    while end > 0 {
+        let class = bidi_class(units[end - 1])
+        let start = end - 1
+        while start > 0 && bidi_class(units[start - 1]) == class { start -= 1 }
+        for k in start..end {
+            if class is .Right | .Neutral { out.push(bidi_mirror(units[start + end - 1 - k])) } else { out.push(units[k]) }
+        }
+        end = start
+    }
+    for k in 0..units.len() {
+        if out[k] != units[k] { return .Some(out) }
+    }
+    .None
+}
+
+/// Reads a page's characters with those of each right-to-left ligature in reading order. Each
+/// glyph is worked out once, at its first right-to-left character.
+@derive(Default)
+pub struct GlyphOrder { start: u64 = 0, order: Vec<u32> = [] }
+
+/// The Unicode value of character `i`, the characters being asked for first to last.
+pub fn GlyphOrder.unicode(mut g: GlyphOrder, chars: [RawChar], i: u64) -> u32 {
+    if i >= g.start && i < g.start + g.order.len() { return g.order[i - g.start] }
+    let c = chars[i]
+    // only right-to-left text has glyphs to put in order
+    if c.unicode < 0x0590 { return c.unicode }
+    let shared = (i > 0 && chars[i - 1].code == c.code) || (i + 1 < chars.len() && chars[i + 1].code == c.code)
+    if !shared { return c.unicode }
+    let start = i
+    let end = i + 1
+    while end - start <= MAX_GLYPH_CHARS && start > 0 && is_same_glyph(chars[start - 1], c) { start -= 1 }
+    while end - start <= MAX_GLYPH_CHARS && end < chars.len() && is_same_glyph(chars[end], c) { end += 1 }
+    if end - start < 2 || end - start > MAX_GLYPH_CHARS { return lam_alef_order(chars, i, c.unicode) }
+    let units: Vec<u32> = []
+    for k in start..end { units.push(chars[k].unicode) }
+    let .Some(order) = glyph_logical_order(units) else { return c.unicode }
+    // the characters before this one have been read as they are
+    for k in 0..i - start {
+        if order[k] != units[k] { return c.unicode }
+    }
+    let u = order[i - start]
+    g.start = start
+    g.order = order
+    u
+}
+
+priv fn is_same_glyph(a: RawChar, b: RawChar) -> bool {
+    a.code == b.code && !a.is_generated() && a.left == b.left && a.right == b.right && a.bottom == b.bottom && a.top == b.top
+}
+
+/// The gap that counts as a missing space between two letters, and whether it comes from the
+/// page's own spaces, set tighter than the font's. `calibrated` is the threshold those give.
+priv fn space_recovery_threshold(space_w: f32, em: f32, calibrated: Option<f32>) -> (f32, bool) {
+    if space_w <= 0.0 {
+        let t = if calibrated is .Some(c) { c.max(0.12 * em) } else { 0.35 * em }
+        return (t, false)
+    }
+    // the floor keeps overlapping spaces elsewhere from making kerning a space
+    let floor = (0.35 * space_w).max(0.12 * em)
+    if calibrated is .Some(c) && c < 0.7 * space_w && c >= floor { return (c, true) }
+    (0.7 * space_w, false)
+}
+
+const MIN_SPACE_SAMPLES: u64 = 6
+const MAX_SPACE_SAMPLES: u64 = 512
+
+/// The widths of the spaces a page prints in one font, per em, in order.
+@derive(Default)
+pub struct FontSpaces { samples: Vec<f32> = [] }
+
+pub fn FontSpaces.push(mut s: FontSpaces, v: f32) {
+    if s.samples.len() >= MAX_SPACE_SAMPLES { return }
+    let lo: u64 = 0
+    let hi = s.samples.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.samples[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    let _ = try s.samples.insert(lo, v)
+}
+
+/// `.None` while there are too few to go by.
+pub fn FontSpaces.median(s: FontSpaces) -> Option<f32> {
+    let n = s.samples.len()
+    if n < MIN_SPACE_SAMPLES { return .None }
+    if n % 2 == 0 { .Some((s.samples[n / 2 - 1] + s.samples[n / 2]) / 2.0) } else { .Some(s.samples[n / 2]) }
+}
+
+/// A place where a space may be missing, as the first pass judged it.
+pub struct SpaceCheck { font: str, gap: f32, em: f32, space_w: f32, recovered: bool }
+
+/// The missing-space threshold for a font, given the spaces the page prints in it.
+priv fn font_space_threshold(spaces: Map<str, FontSpaces>, font: Option<str>, space_w: f32, em: f32) -> (f32, bool) {
+    let calibrated: Option<f32> = .None
+    if font is .Some(name) && spaces.get_view(name) is .Some(s) && s.median() is .Some(m) { calibrated = .Some(0.7 * m * em) }
+    space_recovery_threshold(space_w, em, calibrated)
+}
+
+/// Whether reading the page again, with its spaces known from the start, would change anything.
+priv fn needs_second_pass(checks: [SpaceCheck], spaces: Map<str, FontSpaces>) -> bool {
+    checks.any { c =>
+        let (t, _) = font_space_threshold(spaces, .Some(c.font.clone()), c.space_w, c.em)
+        (t > 0.0 && c.gap > t) != c.recovered
+    }
+}

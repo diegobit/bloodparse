@@ -1,26 +1,168 @@
-/// The PDFium C entry points the parser calls.
+/// The PDFium C entry points the parser calls, and nothing else. No layout code
+/// calls them, so another PDF reader could stand in.
+///
+/// Handles belong to the document or page they came from and are dead once it is closed.
 namespace bloodparse;
 
 @repr(transparent) @derive(Copy) pub struct Doc { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct PageH { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct TextH { priv raw: u64 }
+/// A page object. PDFium owns it for as long as its page is loaded.
+@repr(transparent) @derive(Copy) pub struct ObjH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct FontH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct MarkH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct ClipH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SegmentH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct AnnotH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct LinkH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct ActionH { priv raw: u64 }
+/// The caller closes it, before its page. Elements live as long as their tree.
+@repr(transparent) @derive(Copy) pub struct StructTreeH { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct StructElementH { priv raw: u64 }
 
-/// PDFium's `FS_RECTF`, in page space (origin bottom left).
-@repr(C) @derive(Copy)
-pub struct RectF { left: f32, top: f32, right: f32, bottom: f32 }
+/// The address of a handle: equal for the same object, 0 for none. Never read through.
+pub fn ObjH.id(o: ObjH) -> u64 { o.raw }
+pub fn FontH.id(f: FontH) -> u64 { f.raw }
 
+/// `FPDF_CHARINFO_LP`. `object` is the address of the text object, 0 for none.
+@repr(C) @derive(Copy, Default)
+pub struct RawChar {
+    object: u64 = 0
+    left: f64 = 0.0
+    right: f64 = 0.0
+    bottom: f64 = 0.0
+    top: f64 = 0.0
+    loose: RectF = RectF {}
+    font_size: f32 = 0.0
+    unicode: u32 = 0
+    code: u32 = 0
+    /// 1 made up by PDFium, 2 without a Unicode mapping, 3 hyphen, 4 piece, 5 /ActualText.
+    kind: i32 = 0
+    /// 3 is invisible; -1 without a text object.
+    render_mode: i32 = -1
+}
+
+/// `FPDF_GLYPH_LP`.
+@repr(C) @derive(Copy, Default)
+pub struct RawGlyph { code: u32 = 0, x: f32 = 0.0, y: f32 = 0.0 }
+
+/// `FS_QUADPOINTSF`.
+@repr(C) @derive(Copy, Default)
+pub struct RawQuad {
+    x1: f32 = 0.0, y1: f32 = 0.0, x2: f32 = 0.0, y2: f32 = 0.0
+    x3: f32 = 0.0, y3: f32 = 0.0, x4: f32 = 0.0, y4: f32 = 0.0
+}
+
+/// What `FPDFPageObj_GetType` returns.
+const OBJ_TEXT: i32 = 1
+const OBJ_PATH: i32 = 2
+const OBJ_IMAGE: i32 = 3
+const OBJ_FORM: i32 = 5
+
+/// Buffers are (pointer, size) pairs; an empty one only asks for the size needed.
 pub extern service Pdfium {
     fn init() = "FPDF_InitLibrary";
     fn load(data: [u8], password: Option<std.ffi.CStr>) -> Option<Doc> = "FPDF_LoadMemDocument64";
     fn close(doc: Doc) = "FPDF_CloseDocument";
     fn page_count(doc: Doc) -> i32 = "FPDF_GetPageCount";
+    fn page_label(doc: Doc, index: i32, mut buf: [u8]) -> u64 = "FPDF_GetPageLabel";
+    fn viewer_name(doc: Doc, key: std.ffi.CStr, mut buf: [u8]) -> u64 = "FPDF_VIEWERREF_GetName";
+
     fn load_page(doc: Doc, index: i32) -> Option<PageH> = "FPDF_LoadPage";
     fn close_page(page: PageH) = "FPDF_ClosePage";
     fn width(page: PageH) -> f32 = "FPDF_GetPageWidthF";
     fn height(page: PageH) -> f32 = "FPDF_GetPageHeightF";
+    fn user_unit(page: PageH) -> f32 = "FPDFPage_GetUserUnit";
+    fn rotation(page: PageH) -> i32 = "FPDFPage_GetRotation";
+    fn set_rotation(page: PageH, turns: i32) = "FPDFPage_SetRotation";
+    fn bounding_box(page: PageH, mut r: RectF) -> i32 = "FPDF_GetPageBoundingBox";
+    fn to_device(page: PageH, start_x: i32, start_y: i32, size_x: i32, size_y: i32, rotate: i32, x: f64, y: f64, mut dx: i32, mut dy: i32) -> i32 = "FPDF_PageToDevice";
+    fn count_objects(page: PageH) -> i32 = "FPDFPage_CountObjects";
+    fn object(page: PageH, index: i32) -> Option<ObjH> = "FPDFPage_GetObject";
+    fn flatten(page: PageH, usage: i32) -> i32 = "FPDFPage_Flatten";
+
+    fn count_annots(page: PageH) -> i32 = "FPDFPage_GetAnnotCount";
+    fn annot(page: PageH, index: i32) -> Option<AnnotH> = "FPDFPage_GetAnnot";
+    fn close_annot(annot: AnnotH) = "FPDFPage_CloseAnnot";
+    fn annot_subtype(annot: AnnotH) -> i32 = "FPDFAnnot_GetSubtype";
+    fn annot_flags(annot: AnnotH) -> i32 = "FPDFAnnot_GetFlags";
+    fn set_annot_flags(annot: AnnotH, flags: i32) -> i32 = "FPDFAnnot_SetFlags";
+    fn annot_rect(annot: AnnotH, mut r: RectF) -> i32 = "FPDFAnnot_GetRect";
+    fn annot_count_objects(annot: AnnotH) -> i32 = "FPDFAnnot_GetObjectCount";
+    fn annot_object(annot: AnnotH, index: i32) -> Option<ObjH> = "FPDFAnnot_GetObject";
+
+    fn next_link(page: PageH, mut pos: i32, mut link: Option<LinkH>) -> i32 = "FPDFLink_Enumerate";
+    fn link_rect(link: LinkH, mut r: RectF) -> i32 = "FPDFLink_GetAnnotRect";
+    fn link_count_quads(link: LinkH) -> i32 = "FPDFLink_CountQuadPoints";
+    fn link_quad(link: LinkH, index: i32, mut q: RawQuad) -> i32 = "FPDFLink_GetQuadPoints";
+    fn link_action(link: LinkH) -> Option<ActionH> = "FPDFLink_GetAction";
+    fn action_type(action: ActionH) -> u64 = "FPDFAction_GetType";
+    fn action_uri(doc: Doc, action: ActionH, mut buf: [u8]) -> u64 = "FPDFAction_GetURIPath";
+
+    fn struct_tree(page: PageH) -> Option<StructTreeH> = "FPDF_StructTree_GetForPage";
+    fn close_struct_tree(tree: StructTreeH) = "FPDF_StructTree_Close";
+    fn tree_count(tree: StructTreeH) -> i32 = "FPDF_StructTree_CountChildren";
+    fn tree_child(tree: StructTreeH, index: i32) -> Option<StructElementH> = "FPDF_StructTree_GetChildAtIndex";
+    fn element_type(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetType";
+    fn element_alt(e: StructElementH, mut buf: [u8]) -> u64 = "FPDF_StructElement_GetAltText";
+    fn element_count(e: StructElementH) -> i32 = "FPDF_StructElement_CountChildren";
+    fn element_child(e: StructElementH, index: i32) -> Option<StructElementH> = "FPDF_StructElement_GetChildAtIndex";
+    fn element_child_mcid(e: StructElementH, index: i32) -> i32 = "FPDF_StructElement_GetChildMarkedContentID";
+    fn element_mcid(e: StructElementH) -> i32 = "FPDF_StructElement_GetMarkedContentID";
+    fn element_mcid_count(e: StructElementH) -> i32 = "FPDF_StructElement_GetMarkedContentIdCount";
+    fn element_mcid_at(e: StructElementH, index: i32) -> i32 = "FPDF_StructElement_GetMarkedContentIdAtIndex";
+
+    fn object_type(obj: ObjH) -> i32 = "FPDFPageObj_GetType";
+    fn object_bounds(obj: ObjH, mut left: f32, mut bottom: f32, mut right: f32, mut top: f32) -> i32 = "FPDFPageObj_GetBounds";
+    fn object_matrix(obj: ObjH, mut m: Matrix) -> i32 = "FPDFPageObj_GetMatrix";
+    fn object_fill(obj: ObjH, mut r: u32, mut g: u32, mut b: u32, mut a: u32) -> i32 = "FPDFPageObj_GetFillColor";
+    fn object_stroke(obj: ObjH, mut r: u32, mut g: u32, mut b: u32, mut a: u32) -> i32 = "FPDFPageObj_GetStrokeColor";
+    fn object_stroke_width(obj: ObjH, mut w: f32) -> i32 = "FPDFPageObj_GetStrokeWidth";
+    fn object_clip(obj: ObjH) -> Option<ClipH> = "FPDFPageObj_GetClipPath";
+    fn object_mcid(obj: ObjH) -> i32 = "FPDFPageObj_GetMarkedContentID";
+    fn object_count_marks(obj: ObjH) -> i32 = "FPDFPageObj_CountMarks";
+    fn object_mark(obj: ObjH, index: u64) -> Option<MarkH> = "FPDFPageObj_GetMark";
+    fn mark_blob(mark: MarkH, key: std.ffi.CStr, mut buf: [u8], mut len: u64) -> i32 = "FPDFPageObjMark_GetParamBlobValue";
+    fn form_count(obj: ObjH) -> i32 = "FPDFFormObj_CountObjects";
+    fn form_object(obj: ObjH, index: u64) -> Option<ObjH> = "FPDFFormObj_GetObject";
+
+    fn path_mode(obj: ObjH, mut fill: i32, mut stroke: i32) -> i32 = "FPDFPath_GetDrawMode";
+    fn path_count(obj: ObjH) -> i32 = "FPDFPath_CountSegments";
+    fn path_segment(obj: ObjH, index: i32) -> Option<SegmentH> = "FPDFPath_GetPathSegment";
+    fn segment_point(seg: SegmentH, mut x: f32, mut y: f32) -> i32 = "FPDFPathSegment_GetPoint";
+    fn segment_type(seg: SegmentH) -> i32 = "FPDFPathSegment_GetType";
+    fn segment_close(seg: SegmentH) -> i32 = "FPDFPathSegment_GetClose";
+    fn clip_count(clip: ClipH) -> i32 = "FPDFClipPath_CountPaths";
+    fn clip_count_segments(clip: ClipH, path: i32) -> i32 = "FPDFClipPath_CountPathSegments";
+    fn clip_segment(clip: ClipH, path: i32, index: i32) -> Option<SegmentH> = "FPDFClipPath_GetPathSegment";
+
     fn load_text(page: PageH) -> Option<TextH> = "FPDFText_LoadPage";
     fn close_text(text: TextH) = "FPDFText_ClosePage";
     fn count_chars(text: TextH) -> i32 = "FPDFText_CountChars";
-    fn unicode(text: TextH, index: i32) -> u32 = "FPDFText_GetUnicode";
-    fn loose_box(text: TextH, index: i32, mut rect: RectF) -> i32 = "FPDFText_GetLooseCharBox";
+    fn char_batch(text: TextH, start: i32, count: i32, @ptr mut buf: [RawChar]) -> i32 = "FPDFText_GetCharInfoBatch";
+    fn char_object(text: TextH, index: i32) -> Option<ObjH> = "FPDFText_GetTextObject";
+    fn char_origin(text: TextH, index: i32, mut x: f64, mut y: f64) -> i32 = "FPDFText_GetCharOrigin";
+    fn char_angle(text: TextH, index: i32) -> f32 = "FPDFText_GetCharAngle";
+    fn char_font_size(text: TextH, index: i32) -> f64 = "FPDFText_GetFontSize";
+    fn char_font_weight(text: TextH, index: i32) -> i32 = "FPDFText_GetFontWeight";
+    fn char_font_info(text: TextH, index: i32, mut buf: [u8], mut flags: i32) -> u64 = "FPDFText_GetFontInfo";
+    fn char_fill(text: TextH, index: i32, mut r: u32, mut g: u32, mut b: u32, mut a: u32) -> i32 = "FPDFText_GetFillColor";
+    fn char_stroke(text: TextH, index: i32, mut r: u32, mut g: u32, mut b: u32, mut a: u32) -> i32 = "FPDFText_GetStrokeColor";
+    fn char_matrix(text: TextH, index: i32, mut m: Matrix) -> i32 = "FPDFText_GetMatrix";
+
+    fn text_font(obj: ObjH) -> Option<FontH> = "FPDFTextObj_GetFont";
+    fn text_count_glyphs(obj: ObjH) -> i32 = "FPDFTextObj_CountGlyphs";
+    fn text_glyphs(obj: ObjH, start: i32, count: i32, @ptr mut buf: [RawGlyph]) -> i32 = "FPDFTextObj_GetGlyphs";
+    fn font_base_name(font: FontH, mut buf: [u8]) -> u64 = "FPDFFont_GetBaseFontName";
+    fn font_type(font: FontH) -> i32 = "FPDFFont_GetType";
+    fn font_embedded(font: FontH) -> i32 = "FPDFFont_GetIsEmbedded";
+    fn font_encoding(font: FontH, mut buf: [u8]) -> u64 = "FPDFFont_GetEncoding";
+    fn font_has_unicode(font: FontH) -> i32 = "FPDFFont_HasToUnicode";
+    fn font_ascent(font: FontH, size: f32, mut v: f32) -> i32 = "FPDFFont_GetAscent";
+    fn font_descent(font: FontH, size: f32, mut v: f32) -> i32 = "FPDFFont_GetDescent";
+    fn font_code_width(font: FontH, code: u32, size: f32, mut w: f32) -> i32 = "FPDFFont_GetGlyphWidthFromCharCode";
+    fn font_char_width(font: FontH, unicode: u32, size: f32, mut w: f32) -> i32 = "FPDFFont_GetGlyphWidth";
+    fn font_glyph_name(font: FontH, code: u32, mut buf: [u8]) -> u64 = "FPDFFont_GetCharGlyphName";
+    fn font_glyph_index(font: FontH, code: u32) -> i32 = "FPDFFont_GetCharGlyphIndex";
+    fn font_data(font: FontH, mut buf: [u8], mut size: u64) -> i32 = "FPDFFont_GetFontData";
 }

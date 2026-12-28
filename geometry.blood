@@ -1,0 +1,195 @@
+/// Boxes, matrices and rotation. Ported from LiteParse crates/liteparse/src/extract.rs and
+/// crates/pdfium/src/page.rs.
+namespace bloodparse;
+
+/// A box by its edges, laid out as PDFium's `FS_RECTF`. On the page as PDF has it (origin bottom
+/// left) `top` is the larger y; in viewport points (origin top left) it is the smaller.
+@repr(C) @derive(Copy, Eq, Default, Show)
+pub struct RectF { left: f32 = 0.0, top: f32 = 0.0, right: f32 = 0.0, bottom: f32 = 0.0 }
+
+/// Laid out as PDFium's `FS_MATRIX`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Matrix { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0, e: f32 = 0.0, f: f32 = 0.0 }
+
+pub fn RectF.width(r: RectF) -> f32 { r.right - r.left }
+
+/// The distance between top and bottom, whichever way y runs.
+pub fn RectF.tall(r: RectF) -> f32 { (r.bottom - r.top).abs() }
+
+pub fn RectF.to_rect(r: RectF) -> Rect { Rect { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top } }
+
+/// `child` applied first, then `parent`.
+priv fn compose(parent: Matrix, child: Matrix) -> Matrix {
+    Matrix {
+        a: parent.a * child.a + parent.c * child.b
+        b: parent.b * child.a + parent.d * child.b
+        c: parent.a * child.c + parent.c * child.d
+        d: parent.b * child.c + parent.d * child.d
+        e: parent.a * child.e + parent.c * child.f + parent.e
+        f: parent.b * child.e + parent.d * child.f + parent.f
+    }
+}
+
+pub fn Matrix.apply(m: Matrix, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+/// The viewport box around a page-space box.
+pub fn Matrix.bounds(m: Matrix, r: RectF) -> RectF {
+    let corners = [m.apply(r.left, r.top), m.apply(r.right, r.top), m.apply(r.right, r.bottom), m.apply(r.left, r.bottom)]
+    let out = RectF {
+        left: std.f32.INFINITY
+        top: std.f32.INFINITY
+        right: std.f32.NEG_INFINITY
+        bottom: std.f32.NEG_INFINITY
+    }
+    for p in corners {
+        out.left = out.left.min(p.0)
+        out.right = out.right.max(p.0)
+        out.top = out.top.min(p.1)
+        out.bottom = out.bottom.max(p.1)
+    }
+    out
+}
+
+/// How much a matrix stretches x and y: the roots of the eigenvalues of its square.
+priv fn decompose_scale(m: Matrix) -> (f32, f32) {
+    let (a, b, c, d) = (m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64())
+    let xx = a * a + b * b
+    let xy = a * c + b * d
+    let yy = c * c + d * d
+    let mean = (xx + yy) / 2.0
+    let spread = ((xx + yy) * (xx + yy) - 4.0 * (xx * yy - xy * xy)).sqrt() / 2.0
+    let sx = (mean + spread).sqrt()
+    let sy = (mean - spread).sqrt()
+    ((if sx.is_nan() { 1.0 } else { sx }).to_f32(), (if sy.is_nan() { 1.0 } else { sy }).to_f32())
+}
+
+/// Page angle to screen angle. PDFium counts counter-clockwise, a page's /Rotate clockwise.
+priv fn adjust_angle_for_rotation(angle: f32, page_rotation: i32) -> f32 {
+    let turn = std.f32.PI * 2.0
+    let a = match page_rotation {
+        1 => angle - 3.0 * std.f32.PI / 2.0
+        2 => angle - std.f32.PI
+        3 => angle - std.f32.PI / 2.0
+        _ => angle
+    }.rem_euclid(turn)
+    // rounding can leave a full turn a hair short, which would read as 359.99998 degrees
+    if turn - a < 0.0001 { 0.0 } else { a }
+}
+
+priv fn to_degrees(radians: f32) -> f32 { radians * (180.0 / std.f32.PI) }
+
+/// A character's rotation as the reader sees it, in degrees. A negative font size turns the
+/// glyph by 180 degrees, which PDFium's angle leaves out.
+priv fn char_rotation_deg(angle: f32, font_size: f32, page_rotation: i32) -> f32 {
+    if angle < 0.0 { return 0.0 }
+    let visual = if font_size < 0.0 { angle + std.f32.PI } else { angle }
+    to_degrees(adjust_angle_for_rotation(visual, page_rotation))
+}
+
+/// Whether `rotation` is more than 2 degrees off every right angle.
+priv fn is_diagonal_rotation(rotation: f32) -> bool {
+    let nearest = (rotation / 90.0).round() * 90.0
+    (rotation - nearest).abs() > 2.0
+}
+
+/// The frame a run's characters are compared in while it is put together. The rules are written
+/// for horizontal text, so a run turned a quarter turn is laid down first (x along the baseline,
+/// y towards the next line), and its item turned back at the end.
+@derive(Copy, Eq, Show)
+pub enum RunFrame {
+    /// Horizontal text, and any angle that is no quarter turn.
+    Viewport
+    /// 90 degrees: reads top to bottom, lines go right to left.
+    Down
+    /// 270 degrees: reads bottom to top, lines go left to right.
+    Up
+}
+
+pub fn RunFrame.of(rotation: f32) -> RunFrame {
+    if (rotation - 90.0).abs() <= 2.0 { return .Down }
+    if (rotation - 270.0).abs() <= 2.0 { return .Up }
+    .Viewport
+}
+
+/// The frame's y of a viewport point.
+pub fn RunFrame.y_of(f: RunFrame, x: f32, y: f32) -> f32 {
+    match f {
+        .Viewport => y
+        .Down => 0.0 - x
+        .Up => x
+    }
+}
+
+pub fn RunFrame.to_frame(f: RunFrame, r: RectF) -> RectF {
+    match f {
+        .Viewport => r
+        .Down => turn_down(r)
+        .Up => turn_up(r)
+    }
+}
+
+pub fn RunFrame.to_viewport(f: RunFrame, r: RectF) -> RectF {
+    match f {
+        .Viewport => r
+        .Down => turn_up(r)
+        .Up => turn_down(r)
+    }
+}
+
+priv fn turn_down(r: RectF) -> RectF { RectF { left: r.top, top: 0.0 - r.right, right: r.bottom, bottom: 0.0 - r.left } }
+priv fn turn_up(r: RectF) -> RectF { RectF { left: 0.0 - r.bottom, top: r.left, right: 0.0 - r.top, bottom: r.right } }
+
+/// Where a box of a page that measures `size` after `turns` clockwise quarter turns lies on the
+/// page as it was before them. From crates/liteparse/src/stages.rs.
+priv fn turned_back(turns: u8, size: (f32, f32), r: Rect) -> Rect {
+    match turns {
+        1 => Rect { x: r.y, y: size.0 - (r.x + r.width), width: r.height, height: r.width }
+        2 => Rect { x: size.0 - (r.x + r.width), y: size.1 - (r.y + r.height), width: r.width, height: r.height }
+        3 => Rect { x: size.1 - (r.y + r.height), y: r.x, width: r.height, height: r.width }
+        _ => r
+    }
+}
+
+/// A font's line box, per em, above which its vertical metrics are taken as broken. Text fonts
+/// lie between 1.0 and 1.6, TeX's symbol fonts reach 4; Cambria Math has 5.58.
+const TALL_FONT_LINE_BOX_EM: f32 = 5.0
+/// The line box, per em, that such a font's glyphs get instead.
+const NORMAL_ASCENT_EM: f32 = 0.8
+const NORMAL_DESCENT_EM: f32 = 0.2
+
+/// The box of a glyph whose font's own line box is broken: one em on its baseline, grown to its
+/// ink where that reaches further. `.None` keeps the glyph's box.
+///
+/// It holds for every glyph of the font, so they still line up. The em is worked out from the
+/// box and the font's metrics, so no font size enters. Rotated glyphs fail the baseline test.
+priv fn normalize_tall_font_box(loose: RectF, ink: RectF, baseline: Option<f32>, em_metrics: Option<(f32, f32)>) -> Option<RectF> {
+    let m = em_metrics?
+    let line_box = m.0 - m.1
+    if line_box <= TALL_FONT_LINE_BOX_EM { return .None }
+    let base = baseline?
+    let em = loose.tall() / line_box
+    if em <= 0.0 || ((base - loose.top.min(loose.bottom)) - m.0 * em).abs() > 0.25 * em { return .None }
+    let top = base - NORMAL_ASCENT_EM * em
+    let bottom = base + NORMAL_DESCENT_EM * em
+    if ink.bottom > ink.top {
+        top = top.min(ink.top)
+        bottom = bottom.max(ink.bottom)
+    }
+    .Some(RectF { left: loose.left, top, right: loose.right, bottom })
+}
+
+/// The top and bottom a glyph adds to its run: its line box, or its ink when the line box is
+/// over 40 times as tall (a 9pt hyphen with a 50pt box). Healthy punctuation reaches about 20.
+priv fn clamped_vertical_bounds(loose: RectF, strict: RectF) -> (f32, f32) {
+    let strict_h = strict.tall()
+    if strict_h > 0.0 && loose.tall() > 40.0 * strict_h { (strict.top, strict.bottom) } else { (loose.top, loose.bottom) }
+}
+
+/// Cuts a line box taller than 3 em to a normal band around the baseline. Such a box comes from
+/// broken font metrics, and made each run cover several lines.
+priv fn em_clamped_bounds(top: f32, bottom: f32, em: Option<f32>, baseline: Option<f32>) -> (f32, f32) {
+    let .Some(e) = em else { return (top, bottom) }
+    let .Some(base) = baseline else { return (top, bottom) }
+    if e <= 0.5 || (bottom - top).abs() <= 3.0 * e || top >= base || base >= bottom { return (top, bottom) }
+    (top.max(base - 1.1 * e), bottom.min(base + 0.35 * e))
+}

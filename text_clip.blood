@@ -1,0 +1,178 @@
+/// Text that clipping hides. Ported from LiteParse crates/liteparse/src/text_clip.rs.
+///
+/// Only rectangular clips count; under any other the text is kept. A word is kept whole when
+/// any of its glyphs shows, so a mostly hidden line never loses just its low punctuation.
+/// Leaders ("......") are cut glyph by glyph.
+namespace bloodparse;
+
+const LEADER_MIN: u64 = 3
+/// The part of an em by which a glyph's ink may miss the clip and still show: PDFium's ink box
+/// can be about 1% of the type size smaller than what is drawn.
+const INK_MARGIN: f64 = 0.02
+
+/// The clips of a page's objects of one kind.
+@derive(Default)
+pub struct ObjectClips {
+    /// The page-space rectangle that shows, for objects under a clip. Inverted when empty.
+    bounds: Map<u64, RectF> = Map.new()
+    /// The objects whose clips were all understood.
+    known: Set<u64> = Set.new()
+}
+
+/// One glyph of a word: its character's place, the character, and whether the clip hides it.
+@derive(Copy)
+priv struct ClipGlyph { at: u64, c: u32, hidden: bool }
+
+/// The clips of the page's text objects, inside forms too.
+pub fn text_clips(page: PageH) -> ObjectClips needs { Pdfium } {
+    let out = ObjectClips {}
+    for o in page_objects(page) { walk_clips(mut out, o, OBJ_TEXT, Matrix {}, .None, 0) }
+    out
+}
+
+/// The clips of the images that lie directly on the page.
+pub fn image_clips(page: PageH) -> ObjectClips needs { Pdfium } {
+    let out = ObjectClips {}
+    for o in page_objects(page) {
+        if Pdfium.object_type(o) == OBJ_IMAGE { walk_clips(mut out, o, OBJ_IMAGE, Matrix {}, .None, 0) }
+    }
+    out
+}
+
+priv fn walk_clips(mut out: ObjectClips, obj: ObjH, kind: i32, parent: Matrix, inherited: Option<RectF>, depth: u64) needs { Pdfium } {
+    if depth > 64 { return }
+    let .Some(paths) = object_clip_paths(obj) else { return }
+    let bounds = inherited
+    for p in paths {
+        let .Some(r) = clip_rectangle(p, parent) else { return }
+        if bounds is .Some(old) {
+            r = RectF { left: old.left.max(r.left), top: old.top.min(r.top), right: old.right.min(r.right), bottom: old.bottom.max(r.bottom) }
+        }
+        bounds = .Some(r)
+    }
+    let t = Pdfium.object_type(obj)
+    if t == kind {
+        let _ = out.known.insert(obj.id())
+        if bounds is .Some(b) { out.bounds.insert(obj.id(), b) }
+    } else if t == OBJ_FORM {
+        let .Some(own) = object_matrix(obj) else { return }
+        let m = compose(parent, own)
+        if !is_valid_matrix(m) { return }
+        for child in form_objects(obj) { walk_clips(mut out, child, kind, m, bounds, depth + 1) }
+    }
+}
+
+priv fn is_valid_matrix(m: Matrix) -> bool {
+    m.a.is_finite() && m.b.is_finite() && m.c.is_finite() && m.d.is_finite() && m.e.is_finite() && m.f.is_finite()
+        && (m.a.to_f64() * m.d.to_f64() - m.b.to_f64() * m.c.to_f64()).abs() > 1e-12
+}
+
+/// The rectangle a path is, on the page. `.None` for anything but one closed, upright
+/// rectangle: the box around a path with holes would hide what shows.
+priv fn clip_rectangle(path: [Segment], parent: Matrix) -> Option<RectF> {
+    let n = path.len()
+    if (n != 4 && n != 5) || !path[n - 1].close || !is_valid_matrix(parent) { return .None }
+    let ps: Vec<(f32, f32)> = []
+    for i in 0..n {
+        let s = path[i]
+        if s.kind != (if i == 0 { SEG_MOVE } else { SEG_LINE }) || (i + 1 != n && s.close) { return .None }
+        let p = parent.apply(s.x, s.y)
+        if !p.0.is_finite() || !p.1.is_finite() { return .None }
+        ps.push(p)
+    }
+    if n == 5 && ps[4] != ps[0] { return .None }
+    ps.truncate(4)
+    let first_flat = ps[0].1 == ps[1].1
+    let r = RectF { left: ps[0].0, top: ps[0].1, right: ps[0].0, bottom: ps[0].1 }
+    for i in 0u64..4 {
+        let a = ps[i]
+        let b = ps[(i + 1) % 4]
+        // sides run flat and upright by turns
+        let flat = if i % 2 == 0 { first_flat } else { !first_flat }
+        let ok = if flat { a.1 == b.1 && a.0 != b.0 } else { a.0 == b.0 && a.1 != b.1 }
+        if !ok { return .None }
+        r = RectF { left: r.left.min(a.0), top: r.top.max(a.1), right: r.right.max(a.0), bottom: r.bottom.min(a.1) }
+    }
+    .Some(r)
+}
+
+/// The places of the characters that clips hide.
+pub fn hidden_chars(chars: [RawChar], clips: ObjectClips) -> Set<u64> {
+    let hidden: Set<u64> = Set.new()
+    if clips.bounds.len() == 0 { return hidden }
+    let word: Vec<ClipGlyph> = []
+    let last: Option<RectF> = .None
+    let last_clip: Option<RectF> = .None
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let clip = clips.bounds.lookup(c.object)
+        if c.is_generated() || is_whitespace(c.unicode) {
+            close_clip_word(mut word, mut hidden)
+            last = .None
+            if is_hidden(c, clip) { let _ = hidden.insert(i) }
+            continue
+        }
+        // a word also ends where its glyphs stop touching, or another clip starts
+        let apart = if last is .Some(prev) { !are_adjacent(prev, c.loose) } else { false }
+        if !word.is_empty() && (clip != last_clip || apart) { close_clip_word(mut word, mut hidden) }
+        last = .Some(c.loose)
+        last_clip = clip
+        word.push(ClipGlyph { at: i, c: c.unicode, hidden: is_hidden(c, clip) })
+    }
+    close_clip_word(mut word, mut hidden)
+    hidden
+}
+
+priv fn close_clip_word(mut word: Vec<ClipGlyph>, mut hidden: Set<u64>) {
+    let visible = word.any { g => !g.hidden }
+    let i: u64 = 0
+    while i < word.len() {
+        let end = i
+        while end < word.len() && is_leader(word[end].c) { end += 1 }
+        let leader = end - i >= LEADER_MIN
+        for k in i..std.num.max(end, i + 1) {
+            if word[k].hidden && (!visible || leader) { let _ = hidden.insert(word[k].at) }
+        }
+        i = std.num.max(end, i + 1)
+    }
+    word.clear()
+}
+
+priv fn is_leader(c: u32) -> bool {
+    match c {
+        '.' | '_' | '-' | 0xB7 | 0x2013 | 0x2014 | 0x2025 | 0x2026 | 0x22EF => true
+        _ => false
+    }
+}
+
+/// Whether a clip hides a character. Ink decides where there is some: the line box takes in
+/// the font's side bearings and can graze a clip that all of the glyph lies outside of.
+priv fn is_hidden(c: RawChar, clip: Option<RectF>) -> bool {
+    if c.is_generated() { return false }
+    let .Some(b) = clip else { return false }
+    let g = c.loose
+    let tol: f64 = 0.001
+    let ink = c.ink()
+    if !is_whitespace(c.unicode) && ink.right > ink.left && ink.top > ink.bottom {
+        g = ink
+        tol += INK_MARGIN * em_extent(c.loose)
+    }
+    if !g.left.is_finite() || !g.right.is_finite() || !g.bottom.is_finite() || !g.top.is_finite() { return false }
+    if g.left > g.right || g.bottom > g.top { return false }
+    b.left > b.right || b.bottom > b.top
+        || g.right.to_f64() < b.left.to_f64() - tol || g.left.to_f64() > b.right.to_f64() + tol
+        || g.top.to_f64() < b.bottom.to_f64() - tol || g.bottom.to_f64() > b.top.to_f64() + tol
+}
+
+/// Whether two line boxes touch, within a quarter em, however they are turned.
+priv fn are_adjacent(a: RectF, b: RectF) -> bool {
+    let gap_x = (b.left - a.right).max(a.left - b.right)
+    let gap_y = (b.bottom - a.top).max(a.bottom - b.top)
+    gap_x.max(gap_y).to_f64() <= 0.25 * em_extent(a).max(em_extent(b))
+}
+
+/// The longer side of a line box: about one em, however it is turned.
+priv fn em_extent(r: RectF) -> f64 {
+    let em = r.width().abs().max(r.tall()).to_f64()
+    if em.is_finite() { em } else { 0.0 }
+}

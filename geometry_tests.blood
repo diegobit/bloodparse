@@ -1,0 +1,45 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+priv fn close_to(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+test "the em clamp cuts broken metric boxes only" {
+    // a 62pt line box around a 12pt line with its baseline at 360
+    let (t, b) = em_clamped_bounds(300.0, 362.0, .Some(12.0), .Some(360.0))
+    assert close_to(t, 346.8) && close_to(b, 362.0)
+    assert em_clamped_bounds(348.0, 363.0, .Some(12.0), .Some(360.0)) == (348.0, 363.0)
+    assert em_clamped_bounds(300.0, 362.0, .None, .Some(360.0)) == (300.0, 362.0)
+}
+
+priv fn band(top: f32, bottom: f32) -> RectF { RectF { left: 0.0, top, right: 10.0, bottom } }
+
+test "ink bounds replace only a wildly tall line box" {
+    assert clamped_vertical_bounds(band(74.4, 124.6), band(90.0, 90.6)) == (90.0, 90.6)
+    assert clamped_vertical_bounds(band(83.9, 93.9), band(90.0, 93.0)) == (83.9, 93.9)
+    // a period: clamping it would take it from its word
+    assert clamped_vertical_bounds(band(119.0, 131.3), band(130.0, 130.6)) == (119.0, 131.3)
+    // display math
+    assert clamped_vertical_bounds(band(79.0, 118.9), band(90.0, 99.9)) == (79.0, 118.9)
+}
+
+test "diagonal is more than 2 degrees off a right angle" {
+    let straight: Vec<f32> = [0.0, 1.9, 90.0, 271.5, 358.5]
+    for r in straight { assert !is_diagonal_rotation(r) }
+    let slanted: Vec<f32> = [2.57, 51.0, 324.0]
+    for r in slanted { assert is_diagonal_rotation(r) }
+}
+
+test "angles are adjusted for the page's rotation" {
+    assert (adjust_angle_for_rotation(0.5, 0) - 0.5).abs() < 0.000001
+    let half = adjust_angle_for_rotation(std.f32.PI, 2)
+    assert half.abs() < 0.00001 || (half - 2.0 * std.f32.PI).abs() < 0.00001
+    let wrapped = adjust_angle_for_rotation(0.0, 1)
+    assert wrapped >= 0.0 && wrapped < 2.0 * std.f32.PI
+}
+
+test "a matrix gives its scales" {
+    let (x, y) = decompose_scale(Matrix {})
+    assert close_to(x, 1.0) && close_to(y, 1.0)
+    let (dx, dy) = decompose_scale(Matrix { a: 2.0, d: 2.0 })
+    assert close_to(dx, 2.0) && close_to(dy, 2.0)
+}

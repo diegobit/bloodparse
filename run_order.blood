@@ -1,0 +1,178 @@
+/// Left-to-right runs inside right-to-left lines. Ported from LiteParse
+/// crates/liteparse/src/run_order.rs.
+///
+/// PDFium guesses the order of a line that mixes directions from its words' boxes, and hands
+/// the words of a Latin run over back to front: "Microsoft Office 365" comes as "365",
+/// "Office", "Microsoft". The document knows better: a producer that lays out such text draws
+/// each run of one direction as one text object. So a text object with Latin letters and no
+/// right-to-left ones, drawn left to right, reads in the order it is drawn.
+///
+/// The order between objects says nothing, as producers differ; `reading_order` in bidi.blood
+/// settles that.
+namespace bloodparse;
+
+/// A gap this wide between letters of a run is a space, as a share of the type size.
+const RUN_SPACE_EM: f32 = 0.2
+/// Text objects end to end within this share of the type size are one run. Chrome cuts a run
+/// where it kerns.
+const ABUT_EM: f32 = 0.12
+
+@derive(Copy)
+pub struct RunGlyph {
+    index: u64
+    object: u64
+    /// The pen position it is drawn at.
+    x: f32
+    right: f32
+    baseline: f32
+    size: f32
+    letter: bool
+    word: bool
+}
+
+/// One step as part of a stretch without right-to-left text.
+@derive(Copy)
+priv enum RunStep { Glyph(RunGlyph), Space, End }
+
+/// The steps that read each scrambled left-to-right run in the order it is drawn, as an item of
+/// its own. `.None` when the page has no such run. `steps` is the order so far, `.None` for
+/// PDFium's own.
+pub fn drawn_order(text: TextH, chars: [RawChar], steps: Option<Vec<Step>>) -> Option<Vec<Step>> needs { Pdfium } {
+    let units: Vec<u32> = []
+    for c in chars {
+        if is_valid_char(c.unicode) { units.push(c.unicode) }
+    }
+    if !has_rtl_word(units) { return .None }
+    // Objects that draw right-to-left letters own their punctuation and digits too, and with a
+    // broken font even Latin letters.
+    let rtl_objects: Set<u64> = Set.new()
+    for c in chars {
+        if c.object != 0 && is_rtl_char(c.unicode) { let _ = rtl_objects.insert(c.object) }
+    }
+    let len = if steps is .Some(s) { s.len() } else { chars.len() }
+    let out: Vec<Step> = []
+    let changed = false
+    let glyphs: Vec<RunGlyph> = []
+    // steps before this one are in `out`, once anything changed
+    let copied: u64 = 0
+    let (start, end) = (0u64, 0u64)
+    for k in 0..=len {
+        let step: Step = if k < len { step_at(steps, k) } else { .Break }
+        match read_run_step(text, chars, step, rtl_objects) {
+            .Space => continue
+            .Glyph(g) => {
+                if glyphs.is_empty() { start = k }
+                end = k + 1
+                glyphs.push(g)
+                continue
+            }
+            // right-to-left text, a line break or the end of the page ends the stretch
+            .End => {}
+        }
+        let rtl_follows = rtl_to_the_right(text, chars, step, glyphs, rtl_objects)
+        let turned = reordered(glyphs)
+        glyphs.clear()
+        if turned is .Some(runs) {
+            for j in copied..start { out.push(step_at(steps, j)) }
+            for r in runs { out.push(r) }
+            copied = end
+            changed = true
+        } else if rtl_follows {
+            for j in copied..k { out.push(step_at(steps, j)) }
+            out.push(.Break)
+            copied = k
+            changed = true
+        }
+    }
+    if !changed { return .None }
+    for j in copied..len { out.push(step_at(steps, j)) }
+    .Some(out)
+}
+
+priv fn step_at(steps: Option<Vec<Step>>, k: u64) -> Step { if steps is .Some(s) { s[k] } else { .Char(k) } }
+
+/// Whether `step` is a right-to-left letter that carries on the line to the right of `before`.
+/// PDFium may hand such a word over back to front ("HP" then "طابعة"); a word in an item of its
+/// own is turned back when the item is done, one at the end of a Latin item is not.
+priv fn rtl_to_the_right(text: TextH, chars: [RawChar], step: Step, before: [RunGlyph], rtl_objects: Set<u64>) -> bool needs { Pdfium } {
+    let .Char(i) = step else { return false }
+    if before.is_empty() || !rtl_objects.contains(chars[i].object) { return false }
+    let last = before[before.len() - 1]
+    let (x, y) = (0f64, 0f64)
+    if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) == 0 { return false }
+    x.to_f32() >= last.x && (y.to_f32() - last.baseline).abs() <= 0.5 * last.size
+}
+
+priv fn read_run_step(text: TextH, chars: [RawChar], step: Step, rtl_objects: Set<u64>) -> RunStep needs { Pdfium } {
+    if step is .Space { return .Space }
+    let .Char(i) = step else { return .End }
+    let c = chars[i]
+    if c.unicode == ' ' || c.unicode == 0xA0 { return .Space }
+    if c.is_generated() || is_rtl_char(c.unicode) || Pdfium.char_angle(text, i.to_i32()).abs() > 0.01 { return .End }
+    if c.object == 0 || rtl_objects.contains(c.object) { return .End }
+    let (x, y) = (0f64, 0f64)
+    if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) == 0 { return .End }
+    .Glyph(RunGlyph {
+        index: i
+        object: c.object
+        x: x.to_f32()
+        right: c.loose.right
+        baseline: y.to_f32()
+        size: (c.loose.top - c.loose.bottom).abs()
+        letter: is_alphabetic(c.unicode)
+        word: is_alphanumeric(c.unicode)
+    })
+}
+
+/// Whether `g` belongs to a run: drawn by one of its objects, or touching it end to end.
+priv fn is_same_run(run: [RunGlyph], g: RunGlyph) -> bool {
+    let size = g.size.max(run[0].size)
+    if (g.baseline - run[0].baseline).abs() > 0.2 * size { return false }
+    run.any { r =>
+        // punctuation at the end of a run is placed by the line, not the run
+        r.object == g.object || (r.word && g.word && ((g.x - r.right).abs() <= ABUT_EM * size || (g.right - r.x).abs() <= ABUT_EM * size))
+    }
+}
+
+priv fn is_scrambled(run: [RunGlyph]) -> bool {
+    if !(run.any { g => g.letter }) { return false }
+    for k in 1..run.len() {
+        if run[k].x < run[k - 1].x { return true }
+    }
+    false
+}
+
+priv fn shares_an_object(a: [RunGlyph], b: [RunGlyph]) -> bool {
+    a.any { x => b.any { y => x.object == y.object } }
+}
+
+/// The steps for a stretch without right-to-left text, each scrambled run in it put in the
+/// order it is drawn; `.None` when no run is scrambled. Runs keep the order PDFium gave them.
+priv fn reordered(glyphs: [RunGlyph]) -> Option<Vec<Step>> {
+    let runs: Vec<Vec<RunGlyph>> = []
+    for g in glyphs {
+        let n = runs.len()
+        if n > 0 && is_same_run(runs[n - 1], g) { runs[n - 1].push(g) } else { runs.push([g]) }
+    }
+    // PDFium takes some runs apart mid-object ("1", "1", "Windows ")
+    let joined: Vec<Vec<RunGlyph>> = []
+    for run in runs {
+        let n = joined.len()
+        if n > 0 && shares_an_object(joined[n - 1], run) { joined[n - 1].append_copy(run) } else { joined.push(run.clone()) }
+    }
+    if !(joined.any { r => is_scrambled(r) }) { return .None }
+    let steps: Vec<Step> = []
+    for run in mut joined {
+        let size: f32 = 0.0
+        for g in run { size = size.max(g.size) }
+        // stable, as the characters of one ligature share a position
+        if is_scrambled(run) { run.sort_by { a, b => total_cmp(a.x, b.x) } }
+        steps.push(.Break)
+        for k in 0..run.len() {
+            if k > 0 && run[k].x - run[k - 1].right > RUN_SPACE_EM * size { steps.push(.Space) }
+            steps.push(.Char(run[k].index))
+        }
+    }
+    steps.push(.Break)
+    .Some(steps)
+}

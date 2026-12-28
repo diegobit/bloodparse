@@ -1,0 +1,328 @@
+/// Links, strikethrough and underlines, matched to the words they cover. Ported from LiteParse
+/// crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+/// A hyperlink's rectangle in viewport points, and where it goes.
+pub struct PdfLink { rect: RectF, uri: str }
+
+/// What a word carries besides its text.
+@derive(Default, Eq)
+pub struct WordStyle { strike: bool = false, underline: bool = false, link: Option<str> = .None }
+
+/// The styles of each item's words.
+pub struct ItemStyles {
+    words: Vec<WordStyle>
+    /// The words don't all have the same link.
+    mixed_links: bool = false
+}
+
+/// A link rectangle this many times as tall as its text is one box around several lines. Which
+/// of their words it means can't be told, so it is dropped.
+const MULTILINE_DROP_FACTOR: f32 = 1.8
+
+/// A line thicker than this is no strikethrough or underline.
+const LINE_MAX_THICKNESS: f32 = 2.0
+/// The part of a word or item that a strikethrough has to cover.
+const STRIKE_MIN_COVER: f32 = 0.6
+
+priv fn covers_middle(r: RectF, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+    cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom
+}
+
+/// Gives each word the first link whose rectangle holds its middle. An item takes the link its
+/// words share, and one without words is matched as a whole.
+pub fn assign_links(mut items: Vec<TextItem>, links: [PdfLink]) -> Vec<ItemStyles> {
+    let styles: Vec<ItemStyles> = []
+    for it in items { styles.push(ItemStyles { words: Vec.filled(it.words.len(), WordStyle {}) }) }
+    for link in links {
+        let r = link.rect
+        // the item and word of each match; `.None` for an item without words
+        let covered: Vec<(u64, Option<u64>)> = []
+        let heights: Vec<f32> = []
+        for i in 0..items.len() {
+            if items[i].words.is_empty() && covers_middle(r, items[i].x, items[i].y, items[i].width, items[i].height) {
+                covered.push((i, .None))
+                heights.push(items[i].height)
+            }
+            for w in 0..items[i].words.len() {
+                let (x, y) = (items[i].words[w].x, items[i].words[w].y)
+                if covers_middle(r, x, y, items[i].words[w].width, items[i].words[w].height) {
+                    covered.push((i, .Some(w)))
+                    heights.push(items[i].words[w].height)
+                }
+            }
+        }
+        if covered.is_empty() { continue }
+        heights.sort_by { a, b => total_cmp(a, b) }
+        let height = heights[heights.len() / 2]
+        if height > 0.0 && r.bottom - r.top > MULTILINE_DROP_FACTOR * height { continue }
+        for c in covered {
+            if c.1 is .Some(w) {
+                if styles[c.0].words[w].link.is_none() { styles[c.0].words[w].link = .Some(link.uri.clone()) }
+            } else if items[c.0].link.is_none() {
+                items[c.0].link = .Some(link.uri.clone())
+            }
+        }
+    }
+    for i in 0..items.len() {
+        let n = styles[i].words.len()
+        for w in 1..std.num.max(n, 1) {
+            if styles[i].words[w].link != styles[i].words[0].link { styles[i].mixed_links = true }
+        }
+        if styles[i].mixed_links { continue }
+        if n > 0 { items[i].link = styles[i].words[0].link.clone() }
+        let link = items[i].link.clone()
+        for piece in mut items[i].style_pieces { piece.link = link.clone() }
+    }
+    styles
+}
+
+/// A horizontal line that may decorate text.
+@derive(Copy)
+priv struct TextLine {
+    x0: f32
+    x1: f32
+    y: f32
+    /// It shows on white paper. A line that doesn't only decorates white text: editors that
+    /// replace text paint a white box with a white border over the old.
+    visible: bool
+}
+
+/// Whether a colour ("aarrggbb") shows on white paper. An unknown one counts as such.
+priv fn is_visible_color(color: Option<str>) -> bool {
+    let .Some(c) = color else { return true }
+    if c.len() != 8 { return true }
+    !(c.starts_with("00") || std.text.ascii_lower_str(c).ends_with("ffffff"))
+}
+
+/// The line a graphic is, when it is thin and more than `slant` times as wide as high.
+priv fn as_text_line(g: GraphicPrimitive, slant: f32, least: f32) -> Option<TextLine> {
+    match g {
+        .Stroke { x1, y1, x2, y2, color, width } => {
+            let dy = (y1 - y2).abs()
+            if dy > LINE_MAX_THICKNESS || width > LINE_MAX_THICKNESS || !((x1 - x2).abs() > slant * dy.max(least)) { return .None }
+            .Some(TextLine { x0: x1.min(x2), x1: x1.max(x2), y: (y1 + y2) * 0.5, visible: is_visible_color(color) })
+        }
+        .Rect { bbox, fill, .. } => {
+            if bbox.height > LINE_MAX_THICKNESS || !(bbox.width > slant * bbox.height.max(least)) { return .None }
+            .Some(TextLine { x0: bbox.x, x1: bbox.x + bbox.width, y: bbox.y + bbox.height * 0.5, visible: is_visible_color(fill) })
+        }
+    }
+}
+
+/// Whether the page has a line that could decorate text, so its words are needed.
+pub fn has_text_lines(graphics: [GraphicPrimitive]) -> bool {
+    graphics.any { g => as_text_line(g, 1.0, 0.0).is_some() }
+}
+
+priv fn collect_lines(graphics: [GraphicPrimitive], slant: f32, least: f32) -> Vec<TextLine> {
+    let out: Vec<TextLine> = []
+    for g in graphics {
+        if as_text_line(g, slant, least) is .Some(l) { out.push(l) }
+    }
+    merge_lines(out)
+}
+
+/// Joins lines within a point of each other vertically that touch or nearly do: Word draws
+/// them in a piece per word or colour.
+priv fn merge_lines(lines: [TextLine]) -> Vec<TextLine> {
+    if lines.len() < 2 { return lines.to_vec() }
+    let all = lines.to_vec()
+    all.sort_by { a, b => if a.y == b.y { total_cmp(a.x0, b.x0) } else { total_cmp(a.y, b.y) } }
+    let out: Vec<TextLine> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let row: Vec<TextLine> = [all[i]]
+        while i + row.len() < all.len() && (all[i + row.len()].y - all[i].y).abs() <= 1.0 { row.push(all[i + row.len()]) }
+        i += row.len()
+        row.sort_by { a, b => total_cmp(a.x0, b.x0) }
+        let cur = row[0]
+        for k in 1..row.len() {
+            if row[k].x0 <= cur.x1 + 2.0 {
+                cur.x1 = cur.x1.max(row[k].x1)
+                cur.y = (cur.y + row[k].y) * 0.5
+                cur.visible = cur.visible || row[k].visible
+            } else {
+                out.push(cur)
+                cur = row[k]
+            }
+        }
+        out.push(cur)
+    }
+    out
+}
+
+priv fn can_be_decorated(it: TextItem) -> bool {
+    !it.math && it.width > 0.0 && it.height > 0.0 && !trimmed(to_chars(it.text)).is_empty()
+}
+
+priv fn overlap(x: f32, w: f32, l: TextLine) -> f32 { ((x + w).min(l.x1) - x.max(l.x0)).max(0.0) }
+
+/// Marks what the page's lines strike through or underline. An item whose words differ, in that
+/// or in their links, gets `style_pieces`, one for each stretch of the same style.
+pub fn assign_text_decorations(mut items: Vec<TextItem>, graphics: [GraphicPrimitive], move styles: Vec<ItemStyles>) {
+    let strikes = collect_lines(graphics, 1.0, 0.0)
+    let underlines = collect_lines(graphics, 4.0, 0.1)
+    if strikes.is_empty() && underlines.is_empty() && !(styles.any { s => s.mixed_links }) { return }
+    for i in 0..items.len() {
+        if !can_be_decorated(items[i]) { continue }
+        // a strikethrough crosses the middle; lines above and below are something else
+        let top = items[i].y + items[i].height * 0.2
+        let bottom = items[i].y + items[i].height * 0.65
+        let white = !is_visible_color(items[i].fill_color)
+        for l in strikes {
+            if !(l.visible || white) || l.y < top || l.y > bottom { continue }
+            let o = overlap(items[i].x, items[i].width, l)
+            if o <= 0.0 { continue }
+            let whole = o >= items[i].width * STRIKE_MIN_COVER
+            if whole { items[i].strike = true }
+            for w in 0..items[i].words.len() {
+                let (x, width) = (items[i].words[w].x, items[i].words[w].width)
+                if whole || (width > 0.0 && overlap(x, width, l) >= width * STRIKE_MIN_COVER) { styles[i].words[w].strike = true }
+            }
+        }
+    }
+    for l in underlines { underline_items(mut items, mut styles, l) }
+    for i in 0..items.len() { split_by_style(mut items[i], mut styles[i]) }
+}
+
+/// Underlines what stands on the line `l`, if text covers 70% of it: a rule under a table has
+/// little on it.
+priv fn underline_items(mut items: Vec<TextItem>, mut styles: Vec<ItemStyles>, l: TextLine) {
+    let len = l.x1 - l.x0
+    if len < 2.0 { return }
+    let on: Vec<u64> = []
+    let spans: Vec<(f32, f32)> = []
+    for i in 0..items.len() {
+        let (x, y, w, h) = (items[i].x, items[i].y, items[i].width, items[i].height)
+        if l.y < y + h * 0.8 || l.y > y + h + (h * 0.25).max(2.0) || x >= l.x1 || x + w <= l.x0 { continue }
+        if !can_be_decorated(items[i]) || items[i].rotation.rem_euclid(360.0) >= 1.0 { continue }
+        if !l.visible && is_visible_color(items[i].fill_color) { continue }
+        on.push(i)
+        spans.push((x.max(l.x0), (x + w).min(l.x1)))
+    }
+    if on.is_empty() { return }
+    spans.sort_by { a, b => total_cmp(a.0, b.0) }
+    let covered: f32 = 0.0
+    let reach = std.f32.NEG_INFINITY
+    for s in spans {
+        covered += (s.1 - s.0.max(reach)).max(0.0)
+        reach = reach.max(s.1)
+    }
+    if covered < len * 0.7 { return }
+    for i in on {
+        let whole = overlap(items[i].x, items[i].width, l) >= items[i].width * 0.5
+        if whole { items[i].underline = true }
+        for w in 0..items[i].words.len() {
+            let (x, width) = (items[i].words[w].x, items[i].words[w].width)
+            if whole || (width > 0.0 && overlap(x, width, l) >= width * 0.5) { styles[i].words[w].underline = true }
+        }
+    }
+}
+
+/// The text of words `from` to `to`, and the left and right edge of their boxes.
+priv fn join_words(words: [WordBox], from: u64, to: u64) -> (str, f32, f32) {
+    let text = ""
+    let left = std.f32.INFINITY
+    let right = std.f32.NEG_INFINITY
+    for k in from..to {
+        if !text.is_empty() { text.push(" ") }
+        text.push(words[k].text)
+        left = left.min(words[k].x)
+        right = right.max(words[k].x + words[k].width)
+    }
+    (text, left, right)
+}
+
+/// `piece` cut to words `from` to `to`, in the style of the first.
+priv fn piece_of(piece: TextItem, words: [WordBox], styles: [WordStyle], from: u64, to: u64) -> TextItem {
+    let (text, left, right) = join_words(words, from, to)
+    TextItem {
+        text
+        x: left
+        width: (right - left).max(0.0)
+        strike: styles[from].strike
+        underline: styles[from].underline
+        link: styles[from].link.clone()
+        style_pieces: []
+        words: []
+        ..piece.clone()
+    }
+}
+
+priv fn split_by_style(mut item: TextItem, mut s: ItemStyles) {
+    if !s.mixed_links {
+        for w in mut s.words { w.link = item.link.clone() }
+    }
+    if !item.style_pieces.is_empty() {
+        // it is in pieces already, by weight: split each further
+        let pieces = std.mem.take(mut item.style_pieces)
+        for piece in pieces {
+            for p in move decorated_weight_piece(piece, s.words, item) { item.style_pieces.push(p) }
+        }
+        return
+    }
+    if s.words.is_empty() { return }
+    if (s.words.all { w => w == s.words[0] }) {
+        item.strike = s.words[0].strike
+        item.underline = s.words[0].underline
+        return
+    }
+    let pieces: Vec<TextItem> = []
+    let from: u64 = 0
+    for k in 1..=s.words.len() {
+        if k < s.words.len() && s.words[k] == s.words[from] { continue }
+        pieces.push(piece_of(item, item.words, s.words, from, k))
+        from = k
+    }
+    item.strike = false
+    item.underline = false
+    item.style_pieces = pieces
+}
+
+/// A piece of one weight with the styles of the item's words inside it, split where they change.
+/// One whose words reach past its edges, the weight changing inside a word, takes the style
+/// most of them have.
+priv fn decorated_weight_piece(piece: TextItem, styles: [WordStyle], item: TextItem) -> Vec<TextItem> {
+    let end = piece.x + piece.width
+    let words: Vec<WordBox> = []
+    let inside: Vec<WordStyle> = []
+    for k in 0..item.words.len() {
+        let mid = item.words[k].x + item.words[k].width * 0.5
+        if mid >= piece.x && mid <= end {
+            words.push(item.words[k].clone())
+            inside.push(styles[k].clone())
+        }
+    }
+    let out = piece.clone()
+    if inside.is_empty() {
+        out.strike = item.strike
+        out.underline = item.underline
+        out.link = item.link.clone()
+        return [out]
+    }
+    let n = inside.len()
+    let (text, _, _) = join_words(words, 0, n)
+    let whole = text == piece.text && (words.all { w => w.x >= piece.x - 0.5 && w.x + w.width <= end + 0.5 })
+    if !whole || (inside.all { s => s == inside[0] }) {
+        out.strike = inside.count({ s => s.strike }) * 2 > n
+        out.underline = inside.count({ s => s.underline }) * 2 > n
+        out.link = .None
+        for s in inside {
+            if s.link.is_some() && inside.count({ o => o.link == s.link }) * 2 > n {
+                out.link = s.link.clone()
+                break
+            }
+        }
+        return [out]
+    }
+    let pieces: Vec<TextItem> = []
+    let from: u64 = 0
+    for k in 1..=n {
+        if k < n && inside[k] == inside[from] { continue }
+        pieces.push(piece_of(piece, words, inside, from, k))
+        from = k
+    }
+    pieces
+}

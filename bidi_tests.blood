@@ -1,0 +1,81 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/bidi.rs.
+namespace bloodparse;
+
+/// The reading order of `(text, gap to the next piece)`, listed left to right, 10pt high.
+priv fn read_line(line: Vec<(str, f32)>) -> str {
+    let x: f32 = 0.0
+    let pieces: Vec<Piece> = []
+    for p in line {
+        pieces.push(Piece { text: p.0.clone(), left: x, right: x + 20.0, height: 10.0 })
+        x += 20.0 + p.1
+    }
+    let out: Vec<str> = []
+    for o in reading_order(pieces, is_rtl_pieces(pieces)) { out.push(pieces[o.0].text.clone()) }
+    std.text.join(out, "|")
+}
+
+test "pieces read in the line's direction" {
+    assert read_line([("SAR", 3.0), ("75.00", 3.0), (":", 0.0), ("الفرعي", 3.0), ("المجموع", 0.0)])
+        == "المجموع|الفرعي|:|75.00|SAR"
+    assert read_line([("Total", 3.0), ("due", 3.0), ("75.00", 3.0), ("SAR", 0.0)]) == "Total|due|75.00|SAR"
+}
+
+test "embedded runs keep their own direction" {
+    assert read_line([("سنة", 3.0), ("Microsoft", 3.0), ("Excel", 3.0), ("استعمل النظام", 0.0)])
+        == "استعمل النظام|Microsoft|Excel|سنة"
+    assert read_line([("Application", 3.0), ("Form", 3.0), ("طلب", 3.0), ("استمارة", 0.0)])
+        == "Application|Form|استمارة|طلب"
+}
+
+test "stray letters of a broken font are not rtl text" {
+    assert has_rtl_word(to_chars("Total المجموع"))
+    assert has_rtl_word(to_chars("نص"))
+    assert has_rtl_word(to_chars("a و b"))
+    assert has_rtl_word(to_chars("المجموع\r\n"))
+    let broken: [u32; 8] = [0x1CF, 0x2DB, 0x1A7, 3, 0x6CB, 3, 0xC0, 0x1B5]
+    assert !has_rtl_word(broken)
+    let short: [u32; 3] = [0x1FF, 0x629, 3]
+    assert !has_rtl_word(short)
+    let hook: [u32; 7] = ['(', 'C', ')', ' ', 0x592, ' ', 'H']
+    assert !has_rtl_word(hook)
+    assert !has_rtl_word(to_chars("Total due 75.00"))
+}
+
+test "a column gap ends a run" {
+    assert read_line([("Riyadh", 60.0), ("Omar", 60.0), ("اسم الموظف والمدينة", 0.0)])
+        == "اسم الموظف والمدينة|Omar|Riyadh"
+}
+
+test "strong direction classification" {
+    assert is_rtl_char(0x05DE) && is_rtl_char(0x0642)
+    assert !is_rtl_char('A') && !is_rtl_char('7')
+    assert !is_rtl_char(0x0664) && !is_rtl_char(0x06F4) && !is_rtl_char(0x066B)
+    assert is_arabic_weak(0x060C) && !is_arabic_weak(0x0642)
+    assert !is_strong_ltr_char('7') && !is_strong_ltr_char('.') && is_strong_ltr_char('A')
+}
+
+test "line direction ignores neutrals" {
+    assert is_rtl_text("المجموع الفرعي: 75.00")
+    assert is_rtl_text("סך הכל 12.34")
+    assert !is_rtl_text("Total due 87.75 ILS")
+    assert !is_rtl_text("2026-07-27 10:30")
+    assert !is_rtl_text("")
+}
+
+test "the ascii shortcut agrees with the full scan" {
+    let samples = ["", "Total due 87.75 ILS", "2026-07-27", "!@#%^&*()", "מס", "mixed ق latin", "café naïve"]
+    for s in samples {
+        let full = is_rtl_chars(to_chars(s))
+        assert is_rtl_text(s) == full
+        assert is_rtl_pieces([Piece { text: s.clone(), left: 0.0, right: 0.0, height: 0.0 }]) == full
+    }
+    let split: Vec<Piece> = [
+        Piece { text: "12.34 ", left: 0.0, right: 0.0, height: 0.0 }
+        Piece { text: "מסע", left: 0.0, right: 0.0, height: 0.0 }
+    ]
+    assert is_rtl_pieces(split) == is_rtl_chars(to_chars("12.34 מסע"))
+}
+
+test "a currency code does not turn a short rtl line" {
+    assert is_rtl_text("סך הכל לתשלום 87.75 ILS")
+}

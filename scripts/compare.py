@@ -4,7 +4,7 @@ import collections, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Known gaps: words we expect to be missing. Lower these as features land; never raise them.
-KNOWN_MISSING = {"filled_acroform": 4}  # form field values are not read yet
+KNOWN_MISSING = {}
 lib = str(ROOT / "vendor/lib")
 env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 bad = 0

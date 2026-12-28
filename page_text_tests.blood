@@ -1,0 +1,107 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+priv fn glyph_order(s: str) -> str { if glyph_logical_order(to_chars(s)) is .Some(o) { from_chars(o) } else { "unchanged" } }
+
+test "right-to-left ligature glyphs come back in reading order" {
+    assert glyph_order("يف") == "في"
+    assert glyph_order("هللا") == "الله"
+    assert glyph_order("ال") == "لا"
+    assert glyph_order("أل") == "لأ"
+    // a presentation-form ligature is split in reading order already
+    assert glyph_order("لا") == "unchanged"
+    assert glyph_order("الله") == "unchanged"
+    // PDFium's order, then the font's own text: letters reversed, marks and digits in order
+    let cases: Vec<(Vec<u32>, Vec<u32>)> = [
+        ([0x0627, 0x064E, 0x0644], [0x0644, 0x064E, 0x0627])
+        ([0x064B, 0x0627, 0x0644], [0x0644, 0x0627, 0x064B])
+        ([0x0627, 0x0644, 0x064B], [0x064B, 0x0644, 0x0627])
+        ([0x0651, 0x0644], [0x0644, 0x0651])
+        (to_chars("هّللا"), to_chars("اللّه"))
+        (to_chars("هللا ىلص"), to_chars("صلى الله"))
+        ([0x0627, 0x0651, 0x064E, 0x0644], [0x0644, 0x0651, 0x064E, 0x0627])
+        (to_chars("١٢ب"), to_chars("ب١٢"))
+    ]
+    for c in cases { assert glyph_order(from_chars(c.0)) == from_chars(c.1) }
+    // PDFium mirrors brackets, which puts this back as it was
+    assert glyph_order("(ب)") == "unchanged"
+    for s in ["fi", "ffi", "ف", "١٢", from_chars([0x0651, 0x064E])] { assert glyph_order(s) == "unchanged" }
+}
+
+priv fn fold(s: str) -> str {
+    let out: Vec<u32> = []
+    for c in to_chars(s) { out.push(normalize_punct(c, false)) }
+    from_chars(out)
+}
+
+test "math alphanumerics fold to plain letters" {
+    assert fold("𝐿𝑜𝑤 𝐵𝐴𝑉 = 𝑅𝑍𝑀𝑆") == "Low BAV = RZMS"
+    assert fold("𝐱 𝔸 𝟙𝟚 𝛼𝛽 𝚺 ∂") == "x A 12 αβ Σ ∂"
+}
+
+test "font names that mark a lying encoding" {
+    assert is_buggy_font("TTFoo", .TrueType)
+    assert is_buggy_font("ABCDEF+TTBar", .TrueType)
+    assert !is_buggy_font("Arial", .TrueType)
+    assert is_buggy_font("ABCDEF_Foo", .Type1)
+    assert !is_buggy_font("ABCDEF_Foo", .TrueType)
+    assert !is_buggy_font("Short", .Type1)
+}
+
+test "codepoints that mark a broken mapping" {
+    let bad: Vec<u32> = [0x00, 0x1F, 0xE001, 0xF8FF, 0x7F, 0x80, 0x9F]
+    for c in bad { assert is_buggy_codepoint(c) }
+    let good: Vec<u32> = [0x20, 0xE000, 0xF900, 0xA0]
+    for c in good { assert !is_buggy_codepoint(c) }
+}
+
+test "colours print as alpha, red, green, blue" {
+    assert argb_hex(0xAB, 0xCD, 0xEF, 0x12) == "12abcdef"
+    assert argb_hex(0, 0, 0, 0) == "00000000"
+}
+
+@derive(Copy)
+priv struct Lcg { state: u64 }
+
+/// A repeatable number from 0 up to 1.
+priv fn next_random(mut g: Lcg) -> f32 {
+    g.state = g.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (g.state >> 33).to_f32() / (1u64 << 31).to_f32()
+}
+
+test "the running median of a font's spaces is that of the sorted widths" {
+    let spaces = FontSpaces {}
+    let raw: Vec<f32> = []
+    let g = Lcg { state: 0x9E3779B97F4A7C15 }
+    for step in 0..MAX_SPACE_SAMPLES + 64 {
+        let r = next_random(mut g)
+        let value: f32 = if step % 7 == 0 { 0.42 } else { 0.15 + r * 0.8 }
+        spaces.push(value)
+        if raw.len() < MAX_SPACE_SAMPLES { raw.push(value) }
+        if raw.len() < MIN_SPACE_SAMPLES {
+            assert spaces.median().is_none()
+            continue
+        }
+        let sorted = raw.clone()
+        sorted.sort_by { a, b => total_cmp(a, b) }
+        let mid = sorted.len() / 2
+        let want = if sorted.len() % 2 == 0 { (sorted[mid - 1] + sorted[mid]) / 2.0 } else { sorted[mid] }
+        assert spaces.median() == .Some(want)
+    }
+    assert spaces.samples.len() == MAX_SPACE_SAMPLES
+}
+
+priv fn gap_check(gap: f32, recovered: bool) -> Vec<SpaceCheck> { [SpaceCheck { font: "TightFont", gap, em: 10.0, space_w: 4.2, recovered }] }
+
+test "a second pass runs only when a decision flips" {
+    let tight = FontSpaces {}
+    for _ in 0..MIN_SPACE_SAMPLES { tight.push(0.28) }
+    let spaces: Map<str, FontSpaces> = Map.new()
+    spaces.insert("TightFont", tight)
+    // run together at first, apart once the font's own spaces are known
+    assert needs_second_pass(gap_check(2.3, false), spaces)
+    assert !needs_second_pass(gap_check(1.5, false), spaces)
+    assert !needs_second_pass([], spaces)
+    // split at first, together later
+    assert needs_second_pass(gap_check(1.8, true), spaces)
+}

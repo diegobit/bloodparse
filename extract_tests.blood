@@ -1,0 +1,197 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/extract.rs and
+/// crates/liteparse/tests/rtl_actual_text_order.rs: small PDFs made here, read through PDFium.
+namespace bloodparse;
+
+/// A PDF of these objects, numbered from 1; the first is the catalog.
+priv fn pdf_of(objects: [str]) -> Vec<u8> {
+    let out = "%PDF-1.7\n"
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref = out.len()
+    out.push("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for at in offsets {
+        let digits = "$at"
+        for _ in digits.len()..10 { out.push("0") }
+        out.push("$digits 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv fn stream_of(content: str) -> str { "<< /Length ${content.len()} >>\nstream\n$content\nendstream" }
+
+priv fn one_page_pdf(font: str, content: str) -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /$font >>"
+        stream_of(content)
+    ])
+}
+
+priv fn read_pages(data: [u8]) -> Vec<Page> needs { Pdfium } fails { ParseError } {
+    let out: Vec<Page> = []
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(data, .None) else { fail .BadPdf }
+    defer Pdfium.close(doc)
+    for i in 0..Pdfium.page_count(doc) {
+        out.push(extract_page(doc, i, PageOptions {})?)
+    }
+    out
+}
+
+priv fn read_items_of(font: str, content: str) -> Vec<TextItem> needs { Pdfium } fails { ParseError } {
+    for p in read_pages(one_page_pdf(font, content))? { return p.text_items.clone() }
+    []
+}
+
+/// Whether an item with this text starts at `x`.
+priv fn starts_at(items: [TextItem], text: str, x: f32) -> bool { items.any { it => it.text == text && (it.x - x).abs() < 0.25 } }
+
+test "a short run that jumps back keeps the text between" {
+    provide { Pdfium } {
+        let items = read_items_of("Helvetica", "BT /F1 8 Tf 1 0 0 1 10 700 Tm [(CODE1) -12500 (SOME DESCRIPTION) -27917 (48.)] TJ ET\nBT /F1 8 Tf 1 0 0 1 70 700 Tm (PROD1) Tj ET")?
+        assert items.len() == 4
+        assert starts_at(items, "CODE1", 10.0) && starts_at(items, "PROD1", 70.0)
+        assert starts_at(items, "SOME DESCRIPTION", 137.6) && starts_at(items, "48.", 441.4)
+    }
+}
+
+test "a short run that jumps back to another line keeps each string" {
+    provide { Pdfium } {
+        let items = read_items_of("Times-Roman", "BT /F1 7.7 Tf 1 0 0 1 121.33 392.47 Tm (90000) Tj ET\nBT /F1 7.7 Tf 1 0 0 1 36 397.48 Tm (13) Tj ET\nBT /F1 7.7 Tf 1 0 0 1 58.68 397.48 Tm (18 Jul, 2025) Tj ET")?
+        assert items.len() == 3
+        assert starts_at(items, "90000", 121.33) && starts_at(items, "13", 36.0) && starts_at(items, "18 Jul, 2025", 58.68)
+    }
+}
+
+test "kerning stays inside one item" {
+    provide { Pdfium } {
+        assert texts_of(read_items_of("Helvetica", "BT /F1 12 Tf 1 0 0 1 72 700 Tm [(A) 250 (VATAR)] TJ ET")?) == ["AVATAR"]
+        // TeX sets the size in the matrix, so glyph widths come at 1pt
+        assert texts_of(read_items_of("Helvetica", "BT /F1 1 Tf 12 0 0 12 72 700 Tm [(A) 250 (VATAR)] TJ ET")?) == ["AVATAR"]
+    }
+}
+
+test "lines a quarter turn round stay whole both ways" {
+    provide { Pdfium } {
+        let items = read_items_of("Helvetica", "BT /F1 12 Tf 0 -1 1 0 300 700 Tm (Revenue rose by twelve percent.) Tj ET\nBT /F1 12 Tf 0 -1 1 0 282 700 Tm (Costs fell by three percent.) Tj ET\nBT /F1 12 Tf 0 1 -1 0 100 300 Tm (Revenue rose by twelve percent.) Tj ET\nBT /F1 12 Tf 0 1 -1 0 118 300 Tm (Costs fell by three percent.) Tj ET")?
+        assert items.len() == 4
+        for turn in [90.0f32, 270.0f32] {
+            for want in ["Revenue rose by twelve percent.", "Costs fell by three percent."] {
+                assert (items.count { it => (it.rotation - turn).abs() < 1.0 && it.text == want }) == 1
+            }
+        }
+        for it in items { assert it.width < 20.0 && it.height > 100.0 }
+    }
+}
+
+priv fn two_page_pdf(first: str, second: str, a: str, b: str) -> Vec<u8> {
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"
+        "<< /Type /Page /Parent 2 0 R $first /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>"
+        "<< /Type /Page /Parent 2 0 R $second /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>"
+        stream_of(a)
+        stream_of(b)
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    ])
+}
+
+test "rotated pages have their size as shown and keep text at the edge" {
+    provide { Pdfium } {
+        let text = "BT /F1 10 Tf 20 40 Td (FIRSTMARK) Tj ET\nBT /F1 10 Tf 20 250 Td (SECONDMARK) Tj ET"
+        let pages = read_pages(two_page_pdf("/MediaBox [0 0 200 300] /Rotate 90", "/MediaBox [0 0 200 300] /Rotate 270", text, text))?
+        assert pages.len() == 2
+        for p in pages {
+            assert p.page_width == 300.0 && p.page_height == 200.0
+            let found = texts_of(p.text_items)
+            assert found.contains("FIRSTMARK") && found.contains("SECONDMARK")
+        }
+    }
+}
+
+test "a page in larger units reads at its real size" {
+    provide { Pdfium } {
+        // 0.3pt text on a page of 36pt units: PDFium's own measures would drop it as too small
+        let pages = read_pages(two_page_pdf("/MediaBox [0 0 200 300]", "/MediaBox [0 0 40 100] /UserUnit 36", "BT /F1 10 Tf 20 40 Td (NORMALMARK) Tj ET", "BT /F1 0.3 Tf 2 50 Td (TINYMARK) Tj ET"))?
+        assert pages.len() == 2
+        assert pages[0].page_width == 200.0 && pages[0].page_height == 300.0
+        assert texts_of(pages[0].text_items) == ["NORMALMARK"]
+        assert pages[1].page_width == 1440.0 && pages[1].page_height == 3600.0
+        assert texts_of(pages[1].text_items) == ["TINYMARK"]
+        let it = pages[1].text_items[0].clone()
+        assert it.height > 5.0 && it.height < 20.0 && (it.y - (100.0 - 50.3) * 36.0).abs() < 36.0
+    }
+}
+
+test "a form field on a page cropped past its edge moves the text as in LiteParse" {
+    provide { Pdfium } {
+        // expected values are LiteParse's own output
+        let pages = read_pages(pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [36 36 650 830] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            stream_of("BT /F1 10 Tf 100 600 Td (Name of applicant) Tj ET")
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /F 4 /Rect [300 400 400 420] /AP << /N 7 0 R >> >>"
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 4 0 R >> >> /Length 36 >>\nstream\nBT /F1 10 Tf 2 4 Td (Jane Doe) Tj ET\nendstream"
+        ]))?
+        assert pages.len() == 1
+        assert starts_at(pages[0].text_items, "Name of applicant", 60.028)
+        assert starts_at(pages[0].text_items, "Jane Doe", 249.504)
+    }
+}
+
+test "a made-up space doesn't set the type size of an unmapped character's object" {
+    provide { Pdfium } {
+        // 12pt type at twice the size, opening with a glyph that has no Unicode value
+        let items = read_items_of("ZapfDingbats", "BT /F1 12 Tf 2 0 0 2 66 420 Tm [(\\240) -900 (b)] TJ ET")?
+        assert items.len() == 1
+        assert items[0].font_height == .Some(24.0)
+    }
+}
+
+/// `text` as the hex digits of UTF-16; every character here has one unit.
+priv fn utf16_hex(text: str) -> str {
+    let out = ""
+    for c in to_chars(text) { out.push(std.text.fmt_hex_u64_upper(c.to_u64(), 4)) }
+    out
+}
+
+test "/ActualText in the order it is drawn reads in reading order" {
+    provide { Pdfium } {
+        let names = ["uni0629.fina", "uni0645.medi", "uni0643.init", "uni0648.fina", "uni062D.init", "uni0631.fina", "uni0628.medi", "uni0633.medi", "uni064A.medi", "uni062F.init"]
+        let letters = to_chars("ةمكوحربسيد")
+        let (differences, procs, widths, maps) = ("", "", "", "")
+        for i in 0..names.len() {
+            differences.push("/${names[i]} ")
+            procs.push("/${names[i]} 6 0 R ")
+            widths.push("800 ")
+            maps.push("<${std.text.fmt_hex_u64_upper(i + 1, 2)}> <${std.text.fmt_hex_u64_upper(letters[i].to_u64(), 4)}>\n")
+        }
+        // the same word as drawn and in reading order, then a word whose last letter has no /ActualText
+        let content = ""
+        let lines: Vec<(str, str, u64)> = [("ةمكوح", "0102030405", 700), ("حوكمة", "0102030405", 670), ("ربمسي", "0607020809", 640)]
+        for l in lines { content.push("/Span << /ActualText <FEFF${utf16_hex(l.0)}> >> BDC\nBT /F1 10 Tf\n1 0 0 1 100 ${l.2} Tm <${l.1}> Tj\nET\nEMC\n") }
+        content.push("BT /F1 10 Tf\n1 0 0 1 140 640 Tm <0A> Tj\nET\n")
+        let to_unicode = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n10 beginbfchar\n${maps}endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+        let pages = read_pages(pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 800 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << $procs>> /Encoding << /Type /Encoding /Differences [1 $differences] >> /FirstChar 1 /LastChar 10 /Widths [$widths] /ToUnicode 7 0 R >>"
+            stream_of(content)
+            stream_of("800 0 0 0 800 700 d1 0 0 800 700 re f")
+            stream_of(to_unicode)
+        ]))?
+        assert pages.len() == 1
+        assert texts_of(pages[0].text_items) == ["حوكمة", "حوكمة", "ديسمبر"]
+    }
+}

@@ -1,0 +1,145 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+priv fn at_box(text: str, x: f32, y: f32, width: f32, height: f32, rotation: f32) -> TextItem {
+    TextItem { text: text.clone(), x, y, width, height, rotation }
+}
+
+priv fn upright(text: str, x: f32, y: f32, width: f32, height: f32) -> TextItem { at_box(text, x, y, width, height, 0.0) }
+
+priv fn texts_of(items: [TextItem]) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items { out.push(it.text.clone()) }
+    out
+}
+
+priv fn deduped(items: [TextItem]) -> Vec<str> {
+    let left = items.to_vec()
+    dedup_overlapping_items(mut left)
+    texts_of(left)
+}
+
+test "a tall line box doesn't drop the line above" {
+    // a 9pt hyphen in Cambria Math stretches its line to 50pt
+    assert deduped([
+        upright("Based upon payment history, the otherwise applicable premium shall be modified.", 72.0, 83.9, 325.6, 10.0)
+        upright("if there are no late fees in the previous 24 months. History is re-", 72.0, 74.4, 254.7, 50.2)
+        upright("evaluated at each renewal.", 72.0, 104.7, 107.6, 10.0)
+    ]).len() == 3
+}
+
+test "painting over means on the same line" {
+    assert is_same_line(upright("old", 0.0, 0.0, 10.0, 5.0), upright("new", 0.0, 0.0, 10.0, 5.0))
+    assert !is_same_line(upright("a", 72.0, 83.9, 325.6, 10.0), upright("b", 72.0, 74.4, 254.7, 50.2))
+}
+
+test "the later of two copies stays" {
+    let items: Vec<TextItem> = [upright("hello", 0.0, 0.0, 10.0, 5.0), upright("hello", 1.0, 0.0, 10.0, 5.0)]
+    dedup_overlapping_items(mut items)
+    assert items.len() == 1 && items[0].x == 1.0
+    assert deduped([upright("old", 0.0, 0.0, 10.0, 5.0), upright("new", 0.0, 0.0, 10.0, 5.0)]) == ["new"]
+}
+
+test "text apart or just touching stays" {
+    assert deduped([upright("a", 0.0, 0.0, 5.0, 5.0), upright("b", 100.0, 100.0, 5.0, 5.0)]).len() == 2
+    assert deduped([upright("aaa", 0.0, 0.0, 10.0, 5.0), upright("bbb", 9.0, 0.0, 10.0, 5.0)]).len() == 2
+    assert deduped([]).is_empty()
+    assert deduped([upright("x", 0.0, 0.0, 1.0, 1.0)]).len() == 1
+}
+
+test "overlapping diagonal lines stay" {
+    assert deduped([at_box("Paris has the", 0.0, 0.0, 100.0, 40.0, 51.0), at_box("eiffel tower", 5.0, 5.0, 100.0, 40.0, 51.0)]).len() == 2
+}
+
+test "leader dots are decoration" {
+    // a label painted over the dots that lead to the value in the same item
+    assert deduped([upright("....................4711000001", 48.0, 172.0, 189.6, 12.3), upright("Invoice number", 48.0, 172.0, 75.4, 12.3)]).len() == 2
+    assert deduped([
+        upright("0A1B2C-3D4E5F-6A7B8C", 176.4, 214.0, 81.6, 12.3)
+        upright("....................", 176.4, 214.0, 61.2, 12.3)
+        upright("..........................................", 48.0, 214.0, 128.4, 12.3)
+        upright("Account", 48.0, 214.0, 41.6, 12.3)
+    ]) == ["0A1B2C-3D4E5F-6A7B8C", "Account"]
+    assert deduped([upright("Intro ....... 3", 0.0, 0.0, 100.0, 10.0), upright("Intro ......... 3", 0.0, 0.0, 100.0, 10.0)]) == ["Intro ......... 3"]
+}
+
+test "short runs of dots are no leader" {
+    assert strip_leader_runs("U.S. Inc...") == "U.S. Inc..."
+    assert strip_leader_runs("Total . . . . 330") == "Total 330"
+    assert strip_leader_runs("________") == ""
+}
+
+/// The same rules, trying every pair.
+priv fn deduped_slowly(items: [TextItem]) -> Vec<TextItem> {
+    let keep = Vec.filled(items.len(), true)
+    for i in 0..items.len() {
+        for j in 0..items.len() {
+            if is_diagonal_rotation(items[i].rotation) || is_diagonal_rotation(items[j].rotation) { continue }
+            if is_dropped_for(items, i, j) || (is_pure_leader(items[i].text) && is_leader_under(items, i, j)) { keep[i] = false }
+        }
+    }
+    let out: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if keep[i] { out.push(items[i].clone()) }
+    }
+    out
+}
+
+test "looking only at neighbours finds what trying every pair does" {
+    let g = Lcg { state: 0x2545F4914F6CDD1D }
+    let words = ["a", "b", "cc", "ddd"]
+    for round in 0u64..20 {
+        let items: Vec<TextItem> = []
+        for k in 0..20 + (round * 17) % 300 {
+            let big = next_random(mut g) < 0.05
+            let slanted = next_random(mut g) < 0.1
+            let (x, y) = (next_random(mut g) * 200.0, next_random(mut g) * 3000.0)
+            let (w, h) = (4.0 + next_random(mut g) * 30.0, 4.0 + next_random(mut g) * 12.0)
+            items.push(at_box(words[k % 4], x, y, if big { 500.0 } else { w }, if big { 2000.0 } else { h }, if slanted { 51.0 } else { 0.0 }))
+        }
+        let want = deduped_slowly(items)
+        dedup_overlapping_items(mut items)
+        assert texts_of(items) == texts_of(want)
+        for i in 0..items.len() { assert items[i].x == want[i].x && items[i].y == want[i].y }
+    }
+}
+
+test "a page of 200,000 items stays quick" {
+    let n: u64 = 200000
+    let items: Vec<TextItem> = []
+    for k in 0..n {
+        // every 10th is a copy of the one before, moved a little
+        let copy = k % 10 == 0 && k > 0
+        let cell = if copy { k - 1 } else { k }
+        items.push(upright("cell", (cell % 40).to_f32() * 5.0 + (if copy { 0.3 } else { 0.0 }), (cell / 40).to_f32() * 8.0, 4.0, 6.0))
+    }
+    dedup_overlapping_items(mut items)
+    let copies = (n - 1) / 10
+    assert items.len() <= n - copies && items.len() >= n - 2 * copies
+}
+
+priv fn filtered(items: [TextItem], crop: Option<CropBox>, skip_diagonal: bool) -> Vec<str> {
+    let page = Page { page_number: 1, page_width: 100.0, page_height: 100.0, text_items: items.to_vec() }
+    apply_content_filters(mut page, crop, skip_diagonal)
+    texts_of(page.text_items)
+}
+
+test "skipping diagonal text keeps what is upright or a quarter turned" {
+    let items = [
+        at_box("upright", 10.0, 10.0, 20.0, 5.0, 0.0)
+        at_box("skewed", 10.0, 10.0, 20.0, 5.0, 2.57)
+        at_box("diagonal", 10.0, 10.0, 20.0, 5.0, 51.0)
+        at_box("landscape", 10.0, 10.0, 20.0, 5.0, 90.0)
+    ]
+    assert filtered(items, .None, true) == ["upright", "landscape"]
+    assert filtered(items, .None, false).len() == 4
+}
+
+test "a crop box keeps only what is wholly inside" {
+    let items = [
+        upright("left", 10.0, 10.0, 20.0, 5.0)
+        upright("across", 45.0, 10.0, 20.0, 5.0)
+        upright("right", 60.0, 10.0, 20.0, 5.0)
+    ]
+    assert filtered(items, .Some(CropBox { top: 0.0, right: 0.0, bottom: 0.0, left: 0.5 }), false) == ["right"]
+}

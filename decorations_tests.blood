@@ -1,0 +1,38 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+priv fn word_item(fill: Option<str>) -> TextItem {
+    TextItem { text: "word", x: 100.0, y: 100.0, width: 40.0, height: 10.0, fill_color: fill.clone() }
+}
+
+priv fn flat_line(x1: f32, x2: f32, y: f32, color: Option<str>) -> GraphicPrimitive { .Stroke { x1, y1: y, x2, y2: y, color: color.clone(), width: 0.5 } }
+
+/// Whether the lines strike through and underline an item 40 wide and 10 high at 100, 100.
+priv fn decorated(fill: Option<str>, lines: [GraphicPrimitive]) -> (bool, bool) {
+    let items: Vec<TextItem> = [word_item(fill)]
+    let styles = assign_links(mut items, [])
+    assign_text_decorations(mut items, lines, move styles)
+    (items[0].strike, items[0].underline)
+}
+
+test "a line through the middle strikes the text" {
+    assert decorated(.None, [flat_line(100.0, 140.0, 105.0, .None)]).0
+    // along the baseline, or too short
+    assert !decorated(.None, [flat_line(100.0, 140.0, 110.0, .None)]).0
+    assert !decorated(.None, [flat_line(100.0, 110.0, 105.0, .None)]).0
+}
+
+test "a dark line along the baseline underlines" {
+    assert decorated(.None, [flat_line(98.0, 142.0, 109.4, .Some("ff000000"))]).1
+}
+
+test "the white border of a covering box is no underline" {
+    let white: Option<str> = .Some("ffffffff")
+    assert !decorated(.None, [flat_line(98.0, 142.0, 109.4, white), flat_line(98.0, 142.0, 102.5, white)]).1
+    assert !decorated(.None, [flat_line(98.0, 142.0, 109.4, .Some("00000000"))]).1
+    assert !decorated(.None, [flat_line(98.0, 142.0, 105.0, white)]).0
+}
+
+test "a white line underlines white text" {
+    assert decorated(.Some("ffffffff"), [flat_line(98.0, 142.0, 109.4, .Some("ffffffff"))]).1
+}

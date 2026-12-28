@@ -1,0 +1,96 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/encoding_repair.rs.
+namespace bloodparse;
+
+const RUSSIAN: str = "Монтаж конвектора. Этот конвектор может быть установлен в любом помещении: в ванных комнатах при условии, что человек не прикасается к нему."
+const UKRAINIAN: str = "Ідеологічне підґрунтя інформаційного суспільства: вплив, тому гроші, титули, слава тут не мають значення. До речі, думка її є цікавою."
+
+/// The Windows-1251 bytes of `s`, read as Windows-1252.
+priv fn as_mojibake(s: str) -> str {
+    let t = encoding_tables()
+    let out: Vec<u32> = []
+    for c in to_chars(s) {
+        if c >= 0x0410 && c <= 0x044F {
+            out.push(c - 0x0410 + 0xC0)
+        } else if t.cp1251.find_index({ x => x == c }) is .Some(i) {
+            out.push(if i < 32 { t.c1[i] } else { 0x80 + i.to_u32() })
+        } else {
+            out.push(c)
+        }
+    }
+    from_chars(out)
+}
+
+test "windows-1251 text read as latin-1 round trips" {
+    let t = encoding_tables()
+    for s in [RUSSIAN, UKRAINIAN] {
+        let bad = as_mojibake(s)
+        assert bad != s
+        assert is_cp1251_mojibake(t, bad)
+        assert apply_encoding_fix(t, .Cp1251, bad) == s
+    }
+}
+
+test "the greek shift round trips" {
+    let s = "ΕΛΛΗΝΙΚΗ ΔΗΜΟΚΡΑΤΙΑ ΝΟΜΟΣ ΗΜΑΘΙΑΣ ΔΗΜΟΣ ΗΡΩΙΚΗΣ ΠΟΛΕΩΣ ΝΑΟΥΣΑΣ ΦΥΣΙΟΛΟΓΙΑ"
+    let shifted: Vec<u32> = []
+    for c in to_chars(s) { shifted.push(if c >= 0x3A3 && c <= 0x3A5 { c - 1 } else { c }) }
+    let bad = from_chars(shifted)
+    assert is_greek_shifted(bad)
+    assert apply_encoding_fix(encoding_tables(), .GreekShift, bad) == s
+    assert !is_greek_shifted(s)
+}
+
+test "clean text is not repaired" {
+    let t = encoding_tables()
+    let clean = [
+        "Événement créé à l'été : élève, théâtre, déjà réglé, frère aîné, où ça ? Très âgé.",
+        "Tiếng Việt có rất nhiều dấu: được, đã, đến, để, là, và, các, những, một, người.",
+        "Þetta er íslenska: það, ég, þú, hún, við, þið, þeir, þær, þau, áður, síðan, núna.",
+        "ÀÉÎÕÜ ÇÑ ÆØÅ ÀÉÎÕÜ ÇÑ ÆØÅ ÀÉÎÕÜ ÇÑ ÆØÅ ÀÉÎÕÜ ÇÑ ÆØÅ ÀÉÎÕÜ ÇÑ ÆØÅ ÀÉÎÕÜ",
+        // Armenian read as Latin-1: garbled, but not Windows-1251
+        "ÐÐ ï³ñ³Íù³ÛÇÝ Ï³é³í³ñÙ³Ý ¨ ½³ñ·³óÙ³Ý Ý³Ë³ñ³ñáõÃÛáõÝ",
+        RUSSIAN,
+        "ΕΛΛΗΝΙΚΗ ΔΗΜΟΚΡΑΤΙΑ ΝΟΜΟΣ ΗΜΑΘΙΑΣ ΥΠΟΥΡΓΕΙΟ",
+        "وزيادة على هذا، لم يعالج الفضيل قضايا وطنه فحسب، فقد كان غيره متأثرا بالمدرسة",
+    ]
+    for c in clean {
+        let text = "$c\n".repeat(8)
+        assert !is_cp1251_mojibake(t, text)
+        assert !is_greek_shifted(text)
+        assert !is_cp1252_as_macroman(text)
+    }
+}
+
+test "windows-1252 text read as mac roman round trips" {
+    let bad = "Gosselin, AndrÈ\nGreen, The Hon./Líhon. J. Derek\nOíBrien, Patrick\nPichard, FranÁois\nLÈger, AurËle\nSerrÈ, BenoÓt"
+    assert is_cp1252_as_macroman(bad)
+    let good = apply_encoding_fix(encoding_tables(), .MacRoman, bad)
+    assert good == "Gosselin, André\nGreen, The Hon./L’hon. J. Derek\nO’Brien, Patrick\nPichard, François\nLéger, Aurèle\nSerré, Benoît"
+    assert !is_cp1252_as_macroman(good)
+}
+
+test "repairs only the broken font" {
+    let items = [
+        TextItem { text: "Résumé of the café menu, déjà vu.", font_name: .Some("Helvetica") }
+        TextItem { text: as_mojibake(RUSSIAN), font_name: .Some("Pragmatica") }
+    ]
+    let list: Vec<TextItem> = []
+    for it in items { list.push(it.clone()) }
+    assert repair_text_items(mut list) == 1
+    assert list[0].text == "Résumé of the café menu, déjà vu."
+    assert list[1].text == RUSSIAN
+}
+
+test "word boxes are repaired with their item" {
+    let words: Vec<WordBox> = []
+    for w in ["Gosselin,", "AndrÈ;", "OíBrien;", "FranÁois"] {
+        words.push(WordBox { text: w.clone(), x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+    }
+    let items: Vec<TextItem> = []
+    items.push(TextItem { text: "Gosselin, AndrÈ; OíBrien; FranÁois", font_name: .Some("TimesNewRoman"), words })
+    assert repair_text_items(mut items) == 1
+    assert items[0].text == "Gosselin, André; O’Brien; François"
+    let texts: Vec<str> = []
+    for w in items[0].words { texts.push(w.text.clone()) }
+    assert std.text.join(texts, "|") == "Gosselin,|André;|O’Brien;|François"
+}

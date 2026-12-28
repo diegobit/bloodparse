@@ -1,0 +1,248 @@
+/// A page's geometry, and what lies on it besides its characters. Ported from LiteParse
+/// crates/pdfium/src/page.rs, page_object.rs and text_page.rs.
+namespace bloodparse;
+
+/// A loaded page's measures.
+@derive(Copy)
+pub struct PageGeometry {
+    /// The part of the page that shows, in the page's own units.
+    view_box: RectF
+    /// Quarter turns clockwise.
+    rotation: i32
+    /// The size on screen in points, turned as shown.
+    width: f32
+    height: f32
+    /// From the page's units (y up) to points on screen (y down).
+    view: Matrix
+    /// The size in whole pixels that PDFium is asked to map to, and pixels per point.
+    size_x: i32
+    size_y: i32
+    scale: f32
+}
+
+pub fn read_geometry(page: PageH) -> PageGeometry needs { Pdfium } {
+    let unit = Pdfium.user_unit(page)
+    let user_unit = if unit >= 1.0 && unit.is_finite() { unit } else { 1.0 }
+    let view_box = RectF {}
+    if Pdfium.bounding_box(page, mut view_box) == 0 {
+        view_box = RectF { left: 0.0, top: Pdfium.height(page), right: Pdfium.width(page), bottom: 0.0 }
+    }
+    let rotation = Pdfium.rotation(page)
+    let width = view_box.width().abs() * user_unit
+    let height = view_box.tall() * user_unit
+    if rotation == 1 || rotation == 3 { std.mem.swap(mut width, mut height) }
+    // PDFium maps to whole pixels, so ask for a page 1000 times as large, or as large as fits
+    let mult = std.f32.min(1000.0, (0x7FFFFFFFi32 / 4).to_f32() / width.max(height).max(1.0))
+    let size_x = (width * mult).round().to_i32()
+    let size_y = (height * mult).round().to_i32()
+    let g = PageGeometry { view_box, rotation, width, height, view: Matrix {}, size_x, size_y, scale: mult }
+    with_view_of(page, g)
+}
+
+/// `g` with the way `page` maps to the screen now. Flattening can change a page's box, where the
+/// crop box reaches past the page. LiteParse maps the new box to the old size, so text on such a
+/// page is squeezed a little; so is it here.
+pub fn with_view_of(page: PageH, g: PageGeometry) -> PageGeometry needs { Pdfium } {
+    let (ox, oy) = device_point(page, g.size_x, g.size_y, g.scale, 0.0, 0.0)
+    let (xx, xy) = device_point(page, g.size_x, g.size_y, g.scale, 1.0, 0.0)
+    let (yx, yy) = device_point(page, g.size_x, g.size_y, g.scale, 0.0, 1.0)
+    PageGeometry { view: Matrix { a: xx - ox, b: xy - oy, c: yx - ox, d: yy - oy, e: ox, f: oy }, ..g }
+}
+
+priv fn device_point(page: PageH, size_x: i32, size_y: i32, mult: f32, x: f64, y: f64) -> (f32, f32) needs { Pdfium } {
+    let (dx, dy) = (0i32, 0i32)
+    let _ = Pdfium.to_device(page, 0, 0, size_x, size_y, 0, x, y, mut dx, mut dy)
+    (dx.to_f32() / mult, dy.to_f32() / mult)
+}
+
+/// A box on the page in viewport points, each corner mapped by PDFium as LiteParse does it.
+/// `view` gives the same to within its rounding.
+pub fn to_viewport(page: PageH, g: PageGeometry, r: RectF) -> RectF needs { Pdfium } {
+    let (ax, ay) = device_point(page, g.size_x, g.size_y, g.scale, r.left.to_f64(), r.bottom.to_f64())
+    let (bx, by) = device_point(page, g.size_x, g.size_y, g.scale, r.right.to_f64(), r.top.to_f64())
+    RectF { left: ax.min(bx), top: ay.min(by), right: ax.max(bx), bottom: ay.max(by) }
+}
+
+/// All characters of a page.
+pub fn read_chars(text: TextH) -> Vec<RawChar> needs { Pdfium } {
+    let n = Pdfium.count_chars(text)
+    if n <= 0 { return [] }
+    let chars = Vec.filled(n.to_u64(), RawChar {})
+    let got = Pdfium.char_batch(text, 0, n, mut chars)
+    chars.truncate(std.num.max(got, 0).to_u64())
+    chars
+}
+
+/// Whether the document asks to be shown right to left.
+pub fn reads_right_to_left(doc: Doc) -> bool needs { Pdfium } {
+    let buf = Vec.filled(16, 0u8)
+    let n = Pdfium.viewer_name(doc, c"Direction", mut buf)
+    n == 4 && buf[0] == 'R' && buf[1] == '2' && buf[2] == 'L'
+}
+
+pub fn object_bounds(obj: ObjH) -> Option<RectF> needs { Pdfium } {
+    let r = RectF {}
+    if Pdfium.object_bounds(obj, mut r.left, mut r.bottom, mut r.right, mut r.top) != 0 { .Some(r) } else { .None }
+}
+
+pub fn object_matrix(obj: ObjH) -> Option<Matrix> needs { Pdfium } {
+    let m = Matrix {}
+    if Pdfium.object_matrix(obj, mut m) != 0 { .Some(m) } else { .None }
+}
+
+/// The page's objects in the order they are drawn, without those inside forms.
+pub fn page_objects(page: PageH) -> Vec<ObjH> needs { Pdfium } {
+    let out: Vec<ObjH> = []
+    for i in 0..Pdfium.count_objects(page) {
+        if Pdfium.object(page, i) is .Some(o) { out.push(o) }
+    }
+    out
+}
+
+pub fn form_objects(form: ObjH) -> Vec<ObjH> needs { Pdfium } {
+    let out: Vec<ObjH> = []
+    for i in 0..Pdfium.form_count(form) {
+        if Pdfium.form_object(form, i.to_u64()) is .Some(o) { out.push(o) }
+    }
+    out
+}
+
+/// What a path does at a point: PDFium's segment types.
+const SEG_LINE: i32 = 0
+const SEG_CURVE: i32 = 1
+const SEG_MOVE: i32 = 2
+
+@derive(Copy)
+pub struct Segment { kind: i32, x: f32, y: f32, close: bool }
+
+priv fn read_segment(s: SegmentH) -> Option<Segment> needs { Pdfium } {
+    let (x, y) = (0f32, 0f32)
+    if Pdfium.segment_point(s, mut x, mut y) == 0 { return .None }
+    .Some(Segment { kind: Pdfium.segment_type(s), x, y, close: Pdfium.segment_close(s) != 0 })
+}
+
+/// The paths an object is clipped by, in the units of the form it is in. `.None` when they
+/// can't be read, or have more than 1024 points.
+pub fn object_clip_paths(obj: ObjH) -> Option<Vec<Vec<Segment>>> needs { Pdfium } {
+    let clip = Pdfium.object_clip(obj)?
+    let count = Pdfium.clip_count(clip)
+    if count == -1 { return .Some([]) }
+    if count < 0 || count > 1024 { return .None }
+    let out: Vec<Vec<Segment>> = []
+    let room: i32 = 1024
+    for p in 0..count {
+        let n = Pdfium.clip_count_segments(clip, p)
+        if n < 0 || n > room { return .None }
+        room -= n
+        let path: Vec<Segment> = []
+        for i in 0..n { path.push(read_segment(Pdfium.clip_segment(clip, p, i)?)?) }
+        out.push(path)
+    }
+    .Some(out)
+}
+
+/// The text that marks around the object say it stands for, from the innermost that has one.
+pub fn object_actual_text(obj: ObjH) -> Option<str> needs { Pdfium } {
+    let n = Pdfium.object_count_marks(obj)
+    for k in 0..std.num.max(n, 0) {
+        let .Some(mark) = Pdfium.object_mark(obj, (n - 1 - k).to_u64()) else { continue }
+        let none: Vec<u8> = []
+        let len: u64 = 0
+        if Pdfium.mark_blob(mark, c"ActualText", mut none, mut len) == 0 { continue }
+        let buf = Vec.filled(len, 0u8)
+        if Pdfium.mark_blob(mark, c"ActualText", mut buf, mut len) == 0 { continue }
+        buf.truncate(len)
+        return .Some(pdf_text(buf))
+    }
+    .None
+}
+
+/// A PDF text string: UTF-16 or UTF-8 after its byte order mark, else a byte per character.
+priv fn pdf_text(b: [u8]) -> str {
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { return std.text.from_utf8_lossy(b[3..]) }
+    let out: Vec<u32> = []
+    if b.len() < 2 || b[0] != 0xFE || b[1] != 0xFF {
+        for c in b { out.push(c.to_u32()) }
+        return from_chars(out)
+    }
+    let i: u64 = 2
+    while i + 1 < b.len() {
+        let u = (b[i].to_u32() << 8) | b[i + 1].to_u32()
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len() {
+            let low = (b[i].to_u32() << 8) | b[i + 1].to_u32()
+            if low >= 0xDC00 && low < 0xE000 {
+                u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        out.push(if is_valid_char(u) { u } else { 0xFFFD })
+    }
+    from_chars(out)
+}
+
+/// The text PDFium writes in UTF-16, low byte first, without the zero at its end.
+pub fn wide_text(b: [u8]) -> str {
+    let big: Vec<u8> = [0xFE, 0xFF]
+    let end = b.len() / 2 * 2
+    while end >= 2 && b[end - 1] == 0 && b[end - 2] == 0 { end -= 2 }
+    for i in 0..end / 2 {
+        big.push(b[2 * i + 1])
+        big.push(b[2 * i])
+    }
+    pdf_text(big)
+}
+
+/// The glyphs a text object draws, in that order, in the object's own units.
+pub fn object_glyphs(obj: ObjH) -> Option<Vec<RawGlyph>> needs { Pdfium } {
+    if Pdfium.object_type(obj) != OBJ_TEXT { return .None }
+    let n = Pdfium.text_count_glyphs(obj)
+    if n < 0 { return .None }
+    let out = Vec.filled(n.to_u64(), RawGlyph {})
+    if n > 0 && Pdfium.text_glyphs(obj, 0, n, mut out) != n { return .None }
+    .Some(out)
+}
+
+/// Word spaces that PDFium leaves out of the page's text. Word draws the space after a heading
+/// number as an object of its own; where the font's space has no outline, PDFium drops it, and
+/// "51-8.1 Savings" loses its space. The dropped object still tells that a word ends there.
+@derive(Default)
+pub struct DroppedSpaces {
+    read: bool = false
+    spaces: Vec<DroppedSpace> = []
+    /// The place of each text object in the order they are drawn, by its id.
+    order: Map<u64, u64> = Map.new()
+}
+
+@derive(Copy)
+pub struct DroppedSpace { x: f32, y: f32, index: u64 }
+
+/// Whether a dropped space lies on `baseline` (give or take `tolerance`) after `left` and up
+/// to `right`, drawn between the objects `prev` and `next`. The page is read on first use.
+pub fn DroppedSpaces.between(mut d: DroppedSpaces, page: PageH, view: Matrix, baseline: f32, tolerance: f32, left: f32, right: f32, prev: u64, next: u64) -> bool needs { Pdfium } {
+    if !d.read { read_dropped_spaces(mut d, page, view) }
+    let .Some(first) = d.order.lookup(prev) else { return false }
+    let .Some(last) = d.order.lookup(next) else { return false }
+    d.spaces.any { s =>
+        s.y >= baseline - tolerance && s.y <= baseline + tolerance && s.x > left && s.x <= right
+            && first < s.index && s.index < last
+    }
+}
+
+priv fn read_dropped_spaces(mut d: DroppedSpaces, page: PageH, view: Matrix) needs { Pdfium } {
+    d.read = true
+    for i in 0..Pdfium.count_objects(page) {
+        let .Some(obj) = Pdfium.object(page, i) else { continue }
+        if Pdfium.object_type(obj) != OBJ_TEXT { continue }
+        d.order.insert(obj.id(), i.to_u64())
+        let .Some(b) = object_bounds(obj) else { continue }
+        if b.width().abs() >= 0.01 || b.tall() >= 0.01 || Pdfium.text_count_glyphs(obj) <= 0 { continue }
+        // one that stands for something else, such as a soft hyphen or a thin space, ends no word
+        if object_actual_text(obj) is .Some(t) {
+            let cs = to_chars(t)
+            if cs.is_empty() || (cs.any { c => !is_whitespace(c) || is_thin_space(c) }) { continue }
+        }
+        let (x, y) = view.apply(b.left, b.bottom)
+        d.spaces.push(DroppedSpace { x, y, index: i.to_u64() })
+    }
+}

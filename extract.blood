@@ -1,0 +1,398 @@
+/// The page's text as items: characters joined into runs by where they stand, not by PDFium's
+/// own text rectangles, which end at every change of font. Ported from LiteParse
+/// crates/liteparse/src/extract.rs.
+namespace bloodparse;
+
+/// A gap this wide always ends an item: the next column.
+const MAX_INLINE_GAP: f32 = 15.0
+
+/// What to do besides joining characters.
+@derive(Copy)
+pub struct ExtractOptions {
+    emit_word_boxes: bool = false
+    /// Keep character codes, and end items at the spaces PDFium makes up.
+    text_metadata: bool = false
+    /// End items where small raised or lowered type starts or ends, so Markdown can mark it.
+    split_scripts: bool = false
+    keep_clipped_text: bool = false
+    /// Keep curly quotes and dashes.
+    preserve_punctuation: bool = false
+}
+
+/// One step of reading a page that is not read in PDFium's order.
+@derive(Copy, Eq, Show)
+pub enum Step { Char(u64), Space, Break }
+
+/// What is known of a page before its characters are joined; the same for both passes.
+pub struct PageSource {
+    page: PageH
+    text: TextH
+    geometry: PageGeometry
+    options: ExtractOptions
+    /// The document asks to be shown right to left.
+    right_to_left: bool
+    chars: Vec<RawChar>
+    /// The place of each character's font in the font table.
+    fonts: Vec<Option<u64>>
+    /// Characters that clips hide.
+    hidden: Set<u64>
+    tracking: Tracking
+    skip_invisible: bool
+    garbage: Set<u64>
+    /// Composite fonts whose codes are Unicode.
+    coded: Set<u64>
+    /// The order to read the page in, `.None` for PDFium's own.
+    order: Option<Vec<Step>>
+}
+
+/// What a pass learns about the page's spaces.
+@derive(Default)
+priv struct SpaceLog {
+    /// The widths of the page's own spaces, by font name.
+    fonts: Map<str, FontSpaces> = Map.new()
+    /// This is the second pass, with the widths known from the start.
+    seeded: bool = false
+    /// Some font's spaces are set tighter than the font says.
+    tight: bool = false
+    checks: Vec<SpaceCheck> = []
+}
+
+/// A character as it is to be read: its first letter, more for a ligature, and whether the
+/// glyph itself told what it is.
+priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
+
+/// The text items of a page, in the order they are drawn.
+pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_to_left: bool, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } {
+    let chars = read_chars(text)
+    if chars.is_empty() { return [] }
+    let table = FontTable {}
+    let fonts: Vec<Option<u64>> = []
+    let composite: Vec<Option<u64>> = []
+    let odd = false
+    let coded_needed = false
+    for i in 0..chars.len() {
+        let f = table.of_char(text, i.to_i32(), chars[i].object)
+        fonts.push(f)
+        let is_composite = if f is .Some(at) { table.fonts[at].kind.is_composite() } else { false }
+        composite.push(if is_composite { f } else { .None })
+        if is_suspicious_unicode(chars[i].unicode) && !is_space_code(chars[i].unicode) { odd = true }
+        if is_composite && chars[i].is_unmapped() { coded_needed = true }
+    }
+    let clips = if options.keep_clipped_text { ObjectClips {} } else { text_clips(page) }
+    let source = PageSource {
+        page
+        text
+        geometry
+        options
+        right_to_left
+        hidden: hidden_chars(chars, clips)
+        tracking: find_tracking(chars)
+        skip_invisible: skips_invisible(chars)
+        garbage: if odd { garbage_fonts(chars, fonts) } else { Set.new() }
+        coded: if coded_needed { unicode_coded_fonts(chars, composite) } else { Set.new() }
+        order: .None
+        chars
+        fonts
+    }
+    let actual = ActualTextOrder {}
+    if (source.chars.any { c => c.kind == CHAR_ACTUAL_TEXT && (is_rtl_char(c.unicode) || is_combining_mark(c.unicode)) }) {
+        source.order = actual.line_order(page, source.chars)
+    }
+    // PDFium turns Latin runs around in right-to-left lines
+    if (source.chars.any { c => is_rtl_char(c.unicode) }) && drawn_order(text, source.chars, source.order) is .Some(o) {
+        source.order = .Some(o.clone())
+    }
+    let dropped = DroppedSpaces {}
+    let spaces = SpaceLog {}
+    let items = extract_pass(source, mut table, mut actual, mut dropped, mut spaces)
+    // Spaces set tighter than the font says show only once the page has printed a few, and the
+    // words before that have run together: read the page again with their width known.
+    if spaces.tight && needs_second_pass(spaces.checks, spaces.fonts) {
+        spaces.seeded = true
+        spaces.checks.clear()
+        items = extract_pass(source, mut table, mut actual, mut dropped, mut spaces)
+    }
+    items
+}
+
+priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { Pdfium } {
+    let items: Vec<TextItem> = []
+    let seg = SegmentBuilder.new(p.options.emit_word_boxes, p.options.text_metadata)
+    let cache = MetaCache {}
+    let glyphs = GlyphOrder {}
+    let steps = if p.order is .Some(o) { o.len() } else { p.chars.len() }
+    for step in 0..steps {
+        let i = step
+        if p.order is .Some(o) {
+            match o[step] {
+                .Char(at) => i = at
+                .Space => { seg.mark_pending_space(false, ' '); continue }
+                .Break => { seg.flush(mut items); continue }
+            }
+        }
+        if p.tracking.dropped.contains(i) { continue }
+        if p.hidden.contains(i) { seg.flush(mut items); continue }
+        let raw = p.chars[i]
+        let unicode = if actual.unicode(p.page, p.chars, i) is .Some(u) { u } else { glyphs.unicode(p.chars, i) }
+        if p.skip_invisible && raw.render_mode == 3 { continue }
+        let .Some(read) = read_char(p, mut table, mut cache, i, unicode) else { continue }
+        let c = read.c
+        if c == '\n' || c == '\r' { seg.flush(mut items); continue }
+        if is_whitespace(c) {
+            seg.mark_pending_space(raw.is_generated(), raw.code)
+            if raw.is_generated() && p.options.text_metadata { seg.flush(mut items) }
+            continue
+        }
+        if raw.is_generated() { continue }
+        // a character of an /ActualText cluster stands in the box of the whole cluster
+        let cluster = actual.cluster_box(i)
+        let loose = p.geometry.view.bounds(cluster ?? raw.loose)
+        // no height: a decoration under a dot leader
+        if loose.bottom - loose.top < 0.5 { continue }
+        load_meta(mut cache, mut table, p.text, i.to_i32(), raw.object)
+        let angle = Pdfium.char_angle(p.text, i.to_i32())
+        let rotation = char_rotation_deg(angle, cache.meta.font_size, p.geometry.rotation)
+        let frame = RunFrame.of(rotation)
+        if seg.has_content && seg.frame != frame { seg.flush(mut items) }
+        let baseline: Option<f32> = .None
+        let (ox, oy) = (0f64, 0f64)
+        if cluster.is_none() && Pdfium.char_origin(p.text, i.to_i32(), mut ox, mut oy) != 0 {
+            let (x, y) = p.geometry.view.apply(ox.to_f32(), oy.to_f32())
+            baseline = .Some(frame.y_of(x, y))
+        }
+        let strict = frame.to_frame(p.geometry.view.bounds(cluster ?? raw.ink()))
+        loose = frame.to_frame(loose)
+        let ch = SegChar {
+            c
+            loose: normalize_tall_font_box(loose, strict, baseline, cache.meta.font_em_metrics) ?? loose
+            strict
+            baseline
+            unicode: raw.unicode
+            code: raw.code
+            object: raw.object
+            unmapped: raw.is_unmapped() && !read.recovered
+            advance: 0.0
+            rotation
+        }
+        if !seg.has_content {
+            start_run(mut seg, table, ch, cache.meta)
+        } else {
+            place_char(mut seg, mut items, mut dropped, mut spaces, p, table, ch, cache.meta, i)
+        }
+        seg.append_tail(read.tail)
+    }
+    seg.flush(mut items)
+    fix_reversed_runs(mut items, seg.reversed_items)
+    // what lies wholly off the page is another page's, as in a print spread
+    let (w, h) = (p.geometry.width, p.geometry.height)
+    items.retain { it => it.x < w && it.x + it.width.max(0.1) > 0.0 && it.y < h && it.y + it.height.max(0.1) > 0.0 }
+    dedup_overlapping_items(mut items)
+    items
+}
+
+/// What character `i` reads as, `.None` when it is nothing. `unicode` is its value once the
+/// characters of its glyph are in order.
+priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: u64, unicode: u32) -> Option<ReadChar> needs { Pdfium } {
+    let raw = p.chars[i]
+    let decoded: Option<str> = if raw.is_generated() { .None } else { table.decode(p.fonts[i], p.garbage, raw, unicode) }
+    let out = ReadChar { c: unicode, tail: [], recovered: decoded.is_some() }
+    if decoded is .Some(s) {
+        let cs = to_chars(s)
+        out.c = cs[0]
+        for k in 1..cs.len() { out.tail.push(cs[k]) }
+    } else {
+        if is_sentinel(unicode) { return .None }
+        // LiteParse asks for the font here, and so takes the object's metrics from this character. A
+        // space PDFium made up, asked first, would give the object an unscaled matrix.
+        let unmapped = unicode >= 0x20 && raw.is_unmapped()
+        if unmapped { load_meta(mut cache, mut table, p.text, i.to_i32(), raw.object) }
+        if unmapped && p.fonts[i] is .Some(f) && table.fonts[f].kind.is_composite() && !p.coded.contains(f) {
+            // the code of a composite font's glyph means nothing by itself: show that it is lost
+            out.c = 0xFFFD
+        } else {
+            match unicode {
+                // what some subset fonts write for a space, a hyphen and ligatures
+                0x01 => out.c = ' '
+                0x02 => out.c = '-'
+                0x1A => { out.c = 'f'; out.tail = ['f'] }
+                0x1B => { out.c = 'f'; out.tail = ['t'] }
+                0x1C => { out.c = 'f'; out.tail = ['i'] }
+                0x1D => { out.c = 'T'; out.tail = ['h'] }
+                0x1E => { out.c = 'f'; out.tail = ['f', 'i'] }
+                0x1F => { out.c = 'f'; out.tail = ['l'] }
+                _ => out.c = whole_char(p.chars, i, unicode)?
+            }
+        }
+    }
+    out.c = normalize_punct(out.c, p.options.preserve_punctuation)
+    if decoded.is_none() && out.tail.is_empty() {
+        if is_misread_ti(p.chars, i, out.c) {
+            out.c = 't'
+            out.tail = ['i']
+        } else if is_misread_ft(p.chars, i, out.c) {
+            out.c = 'f'
+            out.tail = ['t']
+        }
+    }
+    out.c = greek_mu(p.chars, i, out.c)
+    let wing = wingdings_char(out.c)
+    let zapf = zapf_dingbats_char(out.c)
+    if wing.is_some() || zapf.is_some() {
+        load_meta(mut cache, mut table, p.text, i.to_i32(), raw.object)
+        if cache.meta.font_name is .Some(name) {
+            if wing is .Some(w) && is_wingdings_font(name) { out.c = w } else if zapf is .Some(z) && is_zapf_dingbats_font(name) { out.c = z }
+        }
+    }
+    .Some(out)
+}
+
+priv fn start_run(mut seg: SegmentBuilder, table: FontTable, ch: SegChar, meta: ObjTextMeta) needs { Pdfium } {
+    let size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
+    seg.start(SegChar { advance: table.advance(meta.font, ch.code, size), ..ch }, meta)
+}
+
+priv fn append_char(mut seg: SegmentBuilder, table: FontTable, ch: SegChar) needs { Pdfium } {
+    seg.push_char(SegChar { advance: table.advance(seg.font, ch.code, seg.font_size), ..ch })
+}
+
+/// Whether a letter that went back against the writing direction did so to start another line.
+@derive(Copy)
+priv struct LineStep { changed: bool, reversed: bool }
+
+priv fn line_step(seg: SegmentBuilder, ch: SegChar, gap: f32, y_overlap: bool, right_to_left: bool) -> LineStep {
+    let c = ch.c
+    let mark = is_combining_mark(c)
+    let upright = seg.rotation.abs() < 1.0
+    let width = seg.right - seg.left
+    let em = seg.font_size.max((seg.bottom - seg.top).abs())
+    // Kerning and overhang stay inside a glyph; three widths of one (at least half an em each)
+    // back is another place.
+    let char_w = seg.avg_char_width().max(width / seg.char_count.to_f32()).max(em * 0.5)
+    let far_back = char_w > 0.0 && gap < 0.0 - char_w * 3.0 && !mark
+    // In a document shown right to left, PDFium gives the pieces of a left-to-right line back to
+    // front ("W.I.S.E.-CSI" as ".-E.S.I.WCSI"): a glyph that ends before the run begins is one.
+    let mid = (ch.strict.top + ch.strict.bottom) / 2.0
+    let reversed = right_to_left && !seg.dir_is_rtl(c) && !is_rtl_char(c)
+        && !is_rtl_char(seg.text[seg.text.len() - 1]) && !mark && upright
+        && ch.strict.right > ch.strict.left && ch.strict.right <= seg.left.min(seg.last_strict.left) + 0.25
+        && y_overlap && mid >= seg.top && mid <= seg.bottom
+    let jump = (width > 20.0 && gap < 0.0 - width * 0.5) || far_back || reversed
+    // the characters of one glyph share its box
+    if ch.strict.left == seg.last_strict.left && ch.strict.right == seg.last_strict.right {
+        return LineStep { changed: false, reversed }
+    }
+    // Some producers draw right-to-left words left to right: each letter starts where the one
+    // before ends. The run is turned around when it is done.
+    if seg.dir_rtl is .Some(true) && is_rtl_char(c) && !mark && y_overlap
+        && (ch.strict.left - seg.last_strict.right).abs() < (0.25 * em).max(0.5) && ch.strict.right > ch.strict.left {
+        return LineStep { changed: false, reversed }
+    }
+    // a mark sits above or below its letter by design
+    if mark { return LineStep { changed: jump, reversed } }
+    // a line set a few points above or below, at the same size
+    let height = ch.loose.tall()
+    let last = seg.last_height
+    let same_size = last > 0.0 && height > last * 0.9 && last > height * 0.9
+    let step = false
+    if upright && same_size && ch.baseline is .Some(b) && seg.last_baseline is .Some(before) {
+        step = (b - before).abs() > 0.4 * height.min(last)
+    }
+    let below = ch.strict.top > seg.last_strict.bottom
+    LineStep {
+        changed: ch.strict.top > seg.last_strict.bottom + 2.0 || (below && gap < -5.0) || jump || step
+        reversed
+    }
+}
+
+/// Whether a dot leader starts or ends here, so "Total . . . . 330,100" is no single item.
+priv fn is_leader_break(seg: SegmentBuilder, c: u32, gap: f32) -> bool {
+    let content = seg.has_non_dot_content()
+    if seg.pending_space { return if c == '.' { content } else { !content && seg.char_count >= 3 } }
+    // the dots of a leader stand apart; the period of "Sci." about one width from its word
+    if c == '.' { content && gap > seg.avg_char_width() * 2.0 } else { !content && seg.char_count >= 4 }
+}
+
+/// Whether the type changes size and moves up or down, as at a footnote mark. A change of size
+/// alone is none: producers draw the same text with different sizes and matrices.
+priv fn is_script_step(seg: SegmentBuilder, ch: SegChar, meta: ObjTextMeta) -> bool {
+    let .Some(before) = seg.font_height else { return false }
+    let .Some(scale) = meta.scale_y else { return false }
+    let here = meta.font_size * scale
+    let tall = (seg.bottom - seg.top).abs().max(ch.strict.bottom - ch.strict.top)
+    meta.font_size > 0.0 && (ch.strict.bottom - seg.last_strict.bottom).abs() > 0.15 * tall
+        && before > 0.0 && here > 0.0 && (here < before * 0.78 || before < here * 0.78)
+}
+
+/// Adds a character to the run, or ends the run and starts another with it.
+priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut dropped: DroppedSpaces, mut spaces: SpaceLog, p: PageSource, table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { Pdfium } {
+    let c = ch.c
+    let y_overlap = ch.loose.top < seg.bottom + 2.0 && ch.loose.bottom > seg.top - 2.0
+    let gap = seg.gap_to(ch.strict, c)
+    let line = line_step(seg, ch, gap, y_overlap, p.right_to_left)
+    let break_here = !y_overlap || line.changed || gap >= MAX_INLINE_GAP || is_leader_break(seg, c, gap)
+    let script = p.options.split_scripts && is_script_step(seg, ch, meta)
+    seg.pending_weight_run = .None
+    // a change of weight keeps the item whole; its pieces are told apart
+    if p.options.split_scripts && seg.switches_weight(meta) {
+        seg.pending_weight_run = .Some(WeightRun {
+            start: 0
+            left: ch.loose.left
+            prev_right: 0.0
+            font_name: meta.font_name.clone()
+            font_weight: meta.font_weight
+            font_flags: meta.font_flags
+        })
+    }
+    if break_here || script {
+        let host: Option<(f32, f32)> = .None
+        if !break_here && ch.loose.tall() < 0.85 * (seg.bottom - seg.top).abs() { host = .Some((seg.top, seg.bottom)) }
+        if line.reversed { seg.reversed = true }
+        seg.flush(mut items)
+        start_run(mut seg, table, ch, meta)
+        seg.host_band = host
+        seg.reversed = line.reversed
+        return
+    }
+    let em = ch.loose.tall()
+    let between_letters = is_ascii_alnum(c) && is_ascii_alnum(seg.text[seg.text.len() - 1])
+    if seg.pending_space {
+        if gap > seg.avg_char_width() * 2.2 {
+            seg.flush(mut items)
+            start_run(mut seg, table, ch, meta)
+            return
+        }
+        let width = seg.loose_gap_to(ch.strict, c)
+        if !spaces.seeded && between_letters && em > 0.0 && width > 0.0 && seg.font_name is .Some(name) {
+            if !spaces.fonts.contains(name) { spaces.fonts.insert(name.clone(), FontSpaces {}) }
+            spaces.fonts.modify(name) { mut s => s.push(width / em) }
+        }
+        seg.commit_pending_space()
+        append_char(mut seg, table, ch)
+        return
+    }
+    // PDFium sometimes leaves out the space between two words. The gap is measured between
+    // advances, so kerning and overhang don't count, less the line's letter spacing.
+    let space_w = if meta.font_space_width is .Some(w) { w * em } else { 0.0 }
+    let loose_gap = seg.loose_gap_to(ch.strict, c).max(seg.loose_gap_to(ch.loose, c)) - (p.tracking.spacing.lookup(i) ?? 0.0) * em
+    let (threshold, tight) = font_space_threshold(spaces.fonts, seg.font_name, space_w, em)
+    if tight { spaces.tight = true }
+    let recovered = between_letters && threshold > 0.0 && loose_gap > threshold
+    if !spaces.seeded && between_letters && (recovered || (em > 0.0 && loose_gap > 0.12 * em)) && seg.font_name is .Some(name) {
+        spaces.checks.push(SpaceCheck { font: name.clone(), gap: loose_gap, em, space_w, recovered })
+    }
+    if recovered || is_space_dropped(seg, mut dropped, p, ch, loose_gap, em) {
+        seg.text.push(' ')
+        seg.break_word()
+    }
+    append_char(mut seg, table, ch)
+}
+
+priv fn is_ascii_alnum(c: u32) -> bool { is_ascii_digit(c) || is_ascii_letter(c) }
+
+/// Whether the page draws a space between the run and `ch` that PDFium left out.
+priv fn is_space_dropped(seg: SegmentBuilder, mut dropped: DroppedSpaces, p: PageSource, ch: SegChar, gap: f32, em: f32) -> bool needs { Pdfium } {
+    let .Some(b) = ch.baseline else { return false }
+    if gap <= 0.0 || seg.last_object == ch.object || seg.last_object == 0 || ch.object == 0 { return false }
+    if seg.rotation.abs() >= 1.0 || seg.dir_is_rtl(ch.c) { return false }
+    dropped.between(p.page, p.geometry.view, b, 0.2 * em, seg.last_loose.left, ch.loose.left.min(ch.strict.left), seg.last_object, ch.object)
+}
