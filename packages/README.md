@@ -19,12 +19,12 @@ To test while you change them, run `scripts/build_packages.sh engine` once for e
 ```
 
 ## How they work
-`bloodparse serve` reads requests from stdin and answers on stdout; `serve.blood` describes them and `library_json.blood`
+`bloodparse serve` reads requests from stdin and answers on stdout; `program/serve.blood` describes them and `library_json.blood`
 what an answer holds. A call starts one, which takes about 10 ms, and ends it. A pool keeps some running, and kills one
 whose parse takes too long.
 
 The program ends when nobody can read its answers any more, however its caller ended and also in the middle of a parse
-(`caller_watch.blood`). A LibreOffice that it had started for an Office file is stopped a few seconds later.
+(`program/caller_watch.blood`). A LibreOffice that it had started for an Office file is stopped a few seconds later.
 
 After a `fork`, a Python process leaves the programs of its parent alone, and its pools start others. What was opened
 before with `parse_batches` can't be read on in the child. A program that can't be started, such as when no file
@@ -72,18 +72,8 @@ rm -r node_modules/@llamaindex/liteparse-*    # an older release, which it would
 - In Node, text items without `words` are accepted by `parsePages` and `searchItems`.
 - `num_workers` counts the cores the process may use, but not a container's limit on processor time, by default.
 
-## The name
-`bloodparse` is a working name. For another, change:
-
-- `python/pyproject.toml`: `name`, the command under `project.scripts`, and the folder `bloodparse`, which stands there three
-  more times;
-- the folder `python/bloodparse`, `_DISTRIBUTION` in its `__init__.py`, and the path in `python/hatch_build.py`;
-- `node/package.json` and its lock file: `name` and `bin`;
-- the imports in `python/tests` and `node/tests`, and the paths in `scripts/build_packages.sh`, `scripts/test_packages.sh`,
-  `scripts/compare_packages.py` and `.gitignore`;
-- both READMEs;
-- for Blood: `name` in `package.blood`, `program/package.blood` and `wasm/package.blood`, the namespace of each file, and `blood`.
-
-The version is in `python/pyproject.toml`, `node/package.json`, `program/commands.blood`, `package.blood` and
-`blood/sample/package.blood`; `scripts/test_packages.sh` and `scripts/test_blood_package.sh` check that they agree. `"private": true` in `package.json` and the classifier `Private :: Do Not Upload` keep npm and PyPI from
-accepting an upload by mistake.
+## The version
+It is in `python/pyproject.toml`, `node/package.json`, `program/commands.blood`, `package.blood` and
+`blood/sample/package.blood`; `scripts/test_packages.sh` and `scripts/test_blood_package.sh` check that they agree.
+`"private": true` in `package.json` and the classifier `Private :: Do Not Upload` keep npm and PyPI from accepting an upload by
+mistake.

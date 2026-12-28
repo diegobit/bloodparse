@@ -42,9 +42,12 @@
 
 ## Quick start
 
-You need Clang 16 or later, CMake and Rust. The setup script gets the rest: Blood, PDFium, Tesseract and resvg.
+You need Linux on x86-64 with Git, Python 3, Clang 16 or later, CMake and [Rust](https://rustup.rs). The setup script gets the
+rest: Blood, PDFium, Tesseract and resvg. It takes a few minutes the first time.
 
 ```sh
+git clone https://github.com/doug-andrade/bloodparse
+cd bloodparse
 scripts/setup.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
@@ -116,6 +119,12 @@ checked against them.
   [Use a tunnel instead](docs/usage.md#with-a-server).
 - **Limit time and memory for SVG files from strangers.** Some made-up ones never finish or fill the memory.
   [More on pictures](docs/usage.md#pictures).
+
+## Give blood
+
+Bug reports are welcome, above all a document that comes out differently than in LiteParse.
+[CONTRIBUTING.md](CONTRIBUTING.md) has how to build, check and send a change, and [CHANGELOG.md](CHANGELOG.md) what is new.
+Report a security problem [in private](SECURITY.md), not in an issue.
 
 ## Donors
 

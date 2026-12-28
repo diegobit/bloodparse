@@ -1,0 +1,23 @@
+# Changelog
+
+What a user would notice, newest first. Nothing has been released yet: until then, everything is under "Unreleased", and
+names and options can still change. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Unreleased
+A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md) has what is missing.
+
+### Added
+- `parse` and `batch-parse`: PDF to text, JSON and Markdown, with layout, tables, headings, lists, links, bookmarks and math set
+  by TeX
+- OCR for pages that need it: built-in Tesseract, a server of your own, or ocria-nano if you have its models
+- `is-complex` and `--complexity`: which pages need OCR, and why
+- `screenshot`: pages as PNG files
+- Office files, through LibreOffice, and PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files
+- Extras: annotations, form fields, the structure tree, vector graphics, XFA packets and image files
+- `--table-model`: tables found by a neural network in LiteParse's format. No weights come with it
+- Packages for Python, Node and the browser, to build yourself, and a library for other Blood projects
+
+### Different from LiteParse
+- Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
+- SVG files don't show pictures from other files, unless `--svg-linked-pictures` is given
+- Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")

@@ -1,0 +1,62 @@
+# How bloodparse is built
+
+A parse is a chain of steps, each of which hands plain values to the next. PDFium is behind one layer, so another PDF reader could
+take its place. Most files are ports: the comment at the top of each says what it does and which Rust file it comes from.
+
+The folder itself is the library, a package that other Blood projects can use. `program` has the command line program and
+`wasm` the WebAssembly module, each a package of its own (`workspace.blood`). They hold what Blood refuses in a library that
+others fetch, such as calling functions by their address.
+
+## A parse, step by step
+`parser.blood` runs the steps in this order.
+
+1. **Make a PDF of it.** `file_type.blood` tells what the file is. LibreOffice turns Office files into a PDF
+   (`office_files.blood`), and pictures become a PDF of one page (`image_pdf.blood`, with `picture_pixels.blood`, `tiff.blood`,
+   `fax.blood` and `resvg.blood`).
+2. **Read the pages.** `extract.blood` joins characters into text items with a place, a font and a style. `page_text.blood`,
+   `segment.blood`, `dedup.blood`, `text_clip.blood`, `encoding_repair.blood` and `tex_math.blood` do parts of it, and
+   `page_objects.blood` reads lines, images and links.
+3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, `ocr_engine.blood` has them read, and `ocr_merge.blood`
+   puts the results among the page's own text.
+4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
+   lines (`lines.blood`) and draws them on a grid of characters (`grid.blood`).
+5. **Table model,** only if there is one: `table_model_stage.blood`.
+6. **Output.** Text and JSON come straight from the layout (`output_text.blood`, `output_json.blood`). Markdown first turns
+   each page into blocks (`page_markdown.blood`, `page_blocks.blood`, `region_blocks.blood`) and then writes them
+   (`markdown_writer.blood`).
+
+## Where to look
+
+| For | Files |
+|:---|:---|
+| Types and options | `types.blood`, `config.blood`, `errors.blood` |
+| The command line | `program/main.blood`, `program/commands.blood`, `program/arguments.blood`, `batch_output.blood` |
+| PDFium's C functions | Declared in `pdfium.blood` and nowhere else. The files that read pages call them through its layer `Pdfium` |
+| Fonts and characters | `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood` |
+| Math set by TeX | `tex_*.blood` |
+| Right-to-left text | `bidi.blood`, `run_order.blood`, `actual_text.blood`, `visual_order.blood` |
+| Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `document_metadata.blood` |
+| Pictures of pages | `page_render.blood`, `screenshots.blood`, `png.blood` |
+| OCR engines | `ocr_tesseract.blood`, `ocr_server.blood`, `ocr_nano.blood` with `nano_*.blood` |
+| Markdown text | `inline.blood`, `paragraphs.blood`, `headings.blood`, `lists.blood`, `running_lines.blood`, `code_*.blood`, `typewritten.blood` |
+| Tables without drawn lines | `text_tables.blood`, `table_cells.blood`, `table_tracks.blood`, `table_merge.blood`, `cross_region.blood` |
+| Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `merged_cells.blood` |
+| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood` |
+| The table model | `table_net*.blood`, `table_features.blood`, `table_units.blood`, `model_*.blood` |
+| ONNX Runtime | `onnx_runtime.blood` says what it does, `program/onnx_library.blood` loads and calls it |
+| Python and Node packages | `packages`, `program/serve.blood`, `library_json.blood`, `parse_session.blood` |
+| The WebAssembly package | `packages/wasm`, `wasm`, `outside_ocr.blood` |
+| Use from another Blood project | `library.blood`, with a guide and a sample in `packages/blood` |
+| Written by a script, never by hand | `tables.blood`, `bidi_tables.blood`, `file_signatures.blood`, `tessdata_files.blood` |
+
+`x_tests.blood` mostly has the tests of `x.blood`. Files that end in `_dump.blood`, mostly in
+`program`, and `signals.blood`, print the state between
+two steps for the checks in `scripts`, which compare it with LiteParse's.
+
+## Rules that hold everywhere
+- **The same input gives the same output.** The checks compare byte for byte.
+- **Layout knows nothing of PDFium.** Its types stay in the reading steps.
+- **What reaches outside is a layer.** PDFium, Tesseract, ONNX Runtime, the network and the disk are passed in with `needs`, so
+  tests can put something else in their place.
+
+[CLAUDE.md](CLAUDE.md) has the details: which check covers which step, and what PDFium asks of its callers.

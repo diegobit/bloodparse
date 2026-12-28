@@ -1,6 +1,8 @@
 # Working in this repo
 
 A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked against saved outputs.
+Doug (@doug-andrade) maintains it, and decides where this file says so. For people, [CONTRIBUTING.md](CONTRIBUTING.md) has
+the short version.
 
 ## Commands
 - `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`
