@@ -1,0 +1,123 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/font_db_resolver.rs and
+/// crates/liteparse/tests/tex_math_glyph_resolver.rs.
+namespace bloodparse;
+
+priv const SHAPE: [OutlinePoint; 3] = [
+    OutlinePoint { kind: 2, x: 1.0, y: 2.0 }, OutlinePoint { kind: 0, x: 3.5, y: -1.0 }, OutlinePoint { kind: 1, x: 0.0, y: 0.0 }
+]
+
+priv fn key_bytes(key: (u64, u64)) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(key.0)
+    out.push_u64_be(key.1)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A record as LiteParse's test writes it, with the character as the MessagePack bytes `number`.
+priv fn record(key: (u64, u64), number: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x92, 0xC4, 16]
+    for b in key_bytes(key) { out.push(b) }
+    for b in number { out.push(b) }
+    out
+}
+
+priv fn write_shape(dir: str, number: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = shape_key(SHAPE)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/${std.text.fmt_hex_u64(key.0 >> 48, 4)}.msgpack", record(key, number))?
+}
+
+test "an outline has the key that LiteParse gives it" {
+    // printed by FontDbResolver::glyph_key for the same points
+    let key = shape_key(SHAPE)
+    assert std.text.fmt_hex_u64(key.0, 16) == "0b54c40540a0f544"
+    assert std.text.fmt_hex_u64(key.1, 16) == "f8e9c452c2b3cb39"
+}
+
+test "a known glyph is found and an unknown one is not" {
+    provide { std.sys.MemFs } {
+        write_shape("db", [0xCD, 0x01, 0x60])?
+        provide { GlyphShapes.Folder(std.path.OsPath.from_str("db")) } {
+            assert GlyphShapes.has_any()
+            assert GlyphShapes.text_of(SHAPE) == .Some("Š")
+            assert GlyphShapes.text_of([OutlinePoint { kind: 2, x: 9.0, y: 9.0 }]).is_none()
+        }
+    }
+}
+
+test "a missing folder knows no glyph" {
+    provide { std.sys.MemFs, GlyphShapes.Folder(std.path.OsPath.from_str("no/such/folder")) } {
+        assert GlyphShapes.text_of(SHAPE).is_none()
+    }
+    provide { std.sys.MemFs, GlyphShapes.Folder(std.path.OsPath.new()) } { assert !GlyphShapes.has_any() }
+}
+
+test "a ligature becomes its letters, and what is no text is left out" {
+    provide { std.sys.MemFs } {
+        write_shape("ligature", [0xCD, 0xFB, 0x03])?
+        write_shape("unknown", [0x00])?
+        write_shape("control", [0x07])?
+        write_shape("surrogate", [0xCD, 0xD8, 0x00])?
+        provide { GlyphShapes.Folder(std.path.OsPath.from_str("ligature")) } { assert GlyphShapes.text_of(SHAPE) == .Some("ffi") }
+        for dir in ["unknown", "control", "surrogate"] {
+            provide { GlyphShapes.Folder(std.path.OsPath.from_str(dir)) } { assert GlyphShapes.text_of(SHAPE).is_none() }
+        }
+    }
+}
+
+test "a character may be written as any integer that fits" {
+    let key = (1u64, 2u64)
+    let good: Vec<Vec<u8>> = [
+        [0x41], [0xCC, 0x41], [0xCD, 0, 0x41], [0xCE, 0, 0, 0, 0x41], [0xCF, 0, 0, 0, 0, 0, 0, 0, 0x41]
+        [0xD0, 0x41], [0xD1, 0, 0x41], [0xD2, 0, 0, 0, 0x41], [0xD3, 0, 0, 0, 0, 0, 0, 0, 0x41]
+    ]
+    for number in good { assert parse_shape_file(record(key, number)).chars.lookup(key) == .Some(0x41u32) }
+    let bad: Vec<Vec<u8>> = [
+        [], [0xCD, 0], [0xE0], [0xD0, 0x80], [0xD1, 0xFF, 0xFF], [0xC0], [0xCA, 0, 0, 0, 0]
+        [0xCF, 0, 0, 0, 1, 0, 0, 0, 0], [0xD3, 255, 255, 255, 255, 255, 255, 255, 255]
+    ]
+    for number in bad { assert parse_shape_file(record(key, number)).chars.is_empty() }
+}
+
+test "a damaged file keeps what comes before the damage" {
+    let (a, b) = ((1u64, 2u64), (3u64, 4u64))
+    let data = record(a, [0x41])
+    // a key of 17 bytes counts by the first 16
+    for x in [0x92u8, 0xC5, 0, 17] { data.push(x) }
+    for x in key_bytes(b) { data.push(x) }
+    for x in [0xFFu8, 0x42] { data.push(x) }
+    let whole = parse_shape_file(data)
+    assert whole.chars.lookup(a) == .Some(0x41u32) && whole.chars.lookup(b) == .Some(0x42u32)
+    for x in [0x92u8, 0xC6, 0xFF, 0xFF, 0xFF, 0xFF, 1] { data.push(x) }
+    assert parse_shape_file(data).chars.len() == 2
+    data.truncate(data.len() - 9)
+    assert parse_shape_file(data).chars.len() == 1
+}
+
+/// Answers every glyph it is asked about, as a broad database would.
+layer GlyphShapes.Everything: GlyphShapes {
+    fn has_any() -> bool { true }
+    fn text_of(_outline: [OutlinePoint]) -> Option<str> { .Some("x") }
+}
+
+priv fn text_of_pdf(data: [u8]) -> str needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    format_text(parse_bytes(data, LiteParseConfig { quiet: true, ocr_enabled: false })?.pages)
+}
+
+test "formulas read the same when shapes are known" {
+    provide { std.sys.Host, Pdfium } {
+        let data = std.sys.Fs.read("fixtures/pdf/tex_math_operators.pdf")?
+        let plain = ""
+        provide { GlyphShapes.Unknown } { plain = text_of_pdf(data)? }
+        assert plain.contains("\\neq") && plain.contains("\\sum")
+        provide { GlyphShapes.Everything } { assert text_of_pdf(data)? == plain }
+    }
+}
+
+test "a glyph that nothing else names is asked for by its shape" {
+    provide { std.sys.Host, Pdfium } {
+        let data = std.sys.Fs.read("fixtures/shapes/untrusted_diagonal.pdf")?
+        provide { GlyphShapes.Everything } { assert text_of_pdf(data)?.contains("xxxx") }
+        provide { GlyphShapes.Unknown } { assert !text_of_pdf(data)?.contains("xxxx") }
+    }
+}

@@ -25,4 +25,7 @@ The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password
 Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,
 `--extract-vector-graphics`, `--extract-xfa-packets` and `--extract-images --image-output-dir DIR`.
 
+Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
+LiteParse's format, such glyphs are looked up there. No database comes with this.
+
 Apache-2.0. See [NOTICE](NOTICE).

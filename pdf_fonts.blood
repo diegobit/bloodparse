@@ -167,10 +167,10 @@ pub fn FontTable.advance(t: FontTable, font: Option<u64>, code: u32, size: f32) 
 
 /// The text of a glyph whose Unicode value is suspect (a control or private-use code, or none
 /// at all), or whose font can't be trusted: from the glyph's name, or the embedded font's own
-/// character table. `.None` to keep PDFium's value.
+/// character table, or else its shape where `by_shape` allows that. `.None` to keep PDFium's value.
 ///
 /// `garbage` holds the fonts that `garbage_fonts` found.
-pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, ch: RawChar, unicode: u32) -> Option<str> needs { Pdfium } {
+pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, by_shape: bool, ch: RawChar, unicode: u32) -> Option<str> needs { Pdfium, GlyphShapes } {
     // 0xA4 (the currency sign) is what older PDFs write for a glyph named "Euro"
     let odd = unicode == 0 || unicode == 0xA4 || unicode == 0xFFFE || unicode == 0xFFFF
         || (unicode < 0x20 && unicode != 0x09 && unicode != 0x0A && unicode != 0x0D)
@@ -190,7 +190,7 @@ pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, 
     if t.fonts[at].decoder.untrusted is .Some(false) && !odd && ch.kind != 2 { return .None }
     let text: Option<str> = .None
     if t.fonts[at].decoder.known.lookup(ch.code) is .Some(known) { text = known } else {
-        text = recover_glyph(mut t.fonts[at].decoder, handle, lies, ch.code, unicode)
+        text = recover_glyph(mut t.fonts[at].decoder, handle, lies, by_shape, ch.code, unicode)
         t.fonts[at].decoder.known.insert(ch.code, text.clone())
     }
     // PDFium splits a ligature glyph into its letters by itself, each with the glyph's code: a
@@ -202,11 +202,21 @@ pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, 
     text
 }
 
-priv fn recover_glyph(mut d: FontDecoder, font: FontH, lies: bool, code: u32, unicode: u32) -> Option<str> needs { Pdfium } {
+priv fn recover_glyph(mut d: FontDecoder, font: FontH, lies: bool, by_shape: bool, code: u32, unicode: u32) -> Option<str> needs { Pdfium, GlyphShapes } {
     // the names of a font that lies about its encoding come from that encoding
     if !lies && read_glyph_name(font, code) is .Some(name) && resolve_glyph_name(name) is .Some(s) {
         if (to_chars(s).all { c => !is_control(c) }) { return .Some(s.clone()) }
     }
+    if char_in_font(mut d, font, code, unicode) is .Some(u) {
+        return .Some(presentation_form_expansion(u) ?? from_chars([u]))
+    }
+    if !by_shape || !GlyphShapes.has_any() { return .None }
+    let s = GlyphShapes.text_of(read_glyph_outline(font, code)?)?
+    if s.is_empty() || (to_chars(s).any { c => is_control(c) }) { .None } else { .Some(s) }
+}
+
+/// The character that the embedded font's own table gives the glyph.
+priv fn char_in_font(mut d: FontDecoder, font: FontH, code: u32, unicode: u32) -> Option<u32> needs { Pdfium } {
     let glyph = Pdfium.font_glyph_index(font, code)
     if glyph < 0 { return .None }
     if !d.glyph_chars_read {
@@ -219,7 +229,27 @@ priv fn recover_glyph(mut d: FontDecoder, font: FontH, lies: bool, code: u32, un
     // a table that only gives the code back says nothing about the character
     if u == code && u != unicode { return .None }
     if !is_valid_char(u) || is_control(u) { return .None }
-    .Some(presentation_form_expansion(u) ?? from_chars([u]))
+    .Some(u)
+}
+
+/// `.None` for a glyph without an outline. Some that draw nothing have an empty one, which is looked up too.
+priv fn read_glyph_outline(font: FontH, code: u32) -> Option<Vec<OutlinePoint>> needs { Pdfium } {
+    let path = Pdfium.glyph_path(font, code, GLYPH_SHAPE_FONT_SIZE)?
+    let out: Vec<OutlinePoint> = []
+    for i in 0..Pdfium.glyph_path_count(path) {
+        let .Some(segment) = Pdfium.glyph_path_segment(path, i) else { break }
+        let t = Pdfium.segment_type(segment)
+        if t < 0 { continue }
+        let kind = t.to_u32()
+        let (x, y) = (0f32, 0f32)
+        if Pdfium.segment_point(segment, mut x, mut y) == 0 {
+            // counts as (0, 0) in a database's keys
+            x = 0.0
+            y = 0.0
+        }
+        out.push(OutlinePoint { kind, x, y })
+    }
+    .Some(out)
 }
 
 /// The metadata of the text object last asked for.

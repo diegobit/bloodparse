@@ -36,7 +36,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `fixtures/expected` is LiteParse's own output (`--no-ocr`), and `fixtures/items` what it reads before
   layout (made with `scripts/dump_items.rs`); `fixtures/layout` is the pages after layout, gzipped (made with
   `scripts/dump_layout.rs`). `fixtures/extras` is its extras, image digests and metadata for generated PDFs
-  (saved with `scripts/compare_extras.py --save`). Never edit any of them to make a check pass.
+  (saved with `scripts/compare_extras.py --save`). `fixtures/shapes` is its output for fonts it doesn't trust,
+  with a made-up glyph database (from `scripts/dump_shapes.rs`). Never edit any of them to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.
 - The reference builds with `cargo build --release -p liteparse --no-default-features`, with

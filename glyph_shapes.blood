@@ -1,0 +1,144 @@
+/// Tells a glyph from its shape, where neither its name nor its font's tables say what it is.
+/// Ported from LiteParse crates/liteparse/src/glyph_resolver.rs and font_db_resolver.rs.
+namespace bloodparse;
+
+/// A folder of glyph shapes to look unknown glyphs up in.
+pub const FONT_DB_DIR_ENV: str = "LITEPARSE_FONT_DB_DIR"
+
+/// The font size that outlines are read at. The keys of a database hold for this size only.
+pub const GLYPH_SHAPE_FONT_SIZE: f32 = 10.0
+
+/// Bytes of a glyph's BLAKE3 hash that a database keeps.
+priv const SHAPE_KEY_LEN: u64 = 16
+
+/// A point of a glyph's outline. `kind` is PDFium's: 0 a line to it, 1 a curve, 2 a move.
+@derive(Copy)
+pub struct OutlinePoint { kind: u32, x: f32, y: f32 }
+
+/// What a caller knows of glyphs by their shape. Asked last, and only about glyphs whose Unicode
+/// value is suspect.
+pub service GlyphShapes default GlyphShapes.Unknown {
+    /// Whether it knows any, so that outlines are worth reading.
+    fn has_any() -> bool;
+    /// The text of the glyph with this outline.
+    fn text_of(outline: [OutlinePoint]) -> Option<str>;
+}
+
+pub layer GlyphShapes.Unknown: GlyphShapes {
+    fn has_any() -> bool { false }
+    fn text_of(_outline: [OutlinePoint]) -> Option<str> { .None }
+}
+
+/// The characters of one file, by the 16 bytes of their key.
+@derive(Default)
+priv struct ShapeFile { chars: Map<(u64, u64), u32> = Map.new() }
+
+/// Looks glyphs up in a folder of files `0000.msgpack` to `ffff.msgpack`, named after the first
+/// two bytes of the keys in them. Each is read when first needed, and kept. A missing folder or
+/// file knows no glyphs; so does an empty `dir`, which stands for no folder.
+pub layer GlyphShapes.Folder(move dir: std.path.OsPath): GlyphShapes needs { std.sys.Fs } {
+    let files: std.sync.Shared<std.sync.Mutex<Map<u64, ShapeFile>>> = std.sync.Shared.new_mutex<Map<u64, ShapeFile>>(Map.new());
+    fn has_any() -> bool { !dir.is_empty() }
+    fn text_of(outline: [OutlinePoint]) -> Option<str> {
+        let key = shape_key(outline)
+        let file = key.0 >> 48
+        if !std.sync.Shared.with_mutex<Map<u64, ShapeFile>, bool>(files, |mut m: Map<u64, ShapeFile>| { m.contains(file) }) {
+            let read = read_shape_file(dir, file)
+            std.sync.Shared.with_mutex<Map<u64, ShapeFile>, ()>(files, |mut m: Map<u64, ShapeFile>| { m.insert(file, read.clone()) })
+        }
+        let c = std.sync.Shared.with_mutex<Map<u64, ShapeFile>, Option<u32>>(files, |mut m: Map<u64, ShapeFile>| {
+            if m.get_view(file) is .Some(f) { f.chars.lookup(key) } else { .None }
+        })
+        // 0 marks a shape that was seen and not known
+        if c is .Some(u) && u != 0 && is_valid_char(u) && !is_control(u) {
+            return .Some(presentation_form_expansion(u) ?? from_chars([u]))
+        }
+        .None
+    }
+}
+
+/// The folder that the environment names, empty for none.
+pub fn font_db_dir() -> std.path.OsPath needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(FONT_DB_DIR_ENV) is .Some(dir) { std.path.OsPath.from_bytes(dir) } else { std.path.OsPath.new() }
+}
+
+/// The start of the hash of the outline, each point as three little-endian values of 4 bytes.
+priv fn shape_key(outline: [OutlinePoint]) -> (u64, u64) {
+    let bytes = std.bytes.Bytes.with_capacity(outline.len() * 12)
+    for p in outline {
+        bytes.push_u32_le(p.kind)
+        bytes.push_u32_le(std.f32.to_bits(p.x))
+        bytes.push_u32_le(std.f32.to_bits(p.y))
+    }
+    let hash = std.hash.blake3(bytes.view_of())
+    (big_endian(hash, 0, 8), big_endian(hash, 8, 8))
+}
+
+priv fn read_shape_file(dir: std.path.OsPath, file: u64) -> ShapeFile needs { std.sys.Fs } {
+    let path = dir.join_str("${std.text.fmt_hex_u64(file, 4)}.msgpack")
+    parse_shape_file(std.sys.Fs.read_os(path) ?? [])
+}
+
+/// Reads MessagePack arrays of two, a key and a character, one after the other. Ends at the first
+/// thing that is something else, and keeps what came before.
+priv fn parse_shape_file(data: [u8]) -> ShapeFile {
+    let out = ShapeFile {}
+    let r = PackReader { at: 0 }
+    loop {
+        let .Some(count) = r.array_len(data) else { break }
+        if count != 2 { break }
+        let .Some(len) = r.bin_len(data) else { break }
+        // a longer key counts by its first bytes
+        if len < SHAPE_KEY_LEN || len > data.len() - r.at { break }
+        let key = (big_endian(data, r.at, 8), big_endian(data, r.at + 8, 8))
+        r.at += len
+        let .Some(c) = r.uint32(data) else { break }
+        out.chars.insert(key, c)
+    }
+    out
+}
+
+/// A place in MessagePack data. Each step gives `.None` where the data ends or holds another type.
+@derive(Copy)
+priv struct PackReader { at: u64 }
+
+priv fn PackReader.number(mut r: PackReader, data: [u8], len: u64) -> Option<u64> {
+    if data.len() - r.at < len { return .None }
+    r.at += len
+    .Some(big_endian(data, r.at - len, len))
+}
+
+priv fn PackReader.array_len(mut r: PackReader, data: [u8]) -> Option<u64> {
+    let mark = r.number(data, 1)?
+    match mark {
+        0xDC => r.number(data, 2)
+        0xDD => r.number(data, 4)
+        _ => if mark >> 4 == 9 { .Some(mark & 15) } else { .None }
+    }
+}
+
+priv fn PackReader.bin_len(mut r: PackReader, data: [u8]) -> Option<u64> {
+    match r.number(data, 1)? {
+        0xC4 => r.number(data, 1)
+        0xC5 => r.number(data, 2)
+        0xC6 => r.number(data, 4)
+        _ => .None
+    }
+}
+
+/// An integer of any width, signed or not, that is 0 or more and fits in 32 bits.
+priv fn PackReader.uint32(mut r: PackReader, data: [u8]) -> Option<u32> {
+    let mark = r.number(data, 1)?
+    if mark < 0x80 { return .Some(mark.to_u32()) }
+    if mark < 0xCC || mark > 0xD3 { return .None }
+    let len = 1u64 << (mark & 3)
+    let v = r.number(data, len)?
+    let negative = mark >= 0xD0 && v >> (len * 8 - 1) == 1
+    if negative || v > 0xFFFF_FFFF { .None } else { .Some(v.to_u32()) }
+}
+
+priv fn big_endian(data: [u8], from: u64, len: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..from + len { v = (v << 8) | data[i].to_u64() }
+    v
+}

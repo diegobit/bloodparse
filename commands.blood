@@ -284,13 +284,15 @@ fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { Com
 }
 
 /// Runs the command in `args` and answers the exit code.
-pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let command = try { cli.parse_versioned<Command>(NAME, VERSION, args)? } catch { u => { return cli.report(move u) } }
     try {
-        match command {
-            .Parse(c) => run_parse(c)?
-            .BatchParse(c) => run_batch(c)?
-            .Dump(c) => run_dump(c)?
+        provide { GlyphShapes.Folder(font_db_dir()) } {
+            match command {
+                .Parse(c) => run_parse(c)?
+                .BatchParse(c) => run_batch(c)?
+                .Dump(c) => run_dump(c)?
+            }
         }
     } catch {
         CommandError.Usage(m) => {
@@ -304,7 +306,7 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.
     }
 }
 
-fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config()?
     let result = if c.file == "-" {
         let data = read_stdin()?
@@ -357,7 +359,7 @@ priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { CommandErr
     } catch { e => fail io_failed(e) }
 }
 
-fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = c.config()?
     // these would fail for every file in the same way
     try { check_ported(config)? } catch { e => fail failed(e) }
@@ -402,7 +404,7 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clo
 }
 
 /// What `scripts/compare_items.py` and `scripts/compare_layout.py` read.
-fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     if c.metadata {
         let config = LiteParseConfig { quiet: true, extract_document_metadata: true, extract_form_fields: true }
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }

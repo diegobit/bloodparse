@@ -4,7 +4,7 @@ namespace bloodparse;
 
 /// The page's formulas that text can't show as well. `p.hidden` still holds only what clips hide,
 /// `table` the fonts that `p.fonts` points to, and `rules` those the page's paths draw.
-pub fn page_formulas(p: PageSource, table: FontTable, rules: [TexRule]) -> Vec<MathSpan> needs { Pdfium } {
+pub fn page_formulas(p: PageSource, table: FontTable, rules: [TexRule]) -> Vec<MathSpan> needs { Pdfium, GlyphShapes } {
     // most pages have no math font: ask before reading any glyph
     if !has_tex_font(p, table) { return [] }
     let all = rules.to_vec()
@@ -60,7 +60,7 @@ priv fn image_rules(page: PageH, page_h: f32) -> Vec<TexRule> needs { Pdfium } {
 }
 
 /// The upright, visible characters.
-priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { Pdfium } {
+priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { Pdfium, GlyphShapes } {
     let out: Vec<TexChar> = []
     // Not the table the text is read with. Fonts with a garbage Unicode map are read through their
     // glyphs there; here the map is taken as it is.
@@ -110,7 +110,7 @@ priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { Pdfium } {
 /// have a "tau" where PDFium reads "t".
 priv fn read_tex_text(
     mut table: FontTable, mut names: Map<(u64, u32), Option<u32>>, at: Option<u64>, font: TexFont, raw: RawChar,
-) -> Option<TexText> needs { Pdfium } {
+) -> Option<TexText> needs { Pdfium, GlyphShapes } {
     if font.needs_codes() { return .Some(.Code(raw.code)) }
     if at is .Some(f) && Pdfium.font_has_unicode(table.fonts[f].handle) == 0 {
         let c: Option<u32> = .None
@@ -123,7 +123,8 @@ priv fn read_tex_text(
         }
         if c is .Some(u) { return .Some(.Char(u)) }
     }
-    if table.decode(at, Set.new(), raw, raw.unicode) is .Some(s) && !s.is_empty() { return .Some(.Char(to_chars(s)[0])) }
+    // A shape would turn the codes that formulas are composed from into plain text.
+    if table.decode(at, Set.new(), !font.marks_tex(), raw, raw.unicode) is .Some(s) && !s.is_empty() { return .Some(.Char(to_chars(s)[0])) }
     if raw.is_unmapped() || raw.unicode < 0x20 { return .Some(.Code(raw.code)) }
     if is_valid_char(raw.unicode) { .Some(.Char(raw.unicode)) } else { .None }
 }

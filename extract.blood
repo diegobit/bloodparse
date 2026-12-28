@@ -63,7 +63,7 @@ priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
 
 /// The text items of a page, in the order they are drawn, then its formulas. `rules` are the thin
 /// lines its paths draw, such as fraction bars.
-pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium } {
+pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
     let chars = read_chars(text)
     if chars.is_empty() { return [] }
     let table = FontTable {}
@@ -121,7 +121,7 @@ pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_t
     items
 }
 
-priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { Pdfium } {
+priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
     let items: Vec<TextItem> = []
     let seg = SegmentBuilder.new(p.options.emit_word_boxes, p.options.text_metadata)
     let cache = MetaCache {}
@@ -198,9 +198,9 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
 
 /// What character `i` reads as, `.None` when it is nothing. `unicode` is its value once the
 /// characters of its glyph are in order.
-priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: u64, unicode: u32) -> Option<ReadChar> needs { Pdfium } {
+priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: u64, unicode: u32) -> Option<ReadChar> needs { Pdfium, GlyphShapes } {
     let raw = p.chars[i]
-    let decoded: Option<str> = if raw.is_generated() { .None } else { table.decode(p.fonts[i], p.garbage, raw, unicode) }
+    let decoded: Option<str> = if raw.is_generated() { .None } else { table.decode(p.fonts[i], p.garbage, true, raw, unicode) }
     let out = ReadChar { c: unicode, tail: [], recovered: decoded.is_some() }
     if decoded is .Some(s) {
         let cs = to_chars(s)

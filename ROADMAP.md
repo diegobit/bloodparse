@@ -4,9 +4,9 @@ Line counts are LiteParse's Rust without its unit tests.
 
 ## Done
 - [x] Call PDFium from Blood with no C glue
-- [x] Text and JSON equal to LiteParse's, byte for byte, on all 15 fixtures (2 of those have no text without OCR)
+- [x] Text and JSON equal to LiteParse's, byte for byte, on all 18 fixtures (2 of those have no text without OCR)
 - [x] Core types and config
-- [x] Extraction, but for the parts listed in step 1
+- [x] Extraction
 - [x] Layout
 - [x] Text and JSON output, and the command line
 
@@ -18,8 +18,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       on every fixture (`scripts/compare_items.py`)
 - [x] Math set by TeX, turned into LaTeX (`tex_math/`, about 2,500). Text and JSON were also equal on 72 papers from
       arXiv
-- [ ] Extraction, what is left:
-  - The lookup of unknown glyphs by their outline (LiteParse's `LITEPARSE_FONT_DB_DIR`, ignored here so far)
+- [x] The lookup of unknown glyphs by their outline, in the database that `LITEPARSE_FONT_DB_DIR` names
+      (`font_db_resolver.rs`, `glyph_resolver.rs`). Checked by `scripts/compare.py` with `fixtures/shapes`, whose
+      database is made up, as LiteParse publishes none. LiteParse's debug output (`LITEPARSE_DEBUG_GLYPH`) is left out
 - [x] The opt-in extras: image files, vector graphics, annotations, form field and structure tree lists, XFA packets,
       and the document metadata, which LiteParse gives its library callers but not its command line (parts of
       `extract.rs`, `parser.rs` and `acroform_repair.rs`). Checked by `scripts/compare_extras.py`. LiteParse reads
