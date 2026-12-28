@@ -111,7 +111,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       of is refused, and so are GIF frames, WebP and BMP files, and strips of JPEG data in TIFF files, of more than 67
       million pixels, where LiteParse goes up to 134 or 178 million. The words for damaged files are other ones. PNM,
       DDS, ICO, HDR, EXR, QOI and farbfeld files, which LiteParse reads only if they have the extension of another
-      picture, are refused
+      picture, are refused. SVG files show no pictures out of other files, unless `--svg-linked-pictures` is given
 
 ## Speed and memory
 - [x] Less memory and faster pictures, with the output unchanged. PDFium reads a file from the disk as it needs it, where

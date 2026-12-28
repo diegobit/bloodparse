@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds resvg, which draws SVG files, into vendor/resvg: the version LiteParse uses, as a static library with its C
-# interface. Needs Git and Rust; bp itself needs neither.
+# interface and one function more. Needs Git and Rust; bp itself needs neither.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD/vendor/resvg"
@@ -23,6 +23,15 @@ newer base64 0.23.0 b25655df2c3cdd83c5e5b293b88acd880332b2ddadd7c30ac43144fdc003
     0.23.1 ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5
 newer roxmltree 0.21.1 f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb \
     0.21.2 9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907
+# The C interface has no way to keep an SVG file from showing pictures out of other files.
+cat >>"$work/crates/c-api/lib.rs" <<'RUST'
+
+/// Added by bloodparse: pictures named by a path are left out. Those inside the SVG file stay.
+#[unsafe(no_mangle)]
+pub extern "C" fn bloodparse_block_linked_files(opt: *mut resvg_options) {
+    cast_opt(opt).image_href_resolver.resolve_string = Box::new(|_, _| None);
+}
+RUST
 cargo rustc -q --release --locked --manifest-path "$work/crates/c-api/Cargo.toml" --target-dir "$work/out" --crate-type staticlib
 cp "$work/out/release/libresvg.a" "$root/lib"
 python3 scripts/resvg_licenses.py "$work" >"$root/licenses.txt"

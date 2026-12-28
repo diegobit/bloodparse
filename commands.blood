@@ -91,6 +91,8 @@ struct ParseCommand {
     extract_text_metadata: bool
     /// Include vector shapes and lines in JSON output
     extract_vector_graphics: bool
+    /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
+    svg_linked_pictures: bool
 }
 
 @derive(cli.Command)
@@ -153,6 +155,8 @@ struct BatchParseCommand {
     extract_xfa_packets: bool
     /// Include the box around each page's content in JSON output
     extract_content_bounds: bool
+    /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
+    svg_linked_pictures: bool
 }
 
 @derive(cli.Command)
@@ -169,6 +173,8 @@ struct ScreenshotCommand {
     password: Option<str>
     /// Suppress progress output
     @cli.Command(short: "q") quiet: bool
+    /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
+    svg_linked_pictures: bool
 }
 
 @derive(cli.Command)
@@ -185,6 +191,8 @@ struct IsComplexCommand {
     password: Option<str>
     /// Suppress progress output
     @cli.Command(short: "q") quiet: bool
+    /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
+    svg_linked_pictures: bool
 }
 
 @derive(cli.Command)
@@ -211,6 +219,8 @@ struct DumpCommand {
     screenshots: bool
     /// What the table model in this file reads of each page, and what it finds
     table_model: Option<str>
+    /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
+    svg_linked_pictures: bool
     /// What the OCR engine ocria-nano reads in pictures (P6 or P5, 8 bits), which the file has one after another
     ocria: bool
     /// With --ocria: read large pictures in tiles
@@ -314,6 +324,7 @@ fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails {
         include_complexity: c.complexity
         extract_text_metadata: c.extract_text_metadata
         extract_vector_graphics: c.extract_vector_graphics
+        svg_linked_pictures: c.svg_linked_pictures
     }
 }
 
@@ -346,6 +357,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
         include_complexity: c.complexity
         extract_text_metadata: c.extract_text_metadata
         extract_vector_graphics: c.extract_vector_graphics
+        svg_linked_pictures: c.svg_linked_pictures
     }
 }
 
@@ -489,7 +501,7 @@ fn run_screenshot(c: ScreenshotCommand) -> u8 needs { Pdfium, Resvg, std.sys.Env
     if !c.output_dir.is_empty() {
         try { std.sys.Fs.make_dir_all(c.output_dir)? } catch { e => fail io_failed(e) }
     }
-    let config = LiteParseConfig { dpi: .Some(c.dpi ?? DEFAULT_DPI), password: c.password.clone(), quiet: c.quiet }
+    let config = LiteParseConfig { dpi: .Some(c.dpi ?? DEFAULT_DPI), password: c.password.clone(), quiet: c.quiet, svg_linked_pictures: c.svg_linked_pictures }
     let shots = try { screenshot_file(c.file, numbers, config)? } catch { e => fail failed(e) }
     for s in shots {
         let path = screenshot_path(c.output_dir, s.page_num)
@@ -533,7 +545,7 @@ priv fn hex_digest(data: [u8]) -> str {
 }
 
 fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
-    let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
+    let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet, svg_linked_pictures: c.svg_linked_pictures }
     let pages = if c.file == "-" {
         let data = read_stdin()?
         try { data_complexity(data, config)? } catch { e => fail failed(e) }
@@ -617,7 +629,7 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime,
         return 0
     }
     if c.picture_pdf {
-        let pdf = try { convert_file(c.file, .None)? } catch { e => fail failed(e) }
+        let pdf = try { convert_file(c.file, .None, c.svg_linked_pictures)? } catch { e => fail failed(e) }
         let _ = try { std.sys.Stdio.write_out_or_broken_pipe(pdf)? } catch { e => fail io_failed(e) }
         return 0
     }

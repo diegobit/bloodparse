@@ -87,7 +87,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 ## Pictures
 - They may come from anyone. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
   arithmetic that can't overflow, as Blood stops the program then.
-- `scripts/build_resvg.sh` pins resvg and two of its parts to LiteParse's versions. Change them together with the reference.
+- `scripts/build_resvg.sh` pins resvg and two of its parts to LiteParse's versions. Change them together with the reference. It also
+  adds `bloodparse_block_linked_files`, which keeps SVG files from showing other files. Doug chose that as the default.
 
 ## Porting
 - An option that needs a part not ported yet is refused by `check_ported` in `parser.blood`; take it out there

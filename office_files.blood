@@ -49,13 +49,13 @@ pub fn check_input(path: str) fails { ParseError } {
     if !is_supported_extension(path) { fail .Conversion("unsupported file format: .$ext") }
 }
 
-/// A PDF made from the file at `path`, which is none.
-pub fn convert_file(path: str, password: Option<str>) -> Vec<u8> needs { Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+/// A PDF made from the file at `path`, which is none. `linked_pictures` is as for `draw_svg`.
+pub fn convert_file(path: str, password: Option<str>, linked_pictures: bool) -> Vec<u8> needs { Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
     check_input(path)?
     // LiteParse only finds that LibreOffice made nothing
     let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
     if found.is_none() { fail .Conversion("file not found") }
-    if is_picture(path) { return image_to_pdf(read_picture_file(path)?, file_extension(path) == "svg")? }
+    if is_picture(path) { return image_to_pdf(read_picture_file(path)?, file_extension(path) == "svg", linked_pictures)? }
     convert(path, .None, password)?
 }
 
@@ -67,9 +67,9 @@ priv fn read_picture_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Par
 pub fn name_of_data(data: [u8]) -> str { "input.${guess_extension(data) ?? "bin"}" }
 
 /// A PDF made from the bytes of another file, which `name_of_data` gave `name`.
-pub fn convert_data(data: [u8], name: str, password: Option<str>) -> Vec<u8> needs { Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
+pub fn convert_data(data: [u8], name: str, password: Option<str>, linked_pictures: bool) -> Vec<u8> needs { Resvg, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ParseError } {
     check_input(name)?
-    if is_picture(name) { return image_to_pdf(data, file_extension(name) == "svg")? }
+    if is_picture(name) { return image_to_pdf(data, file_extension(name) == "svg", linked_pictures)? }
     convert(name, .Some(data), password)?
 }
 

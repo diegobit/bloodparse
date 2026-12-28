@@ -101,6 +101,7 @@ class LiteParse:
         page_orientation_corrections: Optional[List[Tuple[int, int]]] = None,
         include_complexity: Optional[bool] = None,
         extract_vector_graphics: Optional[bool] = None,
+        svg_linked_pictures: Optional[bool] = None,
         pool_size: Optional[int] = None,
         parse_timeout: Optional[float] = None,
     ):
@@ -212,6 +213,9 @@ class LiteParse:
                 pass.
             extract_vector_graphics: Expose page-scoped vector shapes and
                 merged horizontal/vertical line segments. Default False.
+            svg_linked_pictures: Let SVG files show pictures out of other files
+                on this computer. Only for SVG files you trust. LiteParse
+                always shows them. Default False.
             pool_size: Route :meth:`parse` through a pool of this many
                 persistent worker processes instead of starting one each time.
                 Call :meth:`close` (or use ``with``) to shut workers down.

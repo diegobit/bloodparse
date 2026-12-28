@@ -59,6 +59,7 @@ _DEFAULTS: Dict[str, Any] = {
     "page_orientation_corrections": [],
     "include_complexity": False,
     "extract_vector_graphics": False,
+    "svg_linked_pictures": False,
 }
 
 

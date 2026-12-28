@@ -546,6 +546,8 @@ class LiteParseConfig:
     extract_document_metadata: bool = False
     detect_screenshot_rects: bool = False
     extract_content_bounds: bool = False
+    #: Let SVG files show pictures out of other files on this computer.
+    svg_linked_pictures: bool = False
 
 
 class ParseError(Exception):

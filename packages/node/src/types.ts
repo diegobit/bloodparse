@@ -155,6 +155,11 @@ export interface LiteParseConfig {
   includeComplexity: boolean;
   /** Expose page-scoped vector shapes and merged H/V line segments. Default false. */
   extractVectorGraphics: boolean;
+  /**
+   * Let SVG files show pictures out of other files on this computer. Only for
+   * SVG files you trust. LiteParse always shows them. Default false.
+   */
+  svgLinkedPictures: boolean;
 }
 
 /**

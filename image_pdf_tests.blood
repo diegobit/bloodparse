@@ -78,13 +78,13 @@ priv fn pdf_has(pdf: [u8], text: str) -> bool {
 test "the page is as large as the picture says it is" {
     provide { Resvg } {
         // 600 by 300 pixels at 300 dpi are 2 by 1 inches
-        assert pdf_has(image_to_pdf(white_png(600, 300, .Some(11811), 1), false)?, "/MediaBox [0 0 144.0003 72.0001]")
+        assert pdf_has(image_to_pdf(white_png(600, 300, .Some(11811), 1), false, false)?, "/MediaBox [0 0 144.0003 72.0001]")
     }
 }
 
 test "a picture that doesn't say so counts as 150 dpi, and keeps its pixels" {
     provide { Resvg } {
-        let pdf = image_to_pdf(white_png(200, 100, .None, 0), false)?
+        let pdf = image_to_pdf(white_png(200, 100, .None, 0), false, false)?
         assert pdf_has(pdf, "/MediaBox [0 0 96.0000 48.0000]")
         assert pdf_has(pdf, "/Type /XObject /Subtype /Image /Width 200 /Height 100 ")
     }
@@ -119,12 +119,12 @@ priv const SVG_START: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" "
 test "an SVG file is drawn" {
     provide { Resvg } {
         let svg = "$SVG_START width=\"3\" height=\"1.2\"><rect width=\"1\" height=\"2\" fill=\"#204060\"/><rect x=\"1\" width=\"1\" height=\"2\" fill=\"#fff\" opacity=\"0.5\"/></svg>"
-        let p = draw_svg(std.bytes.of_str(svg))?
+        let p = draw_svg(std.bytes.of_str(svg), false)?
         assert p.width == 3 && p.height == 2
         assert p.rgb[..3].eq([0x20, 0x40, 0x60]) && p.rgb[3..9].eq([255, 255, 255, 0, 0, 0])
         let alpha = p.alpha ?? []
         assert alpha[0] == 255 && alpha[1] == 128 && alpha[2] == 0
-        assert pdf_has(image_to_pdf(std.bytes.of_str(svg), true)?, "/MediaBox [0 0 1.4400 0.9600]")
+        assert pdf_has(image_to_pdf(std.bytes.of_str(svg), true, false)?, "/MediaBox [0 0 1.4400 0.9600]")
     }
 }
 
@@ -132,7 +132,7 @@ test "an SVG file is drawn" {
 test "text in an SVG file is drawn with the system's fonts" {
     provide { Resvg, std.sys.Host } {
         if !std.sys.Fs.exists("/usr/share/fonts/truetype")? { return }
-        let p = draw_svg(std.bytes.of_str("$SVG_START width=\"200\" height=\"60\"><text x=\"10\" y=\"40\" font-size=\"32\">Hello</text></svg>"))?
+        let p = draw_svg(std.bytes.of_str("$SVG_START width=\"200\" height=\"60\"><text x=\"10\" y=\"40\" font-size=\"32\">Hello</text></svg>"), false)?
         let alpha = p.alpha ?? []
         // a system can have fonts that lack what is looked for
         if !(alpha.any { a => a != 0 }) { std.sys.Stdio.eprintln("no font for this text; skipped") }
@@ -140,7 +140,7 @@ test "text in an SVG file is drawn with the system's fonts" {
 }
 
 priv fn picture_error(data: [u8], is_svg: bool) -> str needs { Resvg } {
-    match (try image_to_pdf(data, is_svg)) {
+    match (try image_to_pdf(data, is_svg, false)) {
         .Ok(_) => "none"
         .Err(e) => e.message()
     }
@@ -176,6 +176,67 @@ test "an SVG file that goes too deep is refused" {
         for _ in 0..100_000 { svg.push("</g>") }
         svg.push("</svg>")
         assert picture_error(std.bytes.of_str(svg), true) == "conversion error: SVG data parsing failed"
+    }
+}
+
+/// Whether anything is drawn for this content.
+priv fn draws(content: str, linked_pictures: bool) -> bool needs { Resvg } fails { ParseError } {
+    let svg = "$SVG_START xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"9\" height=\"9\">$content</svg>"
+    (draw_svg(std.bytes.of_str(svg), linked_pictures)?.alpha ?? []).any { a => a != 0 }
+}
+
+priv fn image_tag(address: str) -> str { "<image width=\"9\" height=\"9\" xlink:href=\"$address\"/>" }
+
+/// LiteParse shows them; see DIFFERENCES.md.
+test "an SVG file shows no pictures out of other files unless it may" {
+    provide { Resvg, std.sys.Host } {
+        let dir = make_temp_dir("bloodparse-")?
+        defer remove_dir(dir)
+        let red = made_png(1, 1, 8, 2, [0, 255, 0, 0], [])
+        let square = "<rect width=\"9\" height=\"9\"/>"
+        std.sys.Fs.write_atomic("$dir/red.png", red)?
+        std.sys.Fs.write_atomic("$dir/square.svg", std.bytes.of_str("$SVG_START width=\"9\" height=\"9\">$square</svg>"))?
+
+        // absolute, up from here and down again, and from where the program runs
+        let up = "../".repeat(30)
+        for address in ["$dir/red.png", "$up${dir[1..]}/red.png", "fixtures/pictures/png_named.jpg", "./fixtures/pictures/png_named.jpg", "$dir/square.svg"] {
+            assert !draws(image_tag(address), false)?
+            assert !draws("<image width=\"9\" height=\"9\" href=\"$address\"/>", false)?
+            // so that this shows that they are found
+            assert draws(image_tag(address), true)?
+        }
+        // resvg takes these for names of files, which there are none of
+        for address in ["file://$dir/red.png", "file:$dir/red.png", "file://localhost$dir/red.png", "http://127.0.0.1:9/red.png"] {
+            assert !draws(image_tag(address), false)?
+            assert !draws(image_tag(address), true)?
+        }
+        let filter = "<filter id=\"f\"><feImage xlink:href=\"$dir/red.png\"/></filter><rect width=\"9\" height=\"9\" filter=\"url(#f)\"/>"
+        assert !draws(filter, false)?
+        assert draws(filter, true)?
+
+        // what is in the file itself is shown either way
+        let inner = image_tag("data:image/png;base64,${std.enc.base64_str(red, .Standard)}")
+        assert draws(inner, false)?
+        for (content, shown) in [(square.clone(), true), (inner.clone(), true), (image_tag("$dir/red.png"), false), (image_tag("fixtures/pictures/png_named.jpg"), false)] {
+            let nested = "$SVG_START xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"9\" height=\"9\">$content</svg>"
+            let tag = image_tag("data:image/svg+xml;base64,${std.enc.base64_str(std.bytes.of_str(nested), .Standard)}")
+            assert draws(tag, false)? == shown
+            // resvg lets no SVG file inside another reach out
+            assert draws(tag, true)? == shown
+        }
+    }
+}
+
+test "both ways to an SVG file keep it from others" {
+    provide { Resvg, std.sys.Host } {
+        let dir = make_temp_dir("bloodparse-")?
+        defer remove_dir(dir)
+        std.sys.Fs.write_atomic("$dir/red.png", made_png(1, 1, 8, 2, [0, 255, 0, 0], []))?
+        let svg = std.bytes.of_str("$SVG_START width=\"9\" height=\"9\"><image width=\"9\" height=\"9\" href=\"$dir/red.png\"/></svg>")
+        std.sys.Fs.write_atomic("$dir/a.svg", svg)?
+        let blank = image_to_pdf(std.bytes.of_str("$SVG_START width=\"9\" height=\"9\"/>"), true, false)?
+        assert convert_file("$dir/a.svg", .None, false)? == blank && convert_data(svg, "input.svg", .None, false)? == blank
+        assert convert_file("$dir/a.svg", .None, true)? != blank && convert_data(svg, "input.svg", .None, true)? != blank
     }
 }
 

@@ -2,7 +2,8 @@
 // punctuation are ported from LiteParse packages/node/tests/outline.test.mjs and punctuation.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LiteParse } from "bloodparse";
 import { expected, FIXTURES, noProgramLeft, pdf, programs, PUNCTUATION, QUIET } from "./support/shared.mjs";
@@ -156,6 +157,32 @@ test("what goes wrong with a document rejects", async () => {
   }
   await assert.rejects(new LiteParse({ ...QUIET, extractBlocks: true }).parse(pdf("sample")), /block/);
   await noProgramLeft();
+});
+
+test("SVG files show other files only when allowed", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "svg-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const start = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">';
+  const file = join(folder, "linked.svg");
+  writeFileSync(file, `${start}<image href="${join(FIXTURES, "pictures/jpeg_color.jpg")}" width="40" height="30"/></svg>`);
+  const drawn = async (document, options) =>
+    (await new LiteParse({ quiet: true, ...options }).screenshot(document))[0].imageBuffer;
+  const blank = await drawn(Buffer.from(`${start}</svg>`));
+  const shown = await drawn(file, { svgLinkedPictures: true });
+  assert.notDeepEqual(shown, blank);
+  assert.deepEqual(await drawn(file), blank);
+  for (const svgLinkedPictures of [false, true]) {
+    const parser = new LiteParse({ ...QUIET, extractScreenshots: true, svgLinkedPictures });
+    assert.equal(parser.getConfig().svgLinkedPictures, svgLinkedPictures);
+    for (const document of [file, readFileSync(file)]) {
+      const results = [await parser.parse(document)];
+      for await (const batch of parser.parseBatches(document)) results.push(batch.result);
+      assert.equal(results.length, 2);
+      for (const { screenshots } of results) {
+        assert.deepEqual(screenshots[0].imageBuffer, svgLinkedPictures ? shown : blank);
+      }
+    }
+  }
 });
 
 for (const name of ["jpeg_color.jpg", "gif_plain.gif", "svg_shapes.svg"]) {

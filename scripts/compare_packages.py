@@ -51,6 +51,9 @@ CONFIGS = [
 ]  # LiteParse without Tesseract has OCR off, so they all say whether it is on
 
 
+OWN_OPTIONS = {"svg_linked_pictures": "False", "svgLinkedPictures": False}  # with the default LiteParse can't say
+
+
 def camel(name):
     first, *rest = name.split("_")
     return first + "".join(part.capitalize() for part in rest)
@@ -188,9 +191,17 @@ def compare(job):
     lines = [run.stdout.splitlines() for run in runs]
     if not len(lines[0]) == len(lines[1]) == len(cases):
         return [f"{len(lines[0])} and {len(lines[1])} answers to {len(cases)} calls: {runs[0].stderr[-300:]} {runs[1].stderr[-300:]}"]
+    pairs = [(json.loads(a), without_own_options(json.loads(b))) for a, b in zip(*lines)]
     return [
-        f"{case['call']} {i}{difference(json.loads(a), json.loads(b))}"
-        for i, (case, a, b) in enumerate(zip(cases, *lines)) if a != b]
+        f"{case['call']} {i}{difference(a, b)}" for i, (case, (a, b)) in enumerate(zip(cases, pairs)) if a != b]
+
+
+def without_own_options(answer):
+    """The answer to `config` without the options that LiteParse doesn't have, if they are as they should be."""
+    result = answer.get("result")
+    if isinstance(result, dict):
+        answer["result"] = {k: v for k, v in result.items() if k not in OWN_OPTIONS or v != OWN_OPTIONS[k]}
+    return answer
 
 
 server = StandIn()

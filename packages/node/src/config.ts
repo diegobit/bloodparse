@@ -130,6 +130,7 @@ const OPTIONS: { [K in keyof Required<LiteParseConfig>]: [unknown, Check] } = {
   pageOrientationCorrections: [[], corrections],
   includeComplexity: [false, bool],
   extractVectorGraphics: [false, bool],
+  svgLinkedPictures: [false, bool],
 };
 
 /** `cropBox` as `crop_box`. */

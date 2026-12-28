@@ -15,6 +15,8 @@ pub shareable extern service Resvg {
     fn options() -> SvgOptionsH = "resvg_options_create";
     fn close_options(o: SvgOptionsH) = "resvg_options_destroy";
     fn load_system_fonts(o: SvgOptionsH) = "resvg_options_load_system_fonts";
+    /// Without this, the file can name any picture on this computer, which is then drawn. scripts/build_resvg.sh adds it.
+    fn block_linked_files(o: SvgOptionsH) = "bloodparse_block_linked_files";
     /// 0 if it worked, and only then is there a `tree`, which the caller closes.
     fn parse(data: [u8], o: SvgOptionsH, mut tree: u64) -> i32 = "resvg_parse_tree_from_data";
     fn close(tree: SvgH) = "resvg_tree_destroy";
@@ -34,11 +36,13 @@ priv fn svg_error(code: i32) -> ParseError {
     })
 }
 
-/// An SVG file as pixels. Text is drawn with the fonts of this system.
-fn draw_svg(data: [u8]) -> Picture needs { Resvg } fails { ParseError } {
+/// An SVG file as pixels. Text is drawn with the fonts of this system. Pictures in other files are left out unless
+/// `linked_pictures`, as LiteParse has it, since the file may come from anyone.
+fn draw_svg(data: [u8], linked_pictures: bool) -> Picture needs { Resvg } fails { ParseError } {
     if data.is_empty() { fail svg_error(7) }
     let options = Resvg.options()
     defer Resvg.close_options(options)
+    if !linked_pictures { Resvg.block_linked_files(options) }
     Resvg.load_system_fonts(options)
     let raw: u64 = 0
     let code = Resvg.parse(data, options, mut raw)

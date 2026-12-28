@@ -210,6 +210,25 @@ def test_picture_files(pdfs, name):
     assert len(parser.screenshot(picture)) == 1
 
 
+def test_svg_files_show_other_files_only_when_allowed(pdfs, tmp_path):
+    start = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">'
+    svg = tmp_path / "linked.svg"
+    svg.write_text(f'{start}<image href="{pdfs.parent}/pictures/jpeg_color.jpg" width="40" height="30"/></svg>')
+    empty = tmp_path / "empty.svg"
+    empty.write_text(f"{start}</svg>")
+    drawn = lambda file, **options: LiteParse(quiet=True, **options).screenshot(file)[0].image_bytes
+    blank = drawn(empty)
+    shown = drawn(svg, svg_linked_pictures=True)
+    assert drawn(svg) == drawn(svg, svg_linked_pictures=False) == blank != shown
+    for allowed, expected in [(False, blank), (True, shown)]:
+        parser = LiteParse(ocr_enabled=False, quiet=True, extract_screenshots=True, svg_linked_pictures=allowed)
+        assert parser.get_config().svg_linked_pictures is allowed
+        for file in [svg, svg.read_bytes()]:
+            batch, = parser.parse_batches(file)
+            for result in [parser.parse(file), batch.result]:
+                assert result.screenshots[0].image_bytes == expected
+
+
 def test_installed_ocria_nano_is_the_default(tmp_path, monkeypatch, sample_pdf):
     monkeypatch.setenv("LITEPARSE_MODEL_DIR", str(tmp_path))
     monkeypatch.setenv("ORT_DYLIB_PATH", str(tmp_path / "missing.so"))

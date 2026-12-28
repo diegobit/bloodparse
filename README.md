@@ -46,10 +46,12 @@ PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files are read too, as a PDF of one page
 `--no-ocr` finds none. Of a file with several pages or frames, only the first is read, as in LiteParse. A picture counts
 as 150 dpi if a PNG or JPEG file doesn't say otherwise. One whose pixels would take more than 512 MB is refused.
 
-An SVG file can name a picture elsewhere on this computer, which is then drawn into it, as in LiteParse. So don't show
-strangers what became of their SVG files if this computer has pictures they mustn't see. Some made-up SVG files also
-fill the memory, never finish or end the program, and a `batch-parse` with it, again as in LiteParse. Read those of
-strangers only one at a time, with a limit on memory and time that you set around `bp`.
+An SVG file can name pictures in other files on this computer. LiteParse shows them, but here they are left out, so that
+nobody can send an SVG file to see pictures they mustn't. `--svg-linked-pictures` shows them, for SVG files you trust.
+Pictures inside the SVG file itself are always shown.
+
+Some made-up SVG files fill the memory, never finish or end the program, and a `batch-parse` with it, as in LiteParse.
+Read those of strangers only one at a time, with a limit on memory and time that you set around `bp`.
 
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract

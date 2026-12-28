@@ -59,6 +59,8 @@ rm -r node_modules/@llamaindex/liteparse-*    # an older release, which it would
 - `extractBlocks` / `extract_blocks` is refused when a parse starts.
 - `models`, which downloads LlamaIndex's models for the OCR engine `ocria-nano`, is left out. The engine is there, and used
   by default, where LiteParse's own command has installed them.
+- `svgLinkedPictures` / `svg_linked_pictures` is new. Without it, an SVG file shows no pictures out of other files, which
+  LiteParse's packages always do.
 - The command that comes with them is the program itself, so it has no `--config` in Node.
 - An option of the wrong type is refused in other words, and so is a number that isn't finite, such as `dpi` infinity,
   which LiteParse takes. JSON has no such numbers. `parsePages` in Node refuses them too.
