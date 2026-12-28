@@ -1,0 +1,132 @@
+/// Ported from the tests of page signals in LiteParse crates/liteparse/src/ocr_merge.rs, tests/form_images.rs,
+/// tests/integration_test.rs and crates/pdfium/src/page.rs.
+namespace bloodparse;
+
+test "shapes without text on them are measured" {
+    let line = Rect { x: 50.0, y: 300.0, width: 200.0, height: 12.0 }
+    assert (uncovered_path_area([line], []) - 2400.0).abs() < 1.0
+    // shading behind text
+    assert uncovered_path_area([line], [TextItem { text: "x", x: 40.0, y: 295.0, width: 250.0, height: 25.0 }]) == 0.0
+    let half = uncovered_path_area([Rect { width: 100.0, height: 10.0 }], [TextItem { text: "x", width: 50.0, height: 10.0 }])
+    assert (half - 500.0).abs() < 1.0
+    // bullets
+    let small: Vec<Rect> = [Rect { x: 10.0, y: 10.0, width: 8.0, height: 8.0 }, Rect { x: 10.0, y: 30.0, width: 8.0, height: 8.0 }]
+    assert uncovered_path_area(small, []) < UNCOVERED_VECTOR_AREA
+}
+
+test "text without Unicode is unusable" {
+    let item = TextItem { text: "x", width: 10.0, height: 10.0 }
+    assert !is_unusable_native(item)
+    item.has_unicode_map_error = true
+    assert is_unusable_native(item)
+}
+
+test "slanted means off every quarter turn" {
+    for r in [0.0f32, 1.5, 12.0, 88.0, 90.0, 180.0, 270.0, 348.0, 359.0] { assert !is_oblique(TextItem { text: "a", rotation: r }) }
+    for r in [30.0f32, 45.0, 135.0, 315.0, 330.0] { assert is_oblique(TextItem { text: "a", rotation: r }) }
+}
+
+test "a watermark covers nothing" {
+    let page = Page { page_number: 1, page_width: 600.0, page_height: 800.0, text_items: [], graphics: [], struct_nodes: [], image_refs: [] }
+    page.text_items = [
+        TextItem { text: "WATERMARK ACADEMY", x: 50.0, y: 250.0, width: 470.0, height: 300.0, rotation: 330.0 }
+        TextItem { text: "Notes and more notes at a site", x: 60.0, y: 780.0, width: 460.0, height: 20.0 }
+    ]
+    let (length, coverage) = usable_text(page)
+    assert length == 47 && coverage > 0.0 && coverage < 0.05
+    page.text_items = [page.text_items[0].clone()]
+    assert "${std.json.encode(usable_text(page).1)}" == "0.0"
+}
+
+priv fn signals_of(data: [u8], config: LiteParseConfig) -> PageComplexity needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    document_complexity(data, config)?[0].clone()
+}
+
+/// A page of 600 by 800 with an image `/Im1`, and a form `/Fx1` that draws it.
+priv fn image_pdf(content: str, form_matrix: str) -> Vec<u8> {
+    let form = "/Im1 Do"
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> /XObject << /Im1 5 0 R /Fx1 6 0 R >> >> >>"
+        stream_of(content)
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\n00FFFF00>\nendstream"
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [$form_matrix] /Resources << /XObject << /Im1 5 0 R >> >> /Length ${form.len()} >>\nstream\n$form\nendstream"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"
+    ])
+}
+
+const STAMP: str = "BT /F1 8 Tf 20 20 Td (Stamp 01) Tj ET"
+const HIDDEN_LINE: str = "BT 3 Tr /F1 8 Tf 20 20 Td (An invisible text layer under the form) Tj ET"
+
+test "a scan inside a form is an image of the whole page" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let scan = signals_of(image_pdf("q /Fx1 Do Q $STAMP", "600 0 0 800 0 0"), plain())?
+        assert scan.full_page_image && scan.reasons == [ComplexityReason.Scanned]
+        let small = signals_of(image_pdf("q /Fx1 Do Q $STAMP", "200 0 0 100 50 50"), plain())?
+        assert !small.full_page_image && small.reasons == [ComplexityReason.NoText]
+    }
+}
+
+test "only a scan on the page itself makes hidden text a layer to replace" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let form = signals_of(image_pdf("q /Fx1 Do Q $HIDDEN_LINE", "600 0 0 800 0 0"), plain())?
+        assert form.full_page_image && !form.reasons.contains(ComplexityReason.InvisibleTextLayer)
+        let scan = "q 600 0 0 800 0 0 cm /Im1 Do Q"
+        let hidden = signals_of(image_pdf("$scan $HIDDEN_LINE", "1 0 0 1 0 0"), plain())?
+        assert hidden.reasons.contains(ComplexityReason.InvisibleTextLayer)
+        // drawn plainly, once before the scan and once after it
+        let under = signals_of(image_pdf("BT /F1 8 Tf 20 20 Td (A text layer under the scan) Tj ET $scan", "1 0 0 1 0 0"), plain())?
+        assert under.reasons.contains(ComplexityReason.InvisibleTextLayer)
+        let over = signals_of(image_pdf("$scan BT /F1 8 Tf 20 20 Td (A text layer over the scan) Tj ET", "1 0 0 1 0 0"), plain())?
+        assert over.reasons == [ComplexityReason.SparseText]
+    }
+}
+
+test "text drawn by an annotation is told from a blank page" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let pages = document_complexity(fixture("annotation_text")?, plain())?
+        assert pages.len() == 1 && pages[0].text_length == 0 && pages[0].needs_ocr
+        assert pages[0].reasons == [ComplexityReason.NoText, ComplexityReason.AnnotationText]
+        // the value of a form field is read, so it needs no OCR
+        let form = document_complexity(fixture("filled_acroform")?, plain())?
+        assert form.len() == 3 && !form[1].reasons.contains(ComplexityReason.AnnotationText)
+    }
+}
+
+test "images are found through nested forms" {
+    provide { std.sys.Host, Pdfium } {
+        let gray = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode"
+        let nested = "q 1 0 0 1 0 0 cm /Im1 Do Q"
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R /Fx1 6 0 R >> >> >>"
+            stream_of("q /Fx1 Do Q")
+            "<< $gray /Length 9 >>\nstream\n00FFFF00>\nendstream"
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [200 0 0 100 0 0] /Resources << /XObject << /Fx1 7 0 R >> >> /Length 7 >>\nstream\n/Fx1 Do\nendstream"
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [0.95 0 0 0.95 0 0] /Resources << /XObject << /Im1 5 0 R >> >> /Length ${nested.len()} >>\nstream\n$nested\nendstream"
+        ])
+        defer keep(data)
+        Pdfium.init()
+        let doc = open_document(data, plain())?
+        defer Pdfium.close(doc)
+        let .Some(page) = Pdfium.load_page(doc, 0) else { fail ParseError.Pdf(.PageNotFound) }
+        defer Pdfium.close_page(page)
+        let g = read_geometry(page)
+        assert forms_cover_page(page, g)
+        // 95% of a page is less than 90% of one this much larger
+        assert !forms_cover_page(page, PageGeometry { width: 220.0, ..g })
+    }
+}
+
+test "the signals come with a parse when asked for" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let c = plain()
+        assert parse_bytes(fixture("sample")?, c)?.pages[0].complexity.is_none()
+        c.include_complexity = true
+        let .Some(stats) = parse_bytes(fixture("sample")?, c)?.pages[0].complexity else { assert false; return }
+        assert !stats.needs_ocr && stats.layout.is_some()
+        assert std.json.encode(stats) == std.json.encode(signals_of(fixture("sample")?, plain())?)
+    }
+}

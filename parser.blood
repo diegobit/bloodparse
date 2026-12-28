@@ -2,8 +2,8 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// OCR, other file types, table models, layout blocks, screenshots and complexity signals
-/// are not ported yet; `check_ported` refuses a configuration that asks for them.
+/// OCR, other file types, table models, layout blocks and screenshots are not ported yet;
+/// `check_ported` refuses a configuration that asks for them.
 namespace bloodparse;
 
 pub struct ParseResult {
@@ -45,17 +45,20 @@ pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
     if c.effective_table_model().is_some() { missing.push("table models") }
     if c.extract_blocks { missing.push("extracting layout blocks") }
     if c.extract_screenshots { missing.push("screenshots") }
-    if c.include_complexity { missing.push("complexity signals") }
     if !missing.is_empty() { fail .Other("not ported yet: ${std.text.join(missing, ", ")}") }
 }
 
 /// Parses the PDF at `path`, and writes its images if the configuration names a directory.
 pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
+    parse_bytes(read_document(path)?, config)?
+}
+
+/// The bytes of the PDF at `path`.
+pub fn read_document(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ParseError } {
     check_input(path)?
     // PDFium says no more than this of a file it can't open
-    let data = try { std.sys.Fs.read(path)? } catch { _ => fail .Pdf(.FileNotFound) }
-    parse_bytes(data, config)?
+    try { std.sys.Fs.read(path)? } catch { _ => fail .Pdf(.FileNotFound) }
 }
 
 /// Parses a PDF held in memory.
@@ -78,17 +81,8 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
 priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig, start: u64) -> ParseResult needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at `data` until the document is closed
     defer keep(data)
-    let targets: Option<Set<u32>> = .None
-    if config.target_pages is .Some(s) {
-        let numbers = try { parse_target_pages(s)? } catch { e => fail .Other("invalid --target-pages: ${e.message}") }
-        let set: Set<u32> = Set.new()
-        for n in numbers { let _ = set.insert(n) }
-        targets = .Some(move set)
-    }
-
+    let targets = target_pages(config)?
     let doc = open_document(data, config)?
-    let open = true
-    defer { if open { Pdfium.close(doc) } }
     let form_type: Option<i32> = if config.extract_form_fields { .Some(Pdfium.form_type(doc)) } else { .None }
     let creator = info_text(doc, c"Creator")
     let producer = info_text(doc, c"Producer")
@@ -97,15 +91,124 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
     let xfa_packets: Option<Vec<XfaPacket>> = if config.extract_xfa_packets { .Some(read_xfa_packets(doc)) } else { .None }
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
     let outline = read_outline(doc)
+    let read = read_page_groups(doc, data, page_groups(data.len(), total_pages, targets, config.max_pages), config)?
+    log_time(config, "extract", read.extract_time, " (${read.pages.len()} pages)")
+
+    let start_layout = std.sys.Clock.now()
+    let wants_markdown = config.output_format == .Markdown
+    let parsed: Vec<ParsedPage> = []
+    for p in move read.pages { parsed.push(project_page(move p, wants_markdown)) }
+    add_complexity(mut parsed, move read.complexity)
+    let projected = std.sys.Clock.now()
+    log_time(config, "project", projected - start_layout, "")
+    let markdown = ""
+    let images = read.images
+    if wants_markdown {
+        markdown = write_markdown(mut parsed, outline, config)
+        canonicalize_image_refs(mut parsed, mut markdown, images)
+        log_time(config, "markdown", std.sys.Clock.now() - projected, "")
+    }
+    for page in mut parsed { turn_page_back(mut page) }
+    log_time(config, "total", std.sys.Clock.now() - start, "")
+    ParseResult {
+        total_pages
+        pages: parsed
+        markdown
+        page_errors: read.page_errors
+        outline
+        images
+        image_error_count: read.image_error_count
+        form_type
+        creator
+        producer
+        doc_meta
+        xfa_packets
+    }
+}
+
+/// The signals that say which pages need OCR, and which have a difficult layout. Of the configuration, only what
+/// chooses pages, opens the document and filters its content counts.
+pub fn document_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    Pdfium.init()
+    let c = LiteParseConfig {
+        include_complexity: true
+        max_pages: config.max_pages
+        target_pages: config.target_pages.clone()
+        password: config.password.clone()
+        quiet: config.quiet
+        continue_on_page_error: config.continue_on_page_error
+        keep_clipped_text: config.keep_clipped_text
+        normalize_punctuation: config.normalize_punctuation
+        page_orientation_corrections: config.page_orientation_corrections.clone()
+        crop_box: config.crop_box
+        skip_diagonal_text: config.skip_diagonal_text
+    }
+    let targets = target_pages(c)?
+    let doc = open_document(data, c)?
+    let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
+    let read = read_page_groups(doc, data, page_groups(data.len(), total_pages, targets, c.max_pages), c)?
+    log_time(c, "extract", read.extract_time, " (${read.pages.len()} pages)")
+    log_time(c, "complexity", read.complexity_time, "")
+    let start = std.sys.Clock.now()
+    let parsed: Vec<ParsedPage> = []
+    for p in move read.pages { parsed.push(project_page(move p, false)) }
+    add_complexity(mut parsed, move read.complexity)
+    let out: Vec<PageComplexity> = []
+    for p in parsed {
+        if p.complexity is .Some(stats) { out.push(stats.clone()) }
+    }
+    log_time(c, "layout", std.sys.Clock.now() - start, "")
+    out
+}
+
+/// Gives each page its signals, with those of its layout. A page whose signals failed has none.
+priv fn add_complexity(mut pages: Vec<ParsedPage>, move all: Vec<PageComplexity>) {
+    let next: u64 = 0
+    for page in mut pages {
+        if next >= all.len() || all[next].page_number != page.page_number { continue }
+        let stats = all[next].clone()
+        stats.layout = .Some(layout_complexity(page))
+        page.complexity = .Some(move stats)
+        next += 1
+    }
+}
+
+priv fn target_pages(c: LiteParseConfig) -> Option<Set<u32>> fails { ParseError } {
+    let .Some(s) = c.target_pages else { return .None }
+    let numbers = try { parse_target_pages(s)? } catch { e => fail .Other("invalid --target-pages: ${e.message}") }
+    let set: Set<u32> = Set.new()
+    for n in numbers { let _ = set.insert(n) }
+    .Some(move set)
+}
+
+/// What `read_page_groups` gives.
+priv struct ReadPages {
+    /// Without what the configuration filters out.
+    pages: Vec<Page> = []
+    /// In the order of `pages`, when the configuration asks for it.
+    complexity: Vec<PageComplexity> = []
+    page_errors: Vec<PageError> = []
+    images: Vec<ExtractedImage> = []
+    image_error_count: u32 = 0
+    /// In nanoseconds.
+    extract_time: u64 = 0
+    complexity_time: u64 = 0
+}
+
+/// Reads the pages in `groups` and closes `doc`, which was opened from `data`.
+priv fn read_page_groups(doc: Doc, data: [u8], groups: Vec<Vec<u32>>, config: LiteParseConfig) -> ReadPages needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let doc = doc
+    let open = true
+    defer { if open { Pdfium.close(doc) } }
     let options = PageOptions.from_config(config)
-    let pages: Vec<Page> = []
-    let page_errors: Vec<PageError> = []
-    let images: Vec<ExtractedImage> = []
-    let image_error_count: u32 = 0
+    let out = ReadPages {}
     let cache = ImageCache {}
     let flattened = false
     let first = true
-    for group in page_groups(data.len(), total_pages, targets, config.max_pages) {
+    for group in groups {
+        let start = std.sys.Clock.now()
         // Making a form field part of its page takes the form away from the pages after it, so
         // from then on the document is kept.
         if !first && !flattened {
@@ -115,39 +218,40 @@ priv fn parse_pages(data: [u8], original: Option<[u8]>, config: LiteParseConfig,
             open = true
         }
         first = false
-        let form: Option<FormEnvironment> = .None
-        if config.extract_form_fields { form = FormEnvironment.open(doc) }
-        // closed before the document
-        defer { if form is .Some(f) { f.close() } }
-        for number in group {
-            let read = try extract_page_with(doc, (number - 1).to_i32(), options, form, mut cache)
-            if page_or_error(number, move read, config.continue_on_page_error, mut page_errors)? is .Some(p) {
-                if p.flattened { flattened = true }
-                image_error_count += p.image_errors
-                images.append_move(move p.images)
-                pages.push(p.page)
-            } else { cache.remove_page(number.to_u64()) }
+        let pages: Vec<Page> = []
+        {
+            let form: Option<FormEnvironment> = .None
+            if config.extract_form_fields { form = FormEnvironment.open(doc) }
+            // closed before anything else looks at the document
+            defer { if form is .Some(f) { f.close() } }
+            for number in group {
+                let read = try extract_page_with(doc, (number - 1).to_i32(), options, form, mut cache)
+                if page_or_error(number, move read, config.continue_on_page_error, mut out.page_errors)? is .Some(p) {
+                    if p.flattened { flattened = true }
+                    out.image_error_count += p.image_errors
+                    out.images.append_move(move p.images)
+                    pages.push(p.page)
+                } else { cache.remove_page(number.to_u64()) }
+            }
         }
+        let extracted = std.sys.Clock.now()
+        out.extract_time += extracted - start
+        for page in move pages {
+            if config.include_complexity {
+                match (try page_complexity(doc, page)) {
+                    .Ok(stats) => out.complexity.push(move stats)
+                    .Err(e) => {
+                        if !config.continue_on_page_error { fail e }
+                        if !config.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX complexity failed on page ${page.page_number}: ${e.message()}") }
+                    }
+                }
+            }
+            apply_content_filters(mut page, options.crop_box, options.skip_diagonal)
+            out.pages.push(move page)
+        }
+        out.complexity_time += std.sys.Clock.now() - extracted
     }
-    Pdfium.close(doc)
-    open = false
-    let extracted = std.sys.Clock.now()
-    log_time(config, "extract", extracted - start, " (${pages.len()} pages)")
-
-    let wants_markdown = config.output_format == .Markdown
-    let parsed: Vec<ParsedPage> = []
-    for p in move pages { parsed.push(project_page(move p, wants_markdown)) }
-    let projected = std.sys.Clock.now()
-    log_time(config, "project", projected - extracted, "")
-    let markdown = ""
-    if wants_markdown {
-        markdown = write_markdown(mut parsed, outline, config)
-        canonicalize_image_refs(mut parsed, mut markdown, images)
-        log_time(config, "markdown", std.sys.Clock.now() - projected, "")
-    }
-    for page in mut parsed { turn_page_back(mut page) }
-    log_time(config, "total", std.sys.Clock.now() - start, "")
-    ParseResult { total_pages, pages: parsed, markdown, page_errors, outline, images, image_error_count, form_type, creator, producer, doc_meta, xfa_packets }
+    out
 }
 
 /// The facts about the file `data`. `doc` is that file opened, or its repaired copy.

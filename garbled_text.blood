@@ -1,0 +1,591 @@
+/// Text that decodes to garbage, because its font's map to Unicode is wrong or missing. Ported from
+/// `garbled_scope` and its helpers in LiteParse crates/liteparse/src/ocr_merge.rs.
+///
+/// The thresholds are LiteParse's, which measured them on pages with and without such fonts.
+namespace bloodparse;
+
+/// Which of a page's text items can't be trusted. A wrong map belongs to a font, not to a page.
+pub enum GarbledScope {
+    None
+    /// All of them, also those too short to judge.
+    WholePage
+    /// Those in these fonts; `.None` stands for items that name no font.
+    Fonts(Vec<Option<str>>)
+}
+
+/// Text needs this many letters for its share of vowels to mean something.
+const GARBLE_MIN_LETTERS: u64 = 30
+/// A font needs this share of the page's letters for its own vowels to be judged.
+const GARBLE_MIN_FONT_SHARE: f32 = 0.15
+/// Replacement characters in the subsets of one font.
+const REPLACEMENTS_MIN: u64 = 4
+/// Different words in which one misread character turns up. Names such as "arXiv" repeat one word.
+const MISREAD_MIN_WORDS: u64 = 3
+/// Different endings it begins. Names such as "HistoAge" and "PhenoAge" share one.
+const MISREAD_MIN_TAILS: u64 = 2
+
+/// How often something odd was found, and among how many.
+@derive(Copy, Default)
+priv struct Tally { odd: u64 = 0, all: u64 = 0 }
+
+priv fn Tally.add(mut t: Tally, o: Tally) {
+    t.odd += o.odd
+    t.all += o.all
+}
+
+priv fn Tally.at_least(t: Tally, least: u64, rate: f32) -> bool { t.odd >= least && t.odd.to_f32() >= t.all.to_f32() * rate }
+
+/// What the checks count in some text.
+@derive(Default)
+priv struct GarbleCounts {
+    letters: u64 = 0
+    vowels: u64 = 0
+    other_letters: u64 = 0
+    /// Stray ASCII inside words of scripts such as Arabic, Hindi or Thai.
+    intrusions: Tally = Tally {}
+    symbols: Tally = Tally {}
+    controls: Tally = Tally {}
+    unmapped: Tally = Tally {}
+    malformed: Tally = Tally {}
+    slips: EncodingSlips = EncodingSlips {}
+}
+
+/// Adds the counts of one text item. A formula's text is LaTeX that this program wrote, and the
+/// codes of a symbol font are odd on purpose.
+priv fn GarbleCounts.add_item(mut c: GarbleCounts, cs: [u32], symbol_font: bool, unmapped: bool) {
+    if !symbol_font {
+        c.controls.add(control_chars(cs))
+        c.malformed.add(malformed_tokens(cs))
+        // what PDFium itself could not map is judged by `page_has_unmapped_text`
+        if !unmapped { c.unmapped.add(unmapped_chars(cs)) }
+    }
+    let (letters, vowels) = count_letters_and_vowels(cs)
+    c.letters += letters
+    c.vowels += vowels
+    c.other_letters += other_script_letters(cs)
+    c.slips.add(EncodingSlips.of(cs))
+    c.intrusions.add(script_intrusions(cs))
+    c.symbols.add(symbol_intrusions(cs))
+}
+
+/// The checks but for the vowels, which for a font also depend on its share of the page.
+priv fn GarbleCounts.looks_wrong(c: GarbleCounts) -> bool {
+    c.intrusions.at_least(5, 0.015) || c.symbols.at_least(20, 0.03) || controls_are_garbled(c.controls)
+        || c.malformed.at_least(10, 0.2) || c.unmapped.at_least(10, 0.15) || c.slips.garbled()
+}
+
+priv fn controls_are_garbled(t: Tally) -> bool { t.at_least(5, 0.02) }
+
+/// The vowels say nothing of a text mostly in another script.
+priv fn GarbleCounts.lacks_vowels(c: GarbleCounts) -> bool { ratio_is_garbled(c.letters, c.vowels) && c.other_letters <= c.letters }
+
+/// Whether too few of the letters are vowels. Languages in Latin script have 30 to 45%.
+priv fn ratio_is_garbled(letters: u64, vowels: u64) -> bool { letters >= GARBLE_MIN_LETTERS && vowels * 5 < letters }
+
+/// The words and endings that a misread character was found in.
+@derive(Default)
+priv struct MisreadUse { ch: u32 = 0, words: Set<str> = Set.new(), tails: Set<str> = Set.new() }
+
+/// What is counted over all subsets of a font.
+@derive(Default)
+priv struct BaseFontCounts { replacements: u64 = 0, misread: Vec<MisreadUse> = [] }
+
+priv fn BaseFontCounts.is_garbled(b: BaseFontCounts) -> bool {
+    if b.replacements >= REPLACEMENTS_MIN { return true }
+    b.misread.any { u => u.words.len() >= MISREAD_MIN_WORDS && u.tails.len() >= MISREAD_MIN_TAILS }
+}
+
+priv fn BaseFontCounts.add_misread(mut b: BaseFontCounts, m: Misread) {
+    let at: u64 = 0
+    while at < b.misread.len() && b.misread[at].ch != m.ch { at += 1 }
+    if at == b.misread.len() { b.misread.push(MisreadUse { ch: m.ch }) }
+    let _ = b.misread[at].words.insert(m.word.clone())
+    let _ = b.misread[at].tails.insert(m.tail.clone())
+}
+
+/// Finds the garbled text of a page. The page as a whole is judged first, as its fonts can each
+/// have too little text, and then each font, as a healthy one can hide a broken one.
+pub fn garbled_scope(page: Page) -> GarbledScope {
+    let total = GarbleCounts {}
+    let fonts: Vec<(Option<str>, GarbleCounts)> = []
+    let bases: Vec<(Option<str>, BaseFontCounts)> = []
+    let font_places: Map<str, u64> = Map.new()
+    let base_places: Map<str, u64> = Map.new()
+    for it in page.text_items {
+        if it.math { continue }
+        let cs = to_chars(it.text)
+        let symbol_font = is_symbol_font(it.font_name)
+        let f = place_of(mut font_places, it.font_name)
+        if f == fonts.len() { fonts.push((it.font_name.clone(), GarbleCounts {})) }
+        fonts[f].1.add_item(cs, symbol_font, it.has_unicode_map_error)
+        total.add_item(cs, symbol_font, it.has_unicode_map_error)
+        if symbol_font { continue }
+        let base = base_font_name(it.font_name)
+        let b = place_of(mut base_places, base)
+        if b == bases.len() { bases.push((move base, BaseFontCounts {})) }
+        bases[b].1.replacements += count_of(cs, 0xFFFD)
+        for m in misread_glyphs(cs) {
+            bases[b].1.add_misread(m)
+        }
+    }
+    if total.lacks_vowels() || total.looks_wrong() { return .WholePage }
+
+    let least = (total.letters.to_f32() * GARBLE_MIN_FONT_SHARE).ceil().to_u64()
+    let out: Vec<Option<str>> = []
+    for f in fonts {
+        if (f.1.letters >= least && f.1.lacks_vowels()) || f.1.looks_wrong() { out.push(f.0.clone()) }
+    }
+    let bad_bases: Vec<Option<str>> = []
+    for b in bases {
+        if b.1.is_garbled() { bad_bases.push(b.0.clone()) }
+    }
+    if !bad_bases.is_empty() {
+        // who wrote the map of one subset wrong did the same for the others
+        for it in page.text_items {
+            if !out.contains(it.font_name) && bad_bases.contains(base_font_name(it.font_name)) { out.push(it.font_name.clone()) }
+        }
+    }
+    if out.is_empty() { .None } else { .Fonts(out) }
+}
+
+/// The place of a name in the order of first use; a new one gets the next place.
+priv fn place_of(mut places: Map<str, u64>, name: Option<str>) -> u64 {
+    // no font has a name that starts like this
+    let key = name.clone() ?? "\0"
+    if places.lookup(key) is .Some(at) { return at }
+    let at = places.len()
+    places.insert(key, at)
+    at
+}
+
+/// Whether the page's text layer is garbage, for all of it or for some of its fonts.
+pub fn page_is_garbled(page: Page) -> bool { !(garbled_scope(page) is .None) || page_has_unmapped_text(page) }
+
+/// Whether PDFium had no Unicode for a real share of the text.
+priv fn page_has_unmapped_text(page: Page) -> bool {
+    let t = Tally {}
+    for it in page.text_items {
+        let n = count_visible(to_chars(it.text))
+        t.add(Tally { odd: if it.has_unicode_map_error { n } else { 0 }, all: n })
+    }
+    t.at_least(GARBLE_MIN_LETTERS, GARBLE_MIN_FONT_SHARE)
+}
+
+/// An item whose text OCR would replace: its characters had no Unicode, or it has next to no vowels.
+pub fn is_unusable_native(item: TextItem) -> bool { item.has_unicode_map_error || is_likely_garbled(to_chars(item.text)) }
+
+priv fn is_likely_garbled(cs: [u32]) -> bool {
+    let (letters, vowels) = count_letters_and_vowels(cs)
+    letters >= 10 && vowels * 10 < letters
+}
+
+priv fn count_of(cs: [u32], what: u32) -> u64 {
+    let n: u64 = 0
+    for c in cs { if c == what { n += 1 } }
+    n
+}
+
+priv fn count_visible(cs: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in cs { if !is_whitespace(c) { n += 1 } }
+    n
+}
+
+/// Where each word of `cs` starts and ends, between whitespace.
+priv fn word_spans(cs: [u32]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..cs.len() {
+        if !is_whitespace(cs[i]) { continue }
+        if from < i { out.push((from, i)) }
+        from = i + 1
+    }
+    if from < cs.len() { out.push((from, cs.len())) }
+    out
+}
+
+/// Vowels with an accent: those of Latin-1, Latin Extended-A and -B, and Vietnamese, in lowercase.
+/// Without them, clean Vietnamese and pinyin would seem to lack vowels.
+const ACCENTED_VOWELS: [u32; 176] = [
+    0x00E0, 0x00E5, 0x00E8, 0x00EF, 0x00F2, 0x00F6, 0x00F8, 0x00FC, 0x0101, 0x0101, 0x0103, 0x0103, 0x0105, 0x0105,
+    0x0113, 0x0113, 0x0115, 0x0115, 0x0117, 0x0117, 0x0119, 0x0119, 0x011B, 0x011B, 0x0129, 0x0129, 0x012B, 0x012B,
+    0x012D, 0x012D, 0x012F, 0x012F, 0x014D, 0x014D, 0x014F, 0x014F, 0x0151, 0x0151, 0x0169, 0x0169, 0x016B, 0x016B,
+    0x016D, 0x016D, 0x016F, 0x016F, 0x0171, 0x0171, 0x0173, 0x0173, 0x01A1, 0x01A1, 0x01B0, 0x01B0, 0x01CE, 0x01CE,
+    0x01D0, 0x01D0, 0x01D2, 0x01D2, 0x01D4, 0x01D4, 0x01D6, 0x01D6, 0x01D8, 0x01D8, 0x01DA, 0x01DA, 0x01DC, 0x01DC,
+    0x0201, 0x0201, 0x0203, 0x0203, 0x0205, 0x0205, 0x0207, 0x0207, 0x0209, 0x0209, 0x020B, 0x020B, 0x020D, 0x020D,
+    0x020F, 0x020F, 0x0215, 0x0215, 0x0217, 0x0217, 0x0227, 0x0227, 0x022F, 0x022F, 0x1EA1, 0x1EA1, 0x1EA3, 0x1EA3,
+    0x1EA5, 0x1EA5, 0x1EA7, 0x1EA7, 0x1EA9, 0x1EA9, 0x1EAB, 0x1EAB, 0x1EAD, 0x1EAD, 0x1EAF, 0x1EAF, 0x1EB1, 0x1EB1,
+    0x1EB3, 0x1EB3, 0x1EB5, 0x1EB5, 0x1EB7, 0x1EB7, 0x1EB9, 0x1EB9, 0x1EBB, 0x1EBB, 0x1EBD, 0x1EBD, 0x1EBF, 0x1EBF,
+    0x1EC1, 0x1EC1, 0x1EC3, 0x1EC3, 0x1EC5, 0x1EC5, 0x1EC7, 0x1EC7, 0x1EC9, 0x1EC9, 0x1ECB, 0x1ECB, 0x1ECD, 0x1ECD,
+    0x1ECF, 0x1ECF, 0x1ED1, 0x1ED1, 0x1ED3, 0x1ED3, 0x1ED5, 0x1ED5, 0x1ED7, 0x1ED7, 0x1ED9, 0x1ED9, 0x1EDB, 0x1EDB,
+    0x1EDD, 0x1EDD, 0x1EDF, 0x1EDF, 0x1EE1, 0x1EE1, 0x1EE3, 0x1EE3, 0x1EE5, 0x1EE5, 0x1EE7, 0x1EE7, 0x1EE9, 0x1EE9,
+    0x1EEB, 0x1EEB, 0x1EED, 0x1EED, 0x1EEF, 0x1EEF, 0x1EF1, 0x1EF1,
+]
+
+/// Codes and names of parts have no vowels to count: a word with a digit, `_`, `[`, `/` or `@`,
+/// a web address, or up to five letters that are all capitals. A garbled word looks like a word.
+priv fn is_code_token(tok: [u32]) -> bool {
+    let letters: u64 = 0
+    let all_upper = true
+    for i in 0..tok.len() {
+        let c = tok[i]
+        if is_ascii_digit(c) || c == '_' || c == '[' || c == '/' || c == '@' { return true }
+        if c == 'w' && i + 3 < tok.len() && tok[i + 1] == 'w' && tok[i + 2] == 'w' && tok[i + 3] == '.' { return true }
+        if is_alphabetic(c) {
+            letters += 1
+            if !is_uppercase(c) { all_upper = false }
+        }
+    }
+    letters <= 5 && all_upper
+}
+
+/// ASCII letters and accented vowels, and how many of them are vowels.
+priv fn count_letters_and_vowels(cs: [u32]) -> (u64, u64) {
+    let (letters, vowels) = (0u64, 0u64)
+    for (from, to) in word_spans(cs) {
+        let tok = cs[from..to]
+        if is_code_token(tok) { continue }
+        for c in tok {
+            if is_ascii_letter(c) {
+                letters += 1
+                let low = c | 32
+                if low == 'a' || low == 'e' || low == 'i' || low == 'o' || low == 'u' { vowels += 1 }
+            } else if c >= 128 && in_ranges(ACCENTED_VOWELS, lower_char(c)) {
+                letters += 1
+                vowels += 1
+            }
+        }
+    }
+    (letters, vowels)
+}
+
+/// Letters outside Latin script.
+priv fn other_script_letters(cs: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in cs {
+        if c >= 128 && !(c >= 0xC0 && c <= 0x24F) && !(c >= 0x1E00 && c <= 0x1EFF) && is_alphabetic(c) { n += 1 }
+    }
+    n
+}
+
+/// Scripts that join or stack their letters. Fonts often draw those forms with glyphs that have
+/// no Unicode.
+const COMPLEX_SCRIPTS: [u32; 20] = [
+    0x0590, 0x05FF, 0x0600, 0x06FF, 0x0750, 0x077F, 0x08A0, 0x08FF, 0x0900, 0x0DFF,
+    0x0E00, 0x0EFF, 0x1000, 0x109F, 0x1780, 0x17FF, 0xFB1D, 0xFDFF, 0xFE70, 0xFEFF,
+]
+
+/// A letter of such a script. Digits are none: a Persian date has a `/` between two.
+priv fn is_complex_letter(c: u32) -> bool { c >= 0x590 && in_ranges(COMPLEX_SCRIPTS, c) && !is_numeric(c) }
+
+/// ASCII characters between two letters of such a script, among those letters: where a joined form
+/// has no Unicode, a stray "(" or "/" stands in the word.
+priv fn script_intrusions(cs: [u32]) -> Tally {
+    let t = Tally {}
+    for i in 0..cs.len() {
+        if is_complex_letter(cs[i]) { t.all += 1 }
+        if cs[i] > 0x20 && cs[i] < 0x7F && i > 0 && i + 1 < cs.len() && is_complex_letter(cs[i - 1]) && is_complex_letter(cs[i + 1]) { t.odd += 1 }
+    }
+    t
+}
+
+/// Signs of text read in the wrong code page, or stored back to front. Each character is a
+/// proper letter, so no other check sees it.
+@derive(Copy, Default)
+struct EncodingSlips {
+    visible: u64 = 0
+    /// One of `; < = > ? @` between capitals or digits: Cyrillic whose codes lost their high byte.
+    ascii_shift: u64 = 0
+    letters: u64 = 0
+    /// Letters from À to ÿ, which Cyrillic or Greek read as Latin-1 is made of.
+    latin1: u64 = 0
+    arabic: u64 = 0
+    /// Characters that Arabic text doesn't have, or not in that place: glyph codes read as
+    /// characters.
+    arabic_odd: u64 = 0
+    arabic_words: u64 = 0
+    /// Words that begin with teh marbuta, which only ends words.
+    arabic_reversed: u64 = 0
+}
+
+fn EncodingSlips.of(cs: [u32]) -> EncodingSlips {
+    let s = EncodingSlips {}
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if is_alphabetic(c) { s.letters += 1 }
+        if !is_whitespace(c) { s.visible += 1 }
+        // 0 stands for none
+        let before = if i > 0 { cs[i - 1] } else { 0 }
+        let after = if i + 1 < cs.len() { cs[i + 1] } else { 0 }
+        if c >= ';' && c <= '@' && is_capital_or_digit(before) && is_capital_or_digit(after) { s.ascii_shift += 1 }
+        if c < 0xC0 { continue }
+        if c <= 0xFF && c != 0xD7 && c != 0xF7 { s.latin1 += 1 }
+        if is_arabic_letter(c) { s.arabic += 1 }
+        if (c >= 0x63B && c <= 0x63F) || (c >= 0x656 && c <= 0x65F) || (c >= 0x66D && c <= 0x66F) || c == 0x674 {
+            s.arabic_odd += 1
+        } else if (c >= 0x660 && c <= 0x669) || (c >= 0x6F0 && c <= 0x6F9) {
+            if is_arabic_letter(before) && is_arabic_letter(after) { s.arabic_odd += 1 }
+        } else if (c == 0x64C || c == 0x64D) && is_arabic_letter(after) {
+            s.arabic_odd += 1
+        }
+    }
+    if s.arabic < 3 { return s }
+    for (from, to) in word_spans(cs) {
+        let n: u64 = 0
+        for c in cs[from..to] { if is_arabic_letter(c) { n += 1 } }
+        if n < 3 { continue }
+        s.arabic_words += 1
+        if cs[from] == 0x629 || cs[from] == 0xFE93 || cs[from] == 0xFE94 { s.arabic_reversed += 1 }
+    }
+    s
+}
+
+priv fn EncodingSlips.add(mut s: EncodingSlips, o: EncodingSlips) {
+    s.visible += o.visible
+    s.ascii_shift += o.ascii_shift
+    s.letters += o.letters
+    s.latin1 += o.latin1
+    s.arabic += o.arabic
+    s.arabic_odd += o.arabic_odd
+    s.arabic_words += o.arabic_words
+    s.arabic_reversed += o.arabic_reversed
+}
+
+fn EncodingSlips.garbled(s: EncodingSlips) -> bool {
+    Tally { odd: s.latin1, all: s.letters }.at_least(30, 0.5)
+        || (s.arabic >= 100 && Tally { odd: s.arabic_odd, all: s.arabic }.at_least(10, 0.02))
+        || Tally { odd: s.arabic_reversed, all: s.arabic_words }.at_least(5, 0.05)
+        || Tally { odd: s.ascii_shift, all: s.visible }.at_least(30, 0.06)
+}
+
+priv fn is_capital_or_digit(c: u32) -> bool { is_ascii_upper(c) || is_ascii_digit(c) }
+
+priv fn is_arabic_letter(c: u32) -> bool {
+    (c >= 0x621 && c <= 0x64A) || (c >= 0x671 && c <= 0x6D3) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFC)
+}
+
+/// The symbols that old 8-bit Indian fonts and wrong maps leave inside words: ¢ to ¿
+/// without `° ± ² ³ ´ µ · ¹` and the soft hyphen, and `$` and `@`. Those of LaTeX are not among them.
+priv fn is_odd_symbol(c: u32) -> bool {
+    match c {
+        '$' | '@' => true
+        0xAD | 0xB0 | 0xB1 | 0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB7 | 0xB9 => false
+        _ => c >= 0xA2 && c <= 0xBF
+    }
+}
+
+/// Such symbols between two letters, among the letters.
+priv fn symbol_intrusions(cs: [u32]) -> Tally {
+    let t = Tally {}
+    for i in 0..cs.len() {
+        if is_alphabetic(cs[i]) { t.all += 1 }
+        if is_odd_symbol(cs[i]) && i > 0 && i + 1 < cs.len() && is_alphabetic(cs[i - 1]) && is_alphabetic(cs[i + 1]) { t.odd += 1 }
+    }
+    t
+}
+
+/// Fonts of symbols, by name, among them TeX's. Their glyphs have control and private codes by
+/// design.
+priv fn is_symbol_font(name: Option<str>) -> bool {
+    let base = std.text.ascii_lower_str(base_font_name(name) ?? "")
+    for s in ["wingding", "webding", "dingbat", "symbol", "zapf", "math", "sym", "greekwith"] {
+        if base.contains(s) { return true }
+    }
+    for s in ["cmex", "cmsy", "cmmi", "msam", "msbm", "rtxm", "rtxs", "txex", "txsy", "xyatip", "xydash", "eufm", "esint", "stmary", "wasy"] {
+        if base.starts_with(s) { return true }
+    }
+    false
+}
+
+/// A font's name after its first "+", which ends the tag of a subset.
+priv fn base_font_name(name: Option<str>) -> Option<str> {
+    let n = name.clone()?
+    if !n.contains("+") { return .Some(n) }
+    .Some(n.splitn("+", 2)[1].clone())
+}
+
+/// Control characters, which no right map gives, among them and the visible ones.
+priv fn control_chars(cs: [u32]) -> Tally {
+    let t = Tally {}
+    for c in cs {
+        if is_control(c) && c != '\t' && c != '\n' && c != '\r' {
+            t.odd += 1
+            t.all += 1
+        } else if !is_whitespace(c) { t.all += 1 }
+    }
+    t
+}
+
+/// Replacement characters and private codes, which stand for glyphs without Unicode, among the
+/// visible characters.
+priv fn unmapped_chars(cs: [u32]) -> Tally {
+    let t = Tally {}
+    for c in cs {
+        if is_whitespace(c) { continue }
+        t.all += 1
+        if c == 0xFFFD || (c >= 0xE000 && c <= 0xF8FF) { t.odd += 1 }
+    }
+    t
+}
+
+const SCRIPT_LATIN: u32 = 0
+/// Chinese, Japanese and Korean, whose text mixes with Latin in one word.
+const SCRIPT_CJK: u32 = 1
+const SCRIPT_OTHER: u32 = 2
+const SCRIPT_GREEK: u32 = 0x370
+const SCRIPT_CYRILLIC: u32 = 0x400
+
+/// Ranges of characters and the script each belongs to. The Indian scripts, a block of 128 each,
+/// are not listed.
+const SCRIPTS: [(u32, u32, u32); 40] = [
+    (0x0000, 0x024F, 0), (0x1E00, 0x1EFF, 0), (0x2C60, 0x2C7F, 0), (0xA720, 0xA7FF, 0)
+    (0x1100, 0x11FF, 1), (0x3000, 0x30FF, 1), (0x3400, 0x9FFF, 1), (0xAC00, 0xD7AF, 1), (0xF900, 0xFAFF, 1), (0xFF00, 0xFFEF, 1)
+    (0x0370, 0x03FF, 0x370), (0x1F00, 0x1FFF, 0x370), (0x2C80, 0x2CFF, 0x370)
+    (0x0400, 0x052F, 0x400), (0x1C80, 0x1C8F, 0x400), (0x2DE0, 0x2DFF, 0x400), (0xA640, 0xA69F, 0x400)
+    (0x0590, 0x05FF, 0x590), (0xFB1D, 0xFB4F, 0x590)
+    (0x0600, 0x06FF, 0x600), (0x0750, 0x077F, 0x600), (0x0860, 0x08FF, 0x600), (0xFB50, 0xFDFF, 0x600), (0xFE70, 0xFEFF, 0x600)
+    (0x1200, 0x139F, 0x1200), (0x2D80, 0x2DDF, 0x1200), (0xAB00, 0xAB2F, 0x1200)
+    (0x10A0, 0x10FF, 0x10A0), (0x1C90, 0x1CBF, 0x10A0), (0x2D00, 0x2D2F, 0x10A0)
+    (0x1780, 0x17FF, 0x1780), (0x19E0, 0x19FF, 0x1780)
+    (0x1000, 0x109F, 0x1000), (0xA9E0, 0xA9FF, 0x1000), (0xAA60, 0xAA7F, 0x1000)
+    (0x0530, 0x058F, 0x530), (0xFB13, 0xFB17, 0x530)
+    (0x0700, 0x074F, 0x700), (0x0E00, 0x0E7F, 0xE00), (0x0E80, 0x0EFF, 0xE80)
+]
+
+/// The script of a letter, as a number: enough to tell two scripts in one word apart.
+priv fn script_of(c: u32) -> u32 {
+    if c <= 0x24F { return SCRIPT_LATIN }
+    if c >= 0x900 && c <= 0xDFF { return c & 0xFFFFFF80 }
+    if c >= 0xF00 && c <= 0xFFF { return 0xF00 }
+    for s in SCRIPTS {
+        if c >= s.0 && c <= s.1 { return s.2 }
+    }
+    SCRIPT_OTHER
+}
+
+/// Whether a word looks like no word of any language, or `.None` if it is too short to tell:
+/// capitals inside it that begin no part of a name ("hZeY", but not "iPhone"), `;` or `=` between
+/// letters, or letters of two scripts that don't mix.
+priv fn token_is_malformed(tok: [u32]) -> Option<bool> {
+    let (from, to) = (0u64, tok.len())
+    for c in tok { if c == '$' || c == '\\' { return .None } }
+    while from < to && !is_alphanumeric(tok[from]) { from += 1 }
+    while to > from && !is_alphanumeric(tok[to - 1]) { to -= 1 }
+    let cs = tok[from..to]
+    if cs.len() < 3 { return .None }
+    let letters: u64 = 0
+    let is_name = false
+    for c in cs {
+        if is_alphabetic(c) { letters += 1 }
+        if c == '_' || c == '.' || c == '/' || c == '@' { is_name = true }
+    }
+    if letters < 2 { return .None }
+    if !is_name {
+        let flips: u64 = 0
+        for i in 1..cs.len() - 1 {
+            if !is_case_flip(cs, i) { continue }
+            flips += 1
+            if flips >= 2 || lowercase_run(cs, i + 1) < 3 { return .Some(true) }
+        }
+    }
+    for i in 1..cs.len() - 1 {
+        if (cs[i] == ';' || cs[i] == '=') && is_alphabetic(cs[i - 1]) && is_alphabetic(cs[i + 1]) { return .Some(true) }
+    }
+    let seen: Option<u32> = .None
+    for i in 0..cs.len() {
+        if !is_foreign_letter(cs[i]) { continue }
+        let s = script_of(cs[i])
+        if seen is .Some(p) && p != s { return .Some(true) }
+        seen = .Some(s)
+        // a Thai tone mark read as an accented Latin letter
+        if (i > 0 && is_accented_latin(cs[i - 1])) || (i + 1 < cs.len() && is_accented_latin(cs[i + 1])) { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// A letter of a script that shares no word with Latin or Chinese.
+priv fn is_foreign_letter(c: u32) -> bool { c > 0x24F && !(c >= 0x300 && c <= 0x36F) && script_of(c) > SCRIPT_CJK && is_alphabetic(c) }
+
+priv fn is_accented_latin(c: u32) -> bool { c >= 0xC0 && c <= 0x24F && is_alphabetic(c) }
+
+/// A capital at `i` between two lowercase letters.
+priv fn is_case_flip(cs: [u32], i: u64) -> bool { is_uppercase(cs[i]) && is_lowercase(cs[i - 1]) && is_lowercase(cs[i + 1]) }
+
+/// How many lowercase letters follow each other from `from` on.
+priv fn lowercase_run(cs: [u32], from: u64) -> u64 {
+    let to = from
+    while to < cs.len() && is_lowercase(cs[to]) { to += 1 }
+    to - from
+}
+
+/// Malformed words, among those that can be judged. A control character ends a word.
+priv fn malformed_tokens(cs: [u32]) -> Tally {
+    let clean: Vec<u32> = []
+    for c in cs { clean.push(if is_control(c) { ' ' } else { c }) }
+    let t = Tally {}
+    for (from, to) in word_spans(clean) {
+        if token_is_malformed(clean[from..to]) is .Some(bad) { t.add(Tally { odd: if bad { 1 } else { 0 }, all: 1 }) }
+    }
+    t
+}
+
+/// A character that a font's map put in the place of a letter, the word it is in (its letters, in
+/// lowercase) and the word's end from there; for a symbol, the word again.
+priv struct Misread { ch: u32, word: str, tail: str }
+
+/// Finds single wrong characters. A map that is wrong for a few glyphs leaves text that is almost
+/// right: `!`, `%` or `*` between letters ("kter*ch"), or a capital before the last one or two
+/// letters ("maGor"). Words with digits, addresses and a capital in second place are left alone.
+priv fn misread_glyphs(cs: [u32]) -> Vec<Misread> {
+    let out: Vec<Misread> = []
+    for (start, end) in word_spans(cs) {
+        let (from, to) = (start, end)
+        while from < to && is_edge_punctuation(cs[from]) { from += 1 }
+        while to > from && is_edge_punctuation(cs[to - 1]) { to -= 1 }
+        let tok = cs[from..to]
+        if tok.len() < 3 || is_address(tok) { continue }
+        let has_digits = false
+        for c in tok { if is_ascii_digit(c) { has_digits = true } }
+        for i in 1..tok.len() - 1 {
+            if (tok[i] == '!' || tok[i] == '%' || tok[i] == '*') && is_european_letter(tok[i - 1]) && is_european_letter(tok[i + 1]) {
+                let word = letters_in_lowercase(tok)
+                out.push(Misread { ch: tok[i], word: word.clone(), tail: word })
+            }
+        }
+        if has_digits { continue }
+        for i in 2..tok.len() - 1 {
+            if !is_case_flip(tok, i) { continue }
+            let run = lowercase_run(tok, i + 1)
+            if run < 3 && i + 1 + run == tok.len() {
+                out.push(Misread { ch: tok[i], word: letters_in_lowercase(tok), tail: from_chars(tok[i..]) })
+            }
+        }
+    }
+    out
+}
+
+priv fn is_edge_punctuation(c: u32) -> bool {
+    match c {
+        '.' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '\'' | '"' | '!' | '?' => true
+        0xAB | 0xBB | 0x201C | 0x201D | 0x2018 | 0x2019 => true
+        _ => false
+    }
+}
+
+priv fn is_address(tok: [u32]) -> bool {
+    if tok.len() >= 4 && tok[0] == 'h' && tok[1] == 't' && tok[2] == 't' && tok[3] == 'p' { return true }
+    for c in tok { if c == '_' || c == '@' || c == '\\' || c == '$' || c == '/' { return true } }
+    false
+}
+
+/// A Latin, Greek or Cyrillic letter.
+priv fn is_european_letter(c: u32) -> bool {
+    let s = script_of(c)
+    (s == SCRIPT_LATIN || s == SCRIPT_GREEK || s == SCRIPT_CYRILLIC) && is_alphabetic(c)
+}
+
+priv fn letters_in_lowercase(cs: [u32]) -> str {
+    let out = ""
+    for c in cs { if is_alphabetic(c) { push_lower(mut out, c) } }
+    out
+}

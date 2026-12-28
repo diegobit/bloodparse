@@ -1,5 +1,5 @@
-/// The command line. Ported from LiteParse crates/liteparse/src/main.rs, without the commands
-/// `screenshot` and `is-complex`, which need parts not ported yet.
+/// The command line. Ported from LiteParse crates/liteparse/src/main.rs, without the command
+/// `screenshot`, which needs parts not ported yet.
 namespace bloodparse;
 
 priv const NAME: str = "bloodparse"
@@ -12,6 +12,8 @@ enum Command {
     Parse(ParseCommand)
     /// Parse every document in a directory
     BatchParse(BatchParseCommand)
+    /// Say as JSON which pages need OCR or have a difficult layout; exits with 1 if any needs OCR
+    IsComplex(IsComplexCommand)
     /// Print each page as a line of JSON, as it is read or after layout [dev tool]
     @cli.Command(hidden: true) Dump(DumpCommand)
 }
@@ -80,7 +82,7 @@ struct ParseCommand {
     extract_xfa_packets: bool
     /// Include the box around each page's content in JSON output
     extract_content_bounds: bool
-    /// Include per-page complexity signals in JSON output (not ported yet)
+    /// Include per-page complexity signals, as `is-complex` prints them, in JSON output
     complexity: bool
     /// Include rich PDF text metadata in JSON output
     extract_text_metadata: bool
@@ -126,7 +128,7 @@ struct BatchParseCommand {
     @cli.Command(short: "q") quiet: bool
     /// Number of concurrent OCR workers (default: CPU cores - 1)
     num_workers: Option<u64>
-    /// Include per-page complexity signals in JSON output (not ported yet)
+    /// Include per-page complexity signals, as `is-complex` prints them, in JSON output
     complexity: bool
     /// Include rich PDF text metadata in JSON output
     extract_text_metadata: bool
@@ -148,6 +150,22 @@ struct BatchParseCommand {
     extract_xfa_packets: bool
     /// Include the box around each page's content in JSON output
     extract_content_bounds: bool
+}
+
+@derive(cli.Command)
+struct IsComplexCommand {
+    /// Input file path, or - for a PDF on stdin
+    @cli.Command(positional: true) file: str
+    /// Print the JSON on one line
+    compact: bool
+    /// Max pages to parse
+    @cli.Command(default: "1000") max_pages: u64 = 1000
+    /// Target pages (e.g., "1-5,10,15-20")
+    target_pages: Option<str>
+    /// Password for encrypted/protected documents
+    password: Option<str>
+    /// Suppress progress output
+    @cli.Command(short: "q") quiet: bool
 }
 
 @derive(cli.Command)
@@ -297,6 +315,7 @@ pub fn run(args: Vec<str>) -> u8 needs { Pdfium, std.sys.Env, std.sys.Fs, std.sy
             match command {
                 .Parse(c) => run_parse(c)?
                 .BatchParse(c) => run_batch(c)?
+                .IsComplex(c) => run_is_complex(c)?
                 .Dump(c) => run_dump(c)?
             }
         }
@@ -415,6 +434,34 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs
     }
     std.sys.Stdio.eprintln("$LOG_PREFIX batch complete: ${files.len() + found.unlisted.len() - failures} succeeded, $failures failed")
     if failures > 0 { 1 } else { 0 }
+}
+
+fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet }
+    let data = if c.file == "-" { read_stdin()? } else {
+        try { read_document(c.file)? } catch { e => fail failed(e) }
+    }
+    let pages = try { document_complexity(data, config)? } catch { e => fail failed(e) }
+    let out = format_complexity(pages, c.compact)
+    out.push("\n")
+    try { std.sys.Stdio.write_out(out)? } catch { e => fail io_failed(e) }
+    let (need_ocr, columns, tables, graphics) = (0u64, 0u64, 0u64, 0u64)
+    for p in pages {
+        if p.needs_ocr { need_ocr += 1 }
+        let .Some(layout) = p.layout else { continue }
+        for r in layout.reasons {
+            match r {
+                .MultiColumn => columns += 1
+                .TableLikely => tables += 1
+                .DenseGraphics => graphics += 1
+            }
+        }
+    }
+    if !c.quiet {
+        let verdict = if need_ocr > 0 { "COMPLEX" } else { "SIMPLE" }
+        std.sys.Stdio.eprintln("$verdict — $need_ocr/${pages.len()} page(s) need OCR; layout: $columns multi-column, $tables table, $graphics graphics-dense")
+    }
+    if need_ocr > 0 { 1 } else { 0 }
 }
 
 /// What most of the `scripts/compare_*.py` read.

@@ -1,6 +1,6 @@
 /// Ported from LiteParse crates/liteparse/src/output/json.rs.
 ///
-/// A page's `complexity` and `blocks` need modules not ported yet and are left out.
+/// A page's `blocks` need modules not ported yet and are left out.
 namespace bloodparse;
 
 @derive(std.Json)
@@ -37,6 +37,7 @@ priv struct JsonPage {
     @std.Json(omit_empty) content_bounds: Option<Rect>
     text: str
     text_items: Vec<JsonTextItem>
+    @std.Json(omit_empty) complexity: Option<PageComplexity>
     @std.Json(omit_empty) vector_graphics: Option<VectorGraphics>
     @std.Json(omit_empty) annotations: Option<Vec<DocumentAnnotation>>
     @std.Json(omit_empty) form_fields: Option<Vec<FormField>>
@@ -105,6 +106,7 @@ priv fn json_page(page: ParsedPage, metadata: bool) -> JsonPage {
         content_bounds: page.content_bounds
         text: page.text.clone()
         text_items: page.text_items.map { it => json_item(it, metadata) }
+        complexity: page.complexity.clone()
         vector_graphics: page.vector_graphics.clone()
         annotations: page.annotations.clone()
         form_fields: page.form_fields.clone()
@@ -136,6 +138,16 @@ pub fn format_json(result: ParseResult, metadata: bool) -> str {
         form_type: result.form_type
         xfa_packets: result.xfa_packets.clone()
     })
+    indented(compact)
+}
+
+/// The signals of `page_complexity` for each page.
+pub fn format_complexity(pages: Vec<PageComplexity>, compact: bool) -> str {
+    let out = std.json.encode(pages)
+    if compact { out } else { indented(out) }
+}
+
+priv fn indented(json: str) -> str {
     // without a limit of its own, Blood stops at 64 MiB
-    std.json.format_pretty_with(compact, std.json.PrettyOptions { max_output: std.u64.MAX }) ?? compact
+    std.json.format_pretty_with(json, std.json.PrettyOptions { max_output: std.u64.MAX }) ?? json
 }

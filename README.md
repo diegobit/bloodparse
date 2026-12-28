@@ -4,7 +4,7 @@ A port of [LiteParse](https://github.com/run-llama/liteparse), LlamaIndex's loca
 to the [Blood](https://github.com/anomalyco/blood) programming language, on top of PDFium.
 
 **Status: early.** It reads the text already in a PDF, lays it out in lines and columns, and writes it as text,
-JSON or Markdown. No OCR yet, so a scan comes out empty.
+JSON or Markdown. No OCR yet, so a scan comes out empty; `is-complex` says which pages need it.
 See [ROADMAP.md](ROADMAP.md). Tested on Linux x86-64; macOS on Apple Silicon is not tested yet.
 Blood is pre-alpha, so don't use this in production.
 
@@ -17,6 +17,7 @@ export LD_LIBRARY_PATH=vendor/lib
 ./bp parse fixtures/pdf/sample.pdf --no-ocr --format json    # text with boxes, fonts and bookmarks
 ./bp parse fixtures/pdf/sample.pdf --no-ocr --format markdown  # headings, lists, tables and figures
 ./bp batch-parse fixtures/pdf out --no-ocr                   # every PDF in a directory
+./bp is-complex fixtures/pdf/receipt_scan.pdf                # which pages need OCR, and why
 ```
 
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,

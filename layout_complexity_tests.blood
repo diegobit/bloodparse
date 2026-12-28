@@ -1,0 +1,41 @@
+/// Ported from the tests of layout signals in LiteParse crates/liteparse/src/ocr_merge.rs and
+/// tests/integration_test.rs.
+namespace bloodparse;
+
+priv fn column_leaf(items: u64) -> Region {
+    let all: Vec<u64> = []
+    for i in 0..items { all.push(i) }
+    Region { bbox: Rect {}, kind: .Leaf(all) }
+}
+
+priv fn column_split(axis: CutAxis, children: Vec<Region>) -> Region { Region { bbox: Rect {}, kind: .Split { axis, children: children.clone() } } }
+
+test "columns are counted" {
+    assert count_columns(column_leaf(50), 50) == 1
+    assert count_columns(column_leaf(0), 0) == 0
+    let two = column_split(.Vertical, [column_leaf(40), column_leaf(40)])
+    assert count_columns(two, 80) == 2
+    assert count_columns(column_split(.Vertical, [column_leaf(40), column_split(.Vertical, [column_leaf(30), column_leaf(30)])]), 100) == 3
+    // a title above
+    assert count_columns(column_split(.Horizontal, [column_leaf(20), two]), 100) == 2
+}
+
+test "margin notes and narrow table columns are no text columns" {
+    assert count_columns(column_split(.Vertical, [column_leaf(6), column_leaf(94)]), 100) == 1
+    assert count_columns(column_split(.Vertical, [column_leaf(10), column_leaf(10), column_leaf(10), column_leaf(10)]), 100) == 0
+}
+
+test "the content filters apply to the layout signals, not to those of the page" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let data = fixture("diagonal_column")?
+        let whole = document_complexity(data, plain())?[0].clone()
+        let columns: Vec<u64> = []
+        for c in [plain(), LiteParseConfig { quiet: true, skip_diagonal_text: true }, LiteParseConfig { quiet: true, crop_box: .Some(CropBox { top: 0.0, right: 0.5, bottom: 0.0, left: 0.0 }) }] {
+            let stats = document_complexity(data, c)?[0].clone()
+            assert stats.text_length == whole.text_length && stats.text_coverage == whole.text_coverage
+            let .Some(layout) = stats.layout else { continue }
+            columns.push(layout.column_count)
+        }
+        assert columns == [2, 1, 1]
+    }
+}

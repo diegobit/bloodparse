@@ -109,8 +109,8 @@ priv fn covers_page(w: f32, h: f32, g: PageGeometry) -> bool { covers_size(w, h,
 pub fn covers_size(w: f32, h: f32, page_width: f32, page_height: f32) -> bool { w > page_width * IMAGE_MAX_COVERAGE && h > page_height * IMAGE_MAX_COVERAGE }
 
 /// The images that lie directly on the page, cut to what their clips leave. `obj_index` counts
-/// the page's image objects. Their pixels are not read.
-priv fn page_images(page: PageH, geometry: PageGeometry, clips: ObjectClips) -> Vec<(u64, RectF)> needs { Pdfium } {
+/// the page's image objects. Those smaller than `least` either way are left out. Their pixels are not read.
+priv fn page_images(page: PageH, geometry: PageGeometry, clips: ObjectClips, least: f32) -> Vec<(u64, RectF)> needs { Pdfium } {
     let out: Vec<(u64, RectF)> = []
     let index: u64 = 0
     for o in page_objects(page) {
@@ -120,7 +120,7 @@ priv fn page_images(page: PageH, geometry: PageGeometry, clips: ObjectClips) -> 
         if clips.bounds.lookup(o.id()) is .Some(c) {
             b = RectF { left: b.left.max(c.left), top: b.top.min(c.top), right: b.right.min(c.right), bottom: b.bottom.max(c.bottom) }
         }
-        if b.right - b.left < IMAGE_MIN_SIZE || b.top - b.bottom < IMAGE_MIN_SIZE { continue }
+        if b.right - b.left < least || b.top - b.bottom < least { continue }
         out.push((index - 1, to_viewport(page, geometry, b)))
     }
     out
@@ -129,7 +129,7 @@ priv fn page_images(page: PageH, geometry: PageGeometry, clips: ObjectClips) -> 
 /// The page's images. One the size of the page is its background, and is left out where the
 /// page has text; on a page without, it is a scan.
 pub fn page_image_refs(page: PageH, geometry: PageGeometry, number: u64) -> Vec<ImageRef> needs { Pdfium } {
-    let images = page_images(page, geometry, image_clips(page))
+    let images = page_images(page, geometry, image_clips(page), IMAGE_MIN_SIZE)
     if (images.any { i => covers_page(i.1.width(), i.1.tall(), geometry) }) && page_has_text(page) {
         images.retain { i => !covers_page(i.1.width(), i.1.tall(), geometry) }
     }
@@ -325,16 +325,20 @@ priv fn is_stamped_scan(page: PageH, text: TextH, count: u64) -> bool needs { Pd
         let up = (y.to_f32() - v.bottom) / (v.top - v.bottom)
         if across >= 0.1 && across <= 0.9 && up >= 0.1 && up <= 0.9 { return false }
     }
-    for i in page_images(page, geometry, ObjectClips {}) {
+    for i in page_images(page, geometry, ObjectClips {}, IMAGE_MIN_SIZE) {
         if covers_page(i.1.width(), i.1.tall(), geometry) { return true }
     }
+    forms_cover_page(page, geometry)
+}
+
+/// Whether an image inside one of the page's forms covers the page.
+priv fn forms_cover_page(page: PageH, g: PageGeometry) -> bool needs { Pdfium } {
     for o in page_objects(page) {
-        if Pdfium.object_type(o) == OBJ_FORM && form_covers_page(page, geometry, o, Matrix {}, 0) { return true }
+        if Pdfium.object_type(o) == OBJ_FORM && form_covers_page(page, g, o, Matrix {}, 0) { return true }
     }
     false
 }
 
-/// Whether an image in the form covers the page.
 priv fn form_covers_page(page: PageH, g: PageGeometry, form: ObjH, parent: Matrix, depth: u64) -> bool needs { Pdfium } {
     if depth >= 8 { return false }
     let m = compose(parent, object_matrix(form) ?? Matrix {})
@@ -345,6 +349,7 @@ priv fn form_covers_page(page: PageH, g: PageGeometry, form: ObjH, parent: Matri
         let .Some(own) = object_matrix(child) else { continue }
         // an image fills the unit square of its own space
         let b = page_box(compose(m, own), RectF { left: 0.0, top: 1.0, right: 1.0, bottom: 0.0 })
+        if !b.left.is_finite() || !b.top.is_finite() { continue }
         let v = g.view_box
         let cut = RectF { left: b.left.max(v.left), top: b.top.min(v.top), right: b.right.min(v.right), bottom: b.bottom.max(v.bottom) }
         if cut.right - cut.left < IMAGE_MIN_SIZE || cut.top - cut.bottom < IMAGE_MIN_SIZE { continue }

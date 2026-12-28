@@ -34,8 +34,7 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Text and JSON output, bookmarks, page selection, passwords, going on after a page that fails, and the commands
       `parse` and `batch-parse` (`output/`, `parser.rs`, `main.rs`, `batch_output.rs`). Checked by `scripts/compare.py`.
       Left out until their parts are ported, and refused with a message: OCR (so `--no-ocr` is needed),
-      files other than PDF, layout blocks and complexity, and the commands `screenshot` and
-      `is-complex`. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
+      files other than PDF, layout blocks, and the command `screenshot`. The walk through the bookmarks turns back where one leads to itself, where LiteParse never ends
 - [ ] macOS on Apple Silicon
 
 ## 2. Markdown
@@ -60,7 +59,15 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       models find, the list of layout blocks (`extract_blocks`), and debug output
 
 ## 3. OCR
-- [ ] Page rendering and an external OCR server, then merging (`ocr_merge.rs`, about 3,300)
+`ocr_merge.rs`, about 3,300 lines, with parts of `render.rs`, `parser.rs` and the `ocr` folder.
+- [x] Which pages need OCR and why (no text, a scan, hidden or garbled text, text drawn as shapes), and how hard the
+      layout is: `--complexity` and the command `is-complex`. Checked by `scripts/compare_complexity.py`, and the output
+      equalled LiteParse's on 16 papers from arXiv and about 5,500 generated PDFs
+- [ ] Rendering pages: the command `screenshot`, and what is drawn before OCR reads a page
+- [ ] Merging what OCR read into the text of the page, with the two tests with skewed OCR words that layout and
+      Markdown left out
+- [ ] Turning OCR on: the client for an OCR server, and which pages it reads. Needs the three above. LiteParse's
+      built-in Tesseract is left out, so without `--no-ocr` or `--ocr-server-url` there is an error
 
 ## Later
 - [ ] Table models, Office files, Node and Python packages, WebAssembly

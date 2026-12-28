@@ -1,0 +1,88 @@
+/// Signs that a page's layout is hard to put into text. Ported from `calculate_layout_complexity` in LiteParse
+/// crates/liteparse/src/ocr_merge.rs.
+namespace bloodparse;
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum LayoutComplexityReason {
+    /// Text in two or more columns.
+    MultiColumn
+    TableLikely
+    /// Figures on much of the page.
+    DenseGraphics
+}
+
+/// Coverages are of the page's area, and at most 1.
+@derive(std.Json)
+pub struct LayoutComplexity {
+    column_count: u64
+    ruled_table_count: u64
+    ruled_table_coverage: f32
+    /// Tables found by how the text lines up. Those with drawn lines are often among them.
+    text_table_run_count: u64
+    figure_count: u64
+    figure_coverage: f32
+    is_complex: bool
+    reasons: Vec<LayoutComplexityReason>
+}
+
+/// A column has at least this many text items, and this share of the page's.
+const MIN_COLUMN_ITEMS: u64 = 8
+const MIN_COLUMN_ITEM_FRACTION: f32 = 0.15
+const DENSE_GRAPHICS_MIN_COVERAGE: f32 = 0.2
+
+pub fn layout_complexity(page: ParsedPage) -> LayoutComplexity {
+    let area = page.page_width * page.page_height
+    let tables = validated_ruled_table_rects(page.projected_lines, page.graphics, page.page_width, page.page_height)
+    let text_tables = count_text_table_runs(page.projected_lines)
+    let columns = std.num.max(count_columns(page.regions, page.text_items.len()), 1u64)
+    let figure_coverage = share_covered(page.figures, area)
+    let reasons: Vec<LayoutComplexityReason> = []
+    if columns >= 2 { reasons.push(.MultiColumn) }
+    if !tables.is_empty() || text_tables > 0 { reasons.push(.TableLikely) }
+    if figure_coverage >= DENSE_GRAPHICS_MIN_COVERAGE { reasons.push(.DenseGraphics) }
+    LayoutComplexity {
+        column_count: columns
+        ruled_table_count: tables.len()
+        ruled_table_coverage: share_covered(tables, area)
+        text_table_run_count: text_tables
+        figure_count: page.figures.len()
+        figure_coverage
+        is_complex: !reasons.is_empty()
+        reasons
+    }
+}
+
+priv fn share_covered(rects: Vec<Rect>, area: f32) -> f32 {
+    let sum: f32 = 0.0
+    for r in rects { sum += r.width.max(0.0) * r.height.max(0.0) }
+    if area > 0.0 && sum > 0.0 { (sum / area).min(1.0) } else { 0.0 }
+}
+
+priv fn region_item_count(r: Region) -> u64 {
+    match r.kind {
+        .Leaf { item_indices } => item_indices.len()
+        .Split { children, .. } => {
+            let n: u64 = 0
+            for c in children { n += region_item_count(c) }
+            n
+        }
+    }
+}
+
+/// The text columns side by side in a region: those beside each other add up, and of bands below each other
+/// the one with most counts. A region with too little text, such as a margin note, is none.
+priv fn count_columns(r: Region, total: u64) -> u64 {
+    let least = std.num.max(MIN_COLUMN_ITEMS, (total.to_f32() * MIN_COLUMN_ITEM_FRACTION).ceil().to_u64())
+    if region_item_count(r) < least { return 0 }
+    match r.kind {
+        .Leaf { .. } => 1
+        .Split { axis, children } => {
+            let n: u64 = 0
+            for c in children {
+                let k = count_columns(c, total)
+                n = if axis == .Vertical { n + k } else { std.num.max(n, k) }
+            }
+            n
+        }
+    }
+}

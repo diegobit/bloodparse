@@ -46,15 +46,18 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
     }
 }
 
-/// Reads one page on its own, without its form fields.
+/// Reads one page on its own, without its form fields, and without what the options filter out.
 pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage needs { Pdfium, GlyphShapes } fails { ParseError } {
     let images = ImageCache {}
-    extract_page_with(doc, index, options, .None, mut images)?
+    let out = extract_page_with(doc, index, options, .None, mut images)?
+    apply_content_filters(mut out.page, options.crop_box, options.skip_diagonal)
+    out
 }
 
 /// Reads page `index`, counted from 0. `form` is the document's, and `cache` has the images of
 /// the pages before. A page whose text reads sideways is turned upright, in
-/// the open document too.
+/// the open document too. The content filters are left to the caller, as the signals of
+/// `page_complexity` are about the whole page.
 pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Option<FormEnvironment>, mut cache: ImageCache) -> ExtractedPage needs { Pdfium, GlyphShapes } fails { ParseError } {
     let .Some(page) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
     let turns = upright_turns(page)
@@ -121,7 +124,6 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
         structure_tree: extras.structure_tree
         form_fields: extras.form_fields
     }
-    apply_content_filters(mut out, options.crop_box, options.skip_diagonal)
     ExtractedPage { page: out, flattened, images: extras.images, image_errors: extras.image_errors }
 }
 

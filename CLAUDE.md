@@ -14,6 +14,7 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `scripts/compare_text_tables.py -v` compares the tables without drawn lines (`bp dump FILE --text-tables`)
 - `scripts/compare_ruled_tables.py -v` compares those with drawn lines (`bp dump FILE --ruled-tables`)
 - `scripts/compare_extras.py` compares the opt-in extras, image files and metadata (`bp dump FILE --metadata`)
+- `scripts/compare_complexity.py` compares which pages need OCR and why (`is-complex` and `--complexity`)
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
 - Finish: also `blood lint`
@@ -46,6 +47,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   digests and metadata for generated PDFs (saved with `scripts/compare_extras.py --save`). `fixtures/markdown` is its
   Markdown (`--no-ocr`) for `made_up_pages.pdf` there and for the generated PDFs of the other checks. `fixtures/shapes`
   is its output for fonts it doesn't trust, with a made-up glyph database (from `scripts/dump_shapes.rs`).
+  `fixtures/complexity` is its `is-complex` output for every PDF here, with generated PDFs that have every reason for
+  OCR (saved with `scripts/compare_complexity.py --save`).
   Never edit any of them to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.

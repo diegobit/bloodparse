@@ -1,0 +1,250 @@
+/// Ported from the tests of garbled text in LiteParse crates/liteparse/src/ocr_merge.rs.
+namespace bloodparse;
+
+/// An item for each `(font, text)`.
+fn font_page(items: [(str, str)]) -> Page {
+    let page = Page { page_number: 1, page_width: 100.0, page_height: 100.0, text_items: [], graphics: [], struct_nodes: [], image_refs: [] }
+    for i in items { page.text_items.push(TextItem { text: i.1.clone(), font_name: .Some(i.0.clone()), width: 10.0, height: 10.0 }) }
+    page
+}
+
+priv fn in_font(font: str, texts: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in texts { out.push((font.clone(), t.clone())) }
+    out
+}
+
+priv fn healthy_and(more: [(str, str)]) -> Page {
+    let items = in_font("Helvetica", HEALTHY)
+    for m in more { items.push(m.clone()) }
+    font_page(items)
+}
+
+/// The fonts found garbled, or `.None` when it is none or the whole page.
+priv fn garbled_fonts(page: Page) -> Option<Vec<str>> {
+    match garbled_scope(page) {
+        .Fonts(f) => .Some(f.map { n => n.clone() ?? "" })
+        _ => .None
+    }
+}
+
+priv fn is_whole_page(page: Page) -> bool { garbled_scope(page) is .WholePage }
+priv fn is_clean(page: Page) -> bool { garbled_scope(page) is .None && !page_is_garbled(page) }
+
+/// Letters moved on by 11 and digits by 3.
+const GARBLED_ROWS: [str; 4] = [
+    "Tepx Nzop Opdnctaetzy Bflyetej Cpgtph Olep"
+    "KI-334 Cpawlnpxpye Qtwepc Lddpxmwj 44 5359-30-34"
+    "KI-335 Azcelmwp Dpydzc Wzfdtyr 45 5359-30-35"
+    "KI-336 Nlwtmcletzy Mclnvpe 46 5359-30-36"
+]
+
+const HEALTHY: [str; 4] = [
+    "This fictional report is a public parser-routing fixture."
+    "The upper section uses a standard font and extracts normally."
+    "All names, identifiers, quantities, and dates are fabricated."
+    "A PDF viewer still renders both sections as readable text."
+]
+
+const VIETNAMESE: [str; 4] = [
+    "Trường học tổ chức buổi họp phụ huynh vào sáng thứ bảy tuần trước."
+    "Những người tham dự đã thảo luận về chương trình học kỳ mới."
+    "Thầy hiệu trưởng nhấn mạnh việc rèn luyện thể chất cho học sinh."
+    "Cuối buổi, phụ huynh được nhận tài liệu hướng dẫn chi tiết."
+]
+
+const PINYIN: [str; 2] = [
+    "Rénrén shēng ér zìyóu, zài zūnyán hé quánlì shàng yīlǜ píngděng."
+    "Tāmen fùyǒu lǐxìng hé liángxīn, bìng yīng yǐ xiōngdì guānxì de jīngshén xiāng duìdài."
+]
+
+test "words of a wrong map look malformed" {
+    for t in [
+        "hZeY", "cVdaVTe", "bViZgAVah", "ÞkusLkkykuÚke", "iNdm;s;=udf.a", "ࡶڜటర", "ประสงคŤ",
+    ] { assert token_is_malformed(to_chars(t)) == .Some(true) }
+    for t in [
+        "DataEncoder", "ShannonOverbrook", "iPhone", "McDonald", "fact_api.FactApi", "ExpRatio_Excluded",
+        "iPhone発売", "Washington", "1G1FJ3D6&H", "W3GG", "ἀρχῇ", "ⲁⲣⲭⲏ", "ሀገርሰላም", "Ϣⲁⲣⲉ", "հոկտեմբերի",
+        "Հանրապետությունում", "བསྟན་པའི",
+    ] { assert token_is_malformed(to_chars(t)) == .Some(false) }
+    assert token_is_malformed(to_chars("ab")).is_none()
+}
+
+test "control characters show a wrong map, but not in symbol fonts" {
+    // "April 22, 2025 - Page"
+    assert controls_are_garbled(control_chars(to_chars("$$SULO \u{15}\u{15}\u{f} \u{15}\u{13}\u{15}\u{18} \u{10} 3DJH")))
+    let t = control_chars(to_chars("Plain text\twith tabs\n"))
+    assert t.odd == 0 && t.all == 17
+    for name in ["ZQNKFZ+Wingdings2", "VTJFIN+Webdings", "ABCDEF+CMEX10", "Universal-GreekwithMathPi"] { assert is_symbol_font(.Some(name.clone())) }
+    for name in ["ArialMT", "TimesNewRomanPS-ItalicMT"] { assert !is_symbol_font(.Some(name.clone())) }
+}
+
+test "vowels with accents are vowels" {
+    assert is_clean(font_page(in_font("ArialUnicodeMS", VIETNAMESE)))
+    assert is_clean(font_page(in_font("ArialUnicodeMS", PINYIN)))
+    // composed and decomposed
+    assert count_letters_and_vowels(to_chars("trường")) == (6, 2)
+    assert count_letters_and_vowels(to_chars("tru\u{31b}o\u{31b}\u{300}ng")) == (6, 2)
+    assert count_letters_and_vowels(to_chars("مرحبا こんにちは")) == (0, 0)
+}
+
+priv fn slips_of(line: str) -> bool {
+    let page: Vec<str> = []
+    for _ in 0..12 { page.push(line.clone()) }
+    EncodingSlips.of(to_chars(std.text.join(page, " "))).garbled()
+}
+
+test "text in the wrong code page or back to front is found" {
+    for line in [
+        "Ìîíòàæ êîíâåêòîðà Ýòîò êîíâåêòîð ìîæåò áûòü óñòàíîâëåí â ëþáîì ïîìåùåíèè"
+        "ٞ٭وٴى، س٫ٟى اق آس٧ب٨ ثفسف ٦ب ْف٬ ا٪ؽاق ٖفآ٨ ٦دۇٴؽ ؼـس٭ـٮ"
+        "أكٜق كٚ٤ ػٖ ٞٓهلٚ ٖٓ حَُٜحع حُيحثَ ك٢ كِٔطٖ٤"
+        "لغه انجلٌزٌة تٌحرري اٌلتقدر المجموع تعبٌر شفوى"
+        "?@>2545=8S B5:CM53> 8 ?@> G=>3> :>=B@>;S >A2>5=8S 48AF8?;8=O 8 D>@ 20=8S >1M8E"
+        "في نم ةئفلا هذه ةيعون ةديج ةيلاع"
+    ] { assert slips_of(line) }
+    for line in [
+        "Монтаж конвектора. Этот конвектор может быть установлен в любом помещении."
+        "Événement créé à l'été : élève, théâtre, déjà réglé, frère aîné, où ça ?"
+        "Tiếng Việt có rất nhiều dấu: được, đã, đến, để, là, và, các, những, một"
+        "وزيادة على هذا، لم يعالج الفضيل قضايا وطنه فحسب، فقد كان غيره متأثرا"
+        "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ الْحَمْدُ لِلَّهِ رَبِّ الْعَالَمِينَ"
+        "پس از هبوط نطفه های بشری و همراه شدن آب حیات در سال ۱۳۹۹ و ۲۵٪ بود"
+        "ΕΛΛΗΝΙΚΗ ΔΗΜΟΚΡΑΤΙΑ ΝΟΜΟΣ ΗΜΑΘΙΑΣ ΔΗΜΟΣ ΗΡΩΙΚΗΣ ΠΟΛΕΩΣ ΝΑΟΥΣΑΣ"
+        "كتابٌ جديدٌ في بيتٍ قديمٍ، وهذا علمٌ نافعٌ لكل طالبٍ مجتهدٍ في مدرسةٍ"
+        "cg0456 chr4 RP11-783N5.1;TAPT1;TAPT1 0.72 TSS1500;Body Island VIN=5V/div Time=1ms/div load step T=50 and T=100 for the channels listed above"
+    ] { assert !slips_of(line) }
+}
+
+test "one font in the wrong code page is found alone" {
+    let page = healthy_and([("Pragmatica", "Ìîíòàæ êîíâåêòîðà Ýòîò êîíâåêòîð ìîæåò áûòü óñòàíîâëåí â ëþáîì ïîìåùåíèè")])
+    assert garbled_fonts(page) == .Some(["Pragmatica"])
+}
+
+test "clean text is not garbled" { assert is_clean(healthy_and([])) }
+
+test "a table of codes has few vowels and is clean" {
+    let rows = [
+        "Trip Duty Duty Bus CT CLTN CLTN HCKC HCKC DALS BALP ESXR ISLNH BLBY TCTR"
+        "No. Start End Run KR S KR AR GR JC HS SN S SQ SG"
+        "J2320 J2520 D902 DG04 DF17 D410 CE15 CE08 CD01 8104 8221 0C07 0C08"
+        "VDD_HV VSS_HV VDD_LV VSS_LV PC[13] PC[12] PH[10] PE[12] PCIR PCIR HPCR VCSN"
+        "137 442 442 227 1034 1044 1053 1055 1101 1105 1109 1116 1129 1134"
+    ]
+    assert is_clean(font_page(in_font("Helvetica", rows)))
+}
+
+test "Persian dates are clean, a stray character inside a word is not" {
+    let rows = [
+        "شماره قبض انبار: ۱۲۳۴۵۶"
+        "تاریخ صدور: ۱۴۰۴/۸/۱۳ نام انبار: انبار شماره دو"
+        "طبق قانون شما مهلت دارید تا تاریخ ۱۴۰۴/۱۱/۱۳ نسبت به انتقال کالای خود از انبار اقدام نمائید"
+        "۱ ABC123456-1 ۱۴۰۴/۸/۱۴ ۰/۰"
+        "شناسه کالا ۰۰۰۱۲۳۴۵ قطعات یدکی ماشین آلات ۰/۸ ۰/۰۰۹۳"
+        "مجموع ۰/۸ ۰/۰۰۹۳ تاریخ ورود به مرز ۱۴۰۴/۸/۱۲"
+    ]
+    assert garbled_scope(font_page(in_font("Vazir", rows))) is .None
+    let t = script_intrusions(to_chars("ب)مه خر/داران"))
+    assert t.all == 10 && t.odd == 2
+}
+
+test "a page in one garbled font is garbled" {
+    assert is_whole_page(font_page(in_font("BadFont", GARBLED_ROWS)))
+    let page = font_page(in_font("", GARBLED_ROWS))
+    for it in mut page.text_items { it.font_name = .None }
+    assert is_whole_page(page)
+}
+
+test "healthy text does not hide a garbled font" {
+    let page = healthy_and(in_font("BitstreamVeraSans-Roman", GARBLED_ROWS))
+    let (letters, vowels) = (0u64, 0u64)
+    for it in page.text_items {
+        let (l, v) = count_letters_and_vowels(to_chars(it.text))
+        letters += l
+        vowels += v
+    }
+    assert !ratio_is_garbled(letters, vowels)
+    assert garbled_fonts(page) == .Some(["BitstreamVeraSans-Roman"])
+    assert page_is_garbled(page)
+}
+
+/// Eight private characters from `first` on.
+priv fn private_text(first: u32) -> str { from_chars([first, first + 1, first + 2, first + 3, first + 4, first + 5, first + 6, first + 7]) }
+
+test "a page without Unicode is garbled, one odd glyph is not" {
+    let page = font_page([("T3Font", private_text(0xE001)), ("T3Font", private_text(0xE011)), ("T3Font", private_text(0xE021)), ("T3Font", private_text(0xE031))])
+    for it in mut page.text_items { it.has_unicode_map_error = true }
+    assert garbled_scope(page) is .None
+    assert usable_text(page).0 == 0
+    assert page_is_garbled(page)
+    let healthy = healthy_and([("T3Font", "\u{E001}")])
+    healthy.text_items[4].has_unicode_map_error = true
+    assert !page_is_garbled(healthy)
+}
+
+test "a misread letter counts against all subsets of its font" {
+    let page = healthy_and([
+        ("AAAAAB+Futura", "Tato kter*ch nabíječka je jednou z jin*m")
+        ("AAAAAC+Futura", "nejnověj*ch a b*t")
+        ("AAAAAD+Futura", "Kontakt")
+    ])
+    assert garbled_fonts(page) == .Some(["AAAAAB+Futura", "AAAAAC+Futura", "AAAAAD+Futura"])
+}
+
+test "names, quotes and units are not misread" {
+    assert garbled_scope(healthy_and([("STIX-Regular", "HistoAge PhenoAge GrimAge pTau acceleration")])) is .None
+    for text in [
+        "arXiv arXiv arXiv iPad iPad McRae McRae"
+        "the expression\"put out fire\" and emerging\"care in parentheses\"exemplified"
+        "70dBc -94dBc 21dBm 25dBm PubTabNet"
+    ] {
+        let words: Set<str> = Set.new()
+        for m in misread_glyphs(to_chars(text)) { let _ = words.insert(m.word.clone()) }
+        assert words.len() < MISREAD_MIN_WORDS
+    }
+    let found = misread_glyphs(to_chars("maGor OecutiMe horiQon va!í"))
+    assert from_chars(found.map { m => m.ch }) == "GMQ!"
+    assert found[0].word == "magor"
+}
+
+test "a few tickers in a font of their own are clean" {
+    assert garbled_scope(healthy_and([("TickerFont", "NYSE NASDAQ FTSE DAX SPX")])) is .None
+}
+
+test "formulas are not judged" {
+    let page = healthy_and([])
+    for latex in [
+        "A_{n}:f(x,y,z)=xy-z^{n+1},n\\in \\mathbb{N}"
+        "D_{n}:f(x,y,z)=z^{2}-x(y^{2}+x^{n-2}),n\\in \\mathbb{N},n\\geq 4"
+        "E_{7}:f(x,y,z)=x^{2}+y^{3}+yz^{3}"
+        "s.v=\\sum _{i=1}^{m}v_{i}"
+        "X=V(f)\\subset \\mathbb{C}^{3}"
+        "\\mathrm{Co}_{1}(f)=\\langle (n+1,0,1),(0,n+1,1)\\rangle"
+    ] { page.text_items.push(TextItem { text: latex.clone(), math: true }) }
+    assert is_clean(page)
+}
+
+test "replacement characters count against all subsets of their font" {
+    let page = healthy_and([
+        ("UbisoftSans-Bold", "CONTENTS CORPORATE GOVERNANCE")
+        ("AAAAAB+font000000002f485375", "Their extensive knowledge of the Group at March\u{FFFD} 1, 2025 is a ma\u{FFFD}or asset.")
+        ("AAAAAD+font000000002f485375", "Gove\u{FFFD}\u{FFFD}fl\u{FFFD}\u{FFFD}e st\u{FFFD}u\u{FFFD}tu\u{FFFD}e \u{FFFD}\u{FFFD}\u{FFFD}")
+    ])
+    for it in mut page.text_items {
+        if it.text.contains("\u{FFFD}") { it.has_unicode_map_error = true }
+    }
+    assert garbled_fonts(page) == .Some(["AAAAAB+font000000002f485375", "AAAAAD+font000000002f485375"])
+}
+
+test "web addresses are not judged" {
+    assert count_letters_and_vowels(to_chars("xwww.example")) == (0, 0)
+    assert count_letters_and_vowels(to_chars("wwxample")) == (8, 2)
+    assert misread_glyphs(to_chars("httpmaGor")).is_empty()
+    assert misread_glyphs(to_chars("httmaGor")).len() == 1
+}
+
+test "Arabic digits inside words and words back to front are odd" {
+    let digits = EncodingSlips.of(to_chars("بب٣بب بب۴بب ٣بب"))
+    assert digits.arabic_odd == 2 && digits.arabic_words == 2
+    assert EncodingSlips.of(to_chars("ةسردم ﺓسردم ﺔسردم مدرسة")).arabic_reversed == 3
+}
