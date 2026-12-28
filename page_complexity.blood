@@ -110,7 +110,7 @@ pub fn complexity_of(handle: PageH, page: Page) -> PageComplexity needs { Pdfium
     if is_scan && text_length >= MIN_NATIVE_TEXT_LEN && has_hidden_text_layer(handle, g) { reasons.push(.InvisibleTextLayer) }
     let uncovered: Option<f32> = .None
     if reasons.is_empty() {
-        let a = uncovered_path_area(filled_path_boxes(handle), page.text_items)
+        let a = uncovered_path_area(filled_path_boxes(handle, g), page.text_items)
         if a >= UNCOVERED_VECTOR_AREA { reasons.push(.VectorText) }
         uncovered = .Some(a)
     }
@@ -242,21 +242,21 @@ priv fn has_annotation_text(page: PageH) -> bool needs { Pdfium } {
 }
 
 /// The boxes of filled shapes, which letters drawn as shapes are. Lines are left out, and pale or
-/// see-through shapes, which are shading, as are tiny ones and any that covers the page.
-priv fn filled_path_boxes(page: PageH) -> Vec<Rect> needs { Pdfium } {
+/// see-through shapes, which are shading, as are tiny ones and any that covers the page. LiteParse forgets that a
+/// page can be turned, start elsewhere than at 0 or have a unit of its own, and then compares with text elsewhere.
+priv fn filled_path_boxes(page: PageH, g: PageGeometry) -> Vec<Rect> needs { Pdfium } {
     let out: Vec<Rect> = []
-    let size = (Pdfium.width(page), Pdfium.height(page))
-    for o in page_objects(page) { collect_filled_paths(mut out, o, .None, size, 0) }
+    for o in page_objects(page) { collect_filled_paths(mut out, o, .None, g, 0) }
     out
 }
 
-priv fn collect_filled_paths(mut out: Vec<Rect>, obj: ObjH, parent: Option<Matrix>, size: (f32, f32), depth: u64) needs { Pdfium } {
+priv fn collect_filled_paths(mut out: Vec<Rect>, obj: ObjH, parent: Option<Matrix>, g: PageGeometry, depth: u64) needs { Pdfium } {
     let kind = Pdfium.object_type(obj)
     if kind == OBJ_FORM {
         if depth >= FILLED_PATH_FORM_DEPTH { return }
         let m = object_matrix(obj)
         if parent is .Some(p) { m = .Some(compose(p, m ?? Matrix {})) }
-        for child in form_objects(obj) { collect_filled_paths(mut out, child, m, size, depth + 1) }
+        for child in form_objects(obj) { collect_filled_paths(mut out, child, m, g, depth + 1) }
         return
     }
     if kind != OBJ_PATH { return }
@@ -269,8 +269,7 @@ priv fn collect_filled_paths(mut out: Vec<Rect>, obj: ObjH, parent: Option<Matri
     }
     let .Some(b) = object_bounds(obj) else { return }
     if parent is .Some(m) { b = page_box(m, b) }
-    let (width, height) = (b.right - b.left, b.top - b.bottom)
-    if width < FILLED_PATH_MIN_SIZE || height < FILLED_PATH_MIN_SIZE || covers_size(width, height, size.0, size.1) { return }
-    // as LiteParse has it, wrong on a page that is turned or whose box doesn't start at 0
-    out.push(Rect { x: b.left, y: size.1 - b.top, width, height })
+    let r = g.place(b)
+    if r.width < FILLED_PATH_MIN_SIZE || r.height < FILLED_PATH_MIN_SIZE || covers_size(r.width, r.height, g.width, g.height) { return }
+    out.push(r)
 }

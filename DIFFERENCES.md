@@ -5,7 +5,9 @@ here.
 What isn't ported is in [ROADMAP.md](ROADMAP.md), not here.
 
 ## Fixed
-None of these changes a result saved from LiteParse in `fixtures`, and each has a test of its own.
+Each has a test of its own. The last three change results saved from LiteParse for five made-up inputs, and none in
+`fixtures/expected`. LiteParse's files stay as they are, and `fixtures/fixed` has what bloodparse gives for those five,
+which the checks compare with instead.
 
 | What LiteParse does | When | Here |
 |---|---|---|
@@ -15,23 +17,15 @@ None of these changes a result saved from LiteParse in `fixtures`, and each has 
 | Leaves a wide fraction in pieces | Papers and slides set by TeX on pages much wider than US Letter, as every page is taken to be 612 points wide | The page's own width counts if it is wider |
 | Gives a heading the box of a line that isn't part of it, and a long note in larger type the box of only one of its lines | Headings of several lines that reach the limit of 140 characters. Boxes only steer which blocks belong together | The box is the one around its lines |
 | Writes screenshots to the root directory | `screenshot -o ""` | They go to the current directory, which LiteParse prepares for them too |
+| Misplaces all text, and squeezes or stretches it, also in the picture sent to OCR | A page with a filled in form field that takes its `/MediaBox` or `/CropBox` from `/Pages` and isn't US Letter (A4, say), or whose `/CropBox` reaches past its `/MediaBox` | The page keeps its boxes when its form fields are drawn into it |
+| Sends a page to OCR without need, or doesn't send it | Text drawn as shapes, on a page that is turned, starts elsewhere than at 0 or has a `/UserUnit`: the shapes are measured in the wrong place | They are measured where they are shown |
+| Leaves the page's own text, such as a stamped page number, up to some tens of points off | Slanted scans read by OCR: the text is moved to set the scan straight, and only OCR's text is moved back | The page's own text is moved back too |
 
 LiteParse stops with a crash, which also ends a whole `batch-parse`, where bloodparse always went on:
 
 - a bookmark that leads to itself (its stack overflows, or it never ends);
 - a very large page with a drawn line on it, such as 14,400 by 14,400 units with a `/UserUnit` of 100 (it asks for
   12 GB of memory, and for 585 GB on some others).
-
-## Known bugs that are still here
-Fixing these changes results saved from LiteParse for made-up pages (`fixtures/complexity`, `fixtures/ocr` and
-`fixtures/ocr_merge`), so they wait for a decision on how to check them.
-
-- All text is misplaced and squeezed a little on a page with a filled in form field whose `/CropBox` reaches past its
-  `/MediaBox`.
-- Text drawn as shapes is measured in the wrong place on a page that is turned, starts elsewhere than at 0 or has a
-  `/UserUnit`, so the page can be sent to OCR without need, or not be sent.
-- On a slanted scan read by OCR, the page's own text, such as a stamped page number, comes out where it was moved to set
-  the scan straight, up to some tens of points off.
 
 ## Odd, but kept
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.

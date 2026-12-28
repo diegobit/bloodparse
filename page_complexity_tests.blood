@@ -167,6 +167,27 @@ test "text under a scan is hidden on a turned page too" {
     }
 }
 
+/// Not from LiteParse's tests, which measures the band's area without the text on it, but on the first page only.
+test "text on a dark band covers it on pages of every kind" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        // behind the third line, as wide as it
+        let band = "0.2 0.2 0.5 rg"
+        let pages: Vec<(str, str)> = [
+            ("$band 72 688 419 5 re f 0 g ${text_on_turned_page(0, seventies(20))}", "/MediaBox [0 0 612 792]")
+            ("$band 99 72 5 419 re f 0 g ${text_on_turned_page(90, seventies(20))}", "/MediaBox [0 0 612 792] /Rotate 90")
+            ("$band 121 99 419 5 re f 0 g ${text_on_turned_page(180, seventies(20))}", "/MediaBox [0 0 612 792] /Rotate 180")
+            ("$band 508 301 5 419 re f 0 g ${text_on_turned_page(270, seventies(20))}", "/MediaBox [0 0 612 792] /Rotate 270")
+            ("1 0 0 1 300 400 cm $band 72 688 419 5 re f 0 g ${text_on_turned_page(0, seventies(20))}", "/MediaBox [300 400 912 1192]")
+            ("0.5 0 0 0.5 0 0 cm $band 72 688 419 5 re f 0 g ${text_on_turned_page(0, seventies(20))}", "/MediaBox [0 0 306 396] /UserUnit 2")
+        ]
+        for (content, more) in pages {
+            let stats = signals_of(letter_pdf(content, more), plain())?
+            assert stats.uncovered_vector_area is .Some(a) && a < 100.0
+            assert stats.reasons.is_empty()
+        }
+    }
+}
+
 test "the signals come with a parse when asked for" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, GlyphShapes.Unknown } {
         let c = plain()

@@ -4,13 +4,17 @@
 Both ask a stand-in for an OCR server (scripts/ocr_stand_in.py), which runs here and answers with made-up text. Compared
 are the requests, with the picture in each, the output, the messages about failed pages and the exit code. NAME.json.gz
 holds that for each case of a PDF of fixtures/. To save them again from a LiteParse build: compare_ocr.py --save LITEPARSE.
-To compare other PDFs with a LiteParse build: compare_ocr.py --with LITEPARSE PDF..."""
+To compare other PDFs with a LiteParse build: compare_ocr.py --with LITEPARSE PDF...
+
+Where a bug of LiteParse is fixed here (DIFFERENCES.md), fixtures/fixed/ocr has the file that ./bp must match instead.
+To save those from ./bp, by the name of the PDF: compare_ocr.py --save-fixed NAME..."""
 import concurrent.futures, difflib, gzip, json, os, pathlib, re, subprocess, sys
 
 from ocr_stand_in import StandIn
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIR = ROOT / "fixtures/ocr"
+FIXED = ROOT / "fixtures/fixed/ocr"
 lib = str(ROOT / "vendor/lib")
 # LiteParse would ask a proxy for the stand-in
 env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
@@ -77,8 +81,16 @@ def each(work, jobs):
         yield from zip(jobs, pool.map(lambda j: work(*j), jobs))
 
 
+def pack(all): return gzip.compress(json.dumps(all, ensure_ascii=False, separators=(",", ":")).encode(), mtime=0)
+
+
 def main():
     args = sys.argv[1:]
+    if args[:1] == ["--save-fixed"] and len(args) > 1:
+        FIXED.mkdir(parents=True, exist_ok=True)
+        for pdf in (p for p in ROOT.glob("fixtures/*/*.pdf") if p.stem in args[1:]):
+            (FIXED / f"{pdf.stem}.json.gz").write_bytes(pack([run(ROOT / "bp", pdf, c) for c in cases_of(pdf)]))
+        return 0
     if args[:1] == ["--save"] and len(args) == 2:
         DIR.mkdir(exist_ok=True)
         saved = {}
@@ -87,31 +99,39 @@ def main():
             saved.setdefault(pdf, []).append(did)
         for pdf, all in saved.items():
             if any(d["requests"] for d in all):
-                data = json.dumps(all, ensure_ascii=False, separators=(",", ":")).encode()
-                (DIR / f"{pdf.stem}.json.gz").write_bytes(gzip.compress(data, mtime=0))
+                (DIR / f"{pdf.stem}.json.gz").write_bytes(pack(all))
         return 0
+    bad = fixed = 0
     if args[:1] == ["--with"] and len(args) > 2:
         jobs = [(pathlib.Path(p), c) for p in args[2:] for c in EVERY_PDF]
         found = each(lambda p, c: (run(args[1], p, c), run(ROOT / "bp", p, c)), jobs)
     elif not args:
         pdfs = {p.stem: p for p in ROOT.glob("fixtures/*/*.pdf")}
         jobs, want = [], []
+        for file in FIXED.glob("*.json.gz"):
+            ours, theirs = (json.loads(gzip.decompress((d / file.name).read_bytes())) for d in (FIXED, DIR))
+            fixed += sum(a != b for a, b in zip(ours, theirs))
+            if ours == theirs:
+                bad += 1
+                print(f"{file.name} in fixtures/fixed says what LiteParse's says, so it has no reason to be there")
         for file in sorted(DIR.glob("*.json.gz")):
             pdf = pdfs[file.name.removesuffix(".json.gz")]
             jobs += [(pdf, c) for c in cases_of(pdf)]
-            want += json.loads(gzip.decompress(file.read_bytes()))
+            ours = FIXED / file.name
+            want += json.loads(gzip.decompress((ours if ours.exists() else file).read_bytes()))
         assert len(jobs) == len(want)
         found = ((job, (w, got)) for w, (job, got) in zip(want, each(lambda p, c: run(ROOT / "bp", p, c), jobs)))
     else:
         sys.exit(__doc__)
-    runs = requests = bad = 0
+    runs = requests = 0
     for (pdf, case), (want, got) in found:
         runs += 1
         requests += len(want["requests"])
         if diff := differences(want, got):
             bad += 1
             print(f"{pdf.name} {' '.join(case)}", *diff, sep="\n")
-    print(f"{runs - bad} of {runs} runs the same as LiteParse's, with {requests} requests to an OCR server")
+    note = f" ({fixed} of them as fixed here, not as LiteParse)" if fixed else ""
+    print(f"{runs - bad} of {runs} runs as they should be{note}, with {requests} requests to an OCR server")
     return bad > 0
 
 

@@ -264,7 +264,13 @@ pub fn text_lies_under(page: PageH, geometry: PageGeometry, rects: [RectF]) -> b
 /// Makes what the page's form fields show part of the page. PDFium does that with every visible
 /// annotation, so the others are hidden first; their flags are put back if it fails. The page
 /// has to be closed and loaded again to see the change.
+///
+/// PDFium then also gives the page a new box: its whole crop box, even the part past the page's edge, or US Letter if
+/// the page has no box of its own but takes it from /Pages. That would move all that is on it, so the part that showed
+/// before is set again. LiteParse leaves the new box, and misplaces the text.
 pub fn flatten_widgets(page: PageH) -> bool needs { Pdfium } {
+    let box = RectF {}
+    let has_box = Pdfium.bounding_box(page, mut box) != 0
     let changed: Vec<(i32, i32)> = []
     let ok = true
     for i in 0..Pdfium.count_annots(page) {
@@ -275,7 +281,13 @@ pub fn flatten_widgets(page: PageH) -> bool needs { Pdfium } {
         if Pdfium.set_annot_flags(a, flags | FLAG_HIDDEN) == 0 { ok = false; break }
         changed.push((i, flags))
     }
-    if ok && Pdfium.flatten(page, 0) == FLATTEN_SUCCESS { return true }
+    if ok && Pdfium.flatten(page, 0) == FLATTEN_SUCCESS {
+        if has_box {
+            Pdfium.set_media_box(page, box.left, box.bottom, box.right, box.top)
+            Pdfium.set_crop_box(page, box.left, box.bottom, box.right, box.top)
+        }
+        return true
+    }
     for c in changed {
         let .Some(a) = Pdfium.annot(page, c.0) else { continue }
         let _ = Pdfium.set_annot_flags(a, c.1)

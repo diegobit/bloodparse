@@ -132,10 +132,26 @@ test "a page in larger units reads at its real size" {
     }
 }
 
-test "a form field on a page cropped past its edge moves the text as in LiteParse" {
+/// Whether the first page, `width` wide, shows the same part when its form fields are drawn into it. Its picture for OCR
+/// goes by that.
+priv fn keeps_its_box(data: Vec<u8>, width: f32) -> bool needs { Pdfium } fails { ParseError } {
+    defer keep(data)
+    let doc = open_document(.Bytes(data), LiteParseConfig {})?
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    let before = read_geometry(page)
+    let flattened = flatten_widgets(page)
+    Pdfium.close_page(page)
+    let .Some(flat) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(flat)
+    let after = read_geometry(flat)
+    flattened && before.width == width && after.width == width && after.height == before.height && after.view_box.top == before.view_box.top
+}
+
+/// Not from LiteParse's tests: there "Name of applicant" starts at 60 and "Jane Doe" at 249.5.
+test "a form field on a page cropped past its edge moves no text" {
     provide { Pdfium, GlyphShapes.Unknown } {
-        // expected values are LiteParse's own output
-        let pages = read_pages(pdf_of([
+        let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R >>"
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [36 36 650 830] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>"
@@ -143,10 +159,35 @@ test "a form field on a page cropped past its edge moves the text as in LitePars
             stream_of("BT /F1 10 Tf 100 600 Td (Name of applicant) Tj ET")
             "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /F 4 /Rect [300 400 400 420] /AP << /N 7 0 R >> >>"
             "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 4 0 R >> >> /Length 36 >>\nstream\nBT /F1 10 Tf 2 4 Td (Jane Doe) Tj ET\nendstream"
-        ]))?
+        ])
+        let pages = read_pages(data)?
         assert pages.len() == 1
-        assert starts_at(pages[0].text_items, "Name of applicant", 60.028)
-        assert starts_at(pages[0].text_items, "Jane Doe", 249.504)
+        assert starts_at(pages[0].text_items, "Name of applicant", 64.0)
+        assert starts_at(pages[0].text_items, "Jane Doe", 266.0)
+        assert keeps_its_box(data, 576.0)?
+    }
+}
+
+/// Not from LiteParse's tests: there the texts start at 129.4 and 261.4, and 218 from the top.
+test "a form field on a page that takes its size from its parent moves no text" {
+    provide { Pdfium, GlyphShapes.Unknown } {
+        for box in ["/MediaBox [0 0 792 612]", "/MediaBox [0 0 900 800] /CropBox [0 0 792 612]"] {
+            let data = pdf_of([
+                "<< /Type /Catalog /Pages 2 0 R >>"
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 $box >>"
+                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>"
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                stream_of("BT /F1 10 Tf 100 500 Td (Name of applicant) Tj ET")
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /F 4 /Rect [200 495 300 515] /AP << /N 7 0 R >> >>"
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 4 0 R >> >> /Length 36 >>\nstream\nBT /F1 10 Tf 2 4 Td (Jane Doe) Tj ET\nendstream"
+            ])
+            let pages = read_pages(data)?
+            assert pages.len() == 1 && pages[0].page_width == 792.0 && pages[0].page_height == 612.0
+            assert starts_at(pages[0].text_items, "Name of applicant", 100.0)
+            assert starts_at(pages[0].text_items, "Jane Doe", 202.0)
+            for it in pages[0].text_items { assert it.y > 100.0 && it.y < 106.0 }
+            assert keeps_its_box(data, 792.0)?
+        }
     }
 }
 

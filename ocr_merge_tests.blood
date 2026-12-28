@@ -305,6 +305,24 @@ priv fn slanted_line(y: f32, text: str) -> OcrResult {
     r
 }
 
+/// Not from LiteParse's tests, which leaves the stamp where it was set straight.
+test "after layout a page's own stamp on a slanted scan is back in its place" {
+    provide { std.sys.Stdio.Null } {
+        let stamp = text_item("Page 3", 495.0, 75.0, 55.0, 12.0)
+        stamp.words = [WordBox { text: "Page", x: 495.0, y: 75.0, width: 30.0, height: 12.0 }, WordBox { text: "3", x: 535.0, y: 75.0, width: 15.0, height: 12.0 }]
+        let pages: Vec<Page> = [Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: [stamp] }]
+        let lines: Vec<OcrResult> = []
+        for i in 0..6u64 { lines.push(slanted_line(400.0 + i.to_f32() * 100.0, "Line $i of a slanted scan with plenty of text")) }
+        merge_ocr_results(mut pages, [PageOcrOutcome { has_native_text: true, ..outcome_of(1, 144.0, lines) }], false, true)?
+        assert pages[0].ocr_deskew.is_some() && (pages[0].text_items[0].y - 75.0).abs() > 5.0
+        let page = project_page(pages[0].clone(), false)
+        undo_deskew(mut page)
+        let found = page.text_items.filter { it => it.confidence.is_none() }
+        assert found.len() == 1 && is_close(item_box(found[0]), at(495.0, 75.0, 55.0, 12.0))
+        assert is_close(found[0].words[1].box(), at(535.0, 75.0, 15.0, 12.0))
+    }
+}
+
 test "after layout the words of a slanted scan are where they were measured" {
     provide { std.sys.Stdio.Null } {
         let first = slanted_line(200.0, "Invoice total")

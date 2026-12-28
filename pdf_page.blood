@@ -36,18 +36,11 @@ pub fn read_geometry(page: PageH) -> PageGeometry needs { Pdfium } {
     let mult = std.f32.min(1000.0, (0x7FFFFFFFi32 / 4).to_f32() / width.max(height).max(1.0))
     let size_x = (width * mult).round().to_i32()
     let size_y = (height * mult).round().to_i32()
-    let g = PageGeometry { view_box, rotation, width, height, unit, view: Matrix {}, size_x, size_y, scale: mult }
-    with_view_of(page, g)
-}
-
-/// `g` with the way `page` maps to the screen now. Flattening can change a page's box, where the
-/// crop box reaches past the page. LiteParse maps the new box to the old size, so text on such a
-/// page is squeezed a little; so is it here.
-pub fn with_view_of(page: PageH, g: PageGeometry) -> PageGeometry needs { Pdfium } {
-    let (ox, oy) = device_point(page, g.size_x, g.size_y, g.scale, 0.0, 0.0)
-    let (xx, xy) = device_point(page, g.size_x, g.size_y, g.scale, 1.0, 0.0)
-    let (yx, yy) = device_point(page, g.size_x, g.size_y, g.scale, 0.0, 1.0)
-    PageGeometry { view: Matrix { a: xx - ox, b: xy - oy, c: yx - ox, d: yy - oy, e: ox, f: oy }, ..g }
+    let (ox, oy) = device_point(page, size_x, size_y, mult, 0.0, 0.0)
+    let (xx, xy) = device_point(page, size_x, size_y, mult, 1.0, 0.0)
+    let (yx, yy) = device_point(page, size_x, size_y, mult, 0.0, 1.0)
+    let view = Matrix { a: xx - ox, b: xy - oy, c: yx - ox, d: yy - oy, e: ox, f: oy }
+    PageGeometry { view_box, rotation, width, height, unit, view, size_x, size_y, scale: mult }
 }
 
 /// A box on the page in viewport points, like `to_viewport` but not rounded to PDFium's pixels. On a page that is

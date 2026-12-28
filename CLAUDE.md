@@ -66,6 +66,9 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `fixtures/ocr` is what LiteParse sends to the stand-in OCR server and what it makes of the answers (saved with
   `scripts/compare_ocr.py --save`).
   Never edit any of them to make a check pass.
+- `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
+  three checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
+  `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.
 - The reference builds with `cargo build --release -p liteparse --no-default-features`, with
