@@ -24,3 +24,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
 - SVG files don't show pictures from other files, unless `--svg-linked-pictures` is given
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
+
+### Speed
+- PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
+  timed on. That was on one machine

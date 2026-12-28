@@ -91,17 +91,23 @@ test "the running median of a font's spaces is that of the sorted widths" {
     assert spaces.samples.len() == MAX_SPACE_SAMPLES
 }
 
-priv fn gap_check(gap: f32, recovered: bool) -> Vec<SpaceCheck> { [SpaceCheck { font: "TightFont", gap, em: 10.0, space_w: 4.2, recovered }] }
+priv fn gap_check(gap: f32, recovered: bool) -> Vec<SpaceCheck> { [SpaceCheck { font: 0, gap, em: 10.0, space_w: 4.2, recovered }] }
 
 test "a second pass runs only when a decision flips" {
-    let tight = FontSpaces {}
-    for _ in 0..MIN_SPACE_SAMPLES { tight.push(0.28) }
-    let spaces: Map<str, FontSpaces> = Map.new()
-    spaces.insert("TightFont", tight)
+    let spaces = PageSpaces {}
+    let at = spaces.place("TightFont")
+    for _ in 0..MIN_SPACE_SAMPLES { spaces.fonts[at].push(0.28) }
     // run together at first, apart once the font's own spaces are known
     assert needs_second_pass(gap_check(2.3, false), spaces)
     assert !needs_second_pass(gap_check(1.5, false), spaces)
     assert !needs_second_pass([], spaces)
     // split at first, together later
     assert needs_second_pass(gap_check(1.8, true), spaces)
+}
+
+test "each font name has one place for its spaces" {
+    let spaces = PageSpaces {}
+    assert spaces.place("A") == 0 && spaces.place("B") == 1
+    assert spaces.place("B") == 1 && spaces.place("A") == 0
+    assert spaces.fonts.len() == 2
 }

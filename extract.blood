@@ -49,7 +49,7 @@ pub struct PageSource {
 @derive(Default)
 priv struct SpaceLog {
     /// The widths of the page's own spaces, by font name.
-    fonts: Map<str, FontSpaces> = Map.new()
+    fonts: PageSpaces = PageSpaces {}
     /// This is the second pass, with the widths known from the start.
     seeded: bool = false
     /// Some font's spaces are set tighter than the font says.
@@ -71,8 +71,13 @@ pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_t
     let composite: Vec<Option<u64>> = []
     let odd = false
     let coded_needed = false
+    let (last_object, last_font) = (0u64, Option<u64>.None)
     for i in 0..chars.len() {
-        let f = table.of_char(text, i.to_i32(), chars[i].object)
+        if chars[i].object != last_object {
+            last_object = chars[i].object
+            last_font = table.of_char(text, i.to_i32(), last_object)
+        }
+        let f = last_font
         fonts.push(f)
         let is_composite = if f is .Some(at) { table.fonts[at].kind.is_composite() } else { false }
         composite.push(if is_composite { f } else { .None })
@@ -181,9 +186,9 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
             rotation
         }
         if !seg.has_content {
-            start_run(mut seg, table, ch, cache.meta)
+            start_run(mut seg, mut table, ch, cache.meta)
         } else {
-            place_char(mut seg, mut items, mut dropped, mut spaces, p, table, ch, cache.meta, i)
+            place_char(mut seg, mut items, mut dropped, mut spaces, p, mut table, ch, cache.meta, i)
         }
         seg.append_tail(read.tail)
     }
@@ -241,6 +246,8 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
         }
     }
     out.c = greek_mu(p.chars, i, out.c)
+    // most text is in an object whose font is known to be neither of the two below
+    if raw.object != 0 && raw.object == cache.object && !cache.meta.may_be_symbols { return .Some(out) }
     let wing = wingdings_char(out.c)
     let zapf = zapf_dingbats_char(out.c)
     if wing.is_some() || zapf.is_some() {
@@ -252,12 +259,12 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
     .Some(out)
 }
 
-priv fn start_run(mut seg: SegmentBuilder, table: FontTable, ch: SegChar, meta: ObjTextMeta) needs { Pdfium } {
+priv fn start_run(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar, meta: ObjTextMeta) needs { Pdfium } {
     let size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
     seg.start(SegChar { advance: table.advance(meta.font, ch.code, size), ..ch }, meta)
 }
 
-priv fn append_char(mut seg: SegmentBuilder, table: FontTable, ch: SegChar) needs { Pdfium } {
+priv fn append_char(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar) needs { Pdfium } {
     seg.push_char(SegChar { advance: table.advance(seg.font, ch.code, seg.font_size), ..ch })
 }
 
@@ -329,8 +336,14 @@ priv fn is_script_step(seg: SegmentBuilder, ch: SegChar, meta: ObjTextMeta) -> b
         && before > 0.0 && here > 0.0 && (here < before * 0.78 || before < here * 0.78)
 }
 
+/// The place of the run's font in `spaces.fonts`, looked up once a run.
+priv fn spaces_place(mut seg: SegmentBuilder, mut spaces: SpaceLog) -> Option<u64> {
+    if seg.spaces.is_none() && seg.font_name is .Some(name) { seg.spaces = .Some(spaces.fonts.place(name)) }
+    seg.spaces
+}
+
 /// Adds a character to the run, or ends the run and starts another with it.
-priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut dropped: DroppedSpaces, mut spaces: SpaceLog, p: PageSource, table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { Pdfium } {
+priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut dropped: DroppedSpaces, mut spaces: SpaceLog, p: PageSource, mut table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { Pdfium } {
     let c = ch.c
     let y_overlap = ch.loose.top < seg.bottom + 2.0 && ch.loose.bottom > seg.top - 2.0
     let gap = seg.gap_to(ch.strict, c)
@@ -354,7 +367,7 @@ priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut droppe
         if !break_here && ch.loose.tall() < 0.85 * (seg.bottom - seg.top).abs() { host = .Some((seg.top, seg.bottom)) }
         if line.reversed { seg.reversed = true }
         seg.flush(mut items)
-        start_run(mut seg, table, ch, meta)
+        start_run(mut seg, mut table, ch, meta)
         seg.host_band = host
         seg.reversed = line.reversed
         return
@@ -364,33 +377,33 @@ priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut droppe
     if seg.pending_space {
         if gap > seg.avg_char_width() * 2.2 {
             seg.flush(mut items)
-            start_run(mut seg, table, ch, meta)
+            start_run(mut seg, mut table, ch, meta)
             return
         }
         let width = seg.loose_gap_to(ch.strict, c)
-        if !spaces.seeded && between_letters && em > 0.0 && width > 0.0 && seg.font_name is .Some(name) {
-            if !spaces.fonts.contains(name) { spaces.fonts.insert(name.clone(), FontSpaces {}) }
-            spaces.fonts.modify(name) { mut s => s.push(width / em) }
+        if !spaces.seeded && between_letters && em > 0.0 && width > 0.0 && spaces_place(mut seg, mut spaces) is .Some(at) {
+            spaces.fonts.fonts[at].push(width / em)
         }
         seg.commit_pending_space()
-        append_char(mut seg, table, ch)
+        append_char(mut seg, mut table, ch)
         return
     }
     // PDFium sometimes leaves out the space between two words. The gap is measured between
     // advances, so kerning and overhang don't count, less the line's letter spacing.
     let space_w = if meta.font_space_width is .Some(w) { w * em } else { 0.0 }
     let loose_gap = seg.loose_gap_to(ch.strict, c).max(seg.loose_gap_to(ch.loose, c)) - (p.tracking.spacing.lookup(i) ?? 0.0) * em
-    let (threshold, tight) = font_space_threshold(spaces.fonts, seg.font_name, space_w, em)
+    let font = spaces_place(mut seg, mut spaces)
+    let (threshold, tight) = font_space_threshold(spaces.fonts, font, space_w, em)
     if tight { spaces.tight = true }
     let recovered = between_letters && threshold > 0.0 && loose_gap > threshold
-    if !spaces.seeded && between_letters && (recovered || (em > 0.0 && loose_gap > 0.12 * em)) && seg.font_name is .Some(name) {
-        spaces.checks.push(SpaceCheck { font: name.clone(), gap: loose_gap, em, space_w, recovered })
+    if !spaces.seeded && between_letters && (recovered || (em > 0.0 && loose_gap > 0.12 * em)) && font is .Some(at) {
+        spaces.checks.push(SpaceCheck { font: at, gap: loose_gap, em, space_w, recovered })
     }
     if recovered || (is_after_marker(seg, ch, loose_gap, em) && starts_line(items, seg)) || is_space_dropped(seg, mut dropped, p, ch, loose_gap, em) {
         seg.text.push(' ')
         seg.break_word()
     }
-    append_char(mut seg, table, ch)
+    append_char(mut seg, mut table, ch)
 }
 
 priv fn is_ascii_alnum(c: u32) -> bool { is_ascii_digit(c) || is_ascii_letter(c) }

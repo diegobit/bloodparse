@@ -26,6 +26,8 @@ pub struct ObjTextMeta {
     font_is_embedded: bool = false
     /// The font's name marks it as one that lies about its encoding.
     font_name_is_buggy: bool = false
+    /// The font may be Wingdings or ZapfDingbats, by its name.
+    may_be_symbols: bool = false
     /// The font's place in the page's font table.
     font: Option<u64> = .None
     fill_color: Option<str> = .None
@@ -101,6 +103,8 @@ pub struct SegmentBuilder {
     font_is_buggy: bool = false
     font_is_embedded: bool = false
     font: Option<u64> = .None
+    /// The place of the font's spaces in the page's, once asked for.
+    spaces: Option<u64> = .None
     rotation: f32 = 0.0
     frame: RunFrame = RunFrame.Viewport
     text_width: f32 = 0.0
@@ -273,6 +277,7 @@ pub fn SegmentBuilder.start(mut s: SegmentBuilder, ch: SegChar, meta: ObjTextMet
     s.rotation = ch.rotation
     s.frame = RunFrame.of(ch.rotation)
     s.font = meta.font
+    s.spaces = .None
     s.font_is_embedded = meta.font.is_some() && meta.font_is_embedded
     s.font_is_buggy = meta.font.is_some() && meta.font_name_is_buggy
     s.font_ascent = meta.font_ascent
@@ -564,5 +569,10 @@ pub fn SegmentBuilder.flush(mut s: SegmentBuilder, mut items: Vec<TextItem>) {
         if s.reversed { reversed_items.push(items.len()) }
         items.push(item)
     }
-    s = SegmentBuilder { emit_words: s.emit_words, metadata: s.metadata, reversed_items }
+    // the lists keep their room for the next run
+    let (text_room, word_room, spans_room) = (std.mem.take(mut s.text), std.mem.take(mut s.cur_word), std.mem.take(mut s.rtl_spans))
+    text_room.clear()
+    word_room.clear()
+    spans_room.clear()
+    s = SegmentBuilder { emit_words: s.emit_words, metadata: s.metadata, reversed_items, text: text_room, cur_word: word_room, rtl_spans: spans_room }
 }

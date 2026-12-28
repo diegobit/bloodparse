@@ -34,19 +34,25 @@ pub fn Matrix.apply(m: Matrix, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * 
 
 /// The viewport box around a page-space box.
 pub fn Matrix.bounds(m: Matrix, r: RectF) -> RectF {
-    let corners = [m.apply(r.left, r.top), m.apply(r.right, r.top), m.apply(r.right, r.bottom), m.apply(r.left, r.bottom)]
-    let out = RectF {
-        left: std.f32.INFINITY
-        top: std.f32.INFINITY
-        right: std.f32.NEG_INFINITY
-        bottom: std.f32.NEG_INFINITY
-    }
-    for p in corners {
-        out.left = out.left.min(p.0)
-        out.right = out.right.max(p.0)
-        out.top = out.top.min(p.1)
-        out.bottom = out.bottom.max(p.1)
-    }
+    // what each edge adds, so that the corners share their products
+    let (al, ar, bl, br) = (m.a * r.left, m.a * r.right, m.b * r.left, m.b * r.right)
+    let (ct, cb, dt, db) = (m.c * r.top, m.c * r.bottom, m.d * r.top, m.d * r.bottom)
+    let xs = [al + ct + m.e, ar + ct + m.e, ar + cb + m.e, al + cb + m.e]
+    let ys = [bl + dt + m.f, br + dt + m.f, br + db + m.f, bl + db + m.f]
+    RectF { left: least(xs), top: least(ys), right: most(xs), bottom: most(ys) }
+}
+
+/// The smallest of four numbers, passing over NaN.
+priv fn least(v: [f32; 4]) -> f32 {
+    let out = std.f32.INFINITY
+    for i in 0..4u64 { if v[i] < out { out = v[i] } }
+    out
+}
+
+/// The largest of four numbers, passing over NaN.
+priv fn most(v: [f32; 4]) -> f32 {
+    let out = std.f32.NEG_INFINITY
+    for i in 0..4u64 { if v[i] > out { out = v[i] } }
     out
 }
 

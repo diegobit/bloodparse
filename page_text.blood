@@ -353,7 +353,12 @@ pub fn FontSpaces.push(mut s: FontSpaces, v: f32) {
         let mid = (lo + hi) / 2
         if s.samples[mid] < v { lo = mid + 1 } else { hi = mid }
     }
-    let _ = try s.samples.insert(lo, v)
+    // `Vec.insert` moves the rest one number at a time
+    let n = s.samples.len()
+    s.samples.push(v)
+    if lo == n { return }
+    s.samples.copy_within(lo + 1, lo, n - lo)
+    s.samples[lo] = v
 }
 
 /// `.None` while there are too few to go by.
@@ -363,20 +368,42 @@ pub fn FontSpaces.median(s: FontSpaces) -> Option<f32> {
     if n % 2 == 0 { .Some((s.samples[n / 2 - 1] + s.samples[n / 2]) / 2.0) } else { .Some(s.samples[n / 2]) }
 }
 
-/// A place where a space may be missing, as the first pass judged it.
-pub struct SpaceCheck { font: str, gap: f32, em: f32, space_w: f32, recovered: bool }
+/// The spaces a page prints, by the name of their font.
+@derive(Default)
+pub struct PageSpaces {
+    places: Map<str, u64> = Map.new()
+    fonts: Vec<FontSpaces> = []
+    /// The font last asked for, as one run after another is mostly in the same.
+    last: Option<(str, u64)> = .None
+}
+
+/// The place in `fonts` of the font called `name`.
+pub fn PageSpaces.place(mut s: PageSpaces, name: str) -> u64 {
+    if s.last is .Some(l) && l.0 == name { return l.1 }
+    let at = s.places.lookup(name) ?? s.fonts.len()
+    if at == s.fonts.len() {
+        s.fonts.push(FontSpaces {})
+        s.places.insert(name.clone(), at)
+    }
+    s.last = .Some((name.clone(), at))
+    at
+}
+
+/// A place where a space may be missing, as the first pass judged it. `font` is a place in `PageSpaces`.
+@derive(Copy)
+pub struct SpaceCheck { font: u64, gap: f32, em: f32, space_w: f32, recovered: bool }
 
 /// The missing-space threshold for a font, given the spaces the page prints in it.
-priv fn font_space_threshold(spaces: Map<str, FontSpaces>, font: Option<str>, space_w: f32, em: f32) -> (f32, bool) {
+priv fn font_space_threshold(spaces: PageSpaces, font: Option<u64>, space_w: f32, em: f32) -> (f32, bool) {
     let calibrated: Option<f32> = .None
-    if font is .Some(name) && spaces.get_view(name) is .Some(s) && s.median() is .Some(m) { calibrated = .Some(0.7 * m * em) }
+    if font is .Some(at) && spaces.fonts[at].median() is .Some(m) { calibrated = .Some(0.7 * m * em) }
     space_recovery_threshold(space_w, em, calibrated)
 }
 
 /// Whether reading the page again, with its spaces known from the start, would change anything.
-priv fn needs_second_pass(checks: [SpaceCheck], spaces: Map<str, FontSpaces>) -> bool {
+priv fn needs_second_pass(checks: [SpaceCheck], spaces: PageSpaces) -> bool {
     checks.any { c =>
-        let (t, _) = font_space_threshold(spaces, .Some(c.font.clone()), c.space_w, c.em)
+        let (t, _) = font_space_threshold(spaces, .Some(c.font), c.space_w, c.em)
         (t > 0.0 && c.gap > t) != c.recovered
     }
 }

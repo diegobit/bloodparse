@@ -186,5 +186,10 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       worker (`scripts/check_wasm_browser.mjs`); other browsers were not tried. Left out: the engine ocria-nano with its
       table model, and SVG files. Small differences are listed in
       [packages/wasm/README.md](packages/wasm/README.md). It isn't published
+- [x] Faster plain text: characters, fonts and spaces are looked up less often, and what only Markdown, layout blocks and
+      the reasons for OCR need is left out of a parse to plain text or JSON. On 11 PDFs (ten papers and Apple's 10-K of
+      2024) plain text took 0.73 to 0.90 times as long as LiteParse, where it took 0.92 to 1.18 times before. For 57 of
+      the CUAD contracts in turn it took 0.70 to 0.73 times as long, before 1.03. What it gives didn't change. Markdown
+      of the 10-K takes 0.96 times as long as LiteParse, before 1.19
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)

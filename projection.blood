@@ -16,6 +16,13 @@ pub fn project_page(move page: Page, for_markdown: bool) -> ParsedPage { project
 
 /// As `project_page`, with what the table model reads when `with_signals` is on.
 pub fn project_with_signals(move page: Page, for_markdown: bool, with_signals: bool) -> (ParsedPage, ProjectionSignals) {
+    lay_out(move page, for_markdown, with_signals, true)
+}
+
+/// As `project_page` for plain text and JSON, which show neither lines nor regions: the page has none.
+pub fn project_text(move page: Page) -> ParsedPage { lay_out(move page, false, false, false).0 }
+
+priv fn lay_out(move page: Page, for_markdown: bool, with_signals: bool, with_lines: bool) -> (ParsedPage, ProjectionSignals) {
     let boxes: Vec<ProjectedTextItem> = Vec.with_capacity(page.text_items.len())
     for i in 0..page.text_items.len() {
         let it: view TextItem = page.text_items[i]
@@ -33,11 +40,16 @@ pub fn project_with_signals(move page: Page, for_markdown: bool, with_signals: b
     }
     let grid = project_to_grid(boxes, page.page_width, page.page_height, for_markdown, with_signals)
     let figures = detect_figure_rects(page.graphics, page.text_items, page.page_width, page.page_height)
-    let obstacles = figures.clone()
-    for t in detect_table_grids(page.graphics, page.page_width, page.page_height) {
-        if !is_layout_frame(t, page.text_items) { obstacles.push(t.rect) }
+    let (projected_lines, regions): (Vec<ProjectedLine>, Region) = ([], empty_region())
+    if with_lines {
+        let obstacles = figures.clone()
+        for t in detect_table_grids(page.graphics, page.page_width, page.page_height) {
+            if !is_layout_frame(t, page.text_items) { obstacles.push(t.rect) }
+        }
+        let (found, tree) = build_projected_lines(grid.items, page.page_width, page.page_height, obstacles)
+        projected_lines = found
+        regions = tree
     }
-    let (projected_lines, regions) = build_projected_lines(grid.items, page.page_width, page.page_height, obstacles)
     let vectors: Option<VectorGraphics> = match move page.vector_graphics {
         .Some(v) => {
             v.figures = figures.clone()

@@ -16,6 +16,7 @@ pub struct PdfFont {
     em_metrics: Option<(f32, f32)>
     /// Name, flags and weight as the text page gives them, once asked for.
     info: Option<FontInfo>
+    may_be_symbols: bool
     decoder: FontDecoder
 }
 
@@ -39,7 +40,15 @@ pub struct FontTable {
     /// The place of each font in `fonts`, by its handle, and of each text object's font.
     by_handle: Map<u64, u64> = Map.new()
     by_object: Map<u64, Option<u64>> = Map.new()
+    /// The widths asked for lately, each at a place its font and code give. Empty until the first.
+    widths: Vec<KnownWidth> = []
 }
+
+/// The width of a glyph at `size`. `font` is a place in the font table.
+@derive(Copy)
+priv struct KnownWidth { font: u64 = std.u64.MAX, code: u32 = 0, size: u32 = 0, width: f32 = 0.0 }
+
+const KNOWN_WIDTHS: u64 = 512
 
 /// The text of a C string that a call wrote to `buf`, without the zero at its end.
 priv fn c_text(buf: [u8], written: u64) -> Option<str> {
@@ -153,6 +162,7 @@ pub fn FontTable.of_object(mut t: FontTable, obj: ObjH) -> Option<u64> needs { P
         space_width: space_width(font)
         em_metrics
         info: .None
+        may_be_symbols: false
         decoder: FontDecoder {}
     })
     t.by_handle.insert(font.id(), at)
@@ -160,9 +170,15 @@ pub fn FontTable.of_object(mut t: FontTable, obj: ObjH) -> Option<u64> needs { P
 }
 
 /// The width of a glyph at `size`, 0 without a font.
-pub fn FontTable.advance(t: FontTable, font: Option<u64>, code: u32, size: f32) -> f32 needs { Pdfium } {
+pub fn FontTable.advance(mut t: FontTable, font: Option<u64>, code: u32, size: f32) -> f32 needs { Pdfium } {
     let .Some(at) = font else { return 0.0 }
-    code_width(t.fonts[at].handle, code, size) ?? 0.0
+    if t.widths.is_empty() { t.widths = Vec.filled(KNOWN_WIDTHS, KnownWidth {}) }
+    let place = (code.to_u64() ^ (at << 5)) & (KNOWN_WIDTHS - 1)
+    let known = t.widths[place]
+    if known.font == at && known.code == code && known.size == size.to_bits() { return known.width }
+    let width = code_width(t.fonts[at].handle, code, size) ?? 0.0
+    t.widths[place] = KnownWidth { font: at, code, size: size.to_bits(), width }
+    width
 }
 
 /// The text of a glyph whose Unicode value is suspect (a control or private-use code, or none
@@ -263,13 +279,18 @@ pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32
     let size = Pdfium.char_font_size(text, i).to_f32()
     let m = ObjTextMeta { font_size: size, font }
     if font is .Some(at) {
-        if fonts.fonts[at].info.is_none() { fonts.fonts[at].info = .Some(read_font_info(text, i)) }
+        if fonts.fonts[at].info.is_none() {
+            let info = read_font_info(text, i)
+            fonts.fonts[at].may_be_symbols = is_symbol_name(fonts.fonts[at].base_name) || is_symbol_name(info.name)
+            fonts.fonts[at].info = .Some(info)
+        }
         let handle = fonts.fonts[at].handle
         if fonts.fonts[at].info is .Some(info) {
             m.font_name = if fonts.fonts[at].base_name.is_some() { fonts.fonts[at].base_name.clone() } else { info.name.clone() }
             m.font_flags = info.flags
             m.font_weight = info.weight
         }
+        m.may_be_symbols = fonts.fonts[at].may_be_symbols
         m.font_is_embedded = fonts.fonts[at].embedded
         m.font_name_is_buggy = fonts.fonts[at].buggy_name
         m.font_space_width = fonts.fonts[at].space_width
@@ -281,6 +302,7 @@ pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32
     } else {
         let info = read_font_info(text, i)
         m.font_name = info.name.clone()
+        m.may_be_symbols = is_symbol_name(info.name)
         m.font_flags = info.flags
         m.font_weight = info.weight
     }
@@ -295,6 +317,10 @@ pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32
     }
     cache.object = object
     cache.meta = m
+}
+
+priv fn is_symbol_name(name: Option<str>) -> bool {
+    if name is .Some(n) { is_wingdings_font(n) || is_zapf_dingbats_font(n) } else { false }
 }
 
 priv fn read_font_info(text: TextH, i: i32) -> FontInfo needs { Pdfium } {

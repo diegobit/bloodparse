@@ -8,17 +8,45 @@ priv fn as_char(c: u32) -> std.text.Char { std.text.Char.check(c) ?? std.text.Ch
 priv fn is_valid_char(c: u32) -> bool { std.text.Char.check(c).is_some() }
 
 priv fn to_chars(s: str) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for c in s.chars() {
-        let u: u32 = c
-        out.push(u)
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] >= 0x80 {
+            let rest: view str = s[i..]
+            for c in rest.chars() {
+                let u: u32 = c
+                out.push(u)
+            }
+            return out
+        }
+        out.push(bytes[i].to_u32())
     }
     out
 }
 
+/// How many characters `from_chars` adds to its text at a time.
+const TEXT_CHUNK: u64 = 32
+
 priv fn from_chars(cs: [u32]) -> str {
     let out = ""
-    for c in cs { out.push_char(as_char(c)) }
+    let part = [0u8; 32]
+    let at: u64 = 0
+    while at < cs.len() {
+        let n: u64 = 0
+        while n < TEXT_CHUNK && at + n < cs.len() && cs[at + n] < 0x80 {
+            part[n] = cs[at + n].to_u8()
+            n += 1
+        }
+        if n == 0 {
+            out.push_char(as_char(cs[at]))
+            n = 1
+        } else {
+            let ascii: view [u8] = part[0..n]
+            // plain ASCII is never malformed
+            let _ = try out.push_utf8(ascii)
+        }
+        at += n
+    }
     out
 }
 
@@ -96,6 +124,9 @@ priv fn trimmed(cs: [u32]) -> str {
     while to > from && is_whitespace(cs[to - 1]) { to -= 1 }
     from_chars(cs[from..to])
 }
+
+/// The characters of `s` without the whitespace around it.
+priv fn trimmed_chars(s: str) -> Vec<u32> { to_chars(trim_both(s)) }
 
 /// General category M, which is wider than `is_combining_mark`.
 priv fn is_mark(c: u32) -> bool { c >= 0x300 && in_ranges(MARKS, c) }
