@@ -16,6 +16,7 @@ pub shareable extern service OnnxCalls {
     fn text_length(text: u64) -> u64 = "strlen";
     fn copy_bytes(@ptr mut to: [u8], from: u64, count: u64) -> u64 = "memcpy";
     fn copy_numbers(@ptr mut to: [f32], from: u64, count: u64) -> u64 = "memcpy";
+    fn copy_ids(@ptr mut to: [i64], from: u64, count: u64) -> u64 = "memcpy";
     fn copy_address(mut to: u64, from: u64, count: u64) -> u64 = "memcpy";
 
     @indirect fn api_base(fp: u64) -> u64;
@@ -27,7 +28,7 @@ pub shareable extern service OnnxCalls {
     @indirect fn act_with_texts(fp: u64, handle: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> u64;
     @indirect fn make(fp: u64, mut out: u64) -> u64;
     @indirect fn get(fp: u64, handle: u64, mut out: u64) -> u64;
-    @indirect fn create_env(fp: u64, level: i32, name: std.ffi.CStr, mut out: u64) -> u64;
+    @indirect fn create_env(fp: u64, level: i32, name: std.ffi.CStr, threads: u64, mut out: u64) -> u64;
     @indirect fn create_session(fp: u64, env: u64, path: std.ffi.CStr, options: u64, mut out: u64) -> u64;
     @indirect fn create_memory_info(fp: u64, allocator: i32, kind: i32, mut out: u64) -> u64;
     /// The tensor reads `data` until it is released.
@@ -45,7 +46,6 @@ const ONNX_API_VERSION: u32 = 8
 
 /// Places in `OrtApi` of onnxruntime_c_api.h.
 const ORT_ERROR_MESSAGE: u64 = 2
-const ORT_CREATE_ENV: u64 = 3
 const ORT_DISABLE_TELEMETRY_EVENTS: u64 = 6
 const ORT_CREATE_SESSION: u64 = 7
 const ORT_RUN: u64 = 9
@@ -73,9 +73,17 @@ const ORT_RELEASE_SESSION_OPTIONS: u64 = 100
 const ORT_SESSION_METADATA: u64 = 111
 const ORT_METADATA_LOOK_UP: u64 = 116
 const ORT_RELEASE_METADATA: u64 = 118
+const ORT_CREATE_ENV_WITH_THREADS: u64 = 119
+const ORT_DISABLE_OWN_THREADS: u64 = 120
+const ORT_CREATE_THREAD_OPTIONS: u64 = 121
+const ORT_RELEASE_THREAD_OPTIONS: u64 = 122
+const ORT_ADD_SESSION_SETTING: u64 = 130
+const ORT_SET_SHARED_THREADS: u64 = 147
+const ORT_SET_SHARED_SPINNING: u64 = 149
 
 /// `ONNXTensorElementDataType`
 const ONNX_F32: i32 = 1
+const ONNX_I64: i32 = 7
 const ONNX_BOOL: i32 = 9
 
 /// A model that ONNX Runtime has open. Several tasks may run it at once. It stays open until the
@@ -85,29 +93,60 @@ pub struct OnnxModel { priv api: u64, priv session: u64, priv memory: u64, outpu
 /// Numbers that a model gave, and their shape.
 pub struct OnnxTensor { shape: Vec<u64>, data: Vec<f32> }
 
+/// The same for whole numbers.
+pub struct OnnxIds { shape: Vec<u64>, data: Vec<i64> }
+
+pub enum OnnxOutput { Numbers(OnnxTensor), Ids(OnnxIds), Other }
+
+/// The threads that a model runs on.
+@derive(Copy, Eq)
+pub enum OnnxThreads {
+    /// One for each call, for models that run for several pages side by side.
+    One
+    /// Those that all models with this setting share, for one page as fast as possible.
+    Shared
+}
+
 /// Runs models in ONNX files.
 pub shareable service OnnxRuntime {
-    /// Opens the model in a file. It stays open until the program ends.
-    fn open(model: str) -> OnnxModel fails { BadTableModel };
+    /// Opens the model in a file, or gives the one that was opened before. It stays open until the program ends.
+    fn open(model: str, threads: OnnxThreads) -> OnnxModel fails { BadTableModel };
     /// What the file's own metadata has under `key`.
     fn metadata(m: OnnxModel, key: std.ffi.CStr) -> Option<str> fails { BadTableModel };
     /// The outputs in the order of `m.outputs`, with `.None` for those that aren't 32-bit numbers. `features` has `n` rows of numbers, and `lines` two
     /// numbers for each two of them.
     fn run(m: OnnxModel, features: [f32], lines: [f32], n: u64, image: ModelImageInput) -> Vec<Option<OnnxTensor>> fails { BadTableModel };
+    /// The outputs `wanted` of a model with one input, `x`, which is pictures: how many, their channels, height and width.
+    fn run_on_pictures(m: OnnxModel, x: [f32], shape: [i64; 4], wanted: [str]) -> Vec<OnnxOutput> fails { BadTableModel };
 }
 
 /// Stands for a computer without the library.
 pub layer OnnxRuntime.Missing: OnnxRuntime {
-    fn open(_model: str) -> OnnxModel fails { BadTableModel } { fail BadTableModel { message: "ONNX Runtime is not used here" } }
+    fn open(_model: str, _threads: OnnxThreads) -> OnnxModel fails { BadTableModel } { fail BadTableModel { message: "ONNX Runtime is not used here" } }
     fn metadata(_m: OnnxModel, _key: std.ffi.CStr) -> Option<str> fails { BadTableModel } { .None }
     fn run(_m: OnnxModel, _features: [f32], _lines: [f32], _n: u64, _image: ModelImageInput) -> Vec<Option<OnnxTensor>> fails { BadTableModel } { [] }
+    fn run_on_pictures(_m: OnnxModel, _x: [f32], _shape: [i64; 4], _wanted: [str]) -> Vec<OnnxOutput> fails { BadTableModel } { [] }
 }
 
-/// Uses the library at `named`, or without it the one that comes with a model.
-pub layer OnnxRuntime.Library(move named: Option<str>): OnnxRuntime needs { OnnxCalls } {
-    fn open(model: str) -> OnnxModel fails { BadTableModel } { open_onnx_model(model, named ?? "${folder_of(model)}$ONNX_LIBRARY_BESIDE")? }
+/// The models that are open, by their file and threads.
+priv struct OpenModels { all: Map<str, OnnxModel> }
+
+/// Uses the library at `named`, or without it the one that comes with a model. `threads` is how many are shared.
+pub layer OnnxRuntime.Library(move named: Option<str>, threads: u64): OnnxRuntime needs { OnnxCalls } {
+    let models: std.sync.Shared<std.sync.Mutex<OpenModels>> = std.sync.Shared.new_mutex<OpenModels>(OpenModels { all: Map.new() });
+    fn open(model: str, threads_of: OnnxThreads) -> OnnxModel fails { BadTableModel } {
+        let key = match threads_of { .One => "1 $model", .Shared => "shared $model" }
+        let library = named ?? "${folder_of(model)}$ONNX_LIBRARY_BESIDE"
+        std.sync.Shared.with_mutex<OpenModels, Result<OnnxModel, BadTableModel>>(models, |mut o: OpenModels| {
+            if o.all.get_view(key) is .Some(m) { return .Ok(m.to_owned()) }
+            let opened = try open_onnx_model(model, library, threads, threads_of)
+            if opened is .Ok(m) { o.all.insert(key.clone(), m.clone()) }
+            opened
+        })?
+    }
     fn metadata(m: OnnxModel, key: std.ffi.CStr) -> Option<str> fails { BadTableModel } { m.read_metadata(key)? }
     fn run(m: OnnxModel, features: [f32], lines: [f32], n: u64, image: ModelImageInput) -> Vec<Option<OnnxTensor>> fails { BadTableModel } { m.run(features, lines, n, image)? }
+    fn run_on_pictures(m: OnnxModel, x: [f32], shape: [i64; 4], wanted: [str]) -> Vec<OnnxOutput> fails { BadTableModel } { m.run_on_pictures(x, shape, wanted)? }
 }
 
 /// The library that the environment names.
@@ -155,20 +194,23 @@ priv fn onnx_api(library: str) -> u64 needs { std.mem.Arena, OnnxCalls } fails {
     api
 }
 
-/// Opens the model in the file `model` with the library in the file `library`.
-priv fn open_onnx_model(model: str, library: str) -> OnnxModel needs { OnnxCalls } fails { BadTableModel } {
+/// Opens the model in the file `model` with the library in the file `library`. The first call decides how many threads
+/// are shared.
+priv fn open_onnx_model(model: str, library: str, shared: u64, threads: OnnxThreads) -> OnnxModel needs { OnnxCalls } fails { BadTableModel } {
     provide { std.mem.Arena } {
         let api = onnx_api(library)?
         let path = try { std.ffi.CStr.from_str(model)? } catch { _ => fail BadTableModel { message: "no file can be at $model" } }
-        let (env, options, session, memory) = (0u64, 0u64, 0u64, 0u64)
-        // 3: errors only, which come back as statuses too. The library has one environment, and
-        // keeps it for as long as the program runs.
-        expect_ok(api, OnnxCalls.create_env(api_function(api, ORT_CREATE_ENV), 3, c"bloodparse", mut env))?
-        expect_ok(api, OnnxCalls.act_on(api_function(api, ORT_DISABLE_TELEMETRY_EVENTS), env))?
+        let (env, options, session, memory) = (onnx_environment(api, shared)?, 0u64, 0u64, 0u64)
         expect_ok(api, OnnxCalls.make(api_function(api, ORT_CREATE_SESSION_OPTIONS), mut options))?
         defer OnnxCalls.release(api_function(api, ORT_RELEASE_SESSION_OPTIONS), options)
-        // pages run side by side, so each takes one thread; an arena would keep the most memory a page took
-        expect_ok(api, OnnxCalls.act_with_number(api_function(api, ORT_SET_INTRA_OP_THREADS), options, 1))?
+        if threads is .Shared {
+            expect_ok(api, OnnxCalls.act_on(api_function(api, ORT_DISABLE_OWN_THREADS), options))?
+        } else {
+            expect_ok(api, OnnxCalls.act_with_number(api_function(api, ORT_SET_INTRA_OP_THREADS), options, 1))?
+            // threads that wait would take time from the other pages'
+            expect_ok(api, OnnxCalls.act_with_texts(api_function(api, ORT_ADD_SESSION_SETTING), options, c"session.intra_op.allow_spinning", c"0"))?
+        }
+        // an arena would keep the most memory a page took
         expect_ok(api, OnnxCalls.act_on(api_function(api, ORT_DISABLE_CPU_ARENA), options))?
         expect_ok(api, OnnxCalls.create_session(api_function(api, ORT_CREATE_SESSION), env, path, options, mut session))?
         expect_ok(api, OnnxCalls.create_memory_info(api_function(api, ORT_CREATE_CPU_MEMORY_INFO), 0, 0, mut memory))?
@@ -176,6 +218,20 @@ priv fn open_onnx_model(model: str, library: str) -> OnnxModel needs { OnnxCalls
         m.outputs = m.output_names()?
         m
     }
+}
+
+/// The library's environment, with `threads` threads for models to share. There is one, which is made once and kept for
+/// as long as the program runs.
+priv fn onnx_environment(api: u64, threads: u64) -> u64 needs { OnnxCalls } fails { BadTableModel } {
+    let (env, options) = (0u64, 0u64)
+    expect_ok(api, OnnxCalls.make(api_function(api, ORT_CREATE_THREAD_OPTIONS), mut options))?
+    defer OnnxCalls.release(api_function(api, ORT_RELEASE_THREAD_OPTIONS), options)
+    expect_ok(api, OnnxCalls.act_with_number(api_function(api, ORT_SET_SHARED_THREADS), options, threads.to_i32()))?
+    expect_ok(api, OnnxCalls.act_with_number(api_function(api, ORT_SET_SHARED_SPINNING), options, 0))?
+    // 3: errors only, which come back as statuses too
+    expect_ok(api, OnnxCalls.create_env(api_function(api, ORT_CREATE_ENV_WITH_THREADS), 3, c"bloodparse", options, mut env))?
+    expect_ok(api, OnnxCalls.act_on(api_function(api, ORT_DISABLE_TELEMETRY_EVENTS), env))?
+    env
 }
 
 priv fn OnnxModel.output_names(m: OnnxModel) -> Vec<str> needs { OnnxCalls } fails { BadTableModel } {
@@ -207,17 +263,21 @@ priv fn OnnxModel.read_metadata(m: OnnxModel, key: std.ffi.CStr) -> Option<str> 
 
 /// The numbers of `value`, or `.None` if it isn't a tensor of 32-bit numbers.
 priv fn OnnxModel.numbers_of(m: OnnxModel, value: u64) -> Option<OnnxTensor> needs { OnnxCalls } fails { BadTableModel } {
-    if value == 0 { return .None }
+    if m.output_of(value)? is .Numbers(t) { .Some(t) } else { .None }
+}
+
+priv fn OnnxModel.output_of(m: OnnxModel, value: u64) -> OnnxOutput needs { OnnxCalls } fails { BadTableModel } {
+    if value == 0 { return .Other }
     let (info, dims, data, kind) = (0u64, 0u64, 0u64, 0u64)
     // 1: a tensor, and not a sequence or a map. C writes an enum of 4 bytes.
     expect_ok(m.api, OnnxCalls.get(api_function(m.api, ORT_VALUE_KIND), value, mut kind))?
-    if kind != 1 { return .None }
+    if kind != 1 { return .Other }
     kind = 0
     expect_ok(m.api, OnnxCalls.get(api_function(m.api, ORT_TENSOR_SHAPE), value, mut info))?
     defer OnnxCalls.release(api_function(m.api, ORT_RELEASE_SHAPE), info)
     // C writes an enum of 4 bytes to `kind`
     expect_ok(m.api, OnnxCalls.get(api_function(m.api, ORT_ELEMENT_TYPE), info, mut kind))?
-    if kind != ONNX_F32.to_u64() { return .None }
+    if kind != ONNX_F32.to_u64() && kind != ONNX_I64.to_u64() { return .Other }
     expect_ok(m.api, OnnxCalls.get(api_function(m.api, ORT_DIMENSION_COUNT), info, mut dims))?
     let sizes = Vec.filled(dims, 0i64)
     expect_ok(m.api, OnnxCalls.dimensions(api_function(m.api, ORT_DIMENSIONS), info, mut sizes, dims))?
@@ -228,9 +288,35 @@ priv fn OnnxModel.numbers_of(m: OnnxModel, value: u64) -> Option<OnnxTensor> nee
         shape.push(s.to_u64())
         count *= s.to_u64()
     }
+    if kind == ONNX_I64.to_u64() {
+        let ids = Vec.filled(count, 0i64)
+        let _ = OnnxCalls.copy_ids(mut ids, data, count * 8)
+        return .Ids(OnnxIds { shape: move shape, data: move ids })
+    }
     let out = Vec.filled(count, 0f32)
     let _ = OnnxCalls.copy_numbers(mut out, data, count * 4)
-    .Some(OnnxTensor { shape: move shape, data: move out })
+    .Numbers(OnnxTensor { shape: move shape, data: move out })
+}
+
+/// Runs a model with one input, `x`, and gives its outputs `wanted`.
+priv fn OnnxModel.run_on_pictures(m: OnnxModel, x: [f32], shape: [i64; 4], wanted: [str]) -> Vec<OnnxOutput> needs { OnnxCalls } fails { BadTableModel } {
+    provide { std.mem.Arena } {
+        let names: Vec<std.ffi.CStr> = []
+        for name in wanted { names.push(try { std.ffi.CStr.from_str(name)? } catch { _ => fail BadTableModel { message: "an output has no name" } }) }
+        defer keep(names)
+        let wanted_names = names.map { n => n.as_ptr() }
+        let input = m.tensor(x, shape)?
+        defer OnnxCalls.release(api_function(m.api, ORT_RELEASE_VALUE), input)
+        let results = Vec.filled(wanted.len(), 0u64)
+        let done = try {
+            expect_ok(m.api, OnnxCalls.run(api_function(m.api, ORT_RUN), m.session, 0, [c"x".as_ptr()], [input], 1, wanted_names, wanted_names.len(), mut results))?
+            let out: Vec<OnnxOutput> = []
+            for v in results { out.push(m.output_of(v)?) }
+            out
+        }
+        for v in results { if v != 0 { OnnxCalls.release(api_function(m.api, ORT_RELEASE_VALUE), v) } }
+        done?
+    }
 }
 
 /// Runs the model and gives its outputs in the order of `m.outputs`. `features` has `n` rows of
@@ -287,4 +373,13 @@ priv fn OnnxModel.tensor(m: OnnxModel, data: [f32], shape: [i64]) -> u64 needs {
     let value: u64 = 0
     expect_ok(m.api, OnnxCalls.create_numbers(api_function(m.api, ORT_CREATE_TENSOR), m.memory, data, data.len() * 4, shape, shape.len(), ONNX_F32, mut value))?
     value
+}
+
+/// How many threads models share: what the environment variable that LiteParse reads says, or one for each core.
+pub fn shared_threads() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    if std.sys.Env.var("ORT_INTRA_OP_NUM_THREADS") is .Some(n) {
+        let named: Option<u64> = try std.num.parse_u64(n)
+        if named is .Some(count) { if count > 0 { return count } }
+    }
+    std.tasks.Tasks.width()
 }

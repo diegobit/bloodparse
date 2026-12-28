@@ -1,0 +1,360 @@
+/// The picture operations of the OCR engine ocria-nano. Ported from the first part of LiteParse
+/// crates/liteparse/src/ocr/ocria/img.rs.
+///
+/// They follow OpenCV's definitions (where the middle of a pixel is, weights as whole numbers, what is past the edge),
+/// so the models see what they were trained on. OpenCV's own results differ by platform; these are those of its
+/// portable code.
+namespace bloodparse;
+
+/// A picture with 8 bits a channel, and `ch` of them for each pixel: 1 for grey, 3 for red, green and blue.
+struct ScanImage { w: u64, h: u64, ch: u64, data: Vec<u8> }
+
+priv fn ScanImage.blank(w: u64, h: u64, ch: u64) -> ScanImage { ScanImage { w, h, ch, data: Vec.filled(w * h * ch, 0u8) } }
+
+/// `COLOR_RGB2GRAY`: the weights of BT.601 with 14 bits.
+fn ScanImage.to_gray(img: ScanImage) -> ScanImage {
+    if img.ch == 1 { return img.clone() }
+    let data = Vec.with_capacity<u8>(img.w * img.h)
+    for i in 0..img.w * img.h {
+        let at = i * img.ch
+        let v = img.data[at].to_u32() * 4899 + img.data[at + 1].to_u32() * 9617 + img.data[at + 2].to_u32() * 1868 + 8192
+        data.push((v >> 14).to_u8())
+    }
+    ScanImage { w: img.w, h: img.h, ch: 1, data }
+}
+
+/// The mean of the channels, rounded down.
+fn ScanImage.mean_gray(img: ScanImage) -> ScanImage {
+    if img.ch == 1 { return img.clone() }
+    let data = Vec.with_capacity<u8>(img.w * img.h)
+    for i in 0..img.w * img.h {
+        let sum: u64 = 0
+        for c in 0..img.ch { sum += img.data[i * img.ch + c].to_u64() }
+        data.push((sum / img.ch).to_u8())
+    }
+    ScanImage { w: img.w, h: img.h, ch: 1, data }
+}
+
+/// Columns `x0` to `x1` and rows `y0` to `y1`, without the last ones.
+fn ScanImage.part(img: ScanImage, x0: u64, y0: u64, x1: u64, y1: u64) -> ScanImage {
+    let (w, h) = (x1 - x0, y1 - y0)
+    let data = Vec.with_capacity<u8>(w * h * img.ch)
+    let pixels: [u8] = img.data
+    for y in y0..y1 {
+        let row = (y * img.w + x0) * img.ch
+        data.push_bytes(pixels[row..row + w * img.ch])
+    }
+    ScanImage { w, h, ch: img.ch, data }
+}
+
+/// A quarter turn counter-clockwise.
+fn ScanImage.quarter_turn(img: ScanImage) -> ScanImage {
+    let out = ScanImage.blank(img.h, img.w, img.ch)
+    let to: u64 = 0
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let from = (x * img.w + img.w - 1 - y) * img.ch
+            for c in 0..img.ch { out.data[to + c] = img.data[from + c] }
+            to += img.ch
+        }
+    }
+    out
+}
+
+fn ScanImage.half_turn(img: ScanImage) -> ScanImage {
+    let out = ScanImage.blank(img.w, img.h, img.ch)
+    let count = img.w * img.h
+    for i in 0..count {
+        for c in 0..img.ch { out.data[i * img.ch + c] = img.data[(count - 1 - i) * img.ch + c] }
+    }
+    out
+}
+
+/// 1 as a weight of a linear resize.
+priv const RESIZE_ONE: i32 = 2048
+
+/// The nearest whole number, or the even one of two.
+priv fn cv_round(v: f64) -> i64 { std.f64.round_ties_even(v).to_i64() }
+
+priv fn to_short(v: f32) -> i32 { std.num.clamp(cv_round(v.to_f64()), -32768i64, 32767i64).to_i32() }
+
+/// Between which two pixels one of a resized picture lies: the first of them, and the weights of both.
+@derive(Copy)
+priv struct LinearTap { at: u64, first: i32, second: i32 }
+
+/// With `area`, the weights are those of `INTER_AREA` for a picture that grows.
+priv fn linear_taps(src: u64, dst: u64, area: bool) -> Vec<LinearTap> {
+    let inv_scale = dst.to_f64() / src.to_f64()
+    let scale = 1.0 / inv_scale
+    let last = src.to_i64() - 1
+    let taps = Vec.with_capacity<LinearTap>(dst)
+    for d in 0..dst {
+        let (at, f) = (0i64, 0f32)
+        if area {
+            at = (d.to_f64() * scale).floor().to_i64()
+            f = ((d + 1).to_f64() - (at + 1).to_f64() * inv_scale).to_f32()
+            f = if f <= 0.0 { 0.0 } else { f - f.floor() }
+        } else {
+            let fx = ((d.to_f64() + 0.5) * scale - 0.5).to_f32()
+            at = fx.floor().to_i64()
+            f = fx - fx.floor()
+        }
+        if at < 0 {
+            at = 0
+            f = 0.0
+        }
+        if at >= last {
+            at = last
+            f = 0.0
+        }
+        taps.push(LinearTap { at: at.to_u64(), first: to_short((1.0 - f) * RESIZE_ONE.to_f32()), second: to_short(f * RESIZE_ONE.to_f32()) })
+    }
+    taps
+}
+
+priv fn ScanImage.resize_with_taps(img: ScanImage, w: u64, h: u64, area: bool) -> ScanImage {
+    let ch = img.ch
+    let across = linear_taps(img.w, w, area)
+    let wide = w * ch
+    let rows = Vec.with_capacity<i32>(img.h * wide)
+    for y in 0..img.h {
+        let row = y * img.w * ch
+        for t in across {
+            for c in 0..ch {
+                let v = img.data[row + t.at * ch + c].to_i32()
+                rows.push(if t.at + 1 < img.w { v * t.first + img.data[row + (t.at + 1) * ch + c].to_i32() * t.second } else { v * RESIZE_ONE })
+            }
+        }
+    }
+    let data = Vec.with_capacity<u8>(h * wide)
+    for t in linear_taps(img.h, h, area) {
+        let a = t.at * wide
+        let b = std.num.min(t.at + 1, img.h - 1) * wide
+        for i in 0..wide {
+            let v = (rows[a + i].to_i64() * t.first.to_i64() + rows[b + i].to_i64() * t.second.to_i64() + 2097152) >> 22
+            data.push(std.num.clamp(v, 0i64, 255i64).to_u8())
+        }
+    }
+    ScanImage { w, h, ch, data }
+}
+
+/// `cv2.resize` with `INTER_LINEAR`.
+fn ScanImage.resize_linear(img: ScanImage, w: u64, h: u64) -> ScanImage {
+    if w == img.w && h == img.h { img.clone() } else { img.resize_with_taps(w, h, false) }
+}
+
+/// How much of a pixel goes to one of a smaller picture: the pixels of the source for each place, one after the other,
+/// with where each place's begin.
+priv struct AreaTaps { starts: Vec<u64>, from: Vec<u64>, weights: Vec<f32> }
+
+/// `computeResizeAreaTab`.
+priv fn area_taps(src: u64, dst: u64, scale: f64) -> AreaTaps {
+    let t = AreaTaps { starts: [], from: [], weights: [] }
+    for d in 0..dst {
+        t.starts.push(t.from.len())
+        let start = d.to_f64() * scale
+        let end = start + scale
+        let cell = scale.min(src.to_f64() - start)
+        let last = std.num.min(end.floor().to_i64(), src.to_i64() - 1)
+        let first = std.num.min(start.ceil().to_i64(), last)
+        if first.to_f64() - start > 0.001 {
+            t.from.push((first - 1).to_u64())
+            t.weights.push(((first.to_f64() - start) / cell).to_f32())
+        }
+        for k in first..last {
+            t.from.push(k.to_u64())
+            t.weights.push((1.0 / cell).to_f32())
+        }
+        if end - last.to_f64() > 0.001 {
+            t.from.push(last.to_u64())
+            t.weights.push(((end - last.to_f64()).min(1.0).min(cell) / cell).to_f32())
+        }
+    }
+    t.starts.push(t.from.len())
+    t
+}
+
+/// `cv2.resize` with `INTER_AREA`: the mean of what each pixel covers if the picture shrinks both ways.
+fn ScanImage.resize_area(img: ScanImage, w: u64, h: u64) -> ScanImage {
+    if w == img.w && h == img.h { return img.clone() }
+    let (scale_x, scale_y) = (img.w.to_f64() / w.to_f64(), img.h.to_f64() / h.to_f64())
+    if scale_x < 1.0 || scale_y < 1.0 { return img.resize_with_taps(w, h, true) }
+    let (kx, ky) = (scale_x.round(), scale_y.round())
+    if (scale_x - kx).abs() < std.f64.EPSILON && (scale_y - ky).abs() < std.f64.EPSILON { return img.block_means(w, h, kx.to_u64(), ky.to_u64()) }
+    let ch = img.ch
+    let wide = w * ch
+    let (across, down) = (area_taps(img.w, w, scale_x), area_taps(img.h, h, scale_y))
+    let data = Vec.with_capacity<u8>(h * wide)
+    // neighbours share the row between them, so the last one is kept
+    let (row, row_at) = (Vec.filled(wide, 0f32), img.h)
+    let sums = Vec.filled(wide, 0f32)
+    for y in 0..h {
+        for i in 0..wide { sums[i] = 0.0 }
+        for k in down.starts[y]..down.starts[y + 1] {
+            if down.from[k] != row_at {
+                row_at = down.from[k]
+                img.shrink_row(row_at, across, mut row)
+            }
+            let weight = down.weights[k]
+            for i in 0..wide { sums[i] += row[i] * weight }
+        }
+        for s in sums { data.push(std.num.clamp(cv_round(s.to_f64()), 0i64, 255i64).to_u8()) }
+    }
+    ScanImage { w, h, ch, data }
+}
+
+priv fn ScanImage.shrink_row(img: ScanImage, y: u64, across: AreaTaps, mut row: Vec<f32>) {
+    let from = y * img.w * img.ch
+    for x in 0..across.starts.len() - 1 {
+        for c in 0..img.ch {
+            let sum: f32 = 0.0
+            for k in across.starts[x]..across.starts[x + 1] { sum += img.data[from + across.from[k] * img.ch + c].to_f32() * across.weights[k] }
+            row[x * img.ch + c] = sum
+        }
+    }
+}
+
+/// `resizeAreaFast`, for a picture that is a whole number of times as large.
+priv fn ScanImage.block_means(img: ScanImage, w: u64, h: u64, kx: u64, ky: u64) -> ScanImage {
+    let data = Vec.with_capacity<u8>(w * h * img.ch)
+    let area = kx * ky
+    let share = (1.0 / area.to_f32()).to_f64()
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..img.ch {
+                let sum: u64 = 0
+                for yy in 0..ky {
+                    let row = ((y * ky + yy) * img.w + x * kx) * img.ch + c
+                    for xx in 0..kx { sum += img.data[row + xx * img.ch].to_u64() }
+                }
+                let v = if area == 4 { (sum + 2) >> 2 } else { cv_round(sum.to_f64() * share).to_u64() }
+                data.push(std.num.min(v, 255u64).to_u8())
+            }
+        }
+    }
+    ScanImage { w, h, ch: img.ch, data }
+}
+
+/// `cv2.getPerspectiveTransform`: the matrix that takes the corners `src` to the corners `dst`.
+fn perspective_transform(src: [[f32; 2]; 4], dst: [[f32; 2]; 4]) -> [f64; 9] {
+    let a = Vec.filled(72, 0f64)
+    for i in 0u64..4 {
+        let (x, y) = (src[i][0].to_f64(), src[i][1].to_f64())
+        let (u, v) = (dst[i][0].to_f64(), dst[i][1].to_f64())
+        let first = [x, y, 1.0, 0.0, 0.0, 0.0, -x * u, -y * u, u]
+        let second = [0f64, 0.0, 0.0, x, y, 1.0, -x * v, -y * v, v]
+        for k in 0u64..9 {
+            a[i * 9 + k] = first[k]
+            a[(i + 4) * 9 + k] = second[k]
+        }
+    }
+    for col in 0u64..8 {
+        let pivot = col
+        // the last of the largest ones
+        for r in col..8 { if total_cmp_f64(a[r * 9 + col].abs(), a[pivot * 9 + col].abs()) != .Less { pivot = r } }
+        for k in 0u64..9 { a.swap(col * 9 + k, pivot * 9 + k) }
+        let d = a[col * 9 + col]
+        if d.abs() < 1e-300 { continue }
+        for r in 0u64..8 {
+            let f = a[r * 9 + col] / d
+            if r == col || f == 0.0 { continue }
+            for k in col..9 { a[r * 9 + k] -= f * a[col * 9 + k] }
+        }
+    }
+    let m = [0f64; 9]
+    for i in 0u64..8 { m[i] = if a[i * 10] != 0.0 { a[i * 9 + 8] / a[i * 10] } else { 0.0 } }
+    m[8] = 1.0
+    m
+}
+
+priv fn inverse(m: [f64; 9]) -> [f64; 9] {
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+    if det == 0.0 { return [0f64; 9] }
+    let d = 1.0 / det
+    [
+        (m[4] * m[8] - m[5] * m[7]) * d
+        (m[2] * m[7] - m[1] * m[8]) * d
+        (m[1] * m[5] - m[2] * m[4]) * d
+        (m[5] * m[6] - m[3] * m[8]) * d
+        (m[0] * m[8] - m[2] * m[6]) * d
+        (m[2] * m[3] - m[0] * m[5]) * d
+        (m[3] * m[7] - m[4] * m[6]) * d
+        (m[1] * m[6] - m[0] * m[7]) * d
+        (m[0] * m[4] - m[1] * m[3]) * d
+    ]
+}
+
+/// Places between two pixels that `warp_perspective` tells apart.
+priv const WARP_STEPS: i64 = 32
+/// The sum of the 16 weights of a place.
+priv const WARP_ONE: i32 = 32768
+
+/// `interpolateCubic`.
+priv fn cubic_weights(x: f32) -> [f32; 4] {
+    let a: f32 = -0.75
+    let c0 = ((a * (x + 1.0) - 5.0 * a) * (x + 1.0) + 8.0 * a) * (x + 1.0) - 4.0 * a
+    let c1 = ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+    let c2 = ((a + 2.0) * (1.0 - x) - (a + 3.0)) * (1.0 - x) * (1.0 - x) + 1.0
+    [c0, c1, c2, 1.0 - c0 - c1 - c2]
+}
+
+/// `initInterTab2D` for `INTER_CUBIC`: the 16 weights of each of the 32 by 32 places, which add up to 1 exactly.
+priv fn cubic_table() -> Vec<i32> {
+    let one = Vec.from_fn(32) { i => cubic_weights(i.to_f32() / 32.0) }
+    let table = Vec.with_capacity<i32>(32 * 32 * 16)
+    for iy in 0u64..32 {
+        for ix in 0u64..32 {
+            let at = table.len()
+            let sum: i32 = 0
+            for i in 0u64..4 {
+                for j in 0u64..4 {
+                    let v = to_short(one[iy][i] * one[ix][j] * WARP_ONE.to_f32())
+                    table.push(v)
+                    sum += v
+                }
+            }
+            if sum == WARP_ONE { continue }
+            let (least, most) = (at + 10, at + 10)
+            for k in [at + 10, at + 11, at + 14, at + 15] {
+                if table[k] < table[least] { least = k } else if table[k] > table[most] { most = k }
+            }
+            if sum < WARP_ONE { table[most] -= sum - WARP_ONE } else { table[least] -= sum - WARP_ONE }
+        }
+    }
+    table
+}
+
+/// `cv2.warpPerspective` with `INTER_CUBIC` and `BORDER_REPLICATE`: `w` by `h` pixels of the picture as `m` puts it.
+/// `table` is `cubic_table()`.
+fn ScanImage.warp_perspective(img: ScanImage, m: [f64; 9], w: u64, h: u64, table: Vec<i32>) -> ScanImage {
+    let inv = inverse(m)
+    let ch = img.ch
+    let data = Vec.with_capacity<u8>(w * h * ch)
+    let (most_x, most_y) = (img.w.to_i64() - 1, img.h.to_i64() - 1)
+    let pixels: [u8] = img.data
+    let weights: [i32] = table
+    for y in 0..h {
+        let yf = y.to_f64()
+        for x in 0..w {
+            let xf = x.to_f64()
+            let scale = inv[6] * xf + inv[7] * yf + inv[8]
+            scale = if scale != 0.0 { 32.0 / scale } else { 0.0 }
+            let xi = cv_round(((inv[0] * xf + inv[1] * yf + inv[2]) * scale).clamp(-2147483648.0, 2147483647.0))
+            let yi = cv_round(((inv[3] * xf + inv[4] * yf + inv[5]) * scale).clamp(-2147483648.0, 2147483647.0))
+            let (sx, sy) = ((xi >> 5) - 1, (yi >> 5) - 1)
+            let first = (((yi & 31) * WARP_STEPS + (xi & 31)) * 16).to_u64()
+            let sums = [0i32; 3]
+            let k = first
+            for i in 0i64..4 {
+                let row = (std.num.clamp(sy + i, 0i64, most_y) * img.w.to_i64()).to_u64()
+                for j in 0i64..4 {
+                    let from = (row + std.num.clamp(sx + j, 0i64, most_x).to_u64()) * ch
+                    for c in 0..ch { sums[c] += pixels[from + c].to_i32() * weights[k] }
+                    k += 1
+                }
+            }
+            for c in 0..ch { data.push(std.num.clamp((sums[c] + 16384) >> 15, 0i32, 255i32).to_u8()) }
+        }
+    }
+    ScanImage { w, h, ch, data }
+}

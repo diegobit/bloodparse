@@ -82,7 +82,14 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       LiteParse's on every fixture with a page for OCR, and did on 120 generated PDFs and 18 made-up scans of papers.
       Differences: language data is checked against a known hash, downloaded once for all pages, and downloaded for
       scripts too (`script/Latin`), and the messages about a failed download are in other words. Proxies are ignored for
-      it. The engine ocria-nano is left out (refused with a message)
+      it
+- [x] LiteParse's other OCR engine, ocria-nano (`ocr/ocria/`, about 5,000 lines), which finds lines and reads them with
+      models in ONNX Runtime, and is used by itself once its models are installed. LlamaIndex's models have a licence that
+      isn't an open source one, so none come with this and there is no command to download them. With made-up models,
+      `scripts/compare_ocria.py` finds the same results as LiteParse's in 112 readings of pictures and 9 parses, with a page that is read in tiles. With
+      LlamaIndex's own they were the same on 165 pictures, among them made-up pages in 12 languages, and in the parses of
+      14 PDFs. No photos or scans of real paper were tried. Left out: `lit models`, which downloads the models, `lit serve`,
+      which shares the engine over HTTP, and ONNX Runtime on macOS. Messages about missing models are in other words
 
 ## 4. Other files
 - [x] Office files: Word, Excel, PowerPoint, OpenDocument, RTF, CSV and more, which LibreOffice makes a PDF of first, as in

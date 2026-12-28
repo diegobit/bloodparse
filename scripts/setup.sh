@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, Tesseract and resvg.
+# Installs the pinned Blood compiler, the checksum-verified PDFium build LiteParse uses, Tesseract, resvg, and ONNX
+# Runtime for a check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BLOOD=0.0.25
@@ -34,6 +35,18 @@ if [ ! -f "$eng" ]; then
   if command -v sha256sum >/dev/null; then got=$(sha256sum "$eng.part"); else got=$(shasum -a 256 "$eng.part"); fi
   [ "${got%% *}" = 8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba ] || { echo "eng.traineddata checksum mismatch" >&2; exit 1; }
   mv "$eng.part" "$eng"
+fi
+# For scripts/compare_ocria.py. bp uses the one that ORT_DYLIB_PATH names; see README.md.
+if [ "$(uname -sm)" = "Linux x86_64" ] && [ ! -f vendor/onnxruntime/libonnxruntime.so ]; then
+  ort=onnxruntime-linux-x64-1.31.1
+  mkdir -p vendor/onnxruntime
+  curl -fsSL --retry 5 "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/$ort.tgz" -o vendor/onnxruntime.tgz
+  got=$(sha256sum vendor/onnxruntime.tgz)
+  [ "${got%% *}" = c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9 ] || { echo "ONNX Runtime checksum mismatch" >&2; exit 1; }
+  tar -xzf vendor/onnxruntime.tgz -C vendor/onnxruntime --strip-components=1 "$ort/LICENSE" "$ort/lib/libonnxruntime.so.1.31.1"
+  mv vendor/onnxruntime/lib/libonnxruntime.so.1.31.1 vendor/onnxruntime/libonnxruntime.so
+  rmdir vendor/onnxruntime/lib
+  rm vendor/onnxruntime.tgz
 fi
 blood pkg fetch # the packages in package.lock
 echo 'Ready. Add Blood to your PATH: export PATH="$HOME/.blood/bin:$PATH"'

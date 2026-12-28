@@ -1,0 +1,387 @@
+/// Puts a line that was read from left to right on the page in the order in which right-to-left text is read. Ported
+/// from `visual_to_logical` in LiteParse crates/liteparse/src/ocr/ocria/rec.rs, and what it uses of the Rust crate
+/// unicode-bidi 0.3.18: the Unicode Bidirectional Algorithm (https://www.unicode.org/reports/tr9/).
+///
+/// The algorithm goes from the order of reading to that on the page. LiteParse applies it the other way round, which
+/// gives the same for most lines. The names of its rules, such as W4, are those of the report.
+namespace bloodparse;
+
+/// The deepest that text can be nested.
+priv const MAX_BIDI_DEPTH: u64 = 125
+priv const MAX_OPEN_BRACKETS: u64 = 63
+
+/// The line's characters in the order they are read, if it is a line of right-to-left text.
+priv fn undo_visual_order(text: str) -> str {
+    let cs = to_chars(text)
+    let out: Vec<u32> = []
+    let from: u64 = 0
+    for i in 0..cs.len() {
+        if unicode_bidi_class(cs[i]) != BIDI_B && i + 1 < cs.len() { continue }
+        out.append_copy(reordered_paragraph(cs[from..i + 1]))
+        from = i + 1
+    }
+    from_chars(out)
+}
+
+priv fn unicode_bidi_class(c: u32) -> u32 {
+    let (lo, hi) = (0u64, BIDI_CLASSES.len() / 3)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > BIDI_CLASSES[3 * mid + 1] { lo = mid + 1 } else if c < BIDI_CLASSES[3 * mid] { hi = mid } else { return BIDI_CLASSES[3 * mid + 2] }
+    }
+    BIDI_L
+}
+
+/// Whether a class only steers the others, so that rule X9 leaves it out.
+priv fn is_left_out(class: u32) -> bool {
+    match class {
+        BIDI_RLE | BIDI_LRE | BIDI_RLO | BIDI_LRO | BIDI_PDF | BIDI_BN => true
+        _ => false
+    }
+}
+
+priv fn opens_isolate(class: u32) -> bool { class == BIDI_LRI || class == BIDI_RLI || class == BIDI_FSI }
+
+priv fn class_of_level(level: u64) -> u32 { if level % 2 == 1 { BIDI_R } else { BIDI_L } }
+
+/// A paragraph, which is right-to-left at level 1.
+priv fn reordered_paragraph(cs: [u32]) -> Vec<u32> {
+    let classes = cs.to_vec().map { c => unicode_bidi_class(c) }
+    settle_first_strong(mut classes)
+    let now = classes.clone()
+    let (levels, runs) = explicit_levels(classes, mut now)
+    for s in isolating_sequences(classes, levels, runs) {
+        resolve_weak(s, mut now)
+        resolve_neutral(cs, s, levels, classes, mut now)
+    }
+    for i in 0..cs.len() {
+        let c = now[i]
+        if levels[i] % 2 == 1 {
+            if c == BIDI_L || c == BIDI_EN || c == BIDI_AN { levels[i] += 1 }
+        } else if c == BIDI_AN || c == BIDI_EN { levels[i] += 2 } else if c == BIDI_R { levels[i] += 1 }
+    }
+    for i in 0..cs.len() {
+        if is_left_out(classes[i]) { levels[i] = if i > 0 { levels[i - 1] } else { 1 } }
+    }
+    reset_white_space(classes, mut levels)
+    in_page_order(cs, levels)
+}
+
+/// An isolate without a direction gets that of the first strong character in it.
+priv fn settle_first_strong(mut classes: Vec<u32>) {
+    let open: Vec<u64> = []
+    for i in 0..classes.len() {
+        let c = classes[i]
+        if opens_isolate(c) { open.push(i) } else if c == BIDI_PDI { let _: Option<u64> = try open.pop() } else if c == BIDI_L || c == BIDI_R || c == BIDI_AL {
+            if !open.is_empty() && classes[open[open.len() - 1]] == BIDI_FSI {
+                classes[open[open.len() - 1]] = if c == BIDI_L { BIDI_LRI } else { BIDI_RLI }
+            }
+        }
+    }
+}
+
+/// What the characters after a control character get: a level, and the class of an override, or `.None`.
+@derive(Copy)
+priv struct BidiStatus { level: u64, class: Option<u32>, isolate: bool }
+
+/// Rules X1 to X8: the level of each character, and the runs of characters with the same one, as their first and the
+/// one after their last.
+priv fn explicit_levels(classes: Vec<u32>, mut now: Vec<u32>) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let levels = Vec.filled(classes.len(), 1u64)
+    let runs: Vec<(u64, u64)> = []
+    let stack = [BidiStatus { level: 1, class: .None, isolate: false }].to_vec()
+    let (too_deep_isolates, too_deep, isolates) = (0u64, 0u64, 0u64)
+    let (level, start) = (0u64, 0u64)
+    for i in 0..classes.len() {
+        let c = classes[i]
+        let last = stack[stack.len() - 1]
+        if opens_isolate(c) || c == BIDI_RLE || c == BIDI_LRE || c == BIDI_RLO || c == BIDI_LRO {
+            levels[i] = last.level
+            let isolate = opens_isolate(c)
+            if isolate && last.class is .Some(o) { now[i] = o }
+            let next = if c == BIDI_RLE || c == BIDI_RLO || c == BIDI_RLI { (last.level + 1) | 1 } else { last.level / 2 * 2 + 2 }
+            if next <= MAX_BIDI_DEPTH && too_deep_isolates == 0 && too_deep == 0 {
+                stack.push(BidiStatus { level: next, class: if c == BIDI_RLO { .Some(BIDI_R) } else if c == BIDI_LRO { .Some(BIDI_L) } else { .None }, isolate })
+                if isolate { isolates += 1 } else { levels[i] = next }
+            } else if isolate { too_deep_isolates += 1 } else if too_deep_isolates == 0 { too_deep += 1 }
+            if !isolate { now[i] = BIDI_BN }
+        } else if c == BIDI_PDI {
+            if too_deep_isolates > 0 { too_deep_isolates -= 1 } else if isolates > 0 {
+                too_deep = 0
+                while !stack[stack.len() - 1].isolate { stack.truncate(stack.len() - 1) }
+                stack.truncate(stack.len() - 1)
+                isolates -= 1
+            }
+            let outer = stack[stack.len() - 1]
+            levels[i] = outer.level
+            if outer.class is .Some(o) { now[i] = o }
+        } else if c == BIDI_PDF {
+            if too_deep_isolates == 0 {
+                if too_deep > 0 { too_deep -= 1 } else if !last.isolate && stack.len() >= 2 { stack.truncate(stack.len() - 1) }
+            }
+            levels[i] = stack[stack.len() - 1].level
+            now[i] = BIDI_BN
+        } else if c != BIDI_B {
+            levels[i] = last.level
+            if c != BIDI_BN && last.class is .Some(o) { now[i] = o }
+        }
+        if i == 0 { level = levels[i] } else if !is_left_out(c) && levels[i] != level {
+            runs.push((start, i))
+            level = levels[i]
+            start = i
+        }
+    }
+    if classes.len() > start { runs.push((start, classes.len())) }
+    (levels, runs)
+}
+
+/// Runs that belong together, by the places of their characters, with the classes before and after them.
+priv struct BidiSequence { places: Vec<u64>, before: u32, after: u32 }
+
+/// Rule X10.
+priv fn isolating_sequences(classes: Vec<u32>, levels: Vec<u64>, runs: Vec<(u64, u64)>) -> Vec<BidiSequence> {
+    let done: Vec<Vec<(u64, u64)>> = []
+    // the sequences that wait for the end of an isolate; the first is none
+    let open: Vec<Vec<(u64, u64)>> = [[]]
+    for run in runs {
+        let end = classes[run.0]
+        for i in run.0..run.1 { if !is_left_out(classes[i]) { end = classes[i] } }
+        let sequence: Vec<(u64, u64)> = []
+        if classes[run.0] == BIDI_PDI && open.len() > 1 {
+            sequence = open[open.len() - 1].clone()
+            open.truncate(open.len() - 1)
+        }
+        sequence.push(run)
+        if opens_isolate(end) { open.push(sequence) } else { done.push(sequence) }
+    }
+    open.reverse()
+    for s in open { if !s.is_empty() { done.push(s.clone()) } }
+    let out: Vec<BidiSequence> = []
+    for s in done {
+        let places: Vec<u64> = []
+        for r in s { for i in r.0..r.1 { places.push(i) } }
+        let (first, last) = (places[0], places[places.len() - 1])
+        let (own_first, own_last) = (levels[first], levels[last])
+        if places.find_index({ i => !is_left_out(classes[i]) }) is .Some(k) { own_first = levels[places[k]] }
+        for i in places { if !is_left_out(classes[i]) { own_last = levels[i] } }
+        let (pred, succ, end) = (1u64, 1u64, BIDI_BN)
+        for i in 0..first { if !is_left_out(classes[i]) { pred = levels[i] } }
+        for i in 0..last + 1 { if !is_left_out(classes[i]) { end = classes[i] } }
+        if !opens_isolate(end) {
+            for i in last + 1..classes.len() {
+                if !is_left_out(classes[i]) {
+                    succ = levels[i]
+                    break
+                }
+            }
+        }
+        out.push(BidiSequence { before: class_of_level(std.num.max(own_first, pred)), after: class_of_level(std.num.max(own_last, succ)), places })
+    }
+    out
+}
+
+/// Rules W1 to W7.
+priv fn resolve_weak(s: BidiSequence, mut now: Vec<u32>) {
+    let (before_w1, before_w4, before_w5) = (s.before, s.before, s.before)
+    let after_arabic = false
+    // signs that count as numbers if one follows, and characters without a class since the last one that has
+    let signs: Vec<u64> = []
+    let blanks: Vec<u64> = []
+    for p in 0..s.places.len() {
+        let i = s.places[p]
+        if now[i] == BIDI_BN {
+            blanks.push(i)
+            continue
+        }
+        if now[i] == BIDI_NSM { now[i] = if opens_isolate(before_w1) || before_w1 == BIDI_PDI { BIDI_ON } else { before_w1 } }
+        let strong = now[i]
+        before_w1 = strong
+        if strong == BIDI_EN && after_arabic { now[i] = BIDI_AN } else if strong == BIDI_AL { now[i] = BIDI_R }
+        if strong == BIDI_L || strong == BIDI_R { after_arabic = false } else if strong == BIDI_AL { after_arabic = true }
+        let c = now[i]
+        if c == BIDI_EN {
+            for j in signs { now[j] = BIDI_EN }
+            signs.clear()
+        } else if c == BIDI_ES || c == BIDI_CS {
+            let next = s.after
+            for q in p + 1..s.places.len() {
+                if !is_left_out(now[s.places[q]]) {
+                    next = now[s.places[q]]
+                    break
+                }
+            }
+            if next == BIDI_EN && after_arabic { next = BIDI_AN }
+            now[i] = if before_w4 == BIDI_EN && next == BIDI_EN { BIDI_EN } else if before_w4 == BIDI_AN && c == BIDI_CS && next == BIDI_AN { BIDI_AN } else { BIDI_ON }
+            if now[i] == BIDI_ON {
+                for back in 1..=p {
+                    let q = p - back
+                    if now[s.places[q]] != BIDI_BN { break }
+                    now[s.places[q]] = BIDI_ON
+                }
+                for q in p + 1..s.places.len() {
+                    if now[s.places[q]] != BIDI_BN { break }
+                    now[s.places[q]] = BIDI_ON
+                }
+            }
+        } else if c == BIDI_ET {
+            if before_w5 == BIDI_EN { now[i] = BIDI_EN } else {
+                signs.append_copy(blanks)
+                signs.push(i)
+            }
+        }
+        blanks.clear()
+        before_w5 = now[i]
+        if before_w5 != BIDI_ET {
+            for j in signs { now[j] = BIDI_ON }
+            signs.clear()
+        }
+        before_w4 = c
+    }
+    for j in signs { now[j] = BIDI_ON }
+    let after_latin = s.before == BIDI_L
+    for i in s.places {
+        let c = now[i]
+        if c == BIDI_EN && after_latin { now[i] = BIDI_L } else if c == BIDI_L { after_latin = true } else if c == BIDI_R || c == BIDI_AL { after_latin = false }
+    }
+}
+
+priv fn is_neutral(class: u32) -> bool { (class >= BIDI_B && class <= BIDI_ON) || class == BIDI_BN || class >= BIDI_LRI }
+
+priv fn counts_as_right(class: u32) -> bool { class == BIDI_R || class == BIDI_AN || class == BIDI_EN }
+
+/// Rules N0 to N2.
+priv fn resolve_neutral(cs: [u32], s: BidiSequence, levels: Vec<u64>, classes: Vec<u32>, mut now: Vec<u32>) {
+    let own = class_of_level(levels[s.places[0]])
+    for (from, to) in bracket_pairs(cs, s, now) {
+        let (found_own, found_other) = (false, false)
+        for p in from + 1..to {
+            let c = now[s.places[p]]
+            if c == BIDI_EN || c == BIDI_AN { c = BIDI_R }
+            if c == own {
+                found_own = true
+                break
+            }
+            if c == BIDI_L || c == BIDI_R { found_other = true }
+        }
+        if !found_own && !found_other { continue }
+        let class = own
+        if !found_own {
+            class = s.before
+            for back in 1..=from {
+                let p = from - back
+                let c = now[s.places[p]]
+                if c == BIDI_L || counts_as_right(c) {
+                    class = if c == BIDI_L { BIDI_L } else { BIDI_R }
+                    break
+                }
+            }
+        }
+        now[s.places[from]] = class
+        now[s.places[to]] = class
+        for back in 1..=from {
+            let p = from - back
+            if now[s.places[p]] != BIDI_BN { break }
+            now[s.places[p]] = class
+        }
+        for at in [from, to] {
+            for p in at + 1..s.places.len() {
+                let i = s.places[p]
+                if classes[i] != BIDI_NSM && now[i] != BIDI_BN { break }
+                now[i] = class
+            }
+        }
+    }
+    let before = s.before
+    let p: u64 = 0
+    while p < s.places.len() {
+        let from = p
+        while p < s.places.len() && is_neutral(now[s.places[p]]) { p += 1 }
+        let after = if p < s.places.len() { now[s.places[p]] } else { s.after }
+        let class = if before == BIDI_L && after == BIDI_L { BIDI_L } else if counts_as_right(before) && counts_as_right(after) { BIDI_R } else { own }
+        for q in from..p { now[s.places[q]] = class }
+        before = after
+        p += 1
+    }
+}
+
+/// The brackets that belong together, by their places in the sequence, in the order of the opening ones.
+priv fn bracket_pairs(cs: [u32], s: BidiSequence, now: Vec<u32>) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let open: Vec<(u32, u64)> = []
+    for p in 0..s.places.len() {
+        if now[s.places[p]] != BIDI_ON { continue }
+        let c = cs[s.places[p]]
+        for k in 0..BIDI_BRACKETS.len() / 3 {
+            let same = BIDI_BRACKETS[3 * k + 2]
+            if BIDI_BRACKETS[3 * k] == c {
+                if open.len() >= MAX_OPEN_BRACKETS { return in_opening_order(pairs) }
+                open.push((same, p))
+                break
+            }
+            if BIDI_BRACKETS[3 * k + 1] == c {
+                for back in 1..=open.len() {
+                    let j = open.len() - back
+                    if open[j].0 == same {
+                        pairs.push((open[j].1, p))
+                        open.truncate(j)
+                        break
+                    }
+                }
+                break
+            }
+        }
+    }
+    in_opening_order(pairs)
+}
+
+priv fn in_opening_order(move pairs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    pairs.sort_by_key { p => p.0 }
+    pairs
+}
+
+/// Rule L1: white space at the end of the line, and before a tab, stands as the paragraph does.
+priv fn reset_white_space(classes: Vec<u32>, mut levels: Vec<u64>) {
+    let from: Option<u64> = .Some(0)
+    let last: u64 = 1
+    for i in 0..classes.len() {
+        let c = classes[i]
+        let left_out = is_left_out(c)
+        if c == BIDI_B || c == BIDI_S {
+            for k in (from ?? i)..i + 1 { levels[k] = 1 }
+            from = .None
+        } else if left_out || c == BIDI_WS || opens_isolate(c) || c == BIDI_PDI {
+            if from.is_none() { from = .Some(i) }
+            if left_out { levels[i] = last }
+        } else { from = .None }
+        last = levels[i]
+    }
+    if from is .Some(f) { for k in f..classes.len() { levels[k] = 1 } }
+}
+
+/// Rule L2: every run of characters at a level or above is turned around, from the highest level down.
+priv fn in_page_order(cs: [u32], levels: Vec<u64>) -> Vec<u32> {
+    let out = cs.to_vec()
+    let at = levels.clone()
+    let most: u64 = 1
+    for l in levels { most = std.num.max(most, l) }
+    for back in 0..most {
+        let level = most - back
+        let i: u64 = 0
+        while i < out.len() {
+            if at[i] < level {
+                i += 1
+                continue
+            }
+            let from = i
+            while i < out.len() && at[i] >= level { i += 1 }
+            let (a, b) = (from, i - 1)
+            while a < b {
+                out.swap(a, b)
+                at.swap(a, b)
+                a += 1
+                b -= 1
+            }
+        }
+    }
+    out
+}

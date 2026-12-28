@@ -1,0 +1,111 @@
+/// Boxes of lines on a page for the OCR engine ocria-nano: their pictures, what they say about how the page lies, and
+/// which small ones belong to a row. Ported from the first part of LiteParse crates/liteparse/src/ocr/ocria/page.rs.
+namespace bloodparse;
+
+/// The picture of a line, made level. One that is upright is turned.
+fn line_crop(img: ScanImage, q: [[f32; 2]; 4], table: Vec<i32>) -> ScanImage {
+    let w = std.num.max(vector_length(way(q[1], q[0])).max(vector_length(way(q[3], q[2]))).to_u64(), 2u64)
+    let h = std.num.max(vector_length(way(q[3], q[0])).max(vector_length(way(q[2], q[1]))).to_u64(), 2u64)
+    let m = perspective_transform(q, [[0.0f32, 0.0], [w.to_f32(), 0.0], [w.to_f32(), h.to_f32()], [0.0f32, h.to_f32()]])
+    let crop = img.warp_perspective(m, w, h, table)
+    if h.to_f64() / w.to_f64() >= 1.5 { crop.quarter_turn() } else { crop }
+}
+
+/// How many boxes are clearly level lines: at least 30 pixels long, and three times as long as high.
+fn long_lines(boxes: Vec<[[f32; 2]; 4]>) -> u64 {
+    boxes.count { q =>
+        let (x0, y0, x1, y1) = quad_bounds(q)
+        let (dx, dy) = (x1.to_f64() - x0.to_f64(), y1.to_f64() - y0.to_f64())
+        dx >= 30.0 && dx >= 3.0 * dy
+    }
+}
+
+/// Whether the page may have been scanned on its side: many boxes, and almost no level lines.
+fn looks_sideways(boxes: Vec<[[f32; 2]; 4]>) -> bool { boxes.len() >= 15 && long_lines(boxes).to_f64() < 0.25 * boxes.len().to_f64() }
+
+/// Whether many boxes are higher than wide, which also tells of a page with few boxes that it lies on its side.
+fn mostly_tall(boxes: Vec<[[f32; 2]; 4]>) -> bool {
+    let tall = boxes.count { q =>
+        let (x0, y0, x1, y1) = quad_bounds(q)
+        y1 - y0 > 1.5 * (x1 - x0)
+    }
+    boxes.len() >= 4 && tall * 10 >= boxes.len() * 4
+}
+
+/// The corners of a box on the page as it was given, in the order the text reads. `width` is the page's.
+fn reading_frame(q: [[f32; 2]; 4], upside_down: bool, sideways: bool, width: u64) -> [[f32; 2]; 4] {
+    let p = if upside_down { [q[2], q[3], q[0], q[1]] } else { q }
+    if !sideways { return p }
+    [corner_turned_back(p[0], width), corner_turned_back(p[1], width), corner_turned_back(p[2], width), corner_turned_back(p[3], width)]
+}
+
+priv fn corner_turned_back(c: [f32; 2], width: u64) -> [f32; 2] { [(width.to_f64() - 1.0 - c[1].to_f64()).to_f32(), c[0]] }
+
+/// The group that most lines have, or the first of those.
+fn majority(groups: Vec<u64>) -> u64 {
+    let n = [0f64; 4]
+    for g in groups { n[g] += 1.0 }
+    place_of_most(n)
+}
+
+/// Which boxes only repeat a part of a longer line: they lie in its box, are at most half as wide, and say what the line
+/// says too. The detector sometimes finds a character of a line again.
+fn nested_echoes(boxes: Vec<[[f32; 2]; 4]>, texts: Vec<str>) -> Vec<bool> {
+    let squashed = texts.map { t => without_spaces(t) }
+    let b = boxes.map { q => quad_bounds(q) }
+    Vec.from_fn(boxes.len()) { k =>
+        let (x0, y0, x1, y1) = b[k]
+        let found = false
+        if !squashed[k].is_empty() {
+            for j in 0..b.len() {
+                let (a0, b0, a1, b1) = b[j]
+                if j != k && x0 >= a0 - 2.0 && x1 <= a1 + 2.0 && y0 >= b0 - 2.0 && y1 <= b1 + 2.0 && 2.0 * (x1 - x0) <= a1 - a0 && squashed[j].contains(squashed[k]) {
+                    found = true
+                    break
+                }
+            }
+        }
+        found
+    }
+}
+
+priv fn without_spaces(t: str) -> str { from_chars(to_chars(t).filter { c => !is_whitespace(c) }) }
+
+/// The box of a short text as high as the level line it is beside, or `.None` if there is none. The box of a single
+/// character is often cut short, or has a drawn line in it, and is then hard to read.
+fn row_box(q: [[f32; 2]; 4], boxes: Vec<[[f32; 2]; 4]>, img: ScanImage) -> Option<[[f32; 2]; 4]> {
+    let (x0, y0, x1, y1) = quad_bounds(q)
+    let cy = (y0 + y1) / 2.0
+    let rows: Vec<(f32, f32, f32, f32)> = []
+    for b in boxes {
+        if b == q || !((b[1][1] - b[0][1]).abs() <= 0.1 * (b[1][0] - b[0][0])) { continue }
+        let r = quad_bounds(b)
+        if r.2 - r.0 >= 2.0 * (r.3 - r.1) { rows.push(r) }
+    }
+    let row = row_around(cy, rows)?
+    let h = row.3 - row.1
+    // only as wide as a few characters
+    if x1 - x0 > 2.0 * h { return .None }
+    let cx = (x0 + x1) / 2.0
+    let half = ((x1 - x0) / 2.0).max(0.3 * h) + FAINT_PAD * h
+    let (left, right) = ((cx - half).max(0.0), (cx + half).min(img.w.to_f32()))
+    let (top, bottom) = (row.1.max(0.0), row.3.min(img.h.to_f32()))
+    .Some([[left, top], [right, top], [right, bottom], [left, bottom]])
+}
+
+/// Whether a short text is between two columns, with lines close by on both sides, such as the numbers of the lines in a
+/// patent. A table's cell has more space around it.
+fn in_gutter(q: [[f32; 2]; 4], boxes: [[[f32; 2]; 4]]) -> bool {
+    let (x0, y0, x1, y1) = quad_bounds(q)
+    let cy = (y0 + y1) / 2.0
+    let (left, right) = (false, false)
+    for b in boxes {
+        if b == q { continue }
+        let (a0, b0, a1, b1) = quad_bounds(b)
+        let h = b1 - b0
+        if a1 - a0 < 2.0 * h || cy < b0 - 2.5 * h || cy > b1 + 2.5 * h { continue }
+        if a1 <= x0 + 0.5 * h && x0 - a1 < h { left = true }
+        if a0 >= x1 - 0.5 * h && a0 - x1 < h { right = true }
+    }
+    left && right
+}

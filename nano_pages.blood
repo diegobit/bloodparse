@@ -1,0 +1,385 @@
+/// Reads the text of a page with the models of the OCR engine ocria-nano: finds the lines, turns a page that lies on its
+/// side, reads each line with the reader for its script, and leaves out what is no text. Ported from LiteParse
+/// crates/liteparse/src/ocr/ocria/mod.rs, whose default settings are constants here.
+namespace bloodparse;
+
+struct NanoEngine {
+    detector: NanoDetector
+    /// Tells scripts apart, and which way up a line is.
+    router: OnnxModel
+    /// In the order of `SCRIPT_GROUPS`.
+    readers: Vec<NanoReader>
+    /// Of `ScanImage.warp_perspective`.
+    weights: Vec<i32>
+}
+
+/// What a page's lines say, and the group most of them have.
+struct PageReading { lines: Vec<NanoReading>, upside_down: bool, group: u64, turns: [f64; 4] }
+
+/// A box that may hold a character or two counts only if it is read at least this surely.
+priv const FAINT_CONFIDENCE: f32 = 0.9
+
+/// A page with at least this many boxes that is read no more surely than this, and has at most this share of long lines,
+/// is tried a quarter turn round.
+priv const GARBLED_CONFIDENCE: f32 = 0.56
+priv const GARBLED_MIN_BOXES: u64 = 4
+priv const GARBLED_LONG_SHARE: f32 = 0.45
+/// How much surer the turned page has to be read.
+priv const TURN_MARGIN: f32 = 0.15
+/// A page with at most this many long lines is tried too, as the detector may find nothing on a page on its side.
+priv const FEW_LONG_LINES: u64 = 5
+
+/// Lines at least this many times as high as the middle one are read on the whole page too, not only in tiles.
+priv const LARGE_LINE_RATIO: f32 = 2.5
+/// How high a tile's reading has to be to be a piece of such a line, as a share of its height.
+priv const LARGE_PIECE_HEIGHT: f32 = 0.4
+/// How near to its edge a tile may have cut a line, in pixels.
+priv const TILE_EDGE: f32 = 6.0
+
+/// The text on a page. `native_text` is whether the page has text of its own, which was painted over in the picture.
+fn NanoEngine.read_page(e: NanoEngine, img: ScanImage, tiling: bool, native_text: bool) -> Vec<OcrResult> needs { OnnxRuntime } fails { OcrFailure } {
+    let first = e.detector.look(img, DETECTOR_SIDE)?
+    if tiling && is_dense_large_page(img, first) { return e.read_tiles(img, first.boxes)? }
+    e.read_picture(img, false, native_text, .Some(first))?
+}
+
+/// Reads a large page in tiles. A reading counts if its middle is in the tile's own part. `first` are the boxes found on
+/// the whole page.
+priv fn NanoEngine.read_tiles(e: NanoEngine, img: ScanImage, first: Vec<[[f32; 2]; 4]>) -> Vec<OcrResult> needs { OnnxRuntime } fails { OcrFailure } {
+    let (xs, ys) = (tile_starts(img.w, TILE_SIDE, TILE_OVERLAP), tile_starts(img.h, TILE_SIDE, TILE_OVERLAP))
+    let all: Vec<TileReading> = []
+    for yi in 0..ys.len() {
+        let (y0, y1) = (ys[yi], std.num.min(ys[yi] + TILE_SIDE, img.h))
+        let (top, bottom) = tile_core(ys, yi, img.h, TILE_SIDE)
+        for xi in 0..xs.len() {
+            let (x0, x1) = (xs[xi], std.num.min(xs[xi] + TILE_SIDE, img.w))
+            let (left, right) = tile_core(xs, xi, img.w, TILE_SIDE)
+            for r in e.read_picture(img.part(x0, y0, x1, y1), true, false, .None)? {
+                let cx = (r.bbox[0] + r.bbox[2]) / 2.0 + x0.to_f32()
+                let cy = (r.bbox[1] + r.bbox[3]) / 2.0 + y0.to_f32()
+                if !(left <= cx && cx < right && top <= cy && cy < bottom) { continue }
+                let cut = (r.bbox[0] <= TILE_EDGE && x0 > 0)
+                    || (r.bbox[2] >= (x1 - x0).to_f32() - TILE_EDGE && x1 < img.w)
+                    || (r.bbox[1] <= TILE_EDGE && y0 > 0)
+                    || (r.bbox[3] >= (y1 - y0).to_f32() - TILE_EDGE && y1 < img.h)
+                let result = r.clone()
+                result.shift(x0.to_f32(), y0.to_f32())
+                all.push(TileReading { result, cut })
+            }
+        }
+    }
+    let out = dedup_tiled(all)
+    let large = large_lines(first, LARGE_LINE_RATIO)
+    if !large.is_empty() { out = e.with_large_lines(img, out, large)? }
+    out.sort_by { a, b => if total_cmp(a.bbox[1], b.bbox[1]) == .Equal { total_cmp(a.bbox[0], b.bbox[0]) } else { total_cmp(a.bbox[1], b.bbox[1]) } }
+    out
+}
+
+/// Reads the lines `large` on the whole page. Such a reading takes the place of the tiles' readings of its pieces if it
+/// is as sure as they are.
+priv fn NanoEngine.with_large_lines(e: NanoEngine, img: ScanImage, all: Vec<OcrResult>, large: Vec<[[f32; 2]; 4]>) -> Vec<OcrResult> needs { OnnxRuntime } fails { OcrFailure } {
+    let read = e.read_boxes(img, large, .None)?
+    let out = all.clone()
+    // the tiles were read the right way up, so the page isn't upside down
+    if read.upside_down { return out }
+    for i in 0..large.len() {
+        let line = read.lines[i]
+        if is_blank(line.text) || is_junk(line.text, line.confidence) { continue }
+        let bounds = quad_bounds(large[i])
+        let (sum, count) = (0f32, 0f32)
+        for r in out {
+            if !is_piece_of(r, bounds) { continue }
+            let n = trimmed_length(r.text).to_f32()
+            sum += r.confidence * n
+            count += n
+        }
+        if count > 0.0 && line.confidence < sum / count { continue }
+        out.retain { r => !is_piece_of(r, bounds) }
+        out.push(line_result(line, large[i], true, false))
+    }
+    out
+}
+
+/// Whether a reading's middle is in the box, and it is of about that size of type. The date below a paper's name isn't.
+priv fn is_piece_of(r: OcrResult, b: (f32, f32, f32, f32)) -> bool {
+    let (cx, cy) = ((r.bbox[0] + r.bbox[2]) / 2.0, (r.bbox[1] + r.bbox[3]) / 2.0)
+    b.0 <= cx && cx <= b.2 && b.1 <= cy && cy <= b.3 && r.bbox[3] - r.bbox[1] >= LARGE_PIECE_HEIGHT * (b.3 - b.1)
+}
+
+priv fn trimmed_length(text: str) -> u64 { to_chars(trim_both(text)).len() }
+
+/// A line's reading with its place on the page. Only level lines get the boxes of their words, as `level` says.
+priv fn line_result(line: NanoReading, q: [[f32; 2]; 4], level: bool, faint: bool) -> OcrResult {
+    let (x0, y0, x1, y1) = quad_bounds(q)
+    let is_level = level && q[1][0] > q[0][0] && (q[1][1] - q[0][1]).abs() < 0.2 * (q[1][0] - q[0][0])
+    OcrResult {
+        text: line.text.clone()
+        bbox: [x0.trunc(), y0.trunc(), x1.trunc(), y1.trunc()]
+        confidence: line.confidence
+        polygon: .Some(q)
+        words: if is_level { line_word_boxes(line, q) } else { [] }
+        faint
+    }
+}
+
+/// The boxes of a line's words, or none if cleaning the text joined or split some.
+priv fn line_word_boxes(line: NanoReading, q: [[f32; 2]; 4]) -> Vec<OcrWord> {
+    let words = words_of(line.text)
+    if words.len() < 2 || words.len() != line.words.len() { return [] }
+    Vec.from_fn(words.len()) { i =>
+        let (from, to) = line.words[i]
+        let (x0, y0, x1, y1) = quad_bounds([along(q[0], q[1], from), along(q[0], q[1], to), along(q[3], q[2], to), along(q[3], q[2], from)])
+        OcrWord { text: words[i].clone(), bbox: [x0, y0, x1, y1] }
+    }
+}
+
+priv fn along(a: [f32; 2], b: [f32; 2], share: f32) -> [f32; 2] { [a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share] }
+
+/// How sure the lines are read on the whole, where longer ones count more.
+priv fn reading_confidence(lines: Vec<NanoReading>) -> f32 {
+    let (sum, count) = (0f32, 0f32)
+    for l in lines {
+        let n = std.num.max(trimmed_length(l.text), 1u64).to_f32()
+        sum += l.confidence * n
+        count += n
+    }
+    if count > 0.0 { sum / count } else { 0.0 }
+}
+
+/// How sure the 24 widest lines are read, and whether they are upside down.
+priv fn NanoEngine.sample(e: NanoEngine, img: ScanImage, boxes: Vec<[[f32; 2]; 4]>) -> (f32, bool) needs { OnnxRuntime } fails { OcrFailure } {
+    if boxes.is_empty() { return (0.0, false) }
+    let widest = boxes.clone()
+    widest.sort_by { a, b => total_cmp(quad_width(b), quad_width(a)) }
+    widest.truncate(24)
+    let read = e.read_boxes(img, widest, .None)?
+    (reading_confidence(read.lines), read.upside_down)
+}
+
+priv fn quad_width(q: [[f32; 2]; 4]) -> f32 {
+    let (x0, _y0, x1, _y1) = quad_bounds(q)
+    x1 - x0
+}
+
+/// Reads a picture. `tile` is whether it is a part of a page that is known to be the right way up. `first` is what the
+/// first look at it found, if there was one.
+priv fn NanoEngine.read_picture(e: NanoEngine, page: ScanImage, tile: bool, native_text: bool, first: Option<DetectorLook>) -> Vec<OcrResult> needs { OnnxRuntime } fails { OcrFailure } {
+    let look = if first is .Some(f) { f.clone() } else { e.detector.look(page, DETECTOR_SIDE)? }
+    let found = e.detector.find_lines(page, look)?
+    let (boxes, faint) = (found.boxes, found.faint)
+    let turned: Option<ScanImage> = .None
+    let flip: Option<bool> = .None
+    let tall = mostly_tall(boxes)
+    if !tile && (looks_sideways(boxes) || tall) {
+        // A table of numbers has few long boxes too, and turned, a column of them looks like a long line. So the turned
+        // page also has to be read more surely.
+        let t = page.quarter_turn()
+        let there = e.detector.find_lines(t, e.detector.look(t, DETECTOR_SIDE)?)?.boxes
+        let longer = long_lines(there) > 2 * long_lines(boxes) + 5
+        if longer || tall {
+            let (sure, upside_down) = e.sample(t, there)?
+            if sure > e.sample(page, boxes)?.0 + (if longer { 0.05 } else { 0.1 }) {
+                boxes = there
+                faint = []
+                flip = .Some(upside_down)
+                turned = .Some(t)
+            }
+        }
+    }
+    boxes = if turned is .Some(t) { cut_at_gutters(t, boxes) } else { cut_at_gutters(page, boxes) }
+    let read = PageReading { lines: [], upside_down: false, group: 0, turns: [1.0f64, 0.0, 0.0, 0.0] }
+    if !boxes.is_empty() { read = if turned is .Some(t) { e.read_boxes(t, boxes, flip)? } else { e.read_boxes(page, boxes, flip)? } }
+    if !tile && turned.is_none() {
+        if e.read_turned(page, boxes, read, native_text)? is .Some(better) {
+            boxes = better.boxes
+            read = better.reading
+            faint = []
+            turned = .Some(better.img)
+        }
+    }
+    let sideways = turned.is_some()
+    let level = !read.upside_down && !sideways
+    if level { e.read_again_in_rows(page, boxes, mut read)? }
+    // a character that was found again inside its own line
+    let echo = nested_echoes(boxes, read.lines.map { l => l.text.clone() })
+    let (kept, lines): (Vec<[[f32; 2]; 4]>, Vec<NanoReading>) = ([], [])
+    for i in 0..boxes.len() {
+        if echo[i] { continue }
+        kept.push(boxes[i])
+        lines.push(read.lines[i].clone())
+    }
+    let out: Vec<OcrResult> = []
+    for i in 0..kept.len() {
+        let l = lines[i]
+        if is_blank(l.text) { continue }
+        if is_junk(l.text, l.confidence) {
+            // a symbol in a table's cell is none
+            let in_row = level && is_table_symbol(l.text, l.confidence) && row_box(kept[i], kept, page).is_some() && !in_gutter(kept[i], kept)
+            if !in_row { continue }
+        }
+        out.push(line_result(l, reading_frame(kept[i], read.upside_down, sideways, page.w), level, false))
+    }
+    if faint.is_empty() || read.upside_down { return out }
+    // with the page's reader, as a single character is too short for the router
+    let seen = e.readers[read.group].read(faint.map { q => line_crop(page, q, e.weights) }, Vec.from_fn(faint.len()) { i => i })?
+    for i in 0..faint.len() {
+        let l = NanoReading { text: clean_latin(seen[i].text), confidence: seen[i].confidence }
+        let fits = (l.confidence >= FAINT_CONFIDENCE && is_short_token(l.text)) || is_table_symbol(l.text, l.confidence)
+        if fits && !in_gutter(faint[i], kept) { out.push(line_result(l, faint[i], level, true)) }
+    }
+    out
+}
+
+/// A page that is better read a quarter turn round, with its boxes there.
+priv struct TurnedReading { img: ScanImage, boxes: Vec<[[f32; 2]; 4]>, reading: PageReading }
+
+/// Tries the page a quarter turn round if its first reading, `read`, gives a reason to. Small print on its side can look
+/// like a few wide lines, or like nothing at all.
+priv fn NanoEngine.read_turned(e: NanoEngine, page: ScanImage, boxes: Vec<[[f32; 2]; 4]>, read: PageReading, native_text: bool) -> Option<TurnedReading> needs { OnnxRuntime } fails { OcrFailure } {
+    let long = long_lines(boxes)
+    let sure = reading_confidence(read.lines)
+    let lines_lie = read.turns[1] + read.turns[3] > 0.55
+    let garbled = boxes.len() >= GARBLED_MIN_BOXES && sure < GARBLED_CONFIDENCE && long.to_f32() <= GARBLED_LONG_SHARE * boxes.len().to_f32()
+    if !lines_lie && !garbled && (native_text || long > FEW_LONG_LINES) { return .None }
+    let t = page.quarter_turn()
+    let look = e.detector.look(t, DETECTOR_SIDE)?
+    // with hardly any lines, an empty page or a short form is more likely than one on its side
+    if !lines_lie && !garbled && long_lines(look.boxes) <= 2 * long + 5 { return .None }
+    let there = e.detector.find_lines(t, look)?.boxes
+    let (sure_there, upside_down) = e.sample(t, there)?
+    if !(sure_there > sure + (if lines_lie { 0.08 } else { TURN_MARGIN })) { return .None }
+    let cut = cut_at_gutters(t, there)
+    let reading = e.read_boxes(t, cut, .Some(upside_down))?
+    .Some(TurnedReading { img: t, boxes: cut, reading })
+}
+
+/// Reads short texts that look like junk again, in a box as high as their row.
+priv fn NanoEngine.read_again_in_rows(e: NanoEngine, page: ScanImage, boxes: Vec<[[f32; 2]; 4]>, mut read: PageReading) needs { OnnxRuntime } fails { OcrFailure } {
+    let which: Vec<u64> = []
+    let crops: Vec<ScanImage> = []
+    for i in 0..boxes.len() {
+        if !is_junk(read.lines[i].text, read.lines[i].confidence) { continue }
+        if row_box(boxes[i], boxes, page) is .Some(q) {
+            which.push(i)
+            crops.push(line_crop(page, q, e.weights))
+        }
+    }
+    if which.is_empty() { return }
+    let again = e.readers[read.group].read(crops, Vec.from_fn(crops.len()) { i => i })?
+    for k in 0..which.len() {
+        let i = which[k]
+        let (text, sure) = (clean_latin(again[k].text), again[k].confidence)
+        let fits = (!is_junk(text, sure) && is_short_token(text)) || is_table_symbol(text, sure)
+        // it keeps its own box, as the wider one could reach into the next column
+        if sure > read.lines[i].confidence && fits && !in_gutter(boxes[i], boxes) { read.lines[i] = NanoReading { text, confidence: sure } }
+    }
+}
+
+/// A reading in the script of its group that is at least this sure stays.
+priv const KEEP_CONFIDENCE: f32 = 0.75
+/// If the lines taken for Latin are read less surely than this, readers of other scripts are tried on them.
+priv const WRONG_SCRIPT_CONFIDENCE: f64 = 0.75
+priv const WRONG_SCRIPT_MARGIN: f64 = 0.15
+/// Only scripts with this share of the page are tried. Otherwise labels in charts would become other scripts' junk.
+priv const WRONG_SCRIPT_SHARE: f64 = 0.2
+/// The same for a single line on a page that stays Latin.
+priv const WRONG_LINE_MARGIN: f32 = 0.1
+priv const WRONG_LINE_SHARE: f64 = 0.15
+priv const WRONG_LINE_CONFIDENCE: f32 = 0.8
+
+/// Reads the lines in `boxes`, all upside down if `flip` or else the router says so.
+priv fn NanoEngine.read_boxes(e: NanoEngine, img: ScanImage, boxes: Vec<[[f32; 2]; 4]>, flip: Option<bool>) -> PageReading needs { OnnxRuntime } fails { OcrFailure } {
+    let crops = boxes.map { q => line_crop(img, q, e.weights) }
+    let routes = route_lines(e.router, crops)?
+    let upside_down = flip ?? routes.upside_down
+    if upside_down { crops = crops.map { c => c.half_turn() } }
+    let groups = routes.groups.clone()
+    let lines = Vec.from_fn(crops.len()) { _ => NanoReading { text: "", confidence: 0.0 } }
+    for g in 0..SCRIPT_GROUPS.len() {
+        let which = lines_where(groups) { of => of == g }
+        if which.is_empty() { continue }
+        let answers = e.readers[g].read(crops, which)?
+        for k in 0..which.len() { lines[which[k]] = answers[k].clone() }
+    }
+    let main = majority(groups)
+    if main == 0 {
+        main = e.rescue_page(crops, routes.shares, mut groups, mut lines)?
+        if main == 0 { e.rescue_lines(crops, routes.shares, mut groups, mut lines)? }
+    }
+    // Lines in another script than the page's are read with the page's reader too, and the first reading has to be
+    // clearly better.
+    let odd = lines_where(groups) { g => g != main }
+    if !odd.is_empty() {
+        let answers = e.readers[main].read(crops, odd)?
+        for k in 0..odd.len() {
+            let i = odd[k]
+            let own = script_chars(groups[i], lines[i].text)
+            // the page's reader can't write that script, and is still sure of itself
+            let stays = lines[i].confidence >= KEEP_CONFIDENCE && own >= 2 && own > latin_letters(lines[i].text)
+            if !stays && (lines[i].confidence < answers[k].confidence + 0.1 || own < 3) { lines[i] = answers[k].clone() }
+        }
+    }
+    for l in mut lines { l.text = clean_latin(l.text) }
+    PageReading { lines, upside_down, group: main, turns: routes.turns }
+}
+
+priv fn lines_where(groups: Vec<u64>, fits: u64 -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..groups.len() { if fits(groups[i]) { out.push(i) } }
+    out
+}
+
+priv fn mean_confidence(lines: Vec<NanoReading>, which: Vec<u64>) -> f64 {
+    let sum: f64 = 0.0
+    for i in which { sum += lines[i].confidence.to_f64() }
+    sum / which.len().to_f64()
+}
+
+/// Reads the page's Latin lines with the reader for another script if that is much surer of some of them. Gives the
+/// page's group after that.
+priv fn NanoEngine.rescue_page(e: NanoEngine, crops: Vec<ScanImage>, shares: [f64; 4], mut groups: Vec<u64>, mut lines: Vec<NanoReading>) -> u64 needs { OnnxRuntime } fails { OcrFailure } {
+    let latin = lines_where(groups) { g => g == 0 }
+    if latin.is_empty() { return 0 }
+    let sure = mean_confidence(lines, latin)
+    if !(sure < WRONG_SCRIPT_CONFIDENCE) { return 0 }
+    let sample = latin[..std.num.min(latin.len(), 40u64)].to_vec()
+    let (best, most) = (0u64, sure + WRONG_SCRIPT_MARGIN)
+    for g in 1u64..4 {
+        if !(shares[g] >= WRONG_SCRIPT_SHARE) { continue }
+        let answers = e.readers[g].read(crops, sample)?
+        let mean = mean_confidence(answers, Vec.from_fn(answers.len()) { i => i })
+        if mean >= most {
+            best = g
+            most = mean
+        }
+    }
+    if best == 0 { return 0 }
+    let answers = e.readers[best].read(crops, latin)?
+    for k in 0..latin.len() {
+        let i = latin[k]
+        // a page in two languages keeps its Latin lines
+        if lines[i].confidence >= KEEP_CONFIDENCE && lines[i].confidence >= answers[k].confidence { continue }
+        lines[i] = answers[k].clone()
+        groups[i] = best
+    }
+    best
+}
+
+/// Does that for each line of a page that stays Latin, such as a map with labels in two scripts.
+priv fn NanoEngine.rescue_lines(e: NanoEngine, crops: Vec<ScanImage>, shares: [f64; 4], mut groups: Vec<u64>, mut lines: Vec<NanoReading>) needs { OnnxRuntime } fails { OcrFailure } {
+    for g in 1u64..4 {
+        if !(shares[g] >= WRONG_LINE_SHARE) { continue }
+        let latin = lines_where(groups) { of => of == 0 }
+        if latin.is_empty() { return }
+        let answers = e.readers[g].read(crops, latin)?
+        for k in 0..latin.len() {
+            let i = latin[k]
+            let a = answers[k]
+            let own = script_chars(g, a.text)
+            if a.confidence >= lines[i].confidence + WRONG_LINE_MARGIN && a.confidence >= WRONG_LINE_CONFIDENCE && own >= 3 && own > latin_letters(a.text) {
+                lines[i] = a.clone()
+                groups[i] = g
+            }
+        }
+    }
+}

@@ -3,10 +3,12 @@
 /// table_model/mod.rs.
 namespace bloodparse;
 
-/// The model that the configuration names. One that can't be read is left out with a warning, and
+/// The model that the configuration names, or else the one installed with the OCR engine ocria-nano if that is used. One that can't be read is left out with a warning, and
 /// the rules find tables alone, as in LiteParse, which says nothing.
-pub fn configured_table_model(c: LiteParseConfig) -> Option<TableNet> needs { OnnxRuntime, std.sys.Fs, std.sys.Stdio } {
-    let path = c.effective_table_model()?
+pub fn configured_table_model(c: LiteParseConfig) -> Option<TableNet> needs { OnnxRuntime, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let named = c.effective_table_model()
+    if named.is_none() && c.with_installed_engine().effective_ocr_backend() == .OcriaNano { named = installed_table_model() }
+    let path = named?
     let net: Option<TableNet> = .None
     let reason = ""
     match (try load_table_model(path)) {
@@ -37,13 +39,13 @@ pub fn load_table_model(path: str) -> TableNet needs { OnnxRuntime, std.sys.Fs }
     let bytes = try { std.sys.Fs.read(weights)? } catch { std.sys.IoError { .. } => fail BadTableModel { message: if why.is_empty() { "the file can't be read" } else { why.clone() } } }
     let net = TableNet.from_bytes(bytes)?
     if net.wants_image() && file_is_there("$stem.onnx") {
-        net.onnx = try OnnxRuntime.open("$stem.onnx")
+        net.onnx = try OnnxRuntime.open("$stem.onnx", .One)
     }
     net
 }
 
 priv fn load_onnx_model(path: str) -> TableNet needs { OnnxRuntime, std.sys.Fs } fails { BadTableModel } {
-    let m = OnnxRuntime.open(path)?
+    let m = OnnxRuntime.open(path, .One)?
     let header = OnnxRuntime.metadata(m, ONNX_HEADER_KEY)? ?? fail BadTableModel { message: "it doesn't say how it is made" }
     let grid: Option<Vec<u8>> = try std.sys.Fs.read("${folder_of(path)}tablenet_axial.bin")
     let net = TableNet.from_header(header, grid)?

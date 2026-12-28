@@ -1,0 +1,57 @@
+/// The unit tests of LiteParse crates/liteparse/src/ocr/ocria/page.rs that are about what a line says.
+namespace bloodparse;
+
+test "symbols of tables" {
+    for t in ["-", "--", "–", "?", "??", "*", "%"] { assert is_table_symbol(t, 0.8) }
+    for t in ["|", ".", "'", "----", "1", "a-", "€", ""] { assert !is_table_symbol(t, 0.99) }
+    assert !is_table_symbol("-", 0.6)
+}
+
+test "short texts" {
+    for t in ["1", "12", " 7 ", "x3", "€1", "1,0"] { assert is_short_token(t) }
+    for t in ["", "|", "--", "1 2", "1234567"] { assert !is_short_token(t) }
+}
+
+test "junk has no letter or digit, or one or two unsure ones" {
+    assert is_junk("|.", 0.99) && is_junk("a1", 0.7)
+    assert !is_junk("a1", 0.8) && !is_junk("abc", 0.1)
+}
+
+test "letters that look Latin change only in Latin words" {
+    assert clean_latin("pt6а-42 Привет") == "pt6a-42 Привет"
+}
+
+test "letters and digits of other scripts change in Latin lines" {
+    for (read, said) in [
+        ("REPՍBLQՍE FRANÇAISE", "REPUBLQUE FRANÇAISE"),
+        ("C๐mmunicatoทร Security", "Communicatons Security"),
+        ("В - Linear 1- Center", "B - Linear 1- Center"),
+        ("KLAR 08 (UA०८ SHIP TERM", "KLAR 08 (UA08 SHIP TERM"),
+        ("GSTIN: 27ADC300६/१ZK", "GSTIN: 27ADC3006/1ZK"),
+        // small capitals and italics
+        ("ZQX272003тOKEN OнMS", "ZQX272003TOKEN OHMS"),
+        ("airborлe пoise to гeduce", "airborne noise to reduce"),
+        // the other way round
+        ("aрганізацый ФOPYMA ПяТAГΑ", "арганізацый ФОРУМА ПяТАГА"),
+        ("significant at α = 0.05 level", "significant at α = 0.05 level"),
+    ] { assert clean_latin(read) == said }
+}
+
+test "lines in other scripts stay as they are" {
+    for s in [
+        "Привет мир, как дела",
+        "ReturnToWorkSA ਦਾ ਨਿਯਮ ਸਮੂਹ (Regulation Group) ਰਿਟਰਨ ਟੂ ਵਰਕ",
+        "३ मार्च २०२४ को",
+        "การบริหารความเสี่ยง ๒๕๖๗",
+        "Հայաստանի Հանրապետություն",
+        "ติดตั้ง Windowsนี้ ได้ที่ร้าน",
+    ] { assert clean_latin(s) == s }
+}
+
+test "any white space becomes a space" { assert clean_latin("a\tb c") == "a b c" }
+
+test "right-to-left text is put in the order it is read in" {
+    assert undo_visual_order("םולש") == "שלום"
+    assert undo_visual_order("42 םולש") == "שלום 42"
+    assert undo_visual_order("abc") == "abc"
+}

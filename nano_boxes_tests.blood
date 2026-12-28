@@ -1,0 +1,131 @@
+/// The unit tests of LiteParse crates/liteparse/src/ocr/ocria/page.rs that are about boxes and tiles, with those of
+/// mod.rs and pool.rs.
+namespace bloodparse;
+
+test "headlines are large lines" {
+    let boxes = Vec.from_fn(20) { i => quad(0.0, 100.0 + 30.0 * i.to_f32(), 500.0, 120.0 + 30.0 * i.to_f32()) }
+    boxes.push(quad(0.0, 0.0, 500.0, 80.0))
+    // twice as high as the others, which is not enough
+    boxes.push(quad(0.0, 900.0, 500.0, 940.0))
+    assert large_lines(boxes, 2.5) == [quad(0.0, 0.0, 500.0, 80.0)]
+    assert large_lines([], 2.5).is_empty()
+}
+
+test "a character that was found again in its line is an echo" {
+    let boxes = [quad(811.0, 1471.0, 1043.0, 1495.0), quad(832.0, 1477.0, 851.0, 1489.0), quad(856.0, 1498.0, 1047.0, 1528.0), quad(1060.0, 1477.0, 1075.0, 1489.0)].to_vec()
+    assert nested_echoes(boxes, ["€ 10.083.560.007,71", "1", "2.486.822.055,73", "1"]) == [false, true, false, false]
+    // the line has no 9
+    assert nested_echoes(boxes, ["€ 10.083.560.007,71", "9", "2.486.822.055,73", "1"]) == [false, false, false, false]
+}
+
+priv fn row_heights(q: [[f32; 2]; 4]) -> Option<(f32, f32)> {
+    let r = row_box(q, [quad(0.0, 20.0, 200.0, 48.0)], ScanImage { w: 400, h: 100, ch: 3, data: [] })?
+    if r[0][0] < q[0][0] && r[1][0] > q[1][0] { .Some((r[0][1], r[2][1])) } else { .None }
+}
+
+test "a short text gets a box as high as its row" {
+    assert row_heights(quad(300.0, 28.0, 318.0, 42.0)) == .Some((20.0, 48.0))
+    // with a drawn line under it
+    assert row_heights(quad(300.0, 22.0, 340.0, 58.0)) == .Some((20.0, 48.0))
+    assert row_heights(quad(300.0, 60.0, 318.0, 80.0)).is_none()
+    assert row_heights(quad(220.0, 20.0, 380.0, 48.0)).is_none()
+    // a box that is no line has no row
+    let mark = quad(100.0, 20.0, 120.0, 48.0)
+    assert row_box(quad(300.0, 28.0, 318.0, 42.0), [mark], ScanImage { w: 400, h: 100, ch: 3, data: [] }).is_none()
+}
+
+test "numbers between two columns are in a gutter" {
+    let columns = [quad(0.0, 20.0, 200.0, 48.0), quad(240.0, 20.0, 440.0, 48.0)]
+    assert in_gutter(quad(210.0, 20.0, 230.0, 48.0), columns)
+    assert !in_gutter(quad(210.0, 20.0, 230.0, 48.0), columns[..1])
+    // a table's cell
+    assert !in_gutter(quad(290.0, 20.0, 310.0, 48.0), [quad(0.0, 20.0, 200.0, 48.0), quad(400.0, 20.0, 600.0, 48.0)])
+}
+
+test "a box on a turned page is turned back" {
+    let q = reading_frame(quad(0.0, 0.0, 10.0, 2.0), false, true, 100)
+    assert q[0] == [99.0, 0.0] && q[1] == [99.0, 10.0]
+}
+
+test "tiles cover a page and overlap" {
+    assert tile_starts(1500, 1600, 600) == [0]
+    for n in [1601u64, 3205, 4096, 11402] {
+        let s = tile_starts(n, 1600, 600)
+        assert s[0] == 0 && s[s.len() - 1] + 1600 == n
+        for i in 1..s.len() { assert s[i - 1] + 1600 - s[i] >= 600 }
+    }
+}
+
+test "the tiles' own parts cover the page once" {
+    for n in [3205u64, 4096, 7000] {
+        let s = tile_starts(n, 1600, 600)
+        assert tile_core(s, 0, n, 1600).0 == 0.0 && tile_core(s, s.len() - 1, n, 1600).1 == n.to_f32()
+        for i in 1..s.len() {
+            let (end, start) = (tile_core(s, i - 1, n, 1600).1, tile_core(s, i, n, 1600).0)
+            assert end == start && end <= (s[i - 1] + 1600).to_f32() && start >= s[i].to_f32()
+        }
+    }
+}
+
+priv fn tile_line(text: str, x0: f32, x1: f32, y: f32) -> OcrResult { OcrResult { text: text.clone(), bbox: [x0, y, x1, y + 20.0], confidence: 0.9 } }
+
+test "a tile's reading moves with all its boxes" {
+    let r = OcrResult { text: "ab cd", bbox: [1.0, 2.0, 30.0, 12.0], confidence: 0.9, polygon: .Some(quad(1.0, 2.0, 30.0, 12.0)), words: [OcrWord { text: "ab", bbox: [1.0, 2.0, 12.0, 12.0] }] }
+    r.shift(100.0, 50.0)
+    assert r.bbox == [101.0, 52.0, 130.0, 62.0]
+    assert r.polygon == .Some(quad(101.0, 52.0, 130.0, 62.0))
+    assert r.words[0].bbox == [101.0, 52.0, 112.0, 62.0]
+}
+
+test "of a line that was read twice, the whole one is kept" {
+    let out = dedup_tiled([
+        TileReading { result: tile_line("LISHED DAILY, BY PHILLIPS & SMITH", 40.0, 400.0, 10.0), cut: true },
+        TileReading { result: tile_line("PUBLISHED DAILY, BY PHILLIPS & SMITH, AT THE", 0.0, 480.0, 10.0), cut: false },
+        TileReading { result: tile_line("an unrelated line below", 0.0, 300.0, 50.0), cut: false },
+    ])
+    assert out.map({ r => r.text.clone() }) == ["PUBLISHED DAILY, BY PHILLIPS & SMITH, AT THE", "an unrelated line below"]
+}
+
+priv fn cut_piece(words: Vec<(str, f32, f32)>) -> TileReading {
+    let all = words.map { w => OcrWord { text: w.0.clone(), bbox: [w.1, 10.0, w.2, 30.0] } }
+    let r = tile_line(std.text.join(words.map { w => w.0.clone() }, " "), words[0].1, words[words.len() - 1].2, 10.0)
+    r.words = all
+    TileReading { result: r, cut: true }
+}
+
+test "two parts of a line are joined where both were read" {
+    let left = cut_piece([("PUBLISHED", 0.0, 100.0), ("DAILY,", 110.0, 170.0), ("BY", 180.0, 200.0), ("PHILLIPS", 210.0, 290.0), ("SMI", 300.0, 330.0)])
+    let right = cut_piece([("Y", 200.0, 205.0), ("PHILLIPS", 210.0, 290.0), ("SMITH,", 300.0, 360.0), ("AT", 370.0, 390.0), ("THE", 400.0, 440.0)])
+    let out = dedup_tiled([left, right])
+    assert out.len() == 1
+    assert out[0].text == "PUBLISHED DAILY, BY PHILLIPS SMITH, AT THE"
+    assert out[0].bbox == [0.0, 10.0, 440.0, 30.0]
+}
+
+test "without words, the parts are cut at a space" {
+    let l = TileReading { result: tile_line("one two three four", 0.0, 180.0, 10.0), cut: true }
+    let r = TileReading { result: tile_line("three four five six", 80.0, 270.0, 10.0), cut: true }
+    let out = dedup_tiled([l, r])
+    assert out.len() == 1 && out[0].text == "one two three four five six"
+}
+
+test "two texts side by side stay two" {
+    let out = dedup_tiled([
+        TileReading { result: tile_line("Subscription price per year", 0.0, 300.0, 10.0), cut: true },
+        TileReading { result: tile_line("Notices of births and deaths", 280.0, 600.0, 10.0), cut: false },
+    ])
+    assert out.len() == 2
+}
+
+test "longer lines count more for how sure a page is read" {
+    let c = reading_confidence([NanoReading { text: "a long confident line", confidence: 0.9 }, NanoReading { text: "x", confidence: 0.1 }])
+    assert c > 0.85 && c < 0.9
+    assert reading_confidence([]) == 0.0
+}
+
+test "a model's outputs by name and kind" {
+    let o = NanoOutputs { names: ["ids", "conf"], all: [.Ids(OnnxIds { shape: [1, 2], data: [3, 4] }), .Numbers(OnnxTensor { shape: [1, 2], data: [0.5, 0.25] })] }
+    assert o.ids("ids")?.data == [3, 4]
+    assert o.numbers("conf")?.data == [0.5, 0.25]
+    assert (try o.numbers("ids")).is_err() && (try o.ids("missing")).is_err()
+}

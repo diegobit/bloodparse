@@ -45,6 +45,40 @@ fn OcrResultJson.result(r: OcrResultJson) -> OcrResult {
     }
 }
 
+fn OcrResultJson.from_result(r: OcrResult) -> OcrResultJson {
+    let polygon: Option<Vec<Vec<f32>>> = .None
+    if r.polygon is .Some(q) { polygon = .Some(Vec.from_fn(4) { i => [q[i][0], q[i][1]] }) }
+    OcrResultJson {
+        text: r.text.clone(), bbox: r.bbox.to_vec(), confidence: r.confidence, polygon
+        words: r.words.map { w => OcrWordJson { text: w.text.clone(), bbox: w.bbox.to_vec() } }
+        rotation: r.rotation, faint: r.faint
+    }
+}
+
+/// The picture in the format PPM or PGM that begins at `at`, which is moved to what follows. The header is
+/// "P6 width height 255" or the same with P5, and one space or newline after each of them.
+fn next_picture(file: [u8], mut at: u64) -> Option<ScanImage> {
+    if at + 3 > file.len() || file[at] != 'P' || (file[at + 1] != '6' && file[at + 1] != '5') { return .None }
+    let ch: u64 = if file[at + 1] == '6' { 3 } else { 1 }
+    let i = at + 3
+    let sizes: Vec<u64> = []
+    for _ in 0u64..3 {
+        let n: u64 = 0
+        while i < file.len() && file[i] >= '0' && file[i] <= '9' {
+            n = n * 10 + (file[i] - '0').to_u64()
+            i += 1
+        }
+        sizes.push(n)
+        i += 1
+    }
+    let (w, h) = (sizes[0], sizes[1])
+    if i + w * h * ch > file.len() { return .None }
+    let data = Vec.with_capacity<u8>(3 * w * h)
+    for k in i..i + w * h * ch { for _ in 0..3 / ch { data.push(file[k]) } }
+    at = i + w * h * ch
+    .Some(ScanImage { w, h, ch: 3, data })
+}
+
 priv fn four(v: Vec<f32>) -> [f32; 4] { [v[0], v[1], v[2], v[3]] }
 
 /// What becomes of one case, as a line of JSON.

@@ -1,0 +1,271 @@
+/// Reads lines of text for the OCR engine ocria-nano, and finds out which of its readers a line needs. Ported from
+/// LiteParse crates/liteparse/src/ocr/ocria/rec.rs.
+///
+/// There is a reader for each group of scripts: Latin, Greek and Cyrillic, then Chinese, Japanese and Korean, then
+/// Hebrew and Arabic, and then the scripts of India and its neighbours with some others.
+namespace bloodparse;
+
+/// The names of the groups in the files' names.
+const SCRIPT_GROUPS: [str; 4] = ["latin", "cjk", "rtl", "world"]
+
+/// The height of the pictures that models get, unless their settings say otherwise.
+const READER_HEIGHT: u64 = 32
+priv const READER_MAX_WIDTH: u64 = 1280
+/// Pictures in a batch are as wide as the widest, in steps of this.
+priv const READER_WIDTH_STEP: u64 = 128
+priv const READER_BATCH: u64 = 32
+priv const READER_MIN_WIDTH: u64 = 8
+/// The most pixels a line's picture may have. LiteParse has no limit and fails where memory or its counting does, for the
+/// one page; here either would end the program. LlamaIndex's models need less than a hundredth of it.
+priv const READER_MOST_PIXELS: f64 = 16777216.0
+
+/// The outputs of a model by their names.
+struct NanoOutputs { names: Vec<str>, all: Vec<OnnxOutput> }
+
+priv fn unfit_output(name: str) -> OcrFailure { OcrFailure { message: "ocria-nano model files: output `$name` is not as expected" } }
+
+priv fn NanoOutputs.place(o: NanoOutputs, name: str) -> u64 fails { OcrFailure } {
+    let at = o.names.find_index { n => n == name }
+    if at is .Some(i) { if i < o.all.len() { return i } }
+    fail OcrFailure { message: "ocria-nano model files: model has no output `$name`" }
+}
+
+fn NanoOutputs.numbers(o: NanoOutputs, name: str) -> OnnxTensor fails { OcrFailure } {
+    if o.all[o.place(name)?] is .Numbers(t) { t.clone() } else { fail OcrFailure { message: "ocria-nano model files: output `$name` is not f32" } }
+}
+
+fn NanoOutputs.ids(o: NanoOutputs, name: str) -> OnnxIds fails { OcrFailure } {
+    if o.all[o.place(name)?] is .Ids(t) { t.clone() } else { fail OcrFailure { message: "ocria-nano model files: output `$name` is not i64" } }
+}
+
+/// Runs a model on pictures: `shape` is how many, their channels, height and width.
+fn run_nano_model(m: OnnxModel, x: [f32], shape: [u64; 4], wanted: Vec<str>) -> NanoOutputs needs { OnnxRuntime } fails { OcrFailure } {
+    let all = OnnxRuntime.run_on_pictures(m, x, [shape[0].to_i64(), shape[1].to_i64(), shape[2].to_i64(), shape[3].to_i64()], wanted) catch { e => fail OcrFailure { message: e.message.clone() } }
+    NanoOutputs { names: wanted.clone(), all }
+}
+
+/// The picture of a line in shades of grey, `h` high, and as wide as that makes it, times `stretch`.
+priv fn line_picture(crop: ScanImage, h: u64, stretch: f64, least: u64, most: u64) -> ScanImage {
+    let g = crop.to_gray()
+    let w = std.num.clamp(std.f64.round_ties_even(g.w.to_f64() * h.to_f64() * stretch / std.num.max(g.h, 1u64).to_f64()).to_u64(), least, most)
+    if g.h > h { g.resize_area(w, h) } else { g.resize_linear(w, h) }
+}
+
+/// What a line says, how sure the reader is, and where each word begins and ends, from 0 to 1 along the line. The words
+/// are left out where the text isn't in the order it stands in.
+struct NanoReading { text: str, confidence: f32, words: Vec<(f32, f32)> = [] }
+
+struct NanoReader {
+    model: OnnxModel
+    /// What each number that the model gives stands for, from 1 on.
+    charset: Vec<str>
+    settings: ReaderSettings
+    max_width: u64
+    /// Pixels of the picture for each step of the model's answer.
+    stride: u64
+}
+
+/// A reader's settings, from its `.meta.json`.
+@derive(Copy, Eq)
+struct ReaderSettings {
+    /// It gives right-to-left text in the order that it stands in, from the left.
+    visual_rtl: bool = false
+    height: u64 = READER_HEIGHT
+    /// How much wider it gets the pictures.
+    stretch: f64 = 1.0
+}
+
+/// What is missing, or not what it should be, is as in `ReaderSettings {}`.
+fn ReaderSettings.from_json(text: str) -> ReaderSettings {
+    let out = ReaderSettings {}
+    let v = match (try std.json.Value.parse(text)) { .Ok(v) => v, .Err(_) => return out }
+    if v.get_view("visual_rtl") is .Some(b) { if b.as_bool() is .Some(on) { out.visual_rtl = on } }
+    if v.get_view("input_h") is .Some(n) { if n.as_u64() is .Some(h) { out.height = h } }
+    if v.get_view("xscale") is .Some(n) { if n.as_f64() is .Some(x) { out.stretch = x } }
+    out
+}
+
+/// How wide the pictures of lines may be, or a failure if they would be absurdly large.
+fn ReaderSettings.max_width(s: ReaderSettings) -> u64 fails { OcrFailure } {
+    let h = s.height.to_f64()
+    let w = (READER_MAX_WIDTH.to_f64() * (h * s.stretch / READER_HEIGHT.to_f64()).max(1.0)).ceil()
+    if s.height == 0 || !(h * w <= READER_MOST_PIXELS) { fail OcrFailure { message: "ocria-nano model files: a reader can't have `input_h` ${s.height} with `xscale` ${s.stretch}" } }
+    w.to_u64()
+}
+
+fn NanoReader.new(model: OnnxModel, charset: Vec<str>, settings: ReaderSettings) -> NanoReader needs { OnnxRuntime } fails { OcrFailure } {
+    let max_width = settings.max_width()?
+    let h = settings.height
+    let probe = run_nano_model(model, Vec.filled(h * 64, 1f32), [1, 1, h, 64], ["ids"])?.ids("ids")?
+    if probe.shape.len() != 2 { fail unfit_output("ids") }
+    let stride = 64 / std.num.max(probe.shape[1], 1u64)
+    if stride == 0 { fail unfit_output("ids") }
+    NanoReader { model: model.clone(), charset: charset.clone(), settings, max_width, stride }
+}
+
+/// Reads the lines `which` of `crops`. A reading depends on how wide the batch is that a line is in, so the batches are
+/// LiteParse's.
+fn NanoReader.read(r: NanoReader, crops: Vec<ScanImage>, which: Vec<u64>) -> Vec<NanoReading> needs { OnnxRuntime } fails { OcrFailure } {
+    let lines = which.map { i => line_picture(crops[i], r.settings.height, r.settings.stretch, READER_MIN_WIDTH, r.max_width) }
+    let order = Vec.from_fn(lines.len()) { i => i }
+    order.sort_by_key { i => lines[i].w }
+    let out = Vec.from_fn(lines.len()) { _ => NanoReading { text: "", confidence: 0.0 } }
+    let from: u64 = 0
+    while from < order.len() {
+        let to = std.num.min(from + READER_BATCH, order.len())
+        r.read_batch(lines, order[from..to], mut out)?
+        from = to
+    }
+    out
+}
+
+/// Reads the lines `which`, of which the last is the widest.
+priv fn NanoReader.read_batch(r: NanoReader, lines: Vec<ScanImage>, which: [u64], mut out: Vec<NanoReading>) needs { OnnxRuntime } fails { OcrFailure } {
+    let h = r.settings.height
+    let w = (lines[which[which.len() - 1]].w + READER_WIDTH_STEP - 1) / READER_WIDTH_STEP * READER_WIDTH_STEP
+    let x = Vec.with_capacity<f32>(which.len() * h * w)
+    for i in which {
+        let l = lines[i]
+        for y in 0..h {
+            for k in y * l.w..(y + 1) * l.w { x.push((l.data[k].to_f64() / 127.5 - 1.0).to_f32()) }
+            for _ in l.w..w { x.push(1.0) }
+        }
+    }
+    let answer = run_nano_model(r.model, x, [which.len(), 1, h, w], ["ids", "conf"])?
+    let ids = answer.ids("ids")?
+    let sure = answer.numbers("conf")?
+    if ids.shape.len() != 2 || ids.data.len() != which.len() * ids.shape[1] || sure.data.len() != ids.data.len() { fail unfit_output("conf") }
+    let steps = ids.shape[1]
+    for j in 0..which.len() {
+        let width = lines[which[j]].w
+        let from = j * steps
+        let to = from + std.num.min(width / r.stride, steps)
+        out[which[j]] = r.reading(ids.data[from..to], sure.data[from..to], width)
+    }
+}
+
+/// The text of the model's answer for a line that is `width` pixels wide. Each step gives a character or 0, and one that
+/// goes on over several steps is one character.
+priv fn NanoReader.reading(r: NanoReader, ids: [i64], sure: [f32], width: u64) -> NanoReading {
+    let text = ""
+    let (sum, count) = (0f64, 0u64)
+    // the first and the last step of each word
+    let spans: Vec<(u64, u64)> = []
+    let in_word = false
+    for k in 0..ids.len() {
+        let c = ids[k]
+        if c == 0 || (k > 0 && c == ids[k - 1]) { continue }
+        sum += sure[k].to_f64()
+        count += 1
+        if c < 0 || c.to_u64() > r.charset.len() { continue }
+        let s = r.charset[c.to_u64() - 1]
+        text.push(s)
+        if is_blank(s) { in_word = false } else if in_word { spans[spans.len() - 1] = (spans[spans.len() - 1].0, k) } else {
+            spans.push((k, k))
+            in_word = true
+        }
+    }
+    let confidence = if count == 0 { 0f32 } else { (sum / count.to_f64()).to_f32() }
+    if r.settings.visual_rtl && to_chars(text).any({ c => (c >= 0x590 && c <= 0x8FF) || (c >= 0xFB1D && c <= 0xFEFF) }) {
+        return NanoReading { text: undo_visual_order(text), confidence }
+    }
+    // a character reaches about a step to either side of the one it is given at
+    let (whole, step) = (std.num.max(width, 1u64).to_f32(), r.stride.to_f32())
+    let words = spans.map { s => ((s.0.to_f32() * step - step).max(0.0) / whole, ((s.1 + 1).to_f32() * step + step).min(whole) / whole) }
+    NanoReading { text, confidence, words }
+}
+
+priv const ROUTER_WIDTH: u64 = 512
+priv const ROUTER_BATCH: u64 = 64
+
+/// Which reader each line of a page needs, and which way up the page is.
+struct LineRoutes {
+    /// Of each line, by its place in `SCRIPT_GROUPS`.
+    groups: Vec<u64>
+    upside_down: bool
+    /// The share that each group has in the lines' width.
+    shares: [f64; 4]
+    /// The same for pages turned by 0, 90, 180 and 270 degrees.
+    turns: [f64; 4]
+}
+
+/// The picture of a line for the router, repeated until it is wide enough.
+priv fn add_router_picture(mut x: Vec<f32>, crop: ScanImage) {
+    let g = line_picture(crop, READER_HEIGHT, 1.0, READER_MIN_WIDTH, std.u64.MAX)
+    for y in 0..READER_HEIGHT { for i in 0..ROUTER_WIDTH { x.push(g.data[y * g.w + i % g.w].to_f32() / 127.5 - 1.0) } }
+}
+
+/// Makes shares of what a model gives. Rust's `exp` is off by less than the rounding here can show.
+priv fn softmax(z: [f32]) -> Vec<f32> {
+    let most = std.f32.NEG_INFINITY
+    for v in z { most = most.max(v) }
+    let out: Vec<f32> = []
+    let sum: f32 = 0.0
+    for v in z {
+        let e = std.f64.exp((v - most).to_f64()).to_f32()
+        out.push(e)
+        sum += e
+    }
+    out.map { e => e / sum }
+}
+
+/// The place of the first of the largest.
+priv fn place_of_most(v: [f64; 4]) -> u64 {
+    let best: u64 = 0
+    for i in 1u64..4 { if v[i] > v[best] { best = i } }
+    best
+}
+
+/// The share that the page's script needs if it isn't Latin.
+priv const OTHER_SCRIPT_SHARE: f64 = 0.65
+/// How sure the router has to be to send a line elsewhere than its page, and how many times longer than high it is.
+priv const OWN_SCRIPT_SHARE: f32 = 0.9
+priv const OWN_SCRIPT_ASPECT: f64 = 4.0
+priv const UPSIDE_DOWN_LINES: u64 = 3
+priv const UPSIDE_DOWN_SHARE: f64 = 0.7
+
+/// Asks the router about the lines of a page.
+fn route_lines(router: OnnxModel, crops: Vec<ScanImage>) -> LineRoutes needs { OnnxRuntime } fails { OcrFailure } {
+    if crops.is_empty() { return LineRoutes { groups: [], upside_down: false, shares: [0f64; 4], turns: [1f64, 0.0, 0.0, 0.0] } }
+    let scripts: Vec<[f32; 4]> = []
+    let (shares, turns, total) = ([0f64; 4], [0f64; 4], 0f64)
+    let from: u64 = 0
+    while from < crops.len() {
+        let to = std.num.min(from + ROUTER_BATCH, crops.len())
+        let n = to - from
+        let x = Vec.with_capacity<f32>(n * READER_HEIGHT * ROUTER_WIDTH)
+        for i in from..to { add_router_picture(mut x, crops[i]) }
+        let answer = run_nano_model(router, x, [n, 1, READER_HEIGHT, ROUTER_WIDTH], ["group", "flip"])?
+        let (group, flip) = (answer.numbers("group")?.data, answer.numbers("flip")?.data)
+        // older routers only tell 0 and 180 degrees apart
+        let ways = std.num.max(flip.len() / n, 2u64)
+        if group.len() != n * 4 || flip.len() != n * ways { fail unfit_output("group") }
+        for j in 0..n {
+            let width = crops[from + j].w.to_f64()
+            let p = softmax(group[j * 4..j * 4 + 4])
+            scripts.push([p[0], p[1], p[2], p[3]])
+            let o = softmax(flip[j * ways..(j + 1) * ways])
+            let way_shares = if ways == 4 { [o[0], o[1], o[2], o[3]] } else { [o[0], 0.0, o[1], 0.0] }
+            for k in 0u64..4 {
+                shares[k] += p[k].to_f64() * width
+                turns[k] += way_shares[k].to_f64() * width
+            }
+            total += width
+        }
+        from = to
+    }
+    for k in 0u64..4 {
+        shares[k] /= total
+        turns[k] /= total
+    }
+    let main = place_of_most(shares)
+    if main != 0 && shares[main] <= OTHER_SCRIPT_SHARE { main = 0 }
+    let groups: Vec<u64> = []
+    for i in 0..crops.len() {
+        let p = scripts[i]
+        let own = place_of_most([p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), p[3].to_f64()])
+        let certain = p[own] > OWN_SCRIPT_SHARE && crops[i].w.to_f64() >= OWN_SCRIPT_ASPECT * crops[i].h.to_f64()
+        groups.push(if certain { own } else { main })
+    }
+    LineRoutes { groups, upside_down: crops.len() >= UPSIDE_DOWN_LINES && turns[2] > UPSIDE_DOWN_SHARE, shares, turns }
+}

@@ -1,0 +1,139 @@
+/// The shapes that the OCR engine ocria-nano finds in a map of a page. Ported from the second part of LiteParse
+/// crates/liteparse/src/ocr/ocria/img.rs, after OpenCV's definitions.
+///
+/// The box of a line of text is given by its corners throughout: top left, top right, bottom right and bottom left, as
+/// the text reads.
+namespace bloodparse;
+
+/// Places of a map that touch each other, by their number (row by row), and the box around them, with its last row
+/// and column.
+struct MapRegion { x0: u64, y0: u64, x1: u64, y1: u64, places: Vec<u64> }
+
+/// The regions where `mask` is true, in the order of their first place, as `cv2.connectedComponentsWithStats` finds
+/// them if only places side by side touch.
+fn map_regions(mask: Vec<bool>, w: u64, h: u64) -> Vec<MapRegion> {
+    let seen = Vec.filled(w * h, false)
+    let out: Vec<MapRegion> = []
+    let open: Vec<u64> = []
+    for start in 0..w * h {
+        if !mask[start] || seen[start] { continue }
+        seen[start] = true
+        open.push(start)
+        let r = MapRegion { x0: w, y0: h, x1: 0, y1: 0, places: [] }
+        while !open.is_empty() {
+            let p = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            let (x, y) = (p % w, p / w)
+            r.x0 = std.num.min(r.x0, x)
+            r.y0 = std.num.min(r.y0, y)
+            r.x1 = std.num.max(r.x1, x)
+            r.y1 = std.num.max(r.y1, y)
+            r.places.push(p)
+            if x > 0 && mask[p - 1] && !seen[p - 1] {
+                seen[p - 1] = true
+                open.push(p - 1)
+            }
+            if x + 1 < w && mask[p + 1] && !seen[p + 1] {
+                seen[p + 1] = true
+                open.push(p + 1)
+            }
+            if y > 0 && mask[p - w] && !seen[p - w] {
+                seen[p - w] = true
+                open.push(p - w)
+            }
+            if y + 1 < h && mask[p + w] && !seen[p + w] {
+                seen[p + w] = true
+                open.push(p + w)
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// A rectangle that may be turned: its middle, its length along a side and across it, and that side's angle in degrees.
+@derive(Copy)
+struct TurnedRect { cx: f32, cy: f32, w: f32, h: f32, angle: f32 }
+
+/// Above 0 if the way from `o` over `a` to `b` turns left.
+priv fn turn_at(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 { (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0) }
+
+priv fn add_to_hull(mut hull: Vec<(f64, f64)>, least: u64, p: (f64, f64)) {
+    while hull.len() >= least && turn_at(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 { hull.truncate(hull.len() - 1) }
+    hull.push(p)
+}
+
+/// `cv2.minAreaRect`: the smallest rectangle around the points. One of its sides is on a side of their hull.
+fn min_area_rect(points: Vec<(f32, f32)>) -> TurnedRect {
+    let ps = points.map { p => (p.0.to_f64(), p.1.to_f64()) }
+    ps.sort_by { a, b => if a.0 == b.0 { total_cmp_f64(a.1, b.1) } else { total_cmp_f64(a.0, b.0) } }
+    ps.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+    let hull: Vec<(f64, f64)> = []
+    for p in ps { add_to_hull(mut hull, 2, p) }
+    let least = hull.len() + 1
+    for back in 2..=ps.len() { add_to_hull(mut hull, least, ps[ps.len() - back]) }
+    hull.truncate(hull.len() - 1)
+    let best = TurnedRect { cx: ps[0].0.to_f32(), cy: ps[0].1.to_f32(), w: 0.0, h: 0.0, angle: 0.0 }
+    let least_area = std.f64.INFINITY
+    for i in 0..hull.len() {
+        let (a, b) = (hull[i], hull[(i + 1) % hull.len()])
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        // the points are small whole numbers, so this is as exact as `hypot`
+        let len = (dx * dx + dy * dy).sqrt()
+        if len == 0.0 { continue }
+        let (ux, uy) = (dx / len, dy / len)
+        let (vx, vy) = (-uy, ux)
+        let (u0, u1, v0, v1) = (std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for q in hull {
+            let (pu, pv) = (q.0 * ux + q.1 * uy, q.0 * vx + q.1 * vy)
+            u0 = u0.min(pu)
+            u1 = u1.max(pu)
+            v0 = v0.min(pv)
+            v1 = v1.max(pv)
+        }
+        let area = (u1 - u0) * (v1 - v0)
+        if !(area < least_area) { continue }
+        least_area = area
+        let (cu, cv) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0)
+        best = TurnedRect {
+            cx: (cu * ux + cv * vx).to_f32(), cy: (cu * uy + cv * vy).to_f32(), w: (u1 - u0).to_f32(), h: (v1 - v0).to_f32()
+            angle: (uy.atan2(ux) * (180.0 / std.f64.PI)).to_f32()
+        }
+    }
+    best
+}
+
+/// `cv2.boxPoints`: the corners of a rectangle.
+fn TurnedRect.corners(r: TurnedRect) -> [[f32; 2]; 4] {
+    let a = r.angle.to_f64() * (std.f64.PI / 180.0)
+    let (b, c) = ((a.cos() * 0.5).to_f32(), (a.sin() * 0.5).to_f32())
+    let p0 = [r.cx - c * r.h - b * r.w, r.cy + b * r.h - c * r.w]
+    let p1 = [r.cx + c * r.h - b * r.w, r.cy - b * r.h - c * r.w]
+    [p0, p1, [2.0 * r.cx - p0[0], 2.0 * r.cy - p0[1]], [2.0 * r.cx - p1[0], 2.0 * r.cy - p1[1]]]
+}
+
+/// Otsu's threshold: the first level that sets dark and light values apart the most. `counts` has how many there are
+/// of each of the 256 values.
+fn otsu_threshold(counts: [u64; 256]) -> u8 {
+    let n: f64 = 0.0
+    for c in counts { n += c.to_f64() }
+    n = n.max(1.0)
+    let (w, mu) = (0f64, 0f64)
+    let sums: Vec<(f64, f64)> = []
+    for i in 0u64..256 {
+        w += counts[i].to_f64() / n
+        mu += counts[i].to_f64() / n * i.to_f64()
+        sums.push((w, mu))
+    }
+    let (most, best) = (std.f64.NEG_INFINITY, 0u8)
+    for i in 0u64..256 {
+        let s = sums[i]
+        let d = mu * s.0 - s.1
+        let v = d * d / (s.0 * (1.0 - s.0))
+        if v.is_finite() && v > most {
+            most = v
+            best = i.to_u8()
+        }
+    }
+    best
+}

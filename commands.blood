@@ -37,7 +37,7 @@ struct ParseCommand {
     ocr_server_header: Vec<str>
     /// Path to tessdata directory (overrides TESSDATA_PREFIX env var)
     tessdata_path: Option<str>
-    /// OCR engine when no --ocr-server-url is given: tesseract [default] or ocria-nano (not ported)
+    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano [default: ocria-nano if installed, else tesseract]
     ocr_backend: Option<str>
     /// Max pages to parse
     @cli.Command(default: "1000") max_pages: u64 = 1000
@@ -45,7 +45,7 @@ struct ParseCommand {
     target_pages: Option<str>
     /// Continue after page-level extraction errors and report them in JSON
     continue_on_page_error: bool
-    /// Read large pages of dense small text in overlapping tiles with ocria-nano
+    /// Read large pages of dense small text in overlapping tiles with ocria-nano, which is slower
     with_tiling: bool
     /// DPI for rendering [default: 250 with the ocria-nano OCR backend, else 150]
     dpi: Option<f32>
@@ -67,7 +67,7 @@ struct ParseCommand {
     no_links: bool
     /// Keep running headers/footers in markdown output
     keep_headers_footers: bool
-    /// Learned table-structure model: a weights file (.bin) in LiteParse's format, or an ONNX model (.onnx)
+    /// Learned table-structure model: a weights file (.bin) in LiteParse's format, or an ONNX model (.onnx) [default: that of an installed ocria-nano]
     table_model: Option<str>
     /// Keep text hidden by rectangular clips (e.g. overflow from a fixed-height table cell)
     keep_clipped_text: bool
@@ -109,13 +109,13 @@ struct BatchParseCommand {
     ocr_server_header: Vec<str>
     /// Path to tessdata directory (overrides TESSDATA_PREFIX env var)
     tessdata_path: Option<str>
-    /// OCR engine when no --ocr-server-url is given: tesseract [default] or ocria-nano (not ported)
+    /// OCR engine when no --ocr-server-url is given: tesseract or ocria-nano [default: ocria-nano if installed, else tesseract]
     ocr_backend: Option<str>
     /// Max pages to parse per file
     @cli.Command(default: "1000") max_pages: u64 = 1000
     /// Continue after page-level extraction errors and report them in JSON
     continue_on_page_error: bool
-    /// Read large pages of dense small text in overlapping tiles with ocria-nano
+    /// Read large pages of dense small text in overlapping tiles with ocria-nano, which is slower
     with_tiling: bool
     /// DPI for rendering [default: 250 with the ocria-nano OCR backend, else 150]
     dpi: Option<f32>
@@ -137,7 +137,7 @@ struct BatchParseCommand {
     extract_images: bool
     /// Include vector shapes and lines in JSON output
     extract_vector_graphics: bool
-    /// Learned table-structure model: a weights file (.bin) in LiteParse's format, or an ONNX model (.onnx)
+    /// Learned table-structure model: a weights file (.bin) in LiteParse's format, or an ONNX model (.onnx) [default: that of an installed ocria-nano]
     table_model: Option<str>
     /// Include document annotations in JSON output
     extract_annotations: bool
@@ -209,6 +209,12 @@ struct DumpCommand {
     screenshots: bool
     /// What the table model in this file reads of each page, and what it finds
     table_model: Option<str>
+    /// What the OCR engine ocria-nano reads in pictures (P6 or P5, 8 bits), which the file has one after another
+    ocria: bool
+    /// With --ocria: read large pictures in tiles
+    with_tiling: bool
+    /// With --ocria: say that the page has text of its own
+    native_text: bool
 }
 
 /// What `dump --screenshots` says of a screenshot, and of a page rendered for OCR.
@@ -599,6 +605,17 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime,
         for line in text.lines() {
             let out = try { ocr_merge_line(line)? } catch { e => fail .Failed("a case is not as expected: $e") }
             try { std.sys.Stdio.write_out("$out\n")? } catch { e => fail io_failed(e) }
+        }
+        return 0
+    }
+    if c.ocria {
+        let file = try { std.sys.Fs.read(c.file)? } catch { e => fail io_failed(e) }
+        let engine = try { load_nano_engine(checked_nano_dir()?)? } catch { e => fail .Failed(e.message.clone()) }
+        let at: u64 = 0
+        while at < file.len() {
+            let picture = next_picture(file, mut at) ?? fail .Failed("${c.file} has something else than pictures")
+            let results = try { engine.read_page(picture, c.with_tiling, c.native_text)? } catch { e => fail .Failed(e.message.clone()) }
+            try { std.sys.Stdio.write_out("${std.json.encode(results.map { r => OcrResultJson.from_result(r) })}\n")? } catch { e => fail io_failed(e) }
         }
         return 0
     }

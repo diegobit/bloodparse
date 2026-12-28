@@ -1,0 +1,70 @@
+/// Tests of finding and loading the models of the OCR engine ocria-nano.
+namespace bloodparse;
+
+test "a reader's settings, and what they are without some" {
+    assert ReaderSettings.from_json("{\"visual_rtl\": true, \"input_h\": 48, \"xscale\": 1.5}") == ReaderSettings { visual_rtl: true, height: 48, stretch: 1.5 }
+    assert ReaderSettings.from_json("{\"xscale\": \"wide\"}") == ReaderSettings {}
+    assert ReaderSettings.from_json("not JSON") == ReaderSettings {}
+}
+
+test "settings that would make absurdly large pictures are refused" {
+    assert (try ReaderSettings {}.max_width()) is .Ok(1280)
+    assert (try ReaderSettings { height: 48, stretch: 1.25 }.max_width()) is .Ok(2400)
+    assert (try ReaderSettings { height: 48, stretch: -1.0 }.max_width()) is .Ok(1280)
+    for s in [
+        ReaderSettings { height: 1000000000000000000 },
+        ReaderSettings { height: 18446744073709551615, stretch: 0.0 },
+        ReaderSettings { stretch: 1e300 },
+        ReaderSettings { height: 0 }
+    ] { assert (try s.max_width()) is .Err(e) && e.message.starts_with("ocria-nano model files: a reader can't have") }
+}
+
+test "the processors that need the other weights" {
+    assert lacks_vnni("processor : 0\nflags\t\t: fpu sse avx2\n")
+    assert !lacks_vnni("processor : 0\nflags\t\t: fpu avx2 avx512_vnni\n")
+    assert !lacks_vnni("processor : 0\nFeatures : fp asimd\n")
+    assert !lacks_vnni("")
+}
+
+priv fn why_no_models() -> str needs { std.sys.Env, std.sys.Fs } { if (try checked_nano_dir()) is .Err(e) { e.message.clone() } else { "" } }
+
+test "the engine is used where its models are installed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("nano")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        provide { std.sys.Env.Fixed(env_of([("LITEPARSE_MODEL_DIR", root.clone())])?) } {
+            let dir = std.path.join(root, "ocria-nano")
+            assert nano_model_dir() == .Some(dir.clone())
+            assert why_no_models().starts_with("ocria-nano models not found in $dir")
+            assert LiteParseConfig {}.with_installed_engine().effective_ocr_backend() == .Tesseract
+            std.sys.Fs.make_dir_all(std.path.join(dir, "runtime"))?
+            std.sys.Fs.write(std.path.join(dir, "det.onnx"), std.bytes.of_str("x"))?
+            assert !is_nano_installed()
+            assert why_no_models().starts_with("ONNX Runtime not found at $dir/runtime/libonnxruntime.so")
+            // if one is named that is missing, a PDF whose pages need no OCR can still be parsed
+            provide { std.sys.Env.Fixed(env_of([("LITEPARSE_MODEL_DIR", root.clone()), ("ORT_DYLIB_PATH", "/nowhere")])?) } { assert why_no_models().is_empty() }
+            std.sys.Fs.write(std.path.join(dir, ONNX_LIBRARY_BESIDE), std.bytes.of_str("x"))?
+            assert is_nano_installed() && why_no_models().is_empty()
+            let c = LiteParseConfig {}.with_installed_engine()
+            assert c.effective_ocr_backend() == .OcriaNano && c.effective_dpi() == OCRIA_NANO_DPI
+            assert LiteParseConfig { ocr_backend: .Some(.Tesseract) }.with_installed_engine().effective_ocr_backend() == .Tesseract
+            assert installed_table_model().is_none()
+            std.sys.Fs.write(std.path.join(dir, "tablenet.bin"), std.bytes.of_str("x"))?
+            assert installed_table_model() == .Some(std.path.join(dir, "tablenet.bin"))
+        }
+    }
+}
+
+test "without a home directory there are no models" {
+    provide { std.sys.Host } { provide { std.sys.Env.Empty } { assert why_no_models() == "no home directory to find the ocria-nano models in" } }
+}
+
+test "a page fails with the reason why the models can't be loaded" {
+    provide { std.sys.Host, OnnxRuntime.Missing, OcrEngine.Nano("/nowhere") } {
+        let image = OcrPixels { data: [255, 255, 255], width: 1, height: 1, grayscale: false, dpi: 250.0 }
+        assert !OcrEngine.prefers_grayscale()
+        let read = try OcrEngine.recognize(image, OcrOptions { language: "eng", dpi: 250.0 })
+        assert read is .Err(e) && e.message.contains("/nowhere/rec_latin.charset.json")
+    }
+}

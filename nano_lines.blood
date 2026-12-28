@@ -1,0 +1,227 @@
+/// The boxes of lines as the OCR engine ocria-nano finds them: which corner is which, pieces of one line that belong
+/// together, and what to take from two looks at a page. Ported from the second part of LiteParse
+/// crates/liteparse/src/ocr/ocria/det.rs.
+namespace bloodparse;
+
+/// Left, top, right and bottom of the box around a quad.
+fn quad_bounds(q: [[f32; 2]; 4]) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    for p in q {
+        x0 = x0.min(p[0])
+        y0 = y0.min(p[1])
+        x1 = x1.max(p[0])
+        y1 = y1.max(p[1])
+    }
+    (x0, y0, x1, y1)
+}
+
+priv fn quad_centre(q: [[f32; 2]; 4]) -> [f32; 2] { [(q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4.0, (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4.0] }
+
+priv fn vector_length(v: [f32; 2]) -> f32 { (v[0] * v[0] + v[1] * v[1]).sqrt() }
+
+priv fn way(from: [f32; 2], to: [f32; 2]) -> [f32; 2] { [to[0] - from[0], to[1] - from[1]] }
+
+/// The height of a line: the length of its left side.
+fn line_height_of(q: [[f32; 2]; 4]) -> f32 { vector_length(way(q[0], q[3])) }
+
+/// Whether `p` lies in the box around the quad.
+fn quad_holds(q: [[f32; 2]; 4], p: [f32; 2]) -> bool {
+    let (x0, y0, x1, y1) = quad_bounds(q)
+    p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1
+}
+
+/// About the order of reading: in bands of 8 pixels, from the left in each.
+fn sort_lines(mut boxes: Vec<[[f32; 2]; 4]>) {
+    let keyed = boxes.map { q =>
+        let (x0, y0, _x1, _y1) = quad_bounds(q)
+        (std.f64.round_ties_even(y0.to_f64() / 8.0), x0, q)
+    }
+    keyed.sort_by { a, b => if total_cmp_f64(a.0, b.0) == .Equal { total_cmp(a.1, b.1) } else { total_cmp_f64(a.0, b.0) } }
+    for i in 0..keyed.len() { boxes[i] = keyed[i].2 }
+}
+
+/// The corners in the order of a line of text along the longer sides.
+fn order_quad(q: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
+    let c = quad_centre(q)
+    let (e1, e2) = (way(q[0], q[1]), way(q[1], q[2]))
+    let (long, short) = if vector_length(e1) >= vector_length(e2) { (e1, e2) } else { (e2, e1) }
+    // A box that is nearly square, such as that of a lone "1", has no longer side to trust, and read upwards a "1" is a
+    // dash. It is read along the side nearer level.
+    let u = if vector_length(long) < 1.5 * vector_length(short) && short[0].abs() > long[0].abs() { short } else { long }
+    let n = vector_length(u) + 0.000001
+    u = [u[0] / n, u[1] / n]
+    if u[0] < 0.0 { u = [-u[0], -u[1]] }
+    let v = [-u[1], u[0]]
+    let (tl, tr, br, bl) = (0u64, 0u64, 0u64, 0u64)
+    let sums = [0f32; 4]
+    let gaps = [0f32; 4]
+    for i in 0u64..4 {
+        let d = way(c, q[i])
+        let (a, b) = (d[0] * u[0] + d[1] * u[1], d[0] * v[0] + d[1] * v[1])
+        sums[i] = a + b
+        gaps[i] = a - b
+    }
+    for i in 1u64..4 {
+        if sums[i] < sums[tl] { tl = i }
+        if gaps[i] > gaps[tr] { tr = i }
+        if sums[i] > sums[br] { br = i }
+        if gaps[i] < gaps[bl] { bl = i }
+    }
+    [q[tl], q[tr], q[br], q[bl]]
+}
+
+/// The steepest line, by the height of its direction, that is joined to others.
+priv const JOIN_MAX_TILT: f32 = 0.35
+/// How far beside a line's direction the next piece may be, in line heights.
+priv const JOIN_MAX_OFFSET: f32 = 0.35
+priv const JOIN_MIN_HEIGHT_RATIO: f32 = 0.6
+/// The largest angle between two pieces, in radians.
+priv const JOIN_MAX_ANGLE: f32 = 0.07
+
+/// A box as `join_pieces` sees it: its middle, its direction, and how long and high it is.
+@derive(Copy)
+priv struct LinePiece { c: [f32; 2], u: [f32; 2], length: f32, height: f32, level: bool }
+
+priv fn quad_piece(q: [[f32; 2]; 4]) -> LinePiece {
+    let d = way(q[0], q[1])
+    let length = vector_length(d).max(0.001)
+    let height = line_height_of(q).max(0.001)
+    let u = [d[0] / length, d[1] / length]
+    LinePiece { c: quad_centre(q), u, length, height, level: u[1].abs() <= JOIN_MAX_TILT && length >= 0.5 * height }
+}
+
+/// The gap between `a` and a piece `b` that may go on from it, or `.None` if it can't.
+priv fn gap_to_next(a: LinePiece, b: LinePiece, most: f32) -> Option<f32> {
+    let d = way(a.c, b.c)
+    let along = d[0] * a.u[0] + d[1] * a.u[1]
+    let beside = (d[0] * -a.u[1] + d[1] * a.u[0]).abs()
+    let height = (a.height + b.height) / 2.0
+    let gap = along - (a.length + b.length) / 2.0
+    let fits = along > 0.0
+        && a.height.min(b.height) / a.height.max(b.height) >= JOIN_MIN_HEIGHT_RATIO
+        && (a.u[0] * b.u[0] + a.u[1] * b.u[1]).abs() >= 1.0 - JOIN_MAX_ANGLE * JOIN_MAX_ANGLE / 2.0
+        && beside <= JOIN_MAX_OFFSET * height
+        && gap <= most * height
+        && gap >= -0.5 * a.length.min(b.length)
+    if fits { .Some(gap) } else { .None }
+}
+
+/// Joins level boxes that go on from one another, with gaps of up to `most` line heights. Two belong together if each is
+/// the nearest to the other. The joined box runs along the longest of its pieces.
+fn join_pieces(boxes: Vec<[[f32; 2]; 4]>, most: f32) -> Vec<[[f32; 2]; 4]> {
+    let n = boxes.len()
+    if n < 2 { return boxes.clone() }
+    let pieces = boxes.map { q => quad_piece(q) }
+    // the nearest one on each side
+    let next: Vec<Option<u64>> = Vec.filled(n, Option<u64>.None)
+    let previous: Vec<(f32, Option<u64>)> = Vec.filled(n, (std.f32.INFINITY, Option<u64>.None))
+    for a in 0..n {
+        if !pieces[a].level { continue }
+        let nearest = std.f32.INFINITY
+        for b in 0..n {
+            if a == b || !pieces[b].level { continue }
+            let .Some(gap) = gap_to_next(pieces[a], pieces[b], most) else { continue }
+            if gap < nearest {
+                nearest = gap
+                next[a] = .Some(b)
+            }
+            if gap < previous[b].0 { previous[b] = (gap, .Some(a)) }
+        }
+    }
+    let goes_on = Vec.filled(n, false)
+    for a in 0..n {
+        if next[a] is .Some(b) { if previous[b].1 == .Some(a) { goes_on[b] = true } else { next[a] = .None } }
+    }
+    let out: Vec<[[f32; 2]; 4]> = []
+    let seen = Vec.filled(n, false)
+    for a in 0..n {
+        if goes_on[a] || seen[a] { continue }
+        let chain = [a].to_vec()
+        seen[a] = true
+        while next[chain[chain.len() - 1]] is .Some(b) {
+            if seen[b] { break }
+            chain.push(b)
+            seen[b] = true
+        }
+        out.push(if chain.len() == 1 { boxes[a] } else { joined_box(boxes, pieces, chain) })
+    }
+    for i in 0..n { if !seen[i] { out.push(boxes[i]) } }
+    out
+}
+
+priv fn joined_box(boxes: Vec<[[f32; 2]; 4]>, pieces: Vec<LinePiece>, chain: Vec<u64>) -> [[f32; 2]; 4] {
+    let longest = chain[0]
+    for i in chain { if pieces[i].length > pieces[longest].length { longest = i } }
+    let u = pieces[longest].u
+    let v = [-u[1], u[0]]
+    let (sx, sy) = (0f32, 0f32)
+    for i in chain {
+        for p in boxes[i] {
+            sx += p[0]
+            sy += p[1]
+        }
+    }
+    let count = (4 * chain.len()).to_f32()
+    let c = [sx / count, sy / count]
+    let (a0, a1, b0, b1) = (std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for i in chain {
+        for p in boxes[i] {
+            let d = way(c, p)
+            let (a, b) = (d[0] * u[0] + d[1] * u[1], d[0] * v[0] + d[1] * v[1])
+            a0 = a0.min(a)
+            a1 = a1.max(a)
+            b0 = b0.min(b)
+            b1 = b1.max(b)
+        }
+    }
+    order_quad([place_on(c, u, v, a0, b0), place_on(c, u, v, a1, b0), place_on(c, u, v, a1, b1), place_on(c, u, v, a0, b1)])
+}
+
+priv fn place_on(c: [f32; 2], u: [f32; 2], v: [f32; 2], s: f32, t: f32) -> [f32; 2] { [c[0] + u[0] * s + v[0] * t, c[1] + u[1] * s + v[1] * t] }
+
+/// A line of the closer look that has this share of the other one's height is the same line, and not one of several in it.
+priv const SAME_LINE_HEIGHT: f32 = 0.6
+/// The closer look missed a line if it covers less than this share of it.
+priv const MISSED_COVER: f32 = 0.2
+/// A box with lower lines in this share of it holds several lines.
+priv const SEVERAL_LINES_COVER: f32 = 0.4
+/// A line that spans this share of another's width is all of it.
+priv const WHOLE_LINE_WIDTH: f32 = 0.8
+
+/// The lines of a page from two looks at it: all of the closer one, `fine`, but for headings of at least
+/// `display_height` that it broke up or missed, which are taken from the other. Small print comes apart into its lines
+/// when enlarged, while large letters can outgrow the detector.
+fn merge_scales(coarse: Vec<[[f32; 2]; 4]>, fine: Vec<[[f32; 2]; 4]>, display_height: f32) -> Vec<[[f32; 2]; 4]> {
+    let dropped = Vec.filled(fine.len(), false)
+    let bounds = fine.map { q => quad_bounds(q) }
+    let kept: Vec<[[f32; 2]; 4]> = []
+    for b in coarse {
+        let height = line_height_of(b)
+        if !(height >= display_height) { continue }
+        let (x0, y0, x1, y1) = quad_bounds(b)
+        let area = ((x1 - x0) * (y1 - y0)).max(1.0)
+        let covered: f32 = 0.0
+        for f in bounds { covered += (f.2.min(x1) - f.0.max(x0)).max(0.0) * (f.3.min(y1) - f.1.max(y0)).max(0.0) }
+        if covered < MISSED_COVER * area {
+            kept.push(b)
+            continue
+        }
+        let pieces: Vec<u64> = []
+        let (lower, span) = (0f32, 0f32)
+        for i in 0..fine.len() {
+            if dropped[i] || !quad_holds(b, quad_centre(fine[i])) { continue }
+            let f = bounds[i]
+            if line_height_of(fine[i]) >= SAME_LINE_HEIGHT * height {
+                pieces.push(i)
+                span = span.max(f.2 - f.0)
+            } else { lower += (f.2 - f.0) * (f.3 - f.1) }
+        }
+        if pieces.is_empty() || lower >= SEVERAL_LINES_COVER * area { continue }
+        if pieces.len() >= 2 || span < WHOLE_LINE_WIDTH * (x1 - x0) {
+            kept.push(b)
+            for i in pieces { dropped[i] = true }
+        }
+    }
+    for i in 0..fine.len() { if !dropped[i] { kept.push(fine[i]) } }
+    kept
+}

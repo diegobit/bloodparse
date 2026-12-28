@@ -2,8 +2,7 @@
 /// crates/liteparse/src/parser.rs, with `rotate_back_auto_upright` from stages.rs and
 /// `apply_page_orientation_corrections` from extract.rs.
 ///
-/// Layout blocks and the OCR engine ocria-nano are not ported yet; `check_ported` refuses a
-/// configuration that asks for them. office_files.blood reads files other than PDFs.
+/// Layout blocks are not ported yet; `check_ported` refuses a configuration that asks for them. office_files.blood reads files other than PDFs.
 namespace bloodparse;
 
 pub struct ParseResult {
@@ -44,7 +43,6 @@ pub fn check_output_config(c: LiteParseConfig) fails { ParseError } {
 pub fn check_ported(c: LiteParseConfig) fails { ParseError } {
     let missing: Vec<str> = []
     if c.ocr_enabled && !c.ocr_page_images.is_empty() { missing.push("OCR of the caller's own page images") }
-    if c.ocr_enabled && c.ocr_server_url.is_none() && c.effective_ocr_backend() == .OcriaNano { missing.push("the OCR engine ocria-nano") }
     if c.extract_blocks { missing.push("extracting layout blocks") }
     if !missing.is_empty() { fail .Other("not ported yet: ${std.text.join(missing, ", ")}") }
 }
@@ -103,6 +101,7 @@ pub fn parse_input(input: PdfInput, config: LiteParseConfig, net: Option<TableNe
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
+    let config = config.with_installed_engine()
     Pdfium.init()
     // the whole parse reads the repaired file, but for the facts about the file itself
     let repaired: Option<Vec<u8>> = .None
@@ -128,6 +127,9 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     let targets = target_pages(config)?
+    // missing models are an error also if no page needs them
+    let nano_dir: Option<str> = .None
+    if config.ocr_enabled && config.ocr_server_url.is_none() && config.effective_ocr_backend() == .OcriaNano { nano_dir = .Some(try { checked_nano_dir()? } catch { e => fail .Ocr(e.message) }) }
     let doc = open_document(input, config)?
     let form_type: Option<i32> = if config.extract_form_fields { .Some(Pdfium.form_type(doc)) } else { .None }
     let creator = info_text(doc, c"Creator")
@@ -152,6 +154,8 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
                 std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
             }
             provide { OcrEngine.Server(s.clone()) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
+        } else if nano_dir is .Some(dir) {
+            provide { OcrEngine.Nano(dir.clone()) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
         } else {
             provide { OcrEngine.Tesseract(tessdata_dir(config)) } { ocr_document(input, pages, read.flattened, config, mut inputs)? }
         }

@@ -1,0 +1,253 @@
+/// Finds the lines of text in a picture for the OCR engine ocria-nano: a model says how likely each place is part of a
+/// line, and boxes are put around the places that are. Ported from the first part of LiteParse
+/// crates/liteparse/src/ocr/ocria/det.rs, with the settings of src/ocr/ocria/mod.rs.
+namespace bloodparse;
+
+/// The longer side of the picture that the model gets.
+const DETECTOR_SIDE: u64 = 1600
+/// How much of a line's height the model leaves out at the top and at the bottom.
+priv const KERNEL_SHRINK: f32 = 0.3
+/// The least mean of what the model gives for a line.
+priv const MIN_LINE_SCORE: f32 = 0.6
+
+/// A lone narrow character in a table, such as a "1", looks like a piece of a drawn line, which the model learned to
+/// leave out. So what it finds a little likely is read too if it stands in the row of a line, and kept if it reads well.
+priv const FAINT_THRESHOLD: f32 = 0.1
+priv const MAX_FAINT: u64 = 24
+/// The space at the sides of such a box, in line heights, as lines have it.
+priv const FAINT_PAD: f32 = 0.35
+
+/// Pages with small print are looked at once more, enlarged. A page's size says nothing of how small its text is, so
+/// the height of the lines decides: that of a quarter of the text, by length, is under this many pixels.
+priv const SMALL_PRINT_HEIGHT: f32 = 14.0
+/// The height that this print gets in the second look.
+priv const SMALL_PRINT_TARGET: f32 = 22.0
+priv const SMALL_PRINT_SHARE: f32 = 0.25
+/// The least share of the page with such lines. A few scattered labels gain nothing.
+priv const SMALL_PRINT_COVER: f32 = 0.003
+/// The longest side for the second look.
+const SECOND_LOOK_SIDE: u64 = 3200
+/// The least growth that is worth a second look.
+priv const SECOND_LOOK_GAIN: f32 = 1.15
+/// Lower boxes are rows of dots and pieces of drawn lines.
+priv const MIN_TEXT_HEIGHT: f32 = 6.0
+/// Lines this many times as high as the small print are headings.
+priv const HEADING_RATIO: f32 = 3.0
+
+/// A page that is read in tiles has at least this many lines, which are at most this high in the middle, and cover this
+/// share of it.
+priv const TILED_MIN_LINES: u64 = 400
+priv const TILED_MAX_HEIGHT: f32 = 15.0
+priv const TILED_MIN_COVER: f32 = 0.15
+
+struct NanoDetector {
+    model: OnnxModel
+    /// What a place has to be likelier than to be part of a line.
+    threshold: f32
+    /// The largest gap between pieces of a line, in line heights.
+    join_gap: f32
+}
+
+/// What one look at a page finds: lines, boxes that may hold a character or two, and how the picture was scaled.
+struct DetectorLook { boxes: Vec<[[f32; 2]; 4]>, faint: Vec<[[f32; 2]; 4]>, scale: f64 }
+
+/// The lines and the faint boxes of a page, from the first look and a second one if the print is small.
+fn NanoDetector.find_lines(d: NanoDetector, img: ScanImage, first: DetectorLook) -> DetectorLook needs { OnnxRuntime } fails { OcrFailure } {
+    let .Some((side, small)) = second_look_side(first, img) else { return first.clone() }
+    let second = d.look(img, side)?
+    let boxes = merge_scales(first.boxes, second.boxes, HEADING_RATIO * small)
+    sort_lines(mut boxes)
+    // what lies in a line of the first look is part of it
+    let faint: Vec<[[f32; 2]; 4]> = []
+    for f in second.faint {
+        let c = quad_centre(f)
+        if !(boxes.any { q => quad_holds(q, c) }) { faint.push(f) }
+    }
+    DetectorLook { boxes, faint, scale: second.scale }
+}
+
+/// The longer side for a second look, and the height of the small print in pixels of the page. `.None` if one look is
+/// enough.
+priv fn second_look_side(first: DetectorLook, img: ScanImage) -> Option<(u64, f32)> {
+    let h = small_print_height(first, img)?
+    let side = std.num.min((DETECTOR_SIDE.to_f32() * SMALL_PRINT_TARGET / h).to_u64(), SECOND_LOOK_SIDE) / 32 * 32
+    // never enlarged beyond the page's own size
+    side = std.num.min(side, std.num.max(img.w, img.h))
+    if side.to_f32() >= DETECTOR_SIDE.to_f32() * SECOND_LOOK_GAIN { .Some((side, h / first.scale.to_f32())) } else { .None }
+}
+
+/// The height of the small print as the detector saw it, if there is enough of it.
+priv fn small_print_height(look: DetectorLook, img: ScanImage) -> Option<f32> {
+    if look.boxes.len() < 8 { return .None }
+    let scale = look.scale.to_f32()
+    // height and length
+    let lines: Vec<(f32, f32)> = []
+    for q in look.boxes {
+        let h = line_height_of(q) * scale
+        if h >= MIN_TEXT_HEIGHT { lines.push((h, vector_length(way(q[0], q[1])))) }
+    }
+    if lines.is_empty() { return .None }
+    lines.sort_by { a, b => total_cmp(a.0, b.0) }
+    let total: f32 = 0.0
+    for l in lines { total += l.1 }
+    // specks would outvote the text if each box counted the same
+    let sum: f32 = 0.0
+    let h = lines[lines.len() - 1].0
+    for l in lines {
+        sum += l.1
+        if sum >= SMALL_PRINT_SHARE * total {
+            h = l.0
+            break
+        }
+    }
+    if h >= SMALL_PRINT_HEIGHT { return .None }
+    let covered: f32 = 0.0
+    for q in look.boxes {
+        let own = line_height_of(q) * scale
+        if !(own >= MIN_TEXT_HEIGHT && own < SMALL_PRINT_HEIGHT) { continue }
+        let (x0, y0, x1, y1) = quad_bounds(q)
+        covered += (x1 - x0) * (y1 - y0)
+    }
+    if covered / std.num.max(img.w * img.h, 1u64).to_f32() < SMALL_PRINT_COVER { .None } else { .Some(h) }
+}
+
+/// Whether a page reads better in tiles: it is too large for a second look to reach its own size, and full of small
+/// text. Posters, maps and drawings are large too, but tiles would cut their large letters.
+fn is_dense_large_page(img: ScanImage, look: DetectorLook) -> bool {
+    std.num.max(img.w, img.h) > SECOND_LOOK_SIDE && is_dense_text(look.boxes, look.scale, img.w, img.h)
+}
+
+priv fn is_dense_text(boxes: Vec<[[f32; 2]; 4]>, scale: f64, w: u64, h: u64) -> bool {
+    if boxes.len() < TILED_MIN_LINES { return false }
+    let heights: Vec<f32> = []
+    let covered: f32 = 0.0
+    for q in boxes {
+        let (x0, y0, x1, y1) = quad_bounds(q)
+        heights.push((y1 - y0) * scale.to_f32())
+        covered += (x1 - x0) * (y1 - y0)
+    }
+    heights.sort_by { a, b => total_cmp(a, b) }
+    heights[heights.len() / 2] <= TILED_MAX_HEIGHT && covered / std.num.max(w * h, 1u64).to_f32() >= TILED_MIN_COVER
+}
+
+/// The picture of `look` for the model: what the size is that comes nearest to a side of `long_side` in steps of 32.
+priv fn detector_size(img: ScanImage, long_side: u64) -> (u64, u64, f64) {
+    let (w, h) = (img.w.to_f64(), img.h.to_f64())
+    let scale = (long_side.to_f64() / h.max(w)).min(1.0)
+    (std.num.max(std.f64.round_ties_even(w * scale / 32.0).to_u64() * 32, 32u64), std.num.max(std.f64.round_ties_even(h * scale / 32.0).to_u64() * 32, 32u64), scale)
+}
+
+/// One look at the page, with its longer side made `long_side` pixels, or left as it is if it is shorter.
+fn NanoDetector.look(d: NanoDetector, img: ScanImage, long_side: u64) -> DetectorLook needs { OnnxRuntime } fails { OcrFailure } {
+    let (w, h, scale) = detector_size(img, long_side)
+    let small = img.resize_area(w, h)
+    let x = Vec.with_capacity<f32>(3 * h * w)
+    for c in 0u64..3 { for i in 0..h * w { x.push(small.data[i * 3 + c].to_f32() / 127.5 - 1.0) } }
+    let out = run_nano_model(d.model, x, [1, 3, h, w], ["prob"])?
+    let map = out.numbers("prob")?
+    if map.shape.len() != 4 || map.shape[2] == 0 || map.shape[2] > h || map.data.len() != map.shape[2] * map.shape[3] { fail unfit_output("prob") }
+    let grid = MapGrid { w: map.shape[3], h: map.shape[2], stride: (h / map.shape[2]).to_f32(), sx: w.to_f64() / img.w.to_f64(), sy: h.to_f64() / img.h.to_f64() }
+    let mask = map.data.map { p => p > d.threshold }
+    let boxes: Vec<[[f32; 2]; 4]> = []
+    for r in map_regions(mask, grid.w, grid.h) {
+        if r.places.len() < 2 { continue }
+        let sum: f64 = 0.0
+        for p in r.places { sum += map.data[p].to_f64() }
+        if (sum / r.places.len().to_f64()).to_f32() < MIN_LINE_SCORE { continue }
+        boxes.push(line_box(r, grid, img))
+    }
+    if d.join_gap > 0.0 { boxes = join_pieces(boxes, d.join_gap) }
+    sort_lines(mut boxes)
+    let faint = faint_boxes(map.data, mask, grid, boxes, img)
+    DetectorLook { boxes, faint, scale }
+}
+
+/// The model's map, how many pixels of its picture a place has a side, and how much smaller than the page that is.
+@derive(Copy)
+struct MapGrid { w: u64, h: u64, stride: f32, sx: f64, sy: f64 }
+
+/// A corner of a place, in pixels of the page.
+priv fn MapGrid.corner(g: MapGrid, x: u64, y: u64) -> (f32, f32) { (((x.to_f32() * g.stride).to_f64() / g.sx).to_f32(), ((y.to_f32() * g.stride).to_f64() / g.sy).to_f32()) }
+
+/// The box of a line from the part of it that the model marks.
+priv fn line_box(r: MapRegion, grid: MapGrid, img: ScanImage) -> [[f32; 2]; 4] {
+    let rows = Vec.filled(r.y1 - r.y0 + 1, (grid.w, 0u64))
+    for p in r.places {
+        let (x, row) = (p % grid.w, p / grid.w - r.y0)
+        rows[row] = (std.num.min(rows[row].0, x), std.num.max(rows[row].1, x))
+    }
+    let points: Vec<(f32, f32)> = []
+    for i in 0..rows.len() {
+        let (first, last) = rows[i]
+        for x in [first, last + 1] {
+            for y in [r.y0 + i, r.y0 + i + 1] { points.push((x.to_f32() * grid.stride, y.to_f32() * grid.stride)) }
+        }
+    }
+    let rect = min_area_rect(points)
+    // The height is the side nearer upright, and not the shorter one: a single digit is higher than wide.
+    let level = ((rect.angle + 90.0).rem_euclid(180.0) - 90.0).abs() < 45.0
+    let height = (if level { rect.h } else { rect.w }) / (1.0 - 2.0 * KERNEL_SHRINK)
+    let margin = KERNEL_SHRINK * height
+    rect.w += 2.0 * margin
+    rect.h += 2.0 * margin
+    let quad = rect.corners()
+    for i in 0u64..4 {
+        quad[i] = [(quad[i][0].to_f64() / grid.sx).to_f32().clamp(0.0, img.w.to_f32()), (quad[i][1].to_f64() / grid.sy).to_f32().clamp(0.0, img.h.to_f32())]
+    }
+    order_quad(quad)
+}
+
+/// Boxes in the rows of lines where the model hardly sees any text, the likeliest first.
+priv fn faint_boxes(likely: Vec<f32>, mask: Vec<bool>, grid: MapGrid, boxes: Vec<[[f32; 2]; 4]>, img: ScanImage) -> Vec<[[f32; 2]; 4]> {
+    let lines = boxes.map { q => quad_bounds(q) }
+    // only the box of a level line tells where its row is
+    let rows: Vec<(f32, f32, f32, f32)> = []
+    for i in 0..boxes.len() { if (boxes[i][1][1] - boxes[i][0][1]).abs() <= 0.1 * (lines[i].2 - lines[i].0) { rows.push(lines[i]) } }
+    if rows.is_empty() { return [] }
+    let found: Vec<(f32, [[f32; 2]; 4])> = []
+    for r in map_regions(likely.map({ p => p > FAINT_THRESHOLD }), grid.w, grid.h) {
+        // a region that was likely enough but not good enough for a line is taken too
+        let in_line = r.places.any { p => mask[p] && is_in_line(p, grid, lines) }
+        if in_line { continue }
+        let (x0, y0) = grid.corner(r.x0, r.y0)
+        let (x1, y1) = grid.corner(r.x1 + 1, r.y1 + 1)
+        let .Some(row) = row_around((y0 + y1) / 2.0, rows) else { continue }
+        let h = row.3 - row.1
+        // lower than the row, and a few characters wide
+        if y1 - y0 > 0.8 * h || x1 - x0 > 1.5 * h { continue }
+        let (bx0, bx1) = ((x0 - FAINT_PAD * h).max(0.0), (x1 + FAINT_PAD * h).min(img.w.to_f32()))
+        let (by0, by1) = (row.1.max(0.0), row.3.min(img.h.to_f32()))
+        let area = (bx1 - bx0) * (by1 - by0)
+        // a gap between words, an accent or the foot of a letter
+        if (lines.any { l => (bx1.min(l.2) - bx0.max(l.0)).max(0.0) * (by1.min(l.3) - by0.max(l.1)).max(0.0) > 0.2 * area }) { continue }
+        let most: f32 = 0.0
+        for p in r.places { most = most.max(likely[p]) }
+        found.push((most, [[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1]]))
+    }
+    found.sort_by { a, b => total_cmp(b.0, a.0) }
+    found.truncate(MAX_FAINT)
+    found.map { f => f.1 }
+}
+
+priv fn is_in_line(place: u64, grid: MapGrid, lines: Vec<(f32, f32, f32, f32)>) -> bool {
+    let (x, y) = (place % grid.w, place / grid.w)
+    let (a, b) = (grid.corner(x, y), grid.corner(x + 1, y + 1))
+    let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+    lines.any { l => cx >= l.0 && cx <= l.2 && cy >= l.1 && cy <= l.3 }
+}
+
+/// The row whose middle half has the height `cy` in it, and whose middle is nearest to it.
+fn row_around(cy: f32, rows: Vec<(f32, f32, f32, f32)>) -> Option<(f32, f32, f32, f32)> {
+    let best: Option<(f32, f32, f32, f32)> = .None
+    let least = std.f32.INFINITY
+    for r in rows {
+        let h = r.3 - r.1
+        if !(cy >= r.1 + 0.25 * h && cy <= r.3 - 0.25 * h) { continue }
+        let off = (r.1 + r.3 - 2.0 * cy).abs()
+        if best.is_none() || off < least {
+            best = .Some(r)
+            least = off
+        }
+    }
+    best
+}

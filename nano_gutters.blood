@@ -1,0 +1,180 @@
+/// Cuts boxes of lines that go on across the gap between two columns, for the OCR engine ocria-nano. Ported from
+/// `split_gutters` of LiteParse crates/liteparse/src/ocr/ocria/page.rs.
+namespace bloodparse;
+
+/// How wide the empty part of a gap has to be, in heights of the line.
+priv const GUTTER_WIDTH: f64 = 0.4
+
+/// The box around a quad, as numbers with more digits.
+priv struct LineExtent { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+priv fn LineExtent.of(q: [[f32; 2]; 4]) -> LineExtent {
+    let (x0, y0, x1, y1) = quad_bounds(q)
+    LineExtent { x0: x0.to_f64(), y0: y0.to_f64(), x1: x1.to_f64(), y1: y1.to_f64() }
+}
+
+priv fn LineExtent.height(e: LineExtent) -> f64 { e.y1 - e.y0 }
+priv fn LineExtent.middle(e: LineExtent) -> f64 { (e.y0 + e.y1) / 2.0 }
+
+/// Whether it is about as high as a line of the height `h`.
+priv fn LineExtent.fits(e: LineExtent, h: f64) -> bool { 0.5 * h < e.height() && e.height() < 2.0 * h }
+
+/// A page in shades of grey, with places that may lie outside.
+priv struct ScanShades { w: i64, h: i64, data: Vec<u8> }
+
+priv fn ScanShades.at(p: ScanShades, x: i64, y: i64) -> u8 { p.data[(y * p.w + x).to_u64()] }
+
+/// Whether one of the pixels from `ya` to `yb` in column `x` is darker than `threshold`.
+priv fn ScanShades.has_ink(p: ScanShades, x: i64, ya: i64, yb: i64, threshold: u8) -> bool {
+    for y in ya..yb { if p.at(x, y) < threshold { return true } }
+    false
+}
+
+/// The share of dark pixels from `ya` to `yb` in column `x`.
+priv fn ScanShades.ink_share(p: ScanShades, x: i64, ya: i64, yb: i64, threshold: u8) -> f64 {
+    let (from, to) = (std.num.clamp(ya, 0i64, p.h), std.num.clamp(yb, 0i64, p.h))
+    if to <= from || x < 0 || x >= p.w { return 0.0 }
+    let n: u64 = 0
+    for y in from..to { if p.at(x, y) < threshold { n += 1 } }
+    n.to_f64() / (to - from).to_f64()
+}
+
+/// The boxes, with nearly level ones cut where a gap lines up with the edges of other boxes and goes on between the
+/// lines above and below.
+fn cut_at_gutters(img: ScanImage, boxes: Vec<[[f32; 2]; 4]>) -> Vec<[[f32; 2]; 4]> {
+    if boxes.len() < 3 { return boxes.clone() }
+    let grey = img.mean_gray()
+    let page = ScanShades { w: grey.w.to_i64(), h: grey.h.to_i64(), data: grey.data }
+    let lines = boxes.map { q => LineExtent.of(q) }
+    let out: Vec<[[f32; 2]; 4]> = []
+    for i in 0..boxes.len() {
+        let tilt = (boxes[i][1][1].to_f64() - boxes[i][0][1].to_f64()).abs()
+        let gaps = page.gutters(lines, i, tilt)
+        if gaps.is_empty() {
+            out.push(boxes[i])
+            continue
+        }
+        let l = lines[i]
+        let h = l.height()
+        let start = l.x0
+        for n in 0..=gaps.len() {
+            let end = if n < gaps.len() { gaps[n].0 + 0.15 * h } else { l.x1 }
+            if end - start > 0.5 * h {
+                let (a, b, top, bottom) = (start.to_f32(), end.to_f32(), l.y0.to_f32(), l.y1.to_f32())
+                out.push([[a, top], [b, top], [b, bottom], [a, bottom]])
+            }
+            if n < gaps.len() { start = gaps[n].1 - 0.15 * h }
+        }
+    }
+    out
+}
+
+/// The gaps between columns in line `i`, from the left.
+priv fn ScanShades.gutters(p: ScanShades, lines: Vec<LineExtent>, i: u64, tilt: f64) -> Vec<(f64, f64)> {
+    let l = lines[i]
+    let h = l.height()
+    if h < 6.0 || l.x1 - l.x0 < 4.0 * h || tilt > 0.25 * h { return [] }
+    let ya = std.num.min(std.num.max((l.y0 + 0.15 * h).to_i64(), 0i64), p.h)
+    let yb = std.num.clamp((l.y1 - 0.15 * h).ceil().to_i64(), 0i64, p.h)
+    let xa = std.num.max(l.x0.to_i64(), 0i64)
+    let xb = std.num.min(l.x1.ceil().to_i64(), p.w)
+    if yb <= ya || xb <= xa { return [] }
+    let counts = [0u64; 256]
+    let (low, high) = (255u8, 0u8)
+    for y in ya..yb {
+        for x in xa..xb {
+            let v = p.at(x, y)
+            counts[v.to_u64()] += 1
+            low = std.num.min(low, v)
+            high = std.num.max(high, v)
+        }
+    }
+    if high < low || high - low < 60 { return [] }
+    let threshold = otsu_threshold(counts)
+    // A drawn line between the columns, which goes on above and below the text, is part of the gap.
+    let rule = p.rule_columns(xa, xb, l, threshold)
+    let out: Vec<(f64, f64)> = []
+    let last: Option<i64> = .None
+    for x in xa..xb {
+        if rule.contains(x) || !p.has_ink(x, ya, yb, threshold) { continue }
+        if last is .Some(before) {
+            let (a, b) = ((before + 1).to_f64(), x.to_f64())
+            if (x - before).to_f64() > GUTTER_WIDTH * h && a - l.x0 >= 3.0 * h && edges_line_up(lines, i, a, b) && p.goes_on(lines, i, (a, b), rule, threshold) { out.push((a, b)) }
+        }
+        last = .Some(x)
+    }
+    out
+}
+
+/// Whether other lines near line `i` begin where the gap ends and end where it begins. A mark before an indented line
+/// has only one of them.
+priv fn edges_line_up(lines: Vec<LineExtent>, i: u64, a: f64, b: f64) -> bool {
+    let (h, middle) = (lines[i].height(), lines[i].middle())
+    let (left, right) = (0u64, 0u64)
+    for j in 0..lines.len() {
+        let e = lines[j]
+        if j == i || (e.middle() - middle).abs() >= 25.0 * h || !e.fits(h) { continue }
+        if (e.x0 - b).abs() < 0.6 * h { left += 1 }
+        if (e.x1 - a).abs() < 0.6 * h { right += 1 }
+    }
+    left >= 1 && right >= 1 && left + right >= 3
+}
+
+/// Whether the gap stays empty in the next lines above and below.
+priv fn ScanShades.goes_on(p: ScanShades, lines: Vec<LineExtent>, i: u64, gap: (f64, f64), rule: Set<i64>, threshold: u8) -> bool {
+    let (h, middle) = (lines[i].height(), lines[i].middle())
+    let margin = std.num.max(((gap.1 - gap.0) * 0.25).to_i64(), 1i64).to_f64()
+    let (sa, sb) = ((gap.0 + margin).to_i64(), (gap.1 - margin).to_i64())
+    if sb <= sa { return false }
+    let (empty, crossed) = (0u64, 0u64)
+    for j in 0..lines.len() {
+        let e = lines[j]
+        if j == i || (e.middle() - middle).abs() > 4.0 * h || !e.fits(h) { continue }
+        let beside = e.x1 <= sa.to_f64() || e.x0 >= sb.to_f64()
+        if !beside && p.is_crossed(e, sa, sb, rule, threshold) { crossed += 1 } else { empty += 1 }
+    }
+    empty >= 2 && (crossed == 0 || (crossed == 1 && empty >= 3))
+}
+
+priv fn ScanShades.is_crossed(p: ScanShades, e: LineExtent, sa: i64, sb: i64, rule: Set<i64>, threshold: u8) -> bool {
+    let top = std.num.clamp((e.y0 + 0.15 * e.height()).to_i64(), 0i64, p.h)
+    let bottom = std.num.clamp((e.y1 - 0.15 * e.height()).ceil().to_i64(), 0i64, p.h)
+    for x in std.num.clamp(sa, 0i64, p.w)..std.num.clamp(sb, 0i64, p.w) { if !rule.contains(x) && p.has_ink(x, top, bottom, threshold) { return true } }
+    false
+}
+
+/// Whether column `x` is dark all along a line of text, and above and below it.
+priv fn ScanShades.is_rule(p: ScanShades, x: i64, l: LineExtent, threshold: u8) -> bool {
+    let band = (0.35 * l.height()).ceil().to_i64()
+    let (top, bottom) = (l.y0.to_i64(), l.y1.ceil().to_i64())
+    p.ink_share(x, top, bottom, threshold) >= 0.9 && p.ink_share(x, top - band, top, threshold) >= 0.8 && p.ink_share(x, bottom, bottom + band, threshold) >= 0.8
+}
+
+/// Whether at least half of the columns from `from` to `to` have almost no ink.
+priv fn ScanShades.is_mostly_empty(p: ScanShades, from: i64, to: i64, l: LineExtent, threshold: u8) -> bool {
+    let n: i64 = 0
+    for x in from..to { if p.ink_share(x, l.y0.to_i64(), l.y1.ceil().to_i64(), threshold) < 0.1 { n += 1 } }
+    n * 2 >= to - from
+}
+
+/// The columns of drawn upright lines from `xa` to `xb`: thin ones that go on above and below the line of text, with
+/// little ink on both sides, and their soft edges. On a dark ground, every gap between light letters looks like a line
+/// too, but not between empty columns.
+priv fn ScanShades.rule_columns(p: ScanShades, xa: i64, xb: i64, l: LineExtent, threshold: u8) -> Set<i64> {
+    let h = l.height()
+    let widest = std.num.max((0.15 * h).ceil().to_i64(), 3i64)
+    let side = std.num.max((0.25 * h).ceil().to_i64(), 3i64)
+    let edge = std.num.max((0.06 * h).ceil().to_i64(), 2i64)
+    let out: Set<i64> = Set.new()
+    let x = xa
+    while x < xb {
+        if !p.is_rule(x, l, threshold) {
+            x += 1
+            continue
+        }
+        let start = x
+        while x < xb && p.is_rule(x, l, threshold) { x += 1 }
+        if x - start <= widest && p.is_mostly_empty(start - side, start, l, threshold) && p.is_mostly_empty(x, x + side, l, threshold) { for c in start - edge..x + edge { out.insert(c) } }
+    }
+    out
+}

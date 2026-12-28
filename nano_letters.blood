@@ -1,0 +1,175 @@
+/// What the readings of the OCR engine ocria-nano say: which script they are in, letters of other scripts that only look
+/// like the right ones, and what is no text at all. Ported from the second part of LiteParse
+/// crates/liteparse/src/ocr/ocria/page.rs.
+namespace bloodparse;
+
+priv const CJK_SCRIPTS: [u32; 8] = [0x3040, 0x30FF, 0x3400, 0x9FFF, 0xAC00, 0xD7AF, 0xF900, 0xFAFF]
+priv const RTL_SCRIPTS: [u32; 6] = [0x0590, 0x08FF, 0xFB1D, 0xFDFF, 0xFE70, 0xFEFF]
+priv const WORLD_SCRIPTS: [u32; 14] = [0x0530, 0x058F, 0x0900, 0x0DFF, 0x0E00, 0x0EFF, 0x0F00, 0x109F, 0x10A0, 0x10FF, 0x1200, 0x139F, 0x1780, 0x17FF]
+
+priv fn is_between(ranges: [u32], c: u32) -> bool {
+    for i in 0..ranges.len() / 2 { if c >= ranges[2 * i] && c <= ranges[2 * i + 1] { return true } }
+    false
+}
+
+priv fn count_chars(cs: [u32], fits: u32 -> bool) -> u64 {
+    let n: u64 = 0
+    for c in cs { if fits(c) { n += 1 } }
+    n
+}
+
+/// How many characters show that a reading really is in the script of `group`.
+fn script_chars(group: u64, text: str) -> u64 {
+    let n: u64 = 0
+    for c in to_chars(text) {
+        let fits = match group {
+            0 => is_ascii_letter(c) || (c >= 0xC0 && c <= 0x24F) || (c >= 0x370 && c <= 0x4FF)
+            1 => is_between(CJK_SCRIPTS, c)
+            2 => is_between(RTL_SCRIPTS, c)
+            _ => is_between(WORLD_SCRIPTS, c)
+        }
+        if fits { n += 1 }
+    }
+    n
+}
+
+/// A letter of the Latin alphabet, without or with accents.
+priv fn is_latin(c: u32) -> bool { is_ascii_letter(c) || (c >= 0xC0 && c <= 0x24F && is_alphabetic(c)) }
+
+fn latin_letters(text: str) -> u64 { count_latin(to_chars(text)) }
+
+priv fn count_latin(cs: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in cs { if is_latin(c) { n += 1 } }
+    n
+}
+
+/// Letters of other alphabets than the Latin one.
+priv fn count_others(cs: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in cs { if is_alphabetic(c) && !is_latin(c) { n += 1 } }
+    n
+}
+
+
+priv fn is_cyrillic_char(c: u32) -> bool { c >= 0x400 && c <= 0x4FF }
+priv fn is_greek_char(c: u32) -> bool { c >= 0x370 && c <= 0x3FF }
+
+/// Cyrillic and Greek letters that look like Latin ones, and then letters of other scripts that the readers write in
+/// Latin words, with zeros that stand for an "o" there.
+priv const LOOKS_LATIN: str = "аеорсухкіјѕԁԛԝАВЕКМНОРСТХІЈЅΑΒΕΖΗΙΚΜΝΟΡΤΥΧοανՍսՕօոհցզաԼՏนทรอบ๐ບນຣ໐၀ဝ"
+priv const LATIN_LOOKED_LIKE: str = "aeopcyxkijsdqwABEKMHOPCTXIJSABEZHIKMNOPTYXoavUuOonhgqwLSunsououusooo"
+/// Latin and Greek letters that look like Cyrillic ones.
+priv const LOOKS_CYRILLIC: str = "aceopxyiABCEHKMOPTXYIΑΒΓΕΗΚΜΟΠΡΤΧαο"
+priv const CYRILLIC_LOOKED_LIKE: str = "асеорхуіАВСЕНКМОРТХУІАВГЕНКМОПРТХао"
+
+/// The zeros of the other scripts' digits, which are followed by those from 1 to 9.
+priv const OTHER_ZEROS: [u32; 18] = [0x0660, 0x06F0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0]
+
+/// Letters that stand for one another.
+priv struct Lookalikes { from: Vec<u32>, to: Vec<u32> }
+
+priv fn Lookalikes.new(from: str, to: str) -> Lookalikes { Lookalikes { from: to_chars(from), to: to_chars(to) } }
+
+priv fn Lookalikes.of(l: Lookalikes, c: u32) -> Option<u32> {
+    let i = l.from.find_index { f => f == c }?
+    .Some(l.to[i])
+}
+
+/// The Latin letter that `c` stands for in a Latin word. Some Cyrillic letters look Latin only there, and three of them
+/// have the size of the word's others.
+priv fn latin_for(latin: Lookalikes, c: u32, upper: bool) -> Option<u32> {
+    if latin.of(c) is .Some(l) { return .Some(l) }
+    match c {
+        0x442 => .Some(if upper { 0x54 } else { 0x74 })
+        0x43D => .Some(if upper { 0x48 } else { 0x68 })
+        0x43C => .Some(if upper { 0x4D } else { 0x6D })
+        0x43F | 0x43B => .Some(0x6E)
+        0x433 => .Some(0x72)
+        _ => .None
+    }
+}
+
+/// How the letters of a word are changed.
+@derive(Copy, Eq)
+priv enum WordFold { Keep, ToCyrillic, ToLatin, GreekAndCyrillicToLatin }
+
+/// Makes a reading's lookalikes the letters they stand for. In a line that is mostly Latin, those in a word with at
+/// least as many Latin letters become Latin, and so does a word of nothing else, and digits of other scripts become the
+/// usual ones. A line mostly in another script is left alone, but for Cyrillic words with Latin letters in them.
+fn clean_latin(text: str) -> str {
+    let cs = to_chars(text)
+    let (lat, oth) = (count_latin(cs), count_others(cs))
+    // most lines have nothing to change
+    if oth == 0 && !cs.any({ c => c > 0x36F || (is_whitespace(c) && c != ' ') }) { return text.clone() }
+    let latin_line = lat > 0 && lat >= 2 * oth
+    let cyrillic_letters = count_chars(cs) { c => is_cyrillic_char(c) }
+    let cyrillic_line = cyrillic_letters > lat
+    let (latin, cyrillic) = (Lookalikes.new(LOOKS_LATIN, LATIN_LOOKED_LIKE), Lookalikes.new(LOOKS_CYRILLIC, CYRILLIC_LOOKED_LIKE))
+    let out: Vec<u32> = []
+    let from: u64 = 0
+    for at in 0..=cs.len() {
+        if at < cs.len() && !is_whitespace(cs[at]) { continue }
+        let word = cs[from..at]
+        let (capitals, small) = (count_chars(word) { c => is_uppercase(c) }, count_chars(word) { c => is_lowercase(c) })
+        let upper = capitals > small
+        let fold = word_fold(word, latin, cyrillic, upper, latin_line, cyrillic_line)
+        for c in word {
+            let changed = match fold {
+                .Keep => c
+                .ToCyrillic => cyrillic.of(c) ?? c
+                .ToLatin => latin_for(latin, c, upper) ?? c
+                .GreekAndCyrillicToLatin => if is_greek_char(c) || is_cyrillic_char(c) { latin_for(latin, c, upper) ?? c } else { c }
+            }
+            out.push(if latin_line { usual_digit(changed) } else { changed })
+        }
+        if at < cs.len() { out.push(' ') }
+        from = at + 1
+    }
+    from_chars(out)
+}
+
+priv fn usual_digit(c: u32) -> u32 {
+    for zero in OTHER_ZEROS { if c >= zero && c < zero + 10 { return '0' + (c - zero) } }
+    c
+}
+
+priv fn word_fold(word: [u32], latin: Lookalikes, cyrillic: Lookalikes, upper: bool, latin_line: bool, cyrillic_line: bool) -> WordFold {
+    let (wl, wo) = (count_latin(word), count_others(word))
+    let cyr = count_chars(word) { c => is_cyrillic_char(c) }
+    let greek = count_chars(word) { c => is_greek_char(c) }
+    if cyr >= 2 && cyr > wl + greek { return .ToCyrillic }
+    if cyr >= 1 && cyrillic_line && word.all({ c => !is_alphabetic(c) || is_cyrillic_char(c) || cyrillic.of(c).is_some() }) { return .ToCyrillic }
+    // Greek letters that stand alone are meant, as in "α = 0.05"
+    let all_alike = wo > 0 && word.all({ c => !is_alphabetic(c) || is_latin(c) || (latin_for(latin, c, upper).is_some() && !is_greek_char(c)) })
+    // Letters of the other scripts are only changed in a Latin line, since Thai and Lao write Latin words with no space
+    // before their own.
+    if latin_line && wo > 0 && (wl >= wo || all_alike) { return .ToLatin }
+    if cyr + greek > 0 && wl >= cyr + greek { .GreekAndCyrillicToLatin } else { .Keep }
+}
+
+/// One word of at most six characters, with a letter or digit. Boxes that the detector is unsure of are kept only for
+/// these.
+fn is_short_token(text: str) -> bool {
+    let cs = to_chars(trim_both(text))
+    !cs.is_empty() && cs.len() <= 6 && !cs.any({ c => is_whitespace(c) }) && cs.any({ c => is_alphanumeric(c) })
+}
+
+/// How sure a symbol in a table's cell has to be. Bits of drawn lines and specks read as "|", "." or "'", which aren't
+/// symbols.
+priv const SYMBOL_CONFIDENCE: f32 = 0.75
+
+/// Whether `text` is one to three of the symbols that tables have in a cell, such as a dash for none. Signs of
+/// currencies aren't among them: those beside the amounts would split and join their cells.
+fn is_table_symbol(text: str, confidence: f32) -> bool {
+    let cs = to_chars(trim_both(text))
+    confidence >= SYMBOL_CONFIDENCE && !cs.is_empty() && cs.len() <= 3 && cs.all({ c => to_chars("-–—?*%#+=/~").any({ s => s == c }) })
+}
+
+priv const JUNK_CONFIDENCE: f32 = 0.8
+
+/// Whether it is something in a picture that was taken for text: no letter or digit, or one or two unsure ones.
+fn is_junk(text: str, confidence: f32) -> bool {
+    let n = count_chars(to_chars(text)) { c => is_alphanumeric(c) }
+    n == 0 || (n <= 2 && confidence < JUNK_CONFIDENCE)
+}

@@ -58,7 +58,18 @@ for others. The files are kept in `~/.tesseract-rs/tessdata`, which LiteParse us
 Without a direct connection, for example behind a proxy, save the file there yourself. `--ocr-language fra` reads French,
 and `--ocr-language fra+eng` both.
 
-LiteParse's other engine, ocria-nano, is not ported.
+### With ocria-nano
+
+LiteParse's other engine, ocria-nano, finds and reads lines with small neural networks. It needs LlamaIndex's models,
+which don't come with this. **They aren't open source**: read
+[their licence](https://huggingface.co/llamaindex/OCRia-nano/blob/v1.5.2/LICENSE) first, which limits who may use them and
+for what. LiteParse's command `lit models pull ocria-nano` downloads them, with [ONNX Runtime](https://onnxruntime.ai), to
+`~/.cache/liteparse/models/ocria-nano`, and this program looks there too. The variable `LITEPARSE_MODEL_DIR` names
+another folder that has `ocria-nano` in it, and `ORT_DYLIB_PATH` another ONNX Runtime library. The program runs what is in
+that library.
+
+As in LiteParse, this engine is used once both are there, and so is the table model that comes with it.
+`--ocr-backend tesseract` goes back to Tesseract. `--with-tiling` reads large pages of small print in parts.
 
 ### With a server
 
@@ -91,6 +102,7 @@ come with this. LlamaIndex publishes some for LiteParse, under a licence with li
 so read it first. A `.bin` file runs as it is. An `.onnx` file needs [ONNX Runtime](https://onnxruntime.ai): name its library in
 `ORT_DYLIB_PATH`, or put it at `runtime/libonnxruntime.so` beside the model. The program runs what is in that file, so only
 name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
+Without this option, the model of an installed ocria-nano is used.
 
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.

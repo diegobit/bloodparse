@@ -10,6 +10,10 @@ pub struct OcrOptions {
     dpi: f32
     /// Extra fields for the request to an OCR server.
     request_fields: Map<str, str> = []
+    /// Read a large page of dense small text in tiles, if the engine can.
+    tiling: bool = false
+    /// The page has text of its own, which was painted over in the picture.
+    native_text: bool = false
 }
 
 /// Why an engine could not read a page.
@@ -36,6 +40,7 @@ pub struct OcrRunOptions {
     /// Go on without OCR for a page that can't be rendered, instead of stopping.
     continue_on_page_error: bool
     clean_scans: bool
+    tiling: bool
     /// Give the engine pictures in shades of grey.
     grayscale: bool
     request_fields: Map<str, str>
@@ -51,6 +56,7 @@ pub fn OcrRunOptions.from_config(c: LiteParseConfig, grayscale: bool) -> OcrRunO
         render_form_fields: c.render_form_fields
         continue_on_page_error: c.continue_on_page_error
         clean_scans: c.ocr_despeckle_scans
+        tiling: c.ocr_tiling
         grayscale
         request_fields: c.ocr_request_fields.clone()
         page_request_fields: c.ocr_page_request_fields.clone()
@@ -222,7 +228,7 @@ priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvir
         for name in own.keys() { request_fields.insert(name.clone(), own.lookup(name) ?? "") }
     }
     .Some(OcrPage {
-        options: OcrOptions { language: options.language.clone(), dpi: image.dpi, request_fields }
+        options: OcrOptions { language: options.language.clone(), dpi: image.dpi, request_fields, tiling: options.tiling, native_text: has_native_text && !replace_native }
         // nothing uses `image_rects` here
         outcome: PageOcrOutcome { page_number: page.page_number, dpi: image.dpi, has_native_text, replace_native }
         image

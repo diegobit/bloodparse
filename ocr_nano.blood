@@ -1,0 +1,132 @@
+/// The OCR engine ocria-nano: where its models are, and reading pages with them. Ported from LiteParse
+/// crates/liteparse/src/ocr/ocria/mod.rs and `installed_table_model` in src/models.rs.
+///
+/// LlamaIndex's models have a licence of their own, which is not an open-source one. Nothing here has them or fetches
+/// them.
+namespace bloodparse;
+
+priv const DETECTOR_FILE: str = "det.onnx"
+
+/// What became of loading the models.
+priv struct LoadedNano { engine: Option<Result<NanoEngine, OcrFailure>> }
+
+/// Reads pages with the models in the folder `dir`, which are loaded for the first page.
+pub layer OcrEngine.Nano(move dir: str): OcrEngine needs { OnnxRuntime, std.sys.Fs } {
+    let loaded: std.sync.Shared<std.sync.Mutex<LoadedNano>> = std.sync.Shared.new_mutex<LoadedNano>(LoadedNano { engine: .None });
+    fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
+        let engine = std.sync.Shared.with_mutex<LoadedNano, Result<NanoEngine, OcrFailure>>(loaded, |mut l: LoadedNano| {
+            if l.engine.is_none() { l.engine = .Some(try load_nano_engine(dir)) }
+            l.engine.clone() ?? .Err(OcrFailure { message: "the models can't be loaded" })
+        })?
+        engine.read_page(scan_of(image), options.tiling, options.native_text)?
+    }
+}
+
+/// The picture in color, which the models want.
+priv fn scan_of(image: OcrPixels) -> ScanImage {
+    let (w, h) = (image.width.to_u64(), image.height.to_u64())
+    if !image.grayscale { return ScanImage { w, h, ch: 3, data: image.data.clone() } }
+    let data = Vec.with_capacity<u8>(3 * image.data.len())
+    for v in image.data { for _ in 0u64..3 { data.push(v) } }
+    ScanImage { w, h, ch: 3, data }
+}
+
+/// The folder of the package, or `.None` without a home directory.
+pub fn nano_model_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("LITEPARSE_MODEL_DIR") is .Some(d) { return .Some(std.path.join(d, "ocria-nano")) }
+    let home = std.sys.Env.var("HOME")?
+    .Some(std.path.join(home, ".cache/liteparse/models/ocria-nano"))
+}
+
+/// ONNX Runtime for the models in `dir`.
+priv fn nano_runtime(dir: str) -> str needs { std.sys.Env } { named_onnx_library() ?? std.path.join(dir, ONNX_LIBRARY_BESIDE) }
+
+/// Whether the models and ONNX Runtime are there. If they are, LiteParse uses them unless told otherwise.
+fn is_nano_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = nano_model_dir() else { return false }
+    file_is_there(std.path.join(dir, DETECTOR_FILE)) && (named_onnx_library().is_some() || file_is_there(nano_runtime(dir)))
+}
+
+/// The folder of the models, or why they can't be used. That the library `ORT_DYLIB_PATH`
+/// names is missing only shows once a page needs OCR.
+priv fn checked_nano_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { OcrFailure } {
+    let .Some(dir) = nano_model_dir() else { fail OcrFailure { message: "no home directory to find the ocria-nano models in" } }
+    if !file_is_there(std.path.join(dir, DETECTOR_FILE)) { fail OcrFailure { message: "ocria-nano models not found in $dir; LiteParse downloads them with `lit models pull ocria-nano`, and they have a licence of their own" } }
+    let runtime = nano_runtime(dir)
+    if named_onnx_library().is_none() && !file_is_there(runtime) { fail OcrFailure { message: "ONNX Runtime not found at $runtime; ORT_DYLIB_PATH can name another file" } }
+    dir
+}
+
+/// The table model that comes with the package.
+fn installed_table_model() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = nano_model_dir()?
+    for name in ["tablenet.onnx", "tablenet.bin"] {
+        let path = std.path.join(dir, name)
+        if file_is_there(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The configuration with the engine that LiteParse would choose where it names none.
+pub fn LiteParseConfig.with_installed_engine(c: LiteParseConfig) -> LiteParseConfig needs { std.sys.Env, std.sys.Fs } {
+    let out = c.clone()
+    if out.ocr_backend.is_none() && is_nano_installed() { out.ocr_backend = .Some(.OcriaNano) }
+    out
+}
+
+/// Loads what is in `dir`, as LiteParse does: all readers, also those that no page may need.
+priv fn load_nano_engine(dir: str) -> NanoEngine needs { OnnxRuntime, std.sys.Fs } fails { OcrFailure } {
+    let readers: Vec<NanoReader> = []
+    for group in SCRIPT_GROUPS { readers.push(load_nano_reader(dir, group)?) }
+    let settings: Option<std.json.Value> = .None
+    if text_of(std.path.join(dir, "det.meta.json")) is .Some(text) { settings = try std.json.Value.parse(text) }
+    let detector = NanoDetector { model: open_nano_model(std.path.join(dir, DETECTOR_FILE))?, threshold: number_in(settings, "thresh") ?? 0.5, join_gap: number_in(settings, "merge") ?? 0.6 }
+    NanoEngine { detector, router: open_nano_model(std.path.join(dir, "router.onnx"))?, readers, weights: cubic_table() }
+}
+
+priv fn number_in(settings: Option<std.json.Value>, name: str) -> Option<f32> {
+    let .Some(v) = settings else { return .None }
+    let n = v.get_view(name)?
+    .Some(n.as_f64()?.to_f32())
+}
+
+priv fn load_nano_reader(dir: str, group: str) -> NanoReader needs { OnnxRuntime, std.sys.Fs } fails { OcrFailure } {
+    let stem = std.path.join(dir, "rec_$group")
+    let path = "$stem.onnx"
+    if needs_unsigned_weights() && file_is_there("$stem.u8.onnx") { path = "$stem.u8.onnx" }
+    let list = "$stem.charset.json"
+    let text = try { std.sys.Fs.read_text(list)? } catch { _ => fail OcrFailure { message: "ocria-nano model files: $list can't be read" } }
+    let charset = characters_in(text) ?? fail OcrFailure { message: "ocria-nano model files: $list is not a list of texts" }
+    let settings = ReaderSettings {}
+    if text_of("$stem.meta.json") is .Some(s) { settings = ReaderSettings.from_json(s) }
+    NanoReader.new(open_nano_model(path)?, charset, settings)?
+}
+
+priv fn characters_in(text: str) -> Option<Vec<str>> {
+    let v = match (try std.json.Value.parse(text)) { .Ok(v) => v, .Err(_) => return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() { out.push(v.at_view(i)?.as_str()?) }
+    .Some(out)
+}
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } { try std.sys.Fs.read_text(path) }
+
+priv fn open_nano_model(path: str) -> OnnxModel needs { OnnxRuntime, std.sys.Fs } fails { OcrFailure } {
+    if !file_is_there(path) { fail OcrFailure { message: "ocria-nano model files: missing $path" } }
+    try { OnnxRuntime.open(path, .Shared)? } catch { e => fail OcrFailure { message: e.message.clone() } }
+}
+
+/// Whether ONNX Runtime would get other results here than elsewhere with weights that have a sign: on x86-64 without
+/// the instructions called VNNI, sums of them are cut off. There are copies of the readers with weights that have none.
+priv fn needs_unsigned_weights() -> bool needs { std.sys.Fs } { lacks_vnni(text_of("/proc/cpuinfo") ?? "") }
+
+/// The same for what Linux says about a processor. Only for x86 does it have a line with `flags`.
+priv fn lacks_vnni(info: str) -> bool {
+    for line in info.split("\n") {
+        if !line.starts_with("flags") { continue }
+        let words = words_of(line)
+        return !(words.any { w => w == "avx512_vnni" || w == "avx_vnni" })
+    }
+    false
+}

@@ -1,0 +1,86 @@
+/// The unit tests of LiteParse crates/liteparse/src/ocr/ocria/det.rs.
+namespace bloodparse;
+
+priv fn quad(x0: f32, y0: f32, x1: f32, y1: f32) -> [[f32; 2]; 4] { [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] }
+
+priv fn stacked_lines(n: u64, w: f32, h: f32) -> Vec<[[f32; 2]; 4]> { Vec.from_fn(n) { i => quad(0.0, i.to_f32() * h, w, i.to_f32() * h + h) } }
+
+test "a page of dense text has many small lines that cover it" {
+    // 40 pixels high and seen at a quarter of the size
+    assert is_dense_text(stacked_lines(500, 2000.0, 40.0), 0.25, 6000, 4000)
+    // too few
+    assert !is_dense_text(stacked_lines(100, 2000.0, 40.0), 0.25, 6000, 4000)
+    // large letters
+    assert !is_dense_text(stacked_lines(500, 2000.0, 100.0), 0.25, 6000, 4000)
+    // the small labels of a map
+    assert !is_dense_text(stacked_lines(500, 100.0, 40.0), 0.25, 6000, 4000)
+}
+
+/// What a model says of a picture of 60 by 20 pixels with one line, at columns 2 to 20 and rows 8 to 12, whose box is
+/// 20 pixels high.
+priv fn map_with_line() -> Vec<f32> {
+    let map = Vec.filled(60 * 20, 0f32)
+    for y in 8u64..12 { for x in 2u64..20 { map[y * 60 + x] = 0.9 } }
+    map
+}
+
+priv fn faint_in(map: Vec<f32>) -> Vec<[[f32; 2]; 4]> {
+    let grid = MapGrid { w: 60, h: 20, stride: 1.0, sx: 1.0, sy: 1.0 }
+    faint_boxes(map, map.map { p => p > 0.55 }, grid, [quad(0.0, 0.0, 22.0, 20.0)], ScanImage { w: 60, h: 20, ch: 3, data: Vec.filled(60 * 20 * 3, 255u8) })
+}
+
+test "a character that the model hardly sees in a line's row is a faint box" {
+    let map = map_with_line()
+    for y in 8u64..12 { map[y * 60 + 40] = 0.13 }
+    let found = faint_in(map)
+    assert found.len() == 1
+    // as high as the row, with space beside it
+    assert found[0][0][1] == 0.0 && found[0][2][1] == 20.0
+    assert found[0][0][0] < 40.0 && found[0][1][0] > 41.0
+}
+
+test "faint places off the row, on a line or as high as the row are none" {
+    let map = map_with_line()
+    map[18 * 60 + 40] = 0.2
+    map[19 * 60 + 40] = 0.2
+    map[10 * 60 + 20] = 0.2
+    for y in 0u64..20 { map[y * 60 + 50] = 0.2 }
+    assert faint_in(map).is_empty()
+}
+
+test "a place that was likely enough but no line is a faint box" {
+    let map = map_with_line()
+    for y in 8u64..12 { map[y * 60 + 40] = 0.58 }
+    assert faint_in(map).len() == 1
+}
+
+test "a box over several lines gives way to the lines" {
+    let fine = [quad(0.0, 0.0, 200.0, 10.0), quad(0.0, 10.0, 200.0, 20.0), quad(0.0, 20.0, 180.0, 30.0)]
+    assert merge_scales([quad(0.0, 0.0, 200.0, 30.0)], fine.to_vec(), 30.0) == fine.to_vec()
+}
+
+test "a heading stays whole" {
+    let heading = quad(0.0, 0.0, 400.0, 80.0)
+    let fine = [quad(0.0, 5.0, 150.0, 75.0), quad(170.0, 5.0, 400.0, 75.0), quad(0.0, 100.0, 300.0, 112.0)]
+    assert merge_scales([heading], fine.to_vec(), 30.0) == [heading, fine[2]]
+    // also if only its first word was found
+    assert merge_scales([heading], [fine[0]], 30.0) == [heading]
+}
+
+test "small lines are taken from the closer look" {
+    let fine = [quad(0.0, 2.0, 150.0, 18.0), quad(170.0, 2.0, 400.0, 18.0)]
+    assert merge_scales([quad(0.0, 0.0, 400.0, 20.0)], fine.to_vec(), 30.0) == fine.to_vec()
+}
+
+test "a heading that the closer look missed is kept" {
+    let missed = quad(0.0, 200.0, 300.0, 240.0)
+    let whole = quad(2.0, 3.0, 398.0, 78.0)
+    assert merge_scales([quad(0.0, 0.0, 400.0, 80.0), missed], [whole], 30.0) == [missed, whole]
+}
+
+test "a box that is nearly square is read along its level side" {
+    let one = quad(10.0, 10.0, 37.0, 38.0)
+    assert order_quad(one) == one
+    let upright = order_quad(quad(10.0, 10.0, 30.0, 110.0))
+    assert (upright[1][1] - upright[0][1]).abs() > (upright[1][0] - upright[0][0]).abs()
+}

@@ -25,6 +25,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   with them (`bp dump FILE --table-model MODEL`); with `--with LITEPARSE DUMP_TABLE_MODEL PDF...` those of any PDF
 - `scripts/compare_tesseract.py` compares parses with the built-in OCR; with `--with LITEPARSE PDF...` those of any PDF
   with a LiteParse build that has Tesseract
+- `scripts/compare_ocria.py` compares the OCR engine ocria-nano with made-up models, on made-up pictures and in parses
+  (`bp dump PICTURE --ocria`); with `--with LITEPARSE DUMP_OCRIA FILE...` on any PDF or picture
 - `scripts/compare_office.py` compares how files other than PDFs are read, with a stand-in for LibreOffice
   (`scripts/office_stand_in.sh`); with `--with LITEPARSE FILE...` those of any file with a LiteParse build and the real one
 - `scripts/compare_pictures.py` compares the PDFs made of picture files (`bp dump FILE --picture-pdf`); with
@@ -57,9 +59,10 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - What PDFium drew before changes later pictures a little, even in a document opened again. So the pictures for the
   table model are drawn when LiteParse draws them, which during OCR is between those for OCR.
 
-## Table models
-- LlamaIndex's weights (OCRia-nano) aren't open source. Never add them, their config or their output to the repository,
-  and don't add a command that downloads them. `scripts/make_table_model.py` makes the weights for the checks.
+## Table and OCR models
+- LlamaIndex's weights (OCRia-nano) aren't open source. Never add them, their config, their lists of characters or their
+  output to the repository, and don't add a command that downloads them. `scripts/make_table_model.py` and
+  `scripts/make_ocria_models.py` make those for the checks.
 - `onnx_runtime.blood` finds the functions of ONNX Runtime by their place in its table (API version 8). Check a new
   one against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
 
@@ -99,14 +102,16 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
   `fixtures/pictures` is made-up picture files (from `scripts/make_pictures.py`) and what LiteParse makes of them (saved
   with `scripts/compare_pictures.py --save` and `scripts/dump_picture_pdf.rs`).
   Never edit any of them to make a check pass.
+- `fixtures/ocria` is what LiteParse reads with the made-up models of `scripts/make_ocria_models.py` (saved with
+  `scripts/compare_ocria.py --save`).
 - `tessdata_files.blood` is written by `scripts/gen_tessdata_files.py`. The settings in `scripts/build_tesseract.sh` are
   those of the crate tesseract-rs; others can change what is read.
 - `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
   four checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
   `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.
-- `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`, and `file_signatures.blood` by
-  `scripts/gen_signatures.py`. Text rules work on
+- `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`, `file_signatures.blood` by
+  `scripts/gen_signatures.py`, and `bidi_tables.blood` by `scripts/gen_bidi_tables.py`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.
 - The reference builds with `cargo build --release -p liteparse --no-default-features`, with
   `PDFIUM_LIB_PATH` and `PDFIUM_INCLUDE_PATH` set to the full paths of `vendor/lib` and `vendor/include`. For
-  `scripts/compare_tesseract.py`, add `--features tesseract`.
+  `scripts/compare_tesseract.py`, add `--features tesseract`, and for `scripts/compare_ocria.py`, `--features ocria-nano`.
