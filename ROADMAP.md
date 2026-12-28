@@ -215,5 +215,9 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       2024) plain text took 0.73 to 0.90 times as long as LiteParse, where it took 0.92 to 1.18 times before. For 57 of
       the CUAD contracts in turn it took 0.70 to 0.73 times as long, before 1.03. What it gives didn't change. Markdown
       of the 10-K takes 0.96 times as long as LiteParse, before 1.19
+- [x] A test of accuracy: words, reading order and tables on 1,788 real pages with known answers, for bloodparse, LiteParse
+      and four other programs (`scripts/accuracy.py`, [docs/accuracy.md](docs/accuracy.md)). It finds the most words, and
+      scores the same as LiteParse. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns
+      close together read across
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)

@@ -46,6 +46,10 @@ the short version.
   compares with what LiteParse's WebAssembly package gave; with `--with DIR PDF...` with a build of it
 - `scripts/benchmark.py` measures speed, memory, size and build times against LiteParse and writes the table in
   `BENCHMARKS.md` (about 45 minutes, on an otherwise idle machine). Don't write numbers there by hand
+- `scripts/accuracy.py --work DIR` scores words, reading order and tables on real pages with known answers, for `./bp` and any
+  other program (`--tool`), and `--worst ROW` lists the pages that lose most. Run it before and after a change that makes
+  output differ from LiteParse's on purpose; `docs/accuracy.md` has the results. `scripts/accuracy_test.py` tests the scoring.
+  Never add files of the test sets to the repository
 - `scripts/readme_images.py` draws the README's pictures in `docs/images`. Run it after the table in `BENCHMARKS.md`
   changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf`. Don't edit the pictures by hand
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
