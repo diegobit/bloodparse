@@ -29,6 +29,9 @@ fn main() {
             let all: Vec<String> = c.to_uppercase().map(|u| (u as u32).to_string()).collect();
             println!("W {} {}", c as u32, all.join(" "))
         }
+        // whether a capital sigma ends a word: it looks past these, on to a letter with a case
+        let sigma = |s: String| s.to_lowercase().ends_with('ς');
+        if sigma(format!("A{c}Σ")) && !sigma(format!("{c}Σ")) { println!("I {}", c as u32) }
     }
 }
 """
@@ -39,7 +42,7 @@ def rust_sets():
         (pathlib.Path(d) / "chars.rs").write_text(RUST)
         subprocess.run(["rustc", "-O", "chars.rs"], cwd=d, check=True)
         out = subprocess.run(["./chars"], cwd=d, check=True, capture_output=True, text=True).stdout
-    sets = {k: set() for k in "NULTW"}
+    sets = {k: set() for k in "NULTWI"}
     for line in out.splitlines():
         numbers = tuple(map(int, line[2:].split()))
         sets[line[0]].add(numbers if line[0] == "W" else numbers[0])
@@ -99,6 +102,7 @@ table("LOWER_ONLY", "The same for lowercase letters without an uppercase form.",
 table("TITLE_CASE", "The same for letters with a lowercase form that are not uppercase, such as \u01c5.", ranges(lambda c: c in sets["T"]))
 long = [(w + (0, 0))[:4] for w in sorted(sets["W"])]
 table("LONG_CAPITALS", "Letters whose uppercase form is longer than a character, each with its two or three (or 0).", long)
+table("CASE_IGNORABLE", "The same for characters that do not end a word for a capital sigma, which has another lowercase form there.", ranges(lambda c: c in sets["I"]))
 blob("AGL", "LiteParse's subset of the Adobe Glyph List: `name=code points`, sorted.", [f"{n}={hexes(t)}" for n, t in names])
 blob("LIGATURE_LETTERS", "The letters each Arabic or Hebrew presentation ligature stands for (NFKC).", sorted(hexes(l) for l in letters if len(l) > 1))
 

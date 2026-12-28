@@ -1,0 +1,101 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/headings.rs.
+namespace bloodparse;
+
+test "an entry of a table of contents ends in its page number" {
+    assert toc_entry_arabic_number("Introduction 7") == .Some(7)
+    assert toc_entry_arabic_number("1. A Fountain in the Square 1") == .Some(1)
+    assert toc_entry_arabic_number("6. For the Love of Iran . . . 41") == .Some(41)
+}
+
+test "decimals and short labels are no such entry" {
+    assert toc_entry_arabic_number("OCR-Recall3 7 94.2") == .None
+    assert toc_entry_arabic_number("Chapter 7") == .None
+    assert toc_entry_arabic_number("Section1") == .None
+}
+
+test "titles of a table of contents are known" {
+    for title in ["Contents", "Table of Contents", "table of contents", "Index"] { assert is_toc_title(title) }
+    assert !is_toc_title("Introduction")
+}
+
+priv fn stacked(texts: [str], size: f32) -> ParsedPage {
+    page_of(Vec.from_fn(texts.len()) { i => plain_line(texts[i], 50.0, 60.0 + 12.0 * i.to_f32(), size, size) })
+}
+
+test "the page numbers of a table of contents rise" {
+    assert page_is_toc(stacked(["Table of contents", "Introduction 7", "Part I: New Children 21",
+        "Part II: From Solitary 45", "Part III: Commercial 71", "Conclusion 127"], 12.0))
+    assert !page_is_toc(stacked(["OCR-Recall is 94.2", "Precision rate 89.0", "F1 score 80.4"], 9.0))
+}
+
+test "body text has the most common size" {
+    let page = page_of([
+        plain_line("Title", 50.0, 50.0, 18.0, 18.0)
+        plain_line("body line one", 50.0, 80.0, 10.0, 10.0)
+        plain_line("body line two", 50.0, 92.0, 10.0, 10.0)
+        plain_line("body line three", 50.0, 104.0, 10.0, 10.0)
+    ])
+    assert compute_body_size([page]) == 10.0
+}
+
+test "larger headings have higher levels" {
+    let page = stacked(["body text line one with plenty of content", "body text line two with plenty of content",
+        "body text line three with even more content", "body text line four with even more content"], 10.0)
+    page.projected_lines.push(plain_line("The largest heading on the page", 50.0, 20.0, 24.0, 24.0))
+    page.projected_lines.push(plain_line("A smaller heading right below it", 50.0, 40.0, 18.0, 18.0))
+    let pages = [page].to_vec()
+    let sizes = build_heading_map(pages, compute_body_size(pages))
+    assert sizes.len() == 2
+    assert sizes[0].size == 24.0 && sizes[0].level == 1
+    assert sizes[1].size == 18.0 && sizes[1].level == 2
+}
+
+test "section numbers are known by their parts" {
+    for s in ["1", "1.5", "A.2", "Sec. 2", "Ch. 3", "§4", "§"] { assert is_section_number_prefix(s) }
+    for s in ["", "IV", "A2.b", "1..2", "Chapter 3", "§ 4"] { assert !is_section_number_prefix(s) }
+}
+
+test "tags give a level as LiteParse reads them" {
+    assert parse_heading_role(" h3 ") == .Some(3)
+    assert parse_heading_role("H+01") == .Some(1)
+    for role in ["H", "H+", "H0", "H7", "H11", "P", "H1x"] { assert parse_heading_role(role).is_none() }
+}
+
+test "a bookmark names the line at its height" {
+    let outline = [
+        OutlineTarget { level: 1, title: "Nutrition", page_index: 0, y_pdf: .Some(692.0) }
+        OutlineTarget { level: 2, title: "nutrition  facts", page_index: 0, y_pdf: .None }
+    ].to_vec()
+    let line = plain_line("Nutrition Facts", 50.0, 100.0, 12.0, 12.0)
+    assert outline_heading_match(line, 792.0, outline, line.text, .None) == .Some(0)
+    assert outline_heading_match(line, 792.0, outline, line.text, .Some(0)) == .Some(1)
+    line.bbox.y = 400.0
+    assert outline_heading_match(line, 792.0, outline, line.text, .None) == .Some(1)
+    assert outline_heading_match(line, 792.0, outline, "Nutrition. It matters to all of us, and here is why.", .None) == .None
+}
+
+priv fn bold_lines() -> Vec<ProjectedLine> {
+    [
+        styled_line([("1.5. Migrant Workers", 50.0, "Arial-Bold")], 100.0, 10.0)
+        styled_line([("They came from afar.", 50.0, "Arial")], 112.0, 10.0)
+        styled_line([("Base model. Any transformer architec-", 50.0, "Arial-Bold")], 200.0, 10.0)
+        styled_line([("Figure 7", 50.0, "Arial-Bold")], 300.0, 10.0)
+        styled_line([("47.5 14", 50.0, "Arial-Bold")], 400.0, 10.0)
+        styled_line([("1.", 50.0, "Arial"), ("The dynamics", 70.0, "Arial-Bold")], 500.0, 10.0)
+    ]
+}
+
+test "a short bold line of its own is a heading" {
+    let lines = bold_lines()
+    assert looks_like_bold_heading(lines, 0, .None)
+    for i in 1..5 { assert !looks_like_bold_heading(lines, i, .Some(i - 1)) }
+    assert looks_like_numbered_bold_heading(lines, 5, .Some(4), "The dynamics")
+}
+
+test "a page set sideways is content, a stamp in the margin is not" {
+    let page = stacked(["twenty letters of it", "and twenty more here"], 10.0)
+    page.projected_lines[0].spans[0].rotation = 90.0
+    assert is_rotated_line(page.projected_lines[0]) && rotated_text_is_content(page)
+    page.projected_lines[0].text = "stamp"
+    assert !rotated_text_is_content(page)
+}

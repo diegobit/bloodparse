@@ -107,3 +107,86 @@ priv fn total_key(x: f32) -> i32 {
 
 /// Rust's `f32::total_cmp`.
 priv fn total_cmp(a: f32, b: f32) -> Ordering { total_key(a).cmp(total_key(b)) }
+
+/// `s` without the whitespace before it, as Rust's `str::trim_start` sees it.
+priv fn trim_front(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !is_whitespace(d.c) { break }
+        at += d.len
+    }
+    s[at..]
+}
+
+/// `s` without the whitespace after it.
+priv fn trim_back(s: str) -> view str {
+    let to = s.len()
+    while to > 0 {
+        let at = std.text.char_start_before(s, to)
+        if !is_whitespace(std.text.scalar_at(s, at)) { break }
+        to = at
+    }
+    s[..to]
+}
+
+priv fn trim_both(s: str) -> view str { trim_back(trim_front(s)) }
+
+priv fn is_blank(s: str) -> bool { trim_front(s).is_empty() }
+
+/// Whether the first character of `s` is a lowercase letter.
+priv fn starts_lowercase(s: str) -> bool { is_lowercase(first_char(s)) }
+
+/// The words of `s`, as Rust's `split_whitespace` finds them.
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if is_whitespace(d.c) {
+            if from < at { out.push(s[from..at].clone()) }
+            from = at + d.len
+        }
+        at += d.len
+    }
+    if from < at { out.push(s[from..at].clone()) }
+    out
+}
+
+/// Adds the lowercase form of one character, which is two for İ.
+priv fn push_lower(mut out: str, c: u32) {
+    if c == 0x130 { out.push("i\u{307}") } else { out.push_char(as_char(lower_char(c))) }
+}
+
+/// `s` in lowercase, as Rust's `str::to_lowercase`: a capital sigma at the end of a word becomes ς.
+priv fn lower_text(s: str) -> str {
+    if s.is_ascii() { return std.text.ascii_lower_str(s) }
+    let cs = to_chars(s)
+    let out = ""
+    for i in 0..cs.len() {
+        if cs[i] == 0x3A3 && has_case_before(cs, i) && !has_case_after(cs, i + 1) {
+            out.push("ς")
+        } else { push_lower(mut out, cs[i]) }
+    }
+    out
+}
+
+/// Whether the nearest character that counts, before or after a place, is a letter with a case.
+priv fn has_case_before(cs: Vec<u32>, to: u64) -> bool {
+    let i = to
+    while i > 0 && is_case_ignorable(cs[i - 1]) { i -= 1 }
+    i > 0 && is_cased(cs[i - 1])
+}
+
+priv fn has_case_after(cs: Vec<u32>, from: u64) -> bool {
+    let i = from
+    while i < cs.len() && is_case_ignorable(cs[i]) { i += 1 }
+    i < cs.len() && is_cased(cs[i])
+}
+
+priv fn is_case_ignorable(c: u32) -> bool {
+    if c < 128 { c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' } else { in_ranges(CASE_IGNORABLE, c) }
+}
+
+priv fn is_cased(c: u32) -> bool { is_lowercase(c) || is_uppercase(c) || in_ranges(TITLE_CASE, c) }

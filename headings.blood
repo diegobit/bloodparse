@@ -1,0 +1,420 @@
+/// Which lines are headings, and of what level. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/headings.rs, with the tests for turned lines from
+/// classify.rs.
+namespace bloodparse;
+
+/// How much larger than body text, in points, a heading is.
+const HEADING_SIZE_EPSILON: f32 = 0.5
+
+/// The same for a size estimated from a box, which varies by about a point.
+const ESTIMATED_HEADING_SIZE_MARGIN: f32 = 1.5
+
+const MAX_HEADING_LEVELS: u64 = 6
+
+/// Large text that repeats this often labels charts, such as "Input-Input Layer5".
+const REPEATED_HEADING_LINE_MIN: u64 = 3
+
+/// How close a line's size must be to a heading size.
+const FONT_SIZE_HEADING_TOLERANCE: f32 = 0.6
+
+/// A longer bold line is a sentence, not a heading.
+const BOLD_HEADING_MAX_CHARS: u64 = 80
+
+/// The same for a line that is larger than body text. Titles can be long; footnotes are longer.
+pub const HEADING_MAX_TEXT_CHARS: u64 = 140
+
+/// A size with at least this share of the characters of the most common one can be the body's.
+/// The largest such size is, as references and notes are smaller but may outweigh it.
+const BODY_CODOMINANT_FRACTION: f32 = 0.5
+
+/// A heading size needs this many characters in all, without spaces.
+const MIN_HEADING_TOTAL_CHARS: u64 = 10
+
+/// And this many a line, as chart legends are short.
+const MIN_HEADING_AVG_LINE_CHARS: f32 = 8.0
+
+/// And no more than this many, as large print is long.
+const MAX_HEADING_AVG_LINE_CHARS: f32 = 200.0
+
+/// And this share of letters, as axes and tables have digits.
+const MIN_HEADING_ALPHA_RATIO: f32 = 0.5
+
+/// The least height of a row, in points, when places are compared. From markdown_layout/mod.rs.
+const MIN_ROW_HEIGHT_PT: f32 = 8.0
+
+/// A font size that headings have, and their level, from 1.
+@derive(Copy, std.Json)
+pub struct HeadingSize { size: f32, level: u8 }
+
+/// Whether `s` is a section number, such as "1", "1.5", "A.2", "Sec. 2" or "§4". The leads are
+/// tried in order, so that "Chapter 3" is none: "Ch" matches first.
+pub fn is_section_number_prefix(s: str) -> bool {
+    let t = trim_both(s)
+    if t.is_empty() { return false }
+    let rest = t.to_owned()
+    if t.starts_with("§") { rest = t["§".len()..].clone() } else {
+        for lead in ["Sec.", "Sec", "Ch.", "Ch", "Chapter", "Chap.", "Chap", "Part"] {
+            if !t.starts_with(lead) { continue }
+            rest = trim_front(t[lead.len()..]).to_owned()
+            break
+        }
+    }
+    if rest.is_empty() { return true }
+    let has_digit = false
+    let after_dot = true
+    for c in to_chars(rest) {
+        if is_ascii_digit(c) {
+            has_digit = true
+            after_dot = false
+        } else if is_ascii_upper(c) || c == '.' {
+            if (c == '.') == after_dot { return false }
+            after_dot = c == '.'
+        } else { return false }
+    }
+    has_digit
+}
+
+/// Whether `text` names a source or adds a note, as below charts: often bold, never a heading.
+pub fn is_attribution_line(text: str) -> bool {
+    let t = std.text.ascii_lower_str(trim_front(text).to_owned())
+    for lead in ["source:", "sources:", "note:", "notes:", "adapted from", "reproduced from", "reprinted from",
+        "image:", "image source:", "photo:", "photo credit:", "credit:", "caption:"] {
+        if t.starts_with(lead) { return true }
+    }
+    false
+}
+
+/// Whether `text` starts a caption, such as "Figure 7", "Table 3:" or "Equation (4)".
+pub fn is_caption_line(text: str) -> bool {
+    let cs = to_chars(trim_front(text))
+    let end: u64 = 0
+    while end < cs.len() && (is_alphabetic(cs[end]) || cs[end] == '.') { end += 1 }
+    match std.text.ascii_lower_str(from_chars(cs[..end])) {
+        "figure" | "figures" | "fig." | "fig" | "table" | "tables" | "tab." | "tab" | "equation" | "eq." | "eq"
+            | "scheme" | "chart" | "plate" | "photo" | "algorithm" | "listing" => {}
+        _ => return false
+    }
+    while end < cs.len() && is_whitespace(cs[end]) { end += 1 }
+    if end == cs.len() { return false }
+    match cs[end] {
+        'I' | 'V' | 'X' | 'L' | 'C' => true
+        '(' => end + 1 < cs.len() && is_ascii_digit(cs[end + 1])
+        c => is_ascii_digit(c)
+    }
+}
+
+/// The end of the text before a line's trailing page number, which starts at `tail`: over
+/// spaces and dots. `.None` without a space, as in "94.2".
+priv fn before_leader(cs: Vec<u32>, tail: u64) -> Option<u64> {
+    let end = tail
+    let spaced = false
+    while end > 0 && (cs[end - 1] == '.' || is_whitespace(cs[end - 1])) {
+        end -= 1
+        if cs[end] != '.' { spaced = true }
+    }
+    if spaced { .Some(end) } else { .None }
+}
+
+/// The page number that ends a line shaped like an entry of a table of contents.
+pub fn toc_entry_arabic_number(text: str) -> Option<i32> {
+    let cs = to_chars(trim_both(text))
+    let tail = cs.len()
+    while tail > 0 && is_ascii_digit(cs[tail - 1]) { tail -= 1 }
+    if tail == cs.len() || cs.len() - tail > 4 { return .None }
+    let end = before_leader(cs, tail)?
+    // enough letters that "Chapter 7" stays a heading
+    if count_letters(cs[..end]) < 8 || is_ascii_digit(cs[end - 1]) { return .None }
+    let n: i32 = 0
+    for c in cs[tail..] { n = n * 10 + ((c - '0').to_i32()) }
+    .Some(n)
+}
+
+priv fn count_letters(cs: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in cs {
+        if is_alphabetic(c) { n += 1 }
+    }
+    n
+}
+
+/// The same for either kind of number: "Author's Note ... ix".
+pub fn looks_like_toc_entry(text: str) -> bool {
+    if toc_entry_arabic_number(text).is_some() { return true }
+    let cs = to_chars(trim_both(text))
+    let tail = cs.len()
+    while tail > 0 && is_roman_digit(cs[tail - 1]) { tail -= 1 }
+    if cs.len() - tail < 2 || cs.len() - tail > 6 { return false }
+    let .Some(end) = before_leader(cs, tail) else { return false }
+    count_letters(cs[..end]) >= 5
+}
+
+priv fn is_roman_digit(c: u32) -> bool {
+    match c {
+        'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm' | 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M' => true
+        _ => false
+    }
+}
+
+/// Whether `text` is the title of a table of contents, which stays a heading on its page.
+pub fn is_toc_title(text: str) -> bool {
+    let t = std.text.ascii_lower_str(trim_both(text).to_owned())
+    while t.ends_with(":") {
+        let rest = t[..t.len() - 1].clone()
+        t = rest
+    }
+    match t {
+        "contents" | "table of contents" | "table of content" | "index" | "list of figures" | "list of tables"
+            | "table of figures" | "toc" => true
+        _ => false
+    }
+}
+
+/// Whether the page is a table of contents: four entries or more, whose page numbers mostly
+/// rise. The numbers of a chart don't.
+pub fn page_is_toc(page: ParsedPage) -> bool {
+    let numbers: Vec<i32> = []
+    let entries: u64 = 0
+    for line in page.projected_lines {
+        if is_rotated_line(line) { continue }
+        if toc_entry_arabic_number(line.text) is .Some(n) { numbers.push(n) } else if !looks_like_toc_entry(line.text) { continue }
+        entries += 1
+    }
+    if entries < 4 || numbers.len() < 3 { return false }
+    let rising: u64 = 0
+    for i in 1..numbers.len() {
+        if numbers[i] >= numbers[i - 1] { rising += 1 }
+    }
+    rising.to_f32() / (numbers.len() - 1).to_f32() >= 0.7
+}
+
+/// Whether a bold line in body size is a heading: short, mostly letters, not shaped like a
+/// caption, a table row or the start of a sentence, and a paragraph of its own. `prev` is the last
+/// line of the paragraph or list before it, if there is one.
+pub fn looks_like_bold_heading(lines: Vec<ProjectedLine>, i: u64, prev: Option<u64>) -> bool {
+    let line: view ProjectedLine = lines[i]
+    let text = trim_both(line.text)
+    let chars = text.char_count()
+    if text.is_empty() || chars > BOLD_HEADING_MAX_CHARS || is_caption_line(text) || is_attribution_line(text)
+        || !line_all_bold(line) || text.ends_with(".") || is_run_in(text, chars) || starts_lowercase(text)
+        || alpha_ratio(text) < 0.5 {
+        return false
+    }
+    // a table's header row, whose cells layout may have joined with runs of spaces
+    if split_cells(line).len() >= TABLE_MIN_COLUMNS || (text.to_owned().split("  ").filter { s => !is_blank(s) }).len() >= TABLE_MIN_COLUMNS {
+        return false
+    }
+    if prev is .Some(p) && continues_paragraph(lines[p], line) { return false }
+    i + 1 == lines.len() || !continues_paragraph(line, lines[i + 1]) || line_all_bold(lines[i + 1])
+}
+
+/// Whether a bold line starts a paragraph rather than heads it: "Base model. Any transformer
+/// architec-". The dot of a section number doesn't count.
+priv fn is_run_in(text: str, chars: u64) -> bool {
+    let at = match try text.find(". ") {
+        .Ok(at) => at
+        .Err(_) => try { text.find(": ")? } catch { std.NotFound { .. } => return false }
+    }
+    let after = trim_both(text[at + 2..])
+    if is_section_number_prefix(text[..at]) || !is_ascii_upper(first_char(after)) { return false }
+    let words = words_of(after).len()
+    (words >= 2 && text.ends_with("-")) || (words >= 3 && chars > 50)
+}
+
+/// Whether a line with a number as its marker is a heading, such as "1. **Foo**", and no list
+/// item. `rest` is its text after the marker, and `prev` as above.
+pub fn looks_like_numbered_bold_heading(lines: Vec<ProjectedLine>, i: u64, prev: Option<u64>, rest: str) -> bool {
+    let line: view ProjectedLine = lines[i]
+    let text = trim_both(rest)
+    if text.is_empty() || text.char_count() > BOLD_HEADING_MAX_CHARS || is_caption_line(line.text) { return false }
+    if text.ends_with(".") && (to_chars(text).filter { c => c == '.' || c == '?' || c == '!' }).len() >= 2 { return false }
+    let has_bold = false
+    for it in line.spans {
+        let cs = to_chars(trim_both(it.text))
+        if (cs.all { c => is_ascii_digit(c) || c == '.' || c == ')' || c == '(' }) { continue }
+        if is_mono_item(it) || !is_bold_item(it) { return false }
+        has_bold = true
+    }
+    has_bold && !(alpha_ratio(text) < 0.5) && !(prev is .Some(p) && continues_paragraph(lines[p], line))
+}
+
+/// The share of letters among the characters of `text` that are not spaces.
+priv fn alpha_ratio(text: str) -> f32 {
+    let (letters, all) = letter_count(text)
+    if all == 0 { 0.0 } else { letters.to_f32() / all.to_f32() }
+}
+
+/// How many letters `text` has, and how many characters that are not spaces.
+priv fn letter_count(text: str) -> (u64, u64) {
+    let letters: u64 = 0
+    let all: u64 = 0
+    for c in to_chars(text) {
+        if is_whitespace(c) { continue }
+        all += 1
+        if is_alphabetic(c) { letters += 1 }
+    }
+    (letters, all)
+}
+
+/// A line's size for finding headings.
+pub fn heading_size_of(line: ProjectedLine) -> f32 { line.heading_font_size.unwrap_or(line.dominant_font_size) }
+
+/// A size, rounded so that equal ones meet.
+priv fn size_key(size: f32) -> u32 { (size * 100.0).round().to_u32() }
+
+/// What was counted for a size.
+@derive(Copy)
+priv struct SizeCount { size: f32, lines: u64 = 0, chars: u64 = 0, letters: u64 = 0 }
+
+/// The size of the document's body text: the one most characters have, or a larger one that
+/// comes close. 0 when no line has a size.
+pub fn compute_body_size(pages: Vec<ParsedPage>) -> f32 {
+    let counts: Map<u32, SizeCount> = Map.new()
+    for page in pages {
+        for line in page.projected_lines {
+            let size = heading_size_of(line)
+            if size <= 0.0 || is_rotated_line(line) { continue }
+            let k = counts.ensure(size_key(size), SizeCount { size })
+            counts.with_value_mut(k) { mut n => n.chars += std.num.max(line.text.char_count(), 1) }
+        }
+    }
+    let most: u64 = 0
+    for n in counts.values_view() { most = std.num.max(most, n.chars) }
+    let enough = (most.to_f32() * BODY_CODOMINANT_FRACTION).to_u64()
+    let body: f32 = 0.0
+    for n in counts.values_view() {
+        if n.chars >= enough { body = body.max(n.size) }
+    }
+    body
+}
+
+/// Whether a line is large enough, and in the right place, to count for the heading sizes.
+priv fn is_large(line: ProjectedLine, body_size: f32) -> bool {
+    let margin = if line.font_size_is_estimated { ESTIMATED_HEADING_SIZE_MARGIN } else { HEADING_SIZE_EPSILON }
+    heading_size_of(line) > body_size + margin && !line.in_figure && !is_rotated_line(line) && !is_caption_line(line.text)
+}
+
+/// The document's heading sizes, largest first: those above the body's whose lines look like
+/// headings and don't repeat.
+pub fn build_heading_map(pages: Vec<ParsedPage>, body_size: f32) -> Vec<HeadingSize> {
+    let repeats: Map<str, u64> = Map.new()
+    for page in pages {
+        for line in page.projected_lines {
+            if !is_large(line, body_size) { continue }
+            let k = repeats.ensure(lower_text(collapse_whitespace(line.text)), 0)
+            repeats.with_value_mut(k) { mut n => n += 1 }
+        }
+    }
+    let counts: Map<u32, SizeCount> = Map.new()
+    for page in pages {
+        for line in page.projected_lines {
+            if !is_large(line, body_size) { continue }
+            if repeats.lookup(lower_text(collapse_whitespace(line.text))) is .Some(n) && n >= REPEATED_HEADING_LINE_MIN { continue }
+            let size = heading_size_of(line)
+            let (letters, all) = letter_count(line.text)
+            let k = counts.ensure(size_key(size), SizeCount { size })
+            counts.with_value_mut(k) { mut n =>
+                n.lines += 1
+                n.chars += all
+                n.letters += letters
+            }
+        }
+    }
+    let sizes: Vec<f32> = []
+    for n in counts.values_view() {
+        let per_line = n.chars.to_f32() / n.lines.to_f32()
+        if n.chars >= MIN_HEADING_TOTAL_CHARS && per_line >= MIN_HEADING_AVG_LINE_CHARS
+            && per_line <= MAX_HEADING_AVG_LINE_CHARS && n.letters.to_f32() / n.chars.to_f32() >= MIN_HEADING_ALPHA_RATIO {
+            sizes.push(n.size)
+        }
+    }
+    sizes.sort_by { a, b => total_cmp(b, a) }
+    sizes.truncate(MAX_HEADING_LEVELS)
+    Vec.from_fn(sizes.len()) { i => HeadingSize { size: sizes[i], level: (i + 1).to_u8() } }
+}
+
+/// The level of a line in `size`, if headings have that size.
+pub fn heading_level_for(size: f32, sizes: Vec<HeadingSize>) -> Option<u8> {
+    for h in sizes {
+        if (size - h.size).abs() < FONT_SIZE_HEADING_TOLERANCE { return .Some(h.level) }
+    }
+    .None
+}
+
+/// The level that the PDF's own tags give a line, which counts before anything else.
+pub fn struct_heading_level(line: ProjectedLine, nodes: Vec<StructNode>) -> Option<u8> {
+    let mcid = line.mcid?
+    for node in nodes {
+        if node.mcids.contains(mcid) && parse_heading_role(node.role) is .Some(level) { return .Some(level) }
+    }
+    .None
+}
+
+/// The level in a tag from "H1" to "H6". As Rust reads numbers, "H+01" is one too.
+priv fn parse_heading_role(role: str) -> Option<u8> {
+    let t = trim_both(role)
+    if !t.starts_with("H") && !t.starts_with("h") { return .None }
+    let from: u64 = if t.len() > 2 && t.byte(1) == '+' { 2 } else { 1 }
+    if !is_digits(t[from..]) { return .None }
+    while from + 1 < t.len() && t.byte(from) == '0' { from += 1 }
+    let n = t.byte(from) - '0'
+    if from + 1 == t.len() && n >= 1 && n <= 6 { .Some(n) } else { .None }
+}
+
+/// The bookmark that points at a line and names it, as its place in `outline`, which holds the
+/// page's own. One that points outside the page, or at no height, may name any line on it.
+/// `exclude` leaves one out, to see whether another starts within a long title.
+pub fn outline_heading_match(line: ProjectedLine, page_height: f32, outline: Vec<OutlineTarget>, text: str, exclude: Option<u64>) -> Option<u64> {
+    if outline.is_empty() { return .None }
+    let name = normalize_outline_text(text)
+    if name.is_empty() { return .None }
+    let name_len = name.char_count()
+    let sentences = std.text.count(name, ". ")
+    if sentences >= 2 { return .None }
+    let tolerance = line.bbox.height.max(MIN_ROW_HEIGHT_PT) * 1.5
+    for i in 0..outline.len() {
+        if exclude == .Some(i) { continue }
+        let title = normalize_outline_text(outline[i].title)
+        if title.is_empty() { continue }
+        if outline[i].y_pdf is .Some(y) {
+            let top = page_height - y
+            if !(top < 0.0 || top > page_height) && !((top - line.bbox.y).abs() <= tolerance) { continue }
+        }
+        // a line much longer than the title, or with a sentence after it, only starts alike
+        let title_len = title.char_count()
+        if name_len > std.num.max(title_len * 3, 120) || (sentences == 1 && name_len > title_len + 15) { continue }
+        if name.starts_with(title) || title.starts_with(name) { return .Some(i) }
+    }
+    .None
+}
+
+/// `s` in lowercase with single spaces, to compare a bookmark's title with a line.
+pub fn normalize_outline_text(s: str) -> str {
+    let out = ""
+    for word in words_of(s) {
+        if !out.is_empty() { out.push(" ") }
+        for c in to_chars(word) { push_lower(mut out, c) }
+    }
+    out
+}
+
+/// Whether a line is turned, as stamps in the margin are. Such lines count for no size.
+pub fn is_rotated_line(line: ProjectedLine) -> bool { line.spans.any { it => is_sideways(it.rotation) } }
+
+/// Whether text at `rotation` degrees is more than about 5° off the horizontal, either way up.
+priv fn is_sideways(rotation: f32) -> bool {
+    let r = rotation.abs() % 360.0
+    !(r < 5.0 || (r >= 175.0 && r <= 185.0) || (r >= 355.0 && r <= 360.0))
+}
+
+/// Whether the page's turned lines are its content, such as a table set sideways: they have 30%
+/// or more of its characters.
+pub fn rotated_text_is_content(page: ParsedPage) -> bool {
+    let rotated: u64 = 0
+    let all: u64 = 0
+    for line in page.projected_lines {
+        let n = ink_count(line.text)
+        all += n
+        if is_rotated_line(line) { rotated += n }
+    }
+    all > 0 && rotated * 10 >= all * 3
+}

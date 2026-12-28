@@ -1,0 +1,108 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/inline.rs.
+namespace bloodparse;
+
+test "bold words in a line are marked" {
+    let line = styled_line([("regular text with", 50.0, "Arial"), ("bold word", 200.0, "Arial-Bold")], 100.0, 10.0)
+    assert render_line_inline(line) == "regular text with **bold word**"
+}
+
+test "a line all in bold is marked once" {
+    let line = styled_line([("first", 50.0, "Arial-Bold"), ("second", 100.0, "Arial-Bold")], 100.0, 10.0)
+    assert render_line_inline(line) == "**first second**"
+}
+
+test "escapes leave formulas alone but not prices" {
+    assert escape_inline(r"where $x_{i}\in \mathbb{R}$ and a*b") == r"where $x_{i}\in \mathbb{R}$ and a\*b"
+    assert escape_inline("costs $$5 to $$10 a*b") == r"costs $5 to $10 a\*b"
+    assert escape_inline("$$ x*1$$") == r"$ x\*1$"
+    assert escape_inline(r"M×$\mathbb{R}$3") == r"M×$\mathbb{R}$3"
+}
+
+test "an underscore within a word needs no escape" {
+    assert escape_inline("abc_compliance@example.com") == "abc_compliance@example.com"
+    assert escape_inline("snake_case and x_1") == "snake_case and x_1"
+    assert escape_inline("_lead and trail_ and __init__") == r"\_lead and trail\_ and \_\_init\_\_"
+}
+
+test "a line's own stars are escaped" {
+    assert render_line_inline(styled_line([("5*4=20", 50.0, "Arial")], 100.0, 10.0)) == r"5\*4=20"
+}
+
+test "a table cell keeps its columns, also in a formula" {
+    assert escape_table_cell(r"a|b \ $|x|$") == r"a\|b \\ $\|x\|$"
+}
+
+test "each style in a line has its marks" {
+    let line = styled_line([("italic", 50.0, "Arial-Italic"), ("plain", 100.0, "Arial"), ("bold", 150.0, "Arial-Bold")], 100.0, 10.0)
+    assert render_line_inline(line) == "*italic* plain **bold**"
+}
+
+priv fn linked(text: str, font: str, url: str) -> str {
+    let line = styled_line([(text.clone(), 50.0, font.clone())], 100.0, 10.0)
+    line.spans[0].link = .Some(url.clone())
+    render_line_inline(line)
+}
+
+test "a link wraps its own words, outside emphasis" {
+    let line = styled_line([("see", 50.0, "Arial"), ("the docs", 150.0, "Arial")], 100.0, 10.0)
+    line.spans[1].link = .Some("https://example.com/docs")
+    assert render_line_inline(line) == "see [the docs](https://example.com/docs)"
+    assert linked("cite", "Arial-Italic", "https://example.com/p.pdf") == "[*cite*](https://example.com/p.pdf)"
+    assert linked("link", "Arial", "https://example.com/a b") == "[link](<https://example.com/a b>)"
+}
+
+priv fn continued(first: str, raw: str, inline: str) -> str {
+    let text = first.clone()
+    append_inline_continuation(mut text, raw, inline)
+    text
+}
+
+test "emphasis goes on over a line break" {
+    assert continued("hallucinogen. *South African Network on*", "Drug Use (2014)", "*Drug Use (2014)*")
+        == "hallucinogen. *South African Network on Drug Use (2014)*"
+    assert continued("**Bold start**", "ends here", "**ends here** plain") == "**Bold start ends here** plain"
+    assert continued("**a\0**", "b", "**b**") == "**a\0 b**"
+    assert continued("**", "b", "**b**") == "** **b**"
+    assert continued("**bold**", "italic", "*italic*") == "**bold** *italic*"
+    assert continued(r"price 5\*", "x", "*x*") == r"price 5\* *x*"
+}
+
+test "a struck word has its marks outside others" {
+    let line = styled_line([("keep this", 50.0, "Arial"), ("removed", 150.0, "Arial")], 100.0, 10.0)
+    line.spans[1].strike = true
+    assert render_line_inline(line) == "keep this ~~removed~~"
+    let bold = styled_line([("gone", 50.0, "Arial-Bold")], 100.0, 10.0)
+    bold.spans[0].strike = true
+    assert render_line_inline(bold) == "~~**gone**~~"
+}
+
+priv fn mono(text: str) -> str { render_line_inline(styled_line([(text.clone(), 50.0, "Courier")], 100.0, 10.0)) }
+
+test "code is not escaped" {
+    let line = styled_line([("call", 50.0, "Arial"), ("get_user_id", 100.0, "Courier"), ("now", 200.0, "Arial")], 100.0, 10.0)
+    assert render_line_inline(line) == "call `get_user_id` now"
+    let path = styled_line([("open", 50.0, "Arial"), (r"C:\Program\bin", 100.0, "Courier"), ("next", 200.0, "Arial")], 100.0, 10.0)
+    assert render_line_inline(path) == r"open `C:\Program\bin` next"
+    assert mono("a_b*c") == "`a_b*c`"
+}
+
+test "code with backticks gets longer marks" {
+    assert mono("a`b") == "`` a`b ``"
+    assert mono("a``b") == "``` a``b ```"
+}
+
+test "a link goes on over a line break" {
+    let first = "The packing list is in the [official](https://example.com/h)"
+    assert continued(first, "camp handbook for this year.", "[camp handbook](https://example.com/h) for this year.")
+        == "The packing list is in the [official camp handbook](https://example.com/h) for this year."
+}
+
+test "links to different addresses stay apart" {
+    assert continued("See [one](https://a.example)", "two here", "[two](https://b.example) here")
+        == "See [one](https://a.example) [two](https://b.example) here"
+}
+
+test "a bracket in the text is not taken for a link" {
+    assert continued("[note] see [docs](https://a.example)", "x] y", "[x] y [z](https://a.example)")
+        == "[note] see [docs](https://a.example) [x] y [z](https://a.example)"
+}

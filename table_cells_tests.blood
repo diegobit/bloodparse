@@ -1,0 +1,84 @@
+/// Ported from the tests of the same functions in LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs.
+namespace bloodparse;
+
+/// A run in 10 pt with a box for each word: its text, x and width.
+priv fn run_with_words(words: [(str, f32, f32)]) -> TextItem {
+    let last = words[words.len() - 1]
+    let text = std.text.join(words.to_vec().map { w => w.0.clone() }, " ")
+    let it = text_item(text, words[0].1, 0.0, last.1 + last.2 - words[0].1, 10.0)
+    it.font_size = .Some(10.0)
+    for w in words { it.words.push(WordBox { text: w.0.clone(), x: w.1, y: 0.0, width: w.2, height: 10.0 }) }
+    it
+}
+
+priv fn piece_texts(it: TextItem) -> Vec<str> { split_span_at_gutters(it).map { p => p.text.clone() } }
+
+test "a row read as one run splits at its columns" {
+    let row = run_with_words([("Merge", 172.5, 18.3), ("Method", 192.5, 21.9), ("H6", 226.6, 8.6), ("(Avg.)", 237.0, 18.1), ("ARC", 263.5, 14.5)])
+    assert piece_texts(row) == ["Merge Method", "H6 (Avg.)", "ARC"]
+}
+
+test "justified prose does not split" {
+    let prose = run_with_words([("may", 306.1, 19.0), ("not", 327.8, 14.1), ("be", 344.6, 10.4), ("as", 357.8, 9.2),
+        ("crucial.", 369.7, 32.7), ("Thus,", 405.8, 24.8), ("we", 433.3, 12.8)])
+    assert piece_texts(prose).len() == 1
+}
+
+test "a run without word boxes stays whole" {
+    let it = run_with_words([("A", 0.0, 5.0), ("B", 20.0, 5.0), ("C", 26.0, 5.0)])
+    it.words.clear()
+    assert piece_texts(it) == ["A B C"]
+}
+
+test "one space closed by kerning does not make gaps of the others" {
+    let it = run_with_words([("wide", 100.0, 20.0), ("gap", 120.1, 15.0), ("then", 138.5, 18.0), ("normal", 159.9, 25.0)])
+    assert piece_texts(it).len() == 1
+}
+
+test "two words have no gap to compare theirs with" {
+    assert piece_texts(run_with_words([("Added", 60.3, 24.1), ("Relative", 118.0, 31.1)])) == ["Added Relative"]
+}
+
+priv fn cell_texts(line: ProjectedLine) -> Vec<str> { split_cells(line).map { c => c.text.clone() } }
+
+test "a wide gap starts a cell, a narrow one does not" {
+    assert cell_texts(line_with_spans([("A", 50.0), ("B", 150.0), ("C", 250.0)], 100.0, 10.0)) == ["A", "B", "C"]
+    assert cell_texts(line_with_spans([("Hello", 50.0), ("world", 80.0)], 100.0, 10.0)) == ["Hello world"]
+}
+
+test "a cell knows its items" {
+    let cells = split_cells(line_with_spans([("a", 50.0), ("b", 58.0), ("c", 250.0)], 100.0, 10.0))
+    assert cells.len() == 2
+    assert cells[0].text_item_indices == [0, 1]
+    assert cells[1].text_item_indices == [2]
+}
+
+priv fn run_of(move rows: Vec<Vec<Cell>>) -> TableRun { TableRun { start: 0, end: 2, body_start: 0, block: .Table { header: .None, rows } } }
+
+test "the share of text that a table keeps" {
+    let lines = [
+        plain_line("Model Capacity", 10.0, 10.0, 12.0, 10.0)
+        plain_line("50D 5,000 @ 24 2,270 @ 600 26-79", 10.0, 25.0, 12.0, 10.0)
+    ].to_vec()
+    let whole = run_of([[Cell.of("Model"), Cell.of("Capacity")], [Cell.of("50D"), Cell.of("5,000 @ 24 2,270 @ 600 26-79")]])
+    assert run_text_kept(whole, lines) == .Some(1.0)
+    let partial = run_of([[Cell.of("Model")], [Cell.of("50D")]])
+    assert run_text_kept(partial, lines).unwrap_or(1.0) < TABLE_MIN_TEXT_KEPT
+}
+
+test "words and texts split at the columns below them" {
+    let words = run_with_words([("one", 0.0, 15.0), ("two", 18.0, 15.0), ("three", 60.0, 20.0)]).words
+    assert split_words_at_x_anchors(words, [60.0], 6.0, true) == .Some(["one two", "three"])
+    assert split_words_at_x_anchors(words, [18.0], 6.0, false) == .Some(["one", "two three"])
+    assert split_words_at_x_anchors(words, [18.0], 6.0, true).is_none()
+    assert split_words_at_x_anchors(words, [40.0], 6.0, false).is_none()
+    assert split_text_at_x_anchors("ab cd", 0.0, 50.0, [22.0]) == .Some(["ab", "cd"])
+    assert split_text_at_x_anchors("abcd", 0.0, 50.0, [22.0]).is_none()
+}
+
+test "a row of labels has words in nearly every column" {
+    assert is_column_label_row([Cell.of("Name"), Cell.of("2023")])
+    assert !is_column_label_row([Cell.of("Name"), Cell.of("2.28")])
+    assert !is_column_label_row([Cell.of("Name"), Cell.of("")])
+}

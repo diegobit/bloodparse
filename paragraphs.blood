@@ -1,0 +1,250 @@
+/// Which lines belong to one paragraph, and how their texts join. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/paragraphs.rs.
+namespace bloodparse;
+
+/// A gap of more than this many line heights ends a paragraph.
+const PARAGRAPH_GAP_MULTIPLIER: f32 = 1.5
+
+/// How much font sizes may differ within a paragraph when one is only estimated from a box,
+/// which varies by about a point with the letters in it.
+const ESTIMATED_SIZE_TOLERANCE: f32 = 1.5
+
+/// The same for known sizes. Tight, so a caption in 12 pt does not swallow a heading in 14 pt.
+const REAL_SIZE_TOLERANCE: f32 = 0.5
+
+/// The most that sizes may differ, as a ratio, between two lines of one sentence.
+const MID_SENTENCE_SIZE_RATIO: f32 = 1.35
+
+/// How far apart, in points, two indents can be and still count as one.
+const INDENT_TOLERANCE: f32 = 6.0
+
+/// Makes one space of each run of whitespace. Layout pads its text to line up columns.
+pub fn collapse_whitespace(s: str) -> str { std.text.join(words_of(s), " ") }
+
+/// Whether `prev` stops in mid-sentence and `cur` starts in lowercase.
+priv fn runs_on(prev: ProjectedLine, cur: ProjectedLine) -> bool {
+    !is_closing(last_char(trim_back(prev.text))) && starts_lowercase(trim_front(cur.text))
+}
+
+/// Characters after which a line is not taken to run on.
+priv fn is_closing(c: u32) -> bool {
+    match c {
+        '.' | '!' | '?' | ':' | ';' | '”' | '"' | ')' | ']' | '。' | '』' | '」' => true
+        _ => false
+    }
+}
+
+/// Whether `text` ends in a dash that stands apart, so that more must follow.
+priv fn ends_open_dash(text: str) -> bool {
+    let t = trim_back(text)
+    let end = last_char(t)
+    (end == '-' || end == '–' || end == '—') && is_whitespace(char_before_last(t))
+}
+
+/// The character before the last one, or 0.
+priv fn char_before_last(s: str) -> u32 {
+    if s.is_empty() { return 0 }
+    last_char(s[..std.text.char_start_before(s, s.len())])
+}
+
+/// Whether `text` starts with a clause number of several levels, such as "22.1.1 USA Climbing".
+/// A lowercase word after it means a decimal number in a sentence instead.
+priv fn starts_with_clause_number(text: str) -> bool {
+    let words = words_of(text)
+    if words.len() < 2 || starts_lowercase(words[1]) { return false }
+    let end = words[0].len()
+    while end > 0 && words[0].byte(end - 1) == '.' { end -= 1 }
+    let number = words[0][..end].clone()
+    let parts = number.split(".")
+    parts.len() >= 2 && (parts.all { p => p.len() <= 4 && is_digits(p) })
+}
+
+/// Whether `text` starts with a step number, such as "1 Place your Villager".
+priv fn starts_with_step_number(text: str) -> bool {
+    let words = words_of(text)
+    words.len() >= 2 && words[0].len() <= 2 && is_digits(words[0])
+        && is_uppercase(first_char(words[1]))
+}
+
+/// Whether `s` is ASCII digits, and at least one.
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn is_same_size(prev: ProjectedLine, cur: ProjectedLine) -> bool {
+    let tolerance = if prev.font_size_is_estimated || cur.font_size_is_estimated { ESTIMATED_SIZE_TOLERANCE } else { REAL_SIZE_TOLERANCE }
+    !((prev.dominant_font_size - cur.dominant_font_size).abs() > tolerance)
+}
+
+/// Whether `text` ends in a word cut by a hyphen (`architec-`), unlike a list marker (`-`) or a
+/// range of numbers (`5-`).
+pub fn ends_hyphenated(text: str) -> bool {
+    let t = trim_back(text)
+    t.ends_with("-") && is_alphabetic(char_before_last(t))
+}
+
+/// Whether `text` ends in a hyphen right after a letter or digit (`pyridine-3-`), so that the
+/// same word goes on in the next line.
+pub fn ends_open_hyphen(text: str) -> bool {
+    let t = trim_back(text)
+    t.ends_with("-") && is_alphanumeric(char_before_last(t))
+}
+
+/// Whether one word runs from `prev` into `cur` (`…pyridine-3-` / `carbonitrile 4a …`). It joins
+/// them whatever indent and gap say about paragraphs.
+pub fn continues_hyphen_wrap(prev: ProjectedLine, cur: ProjectedLine) -> bool {
+    if !ends_open_hyphen(prev.text) || prev.region_path != cur.region_path || !starts_lowercase(trim_front(cur.text)) {
+        return false
+    }
+    let gap = gap_between(prev, cur)
+    let height = taller(prev, cur)
+    gap >= -0.5 * height && gap <= 2.0 * height
+}
+
+/// The empty space between two lines, from one's bottom to the other's top.
+priv fn gap_between(prev: ProjectedLine, cur: ProjectedLine) -> f32 { cur.bbox.y - (prev.bbox.y + prev.bbox.height) }
+
+priv fn taller(prev: ProjectedLine, cur: ProjectedLine) -> f32 { prev.bbox.height.max(cur.bbox.height).max(1.0) }
+
+/// Whether `text` ends a sentence, perhaps with a quote or bracket after its full stop.
+pub fn ends_sentence_final(text: str) -> bool {
+    let t = trim_back(text).to_owned()
+    while !t.is_empty() {
+        match last_char(t) {
+            '"' | '\'' | ')' | ']' | '»' | '”' | '’' => {
+                let rest = t[..std.text.char_start_before(t, t.len())].clone()
+                t = rest
+            }
+            '.' | '!' | '?' => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Whether one word was cut between `prev` and `next` and the hyphen only marks the cut. A
+/// capital after it (`well-` + `Known`) means a real compound.
+pub fn is_soft_hyphen_break(prev: str, next: str) -> bool { ends_hyphenated(prev) && starts_lowercase(trim_front(next)) }
+
+/// Adds `more` to `prev`: directly, without the hyphen, when a word was cut there; directly,
+/// with it, after another hyphen; otherwise after a space. `check` is the plain text of `more`,
+/// which may have marks in it.
+pub fn dehyphenate_join(mut prev: str, check: str, more: str) {
+    if check.is_empty() { return }
+    if prev.is_empty() {
+        prev.push(more)
+        return
+    }
+    if !ends_open_hyphen(prev) {
+        prev.push(" ")
+        prev.push(more)
+        return
+    }
+    let joined = trim_back(prev).to_owned()
+    if is_soft_hyphen_break(prev, check) { drop_end(mut joined, 1) }
+    joined.push(trim_front(more))
+    prev = joined
+}
+
+/// Whether `cur` is the next line of the heading in `prev`. Unlike for a paragraph the indent
+/// doesn't count, as the lines of a centred heading differ in it.
+pub fn continues_heading(prev: ProjectedLine, cur: ProjectedLine) -> bool {
+    if (prev.anchor == .Center) != (cur.anchor == .Center) || !is_same_size(prev, cur) { return false }
+    if differ_in_bold(prev, cur) || line_all_bold(prev) != line_all_bold(cur) || prev.region_path != cur.region_path {
+        return false
+    }
+    gap_between(prev, cur) <= taller(prev, cur) * PARAGRAPH_GAP_MULTIPLIER
+}
+
+/// Whether both lines have a single style, and one is bold.
+priv fn differ_in_bold(prev: ProjectedLine, cur: ProjectedLine) -> bool {
+    line_uniform_style(prev) is .Some(p) && line_uniform_style(cur) is .Some(c) && p.bold != c.bold
+}
+
+/// Whether `cur` goes on with the paragraph of `prev`.
+pub fn continues_paragraph(prev: ProjectedLine, cur: ProjectedLine) -> bool { flows_on(prev, cur, false) }
+
+/// The same for a list item, whose later lines often start to the right of its marker.
+pub fn continues_list_item(prev: ProjectedLine, cur: ProjectedLine) -> bool { flows_on(prev, cur, true) }
+
+priv fn flows_on(prev: ProjectedLine, cur: ProjectedLine, may_hang: bool) -> bool {
+    // other anchors change from line to line in justified text
+    if (prev.anchor == .Center) != (cur.anchor == .Center) { return false }
+    let same_region = prev.region_path == cur.region_path
+    if !is_same_size(prev, cur) {
+        // OCR fits a size to each line, so one sentence may show several
+        let (a, b) = (prev.dominant_font_size, cur.dominant_font_size)
+        let ratio = a.max(b) / a.min(b).max(0.1)
+        if !(same_region && ratio <= MID_SENTENCE_SIZE_RATIO && runs_on(prev, cur)) { return false }
+    }
+    let gap = gap_between(prev, cur)
+    let height = taller(prev, cur)
+    let is_tight = same_region && gap <= height * 0.6
+    let is_final = ends_sentence_final(prev.text)
+    let bold_runs_on = is_tight && (runs_on(prev, cur) || (ends_open_dash(prev.text) && !is_final))
+    // a heading in body size stands out only by being bold
+    let all_bold = line_all_bold(cur)
+    if !bold_runs_on && (differ_in_bold(prev, cur) || line_all_bold(prev) != all_bold) { return false }
+    // a sentence may go on at the top of the next column
+    if !same_region { return runs_on(prev, cur) }
+    if !ends_open_hyphen(prev.text) && starts_with_clause_number(cur.text)
+        && (is_final || cur.indent_x + INDENT_TOLERANCE < prev.indent_x) {
+        return false
+    }
+    if !may_hang && cur.anchor == .Left && (prev.indent_x - cur.indent_x).abs() > INDENT_TOLERANCE
+        && cur.indent_x > prev.indent_x + INDENT_TOLERANCE {
+        // further right starts a new block, unless a numbered clause or an open sentence hangs
+        let hangs = is_tight && !is_final && !trim_back(prev.text).ends_with(":")
+            && (runs_on(prev, cur) || starts_with_clause_number(prev.text) || starts_with_step_number(prev.text))
+        if !hangs { return false }
+    }
+    // a bold word after a finished sentence and some space starts a new definition
+    if !may_hang && !all_bold && gap > height * 0.95 && is_final && line_starts_bold(cur) { return false }
+    gap <= height * PARAGRAPH_GAP_MULTIPLIER
+}
+
+/// A paragraph while its lines are gathered.
+pub struct ParaAccum {
+    /// The plain text, for a paragraph in one style.
+    raw: str = ""
+    /// The text as Markdown, for any other.
+    inline: str = ""
+    /// The last line added, as its place in the page's lines.
+    last: u64
+    /// Whether the text is bold and italic, while all of it agrees.
+    uniform: Option<(bool, bool)> = .None
+    /// Around all of its lines.
+    bbox: Option<Rect> = .None
+    /// The items of its lines, in reading order.
+    item_indices: Vec<u64> = []
+}
+
+/// Adds `lines[i]` to a paragraph.
+pub fn append_to_paragraph(mut p: ParaAccum, lines: Vec<ProjectedLine>, i: u64) {
+    let line: view ProjectedLine = lines[i]
+    let raw = collapse_whitespace(line.text)
+    if raw.is_empty() { return }
+    let inline = render_line_inline(line)
+    let style = plain_or_emphasis(line)
+    Rect.extend(mut p.bbox, line.bbox)
+    p.item_indices.append_cloned(line.span_item_indices)
+    p.last = i
+    if p.raw.is_empty() {
+        p.raw = raw
+        p.inline.push(inline)
+        p.uniform = style
+        return
+    }
+    append_inline_continuation(mut p.inline, raw, inline)
+    dehyphenate_join(mut p.raw, raw, raw)
+    if p.uniform != style { p.uniform = .None }
+}
+
+/// Whether a line is bold and italic, if all of it is in one style that a paragraph can have.
+priv fn plain_or_emphasis(line: ProjectedLine) -> Option<(bool, bool)> {
+    let s = line_uniform_style(line)?
+    if s.strike || s.underline || s.mono || s.sup || s.sub { .None } else { .Some((s.bold, s.italic)) }
+}

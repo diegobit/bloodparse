@@ -1,0 +1,126 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/repetition.rs.
+namespace bloodparse;
+
+test "page numbers and case do not tell repeated lines apart" {
+    assert normalize_for_repetition("Page 1 of 6") == "page # of #"
+    assert normalize_for_repetition("PAGE 12 OF 6") == "page # of #"
+    assert normalize_for_repetition("Confidential") == "confidential"
+}
+
+priv fn three_pages(header: str, footer: str) -> Vec<ParsedPage> {
+    Vec.from_fn(3) { i => header_footer_page(i + 1, header, footer.replace("#", "${i + 1}"), "Body ${i + 1}.") }
+}
+
+test "lines that repeat at the top or bottom are found" {
+    let running = compute_header_footer_set(three_pages("Acme Confidential", "Page # of 3"))
+    assert running.len() == 2
+    assert running.contains("h:acme confidential") && running.contains("f:page # of #")
+}
+
+test "a repeated page number does not remove a number at the top" {
+    let pages = three_pages("", "#")
+    pages[2].projected_lines.push(plain_line("20", 350.0, 10.0, 5.0, 36.0))
+    let running = compute_header_footer_set(pages)
+    assert running.contains("f:#")
+    let page: view ParsedPage = pages[2]
+    assert !is_running_header(page.projected_lines[3], page, running) && !is_running_footer(page.projected_lines[3], page, running)
+    assert is_running_footer(page.projected_lines[2], page, running)
+}
+
+test "a repeated line over a logo is found too" {
+    let pages = three_pages("Quarterly summary", "")
+    for i in 0..3 { pages[i].projected_lines[0].in_figure = true }
+    assert is_running_header(pages[0].projected_lines[0], pages[0], compute_header_footer_set(pages))
+}
+
+test "one page has no running lines, and the middle of pages none" {
+    assert compute_header_footer_set([header_footer_page(1, "Solo", "footer", "body")]).len() == 0
+    let pages = Vec.from_fn(3) { i => header_footer_page(i + 1, "unique header", "unique footer", "shared body text") }
+    assert !compute_header_footer_set(pages).contains("h:shared body text")
+}
+
+/// The running lines of two pages with the same lines at their top.
+priv fn running_of(head: [str]) -> Set<str> {
+    let pages = Vec.from_fn(2) { i =>
+        let page = page_of(Vec.from_fn(head.len()) { k => plain_line(head[k], 50.0, 10.0 + k.to_f32() * 12.0, 10.0, 10.0) })
+        page.projected_lines.push(plain_line("Body text ${i + 1}", 50.0, 300.0, 10.0, 10.0))
+        page.page_number = i + 1
+        page
+    }
+    compute_header_footer_set(pages)
+}
+
+test "a letterhead stays, but its page number goes" {
+    assert running_of(["ACME SUPPLY CO", "Invoice No ACME-00042", "Invoice Date 2026-07-21", "Terms Net 30",
+        "Please Pay From Invoice And Remit To:"]).len() == 0
+    let running = running_of(["ACME SUPPLY CO", "Invoice No ACME-00042", "Invoice Date 2026-07-21", "Terms Net 30", "Page 1 of 2"])
+    assert running.len() == 1 && running.contains("h:page # of #")
+}
+
+test "three repeated lines still go" {
+    assert running_of(["Acme Corp", "Quarterly Report", "Confidential"]).len() == 3
+}
+
+test "words that only running lines have" {
+    for s in ["http://example.com/foo", "www.nature.com/scientificreports/", "Please cite this article in press as: ...",
+        "Page 12 of 24", "9", "© 2023 Acme Corp", "Cell Chemical Biology 24, 1–9, November 16, 2017"] {
+        assert matches_chrome_pattern(s)
+    }
+    for s in ["The quick brown fox jumps over the lazy dog.", "Introduction", "Acme Annual Report 2023",
+        "SERFF Tracking #: FBLB-134215544 State Tracking #: Company Tracking #: MS-2024-07"] {
+        assert !matches_chrome_pattern(s)
+    }
+}
+
+test "a date is no range of pages" {
+    assert !has_digit_range("Filed 2024-07")
+    assert !has_digit_range("Generated 2025-01-23")
+    assert has_digit_range("Vol 24, 1-9, 2017")
+}
+
+/// The running lines of one page, from each line's text, y and size.
+priv fn chrome_of(lines: [(str, f32, f32)]) -> Vec<u64> {
+    let all = Vec.from_fn(lines.len()) { i => plain_line(lines[i].0, 50.0, lines[i].1, lines[i].2, lines[i].2) }
+    detect_single_page_chrome(page_of(all), 10.0).items_view().to_vec()
+}
+
+test "an address at the top or a citation at the bottom goes" {
+    assert chrome_of([("www.nature.com/scientificreports/", 20.0, 10.0), ("Main Body Title", 200.0, 14.0),
+        ("Body prose line one.", 220.0, 10.0), ("Body prose line two.", 232.0, 10.0)]) == [0]
+    assert chrome_of([("Body line.", 300.0, 10.0), ("More body.", 312.0, 10.0),
+        ("Cell Chemical Biology 24, 1–9, November 16, 2017", 770.0, 10.0)]) == [2]
+}
+
+test "a title, or an address close to the text, stays" {
+    assert chrome_of([("My Important Document", 30.0, 18.0), ("Author Name", 60.0, 10.0), ("Body prose here.", 200.0, 10.0)]).is_empty()
+    assert chrome_of([("http://example.com/foo", 20.0, 10.0), ("Body line right after.", 32.0, 10.0), ("Continuing body.", 44.0, 10.0)]).is_empty()
+}
+
+test "a list of references at the top stays" {
+    let lines = [plain_line("References", 50.0, 20.0, 16.0, 16.0)].to_vec()
+    for k in 0..12 { lines.push(plain_line("[${k + 1}] https://example.org/ref/$k", 50.0, 46.0 + 17.0 * k.to_f32(), 14.0, 11.0)) }
+    assert detect_single_page_chrome(page_of(lines), 11.0).len() == 0
+}
+
+test "two running lines close to each other go together" {
+    assert chrome_of([("https://doi.org/10.1000/xyz", 20.0, 10.0), ("Downloaded from https://example.org", 31.0, 10.0),
+        ("Main Body Title", 200.0, 14.0), ("Body prose line one.", 220.0, 10.0)]).len() == 2
+}
+
+test "line numbers in the margin go, also when they start again" {
+    let lines: Vec<ProjectedLine> = []
+    let values: [u64; 8] = [5, 10, 15, 20, 5, 10, 15, 20]
+    for i in 0..8 {
+        let y = 50.0 + 55.0 * i.to_f32()
+        let width: f32 = if values[i] < 10 { 3.0 } else { 6.0 }
+        let number = plain_line("${values[i]}", 113.0 - width, y + 4.0, 5.0, 5.0)
+        number.bbox.width = width
+        lines.push(number)
+        let body = plain_line("CARINA consists of a collection of hydrographic cruises", 122.0, y, 10.7, 10.7)
+        body.bbox.width = 350.0
+        lines.push(body)
+    }
+    let found = detect_single_page_chrome(page_of(lines), 10.7)
+    assert found.len() == 8
+    for i in 0..8 { assert found.contains(i * 2) }
+}

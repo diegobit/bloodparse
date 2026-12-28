@@ -1,0 +1,153 @@
+/// List markers. Ported from LiteParse crates/liteparse/src/markdown_layout/lists.rs.
+namespace bloodparse;
+
+/// About one step of indent, in points: how much deeper a nested list sits.
+pub const LIST_INDENT_STEP_PT: f32 = 12.0
+
+/// How many lines may lie between two items of one lettered list.
+const ORDERED_RUN_MAX_LINE_GAP: u64 = 12
+
+/// How far apart, in points, their indents may be.
+const ORDERED_RUN_INDENT_TOL_PT: f32 = 8.0
+
+/// A line's list marker, and the text after it.
+pub struct ListMarker { ordered: bool, marker: str, rest: str }
+
+/// Bullets, rare enough at the start of a line of prose. U+F0B7 is the bullet of the Symbol
+/// font, as Word and Adobe write it. PDFium turns some dashes into `-`.
+priv fn is_bullet(c: u32) -> bool {
+    match c {
+        '•' | '·' | '◦' | '▪' | '▸' | '▶' | '●' | '○' | '■' | '□' | '\u{F0B7}' | '-' | '–' | '—' => true
+        _ => false
+    }
+}
+
+/// The marker at the start of `text`: a bullet, or a number of up to three digits with `.` or
+/// `)`, and a space after it. Letters need their neighbours: see `detect_ordered_list_lines`.
+pub fn parse_list_marker(text: str) -> Option<ListMarker> {
+    let t = trim_front(text)
+    let first = first_char(t)
+    let end: u64 = 0
+    if is_bullet(first) { end = std.text.decode_char(t, 0).len } else {
+        while end < t.len() && std.text.is_ascii_digit(t.byte(end)) { end += 1 }
+        if end == 0 || end > 3 || end == t.len() || (t.byte(end) != '.' && t.byte(end) != ')') { return .None }
+        end += 1
+    }
+    if !is_whitespace(first_char(t[end..])) { return .None }
+    .Some(ListMarker { ordered: !is_bullet(first), marker: t[..end].clone(), rest: trim_front(t[end..]).to_owned() })
+}
+
+// One "a." or "i." alone could be an initial ("J. Smith") or a section ("A. Background"). A list
+// has them in sequence from the first, at one indent.
+
+@derive(Copy, Eq)
+priv enum MarkerKind { AlphaLower, AlphaUpper, RomanLower, RomanUpper }
+
+@derive(Copy)
+priv struct MarkerValue { kind: MarkerKind, value: u32 }
+
+/// The value of a lowercase Roman numeral.
+priv fn roman_value(s: str) -> Option<u32> {
+    let total: i64 = 0
+    let prev: i64 = 0
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let v: i64 = match s.byte(i) {
+            'i' => 1
+            'v' => 5
+            'x' => 10
+            'l' => 50
+            'c' => 100
+            'd' => 500
+            'm' => 1000
+            _ => return .None
+        }
+        if v < prev { total -= v } else {
+            total += v
+            prev = v
+        }
+    }
+    if total > 0 { .Some(total.to_u32()) } else { .None }
+}
+
+/// What a marker's letters may count: "i" is the ninth letter or the first Roman numeral.
+priv fn marker_values(body: str) -> Vec<MarkerValue> {
+    let out: Vec<MarkerValue> = []
+    let cs = to_chars(body)
+    let lower = cs.all { c => is_ascii_lower(c) }
+    if !lower && !(cs.all { c => is_ascii_upper(c) }) { return out }
+    if cs.len() == 1 {
+        out.push(if lower { MarkerValue { kind: .AlphaLower, value: cs[0] - 'a' + 1 } } else { MarkerValue { kind: .AlphaUpper, value: cs[0] - 'A' + 1 } })
+    }
+    if roman_value(std.text.ascii_lower_str(body)) is .Some(value) {
+        out.push(MarkerValue { kind: if lower { .RomanLower } else { .RomanUpper }, value })
+    }
+    out
+}
+
+/// A lettered marker, such as "a.", "iv)" or "(a)": what is in it, itself, and the text after it.
+priv struct LetterMarker { body: str, marker: str, rest: str }
+
+priv fn split_ordered_marker(text: str) -> Option<LetterMarker> {
+    let t = trim_front(text)
+    let from: u64 = 0
+    let to: u64 = 0
+    if t.starts_with("(") {
+        from = 1
+        to = (try t.find(")")).ok()?
+    } else {
+        while to < t.len() && is_ascii_letter(t.byte(to).to_u32()) { to += 1 }
+        if to > 7 || to == t.len() || (t.byte(to) != '.' && t.byte(to) != ')') { return .None }
+    }
+    if from == to || !is_whitespace(first_char(t[to + 1..])) { return .None }
+    let rest = trim_front(t[to + 1..])
+    if rest.is_empty() { return .None }
+    .Some(LetterMarker { body: t[from..to].clone(), marker: t[..to + 1].clone(), rest: rest.to_owned() })
+}
+
+/// A list while its items are found.
+priv struct OrderedRun { kind: MarkerKind, next: u32, indent: f32, lines: Vec<u64> }
+
+/// The lines that start with a letter or Roman numeral and belong to a list: two or more in
+/// sequence from the first, at one indent, not far apart.
+pub fn detect_ordered_list_lines(lines: Vec<ProjectedLine>, covered: Set<u64>) -> Set<u64> {
+    let runs: Vec<OrderedRun> = []
+    for i in 0..lines.len() {
+        if covered.contains(i) { continue }
+        let .Some(m) = split_ordered_marker(lines[i].text) else { continue }
+        let values = marker_values(m.body)
+        // the newest list first, as an inner one may be within an outer one
+        let k = runs.len()
+        let found = false
+        while k > 0 && !found {
+            k -= 1
+            let run: view OrderedRun = runs[k]
+            found = i - run.lines[run.lines.len() - 1] <= ORDERED_RUN_MAX_LINE_GAP
+                && (run.indent - lines[i].indent_x).abs() <= ORDERED_RUN_INDENT_TOL_PT
+                && (values.any { v => v.kind == run.kind && v.value == run.next })
+        }
+        if found {
+            runs[k].lines.push(i)
+            runs[k].next += 1
+            continue
+        }
+        for v in values {
+            if v.value != 1 { continue }
+            runs.push(OrderedRun { kind: v.kind, next: 2, indent: lines[i].indent_x, lines: [i] })
+            break
+        }
+    }
+    let out: Set<u64> = Set.new()
+    for run in runs {
+        if run.lines.len() < 2 { continue }
+        for i in run.lines { out.insert(i) }
+    }
+    out
+}
+
+/// The marker of a line that `detect_ordered_list_lines` found.
+pub fn ordered_marker(text: str) -> Option<ListMarker> {
+    let m = split_ordered_marker(text)?
+    .Some(ListMarker { ordered: true, marker: m.marker.clone(), rest: m.rest.clone() })
+}

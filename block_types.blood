@@ -1,0 +1,73 @@
+/// What the Markdown stage makes of a page. Ported from the types in LiteParse
+/// crates/liteparse/src/markdown_layout/blocks.rs.
+namespace bloodparse;
+
+/// One cell of a table.
+@derive(Default, std.Json)
+pub struct Cell {
+    text: str = ""
+    /// `.None` for a cell that only fills up a short row, so covers nothing on the page.
+    bbox: Option<Rect> = .None
+    /// The items it was read from, as places in the page's `text_items`, in reading order. One
+    /// item may feed several cells, and may repeat.
+    text_item_indices: Vec<u64> = []
+    /// The cell to the left spans over this one, which is empty and keeps its column.
+    covered: bool = false
+    /// The cell is in a header row below the first.
+    header: bool = false
+    /// The table's clean-up waits for `merge_spanned_tables`, as it had covered cells.
+    deferred_fix: bool = false
+}
+
+pub fn Cell.of(text: str) -> Cell { Cell { text: text.clone() } }
+
+pub fn Cell.sourced(move text: str, bbox: Rect, move items: Vec<u64>) -> Cell {
+    Cell { text, bbox: .Some(bbox), text_item_indices: items }
+}
+
+/// One cell of a `Block.MergedTable`. The cells that it spans over are left out of their rows.
+@derive(std.Json)
+pub struct SpanCell {
+    text: str
+    colspan: u16 = 1
+    rowspan: u16 = 1
+    /// The whole merged region.
+    bbox: Option<Rect> = .None
+    text_item_indices: Vec<u64> = []
+}
+
+/// One block of a page. The texts are Markdown already, with emphasis and escapes, but for the
+/// lines of code.
+@derive(std.Json)
+pub enum Block {
+    Heading { level: u8, text: str }
+    Paragraph { text: str, bold: bool, italic: bool }
+    ListItem { ordered: bool, marker: str, level: u8, text: str, bold: bool, italic: bool }
+    /// `lang` is a guess.
+    CodeBlock { lines: Vec<str>, lang: Option<str> }
+    Table { header: Option<Vec<Cell>>, rows: Vec<Vec<Cell>> }
+    /// A table with merged cells, written as HTML unless none is.
+    MergedTable { rows: Vec<Vec<SpanCell>>, header_rows: u64 }
+    /// What looks like a table but is not clear enough to be one, as plain lines.
+    GridFallback { lines: Vec<str> }
+    HorizontalRule
+    Figure { id: str, format: str }
+}
+
+/// A block and where on the page it was read.
+@derive(std.Json)
+pub struct PositionedBlock {
+    block: Block
+    /// Around every line that fed the block. `.None` when nothing on the page did.
+    bbox: Option<Rect> = .None
+    /// The items it was read from, in no order; they may repeat. A table's are on its cells.
+    text_item_indices: Vec<u64> = []
+}
+
+/// The paragraph gathered in `p`. One in a single style is wrapped as a whole when it is written.
+pub fn paragraph_block(p: ParaAccum) -> Block {
+    if p.uniform is .Some(style) {
+        return .Paragraph { text: escape_inline(p.raw), bold: style.0, italic: style.1 }
+    }
+    .Paragraph { text: p.inline.clone(), bold: false, italic: false }
+}

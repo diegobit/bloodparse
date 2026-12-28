@@ -38,7 +38,17 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [ ] macOS on Apple Silicon
 
 ## 2. Markdown
-- [ ] Headings, lists, rule-based tables (`markdown_layout/`, about 16,700)
+Refused with a message until all of its parts are in (`markdown_layout/`, about 16,700 lines). Done when `.md` matches
+`fixtures/expected`.
+- [x] Text rules: emphasis and links, paragraphs, lists, headings, horizontal rules, running headers and footers, line
+      numbers in the margin (`inline.rs`, `paragraphs.rs`, `lists.rs`, `headings.rs`, `hr.rs`, `repetition.rs`), with
+      the types of blocks and the parts of `tables.rs` that every search for tables shares. What each rule says about
+      each page and line equals LiteParse's on every fixture (`scripts/compare_signals.py`), and did on 20 papers from
+      arXiv and thousands of generated PDFs and pages. Left out: running lines found by the layout model
+- [ ] Tables without drawn lines (`tables.rs`, to line 4010)
+- [ ] Tables with drawn lines (the rest of `tables.rs`)
+- [ ] Writing blocks, and cleaning up tables (`blocks.rs`, `table_fix.rs`)
+- [ ] Putting pages together, and turning Markdown on (`classify.rs`, `cross_region.rs`)
 
 ## 3. OCR
 - [ ] Page rendering and an external OCR server, then merging (`ocr_merge.rs`, about 3,300)

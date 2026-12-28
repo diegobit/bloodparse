@@ -1,0 +1,33 @@
+/// Lines drawn across the page to divide it. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/hr.rs.
+namespace bloodparse;
+
+/// A line this close below a line of text underlines it.
+const HR_UNDERLINE_PROXIMITY_PT: f32 = 3.0
+
+/// The page's horizontal rules, top to bottom, as the space they are drawn in. A thicker line, or
+/// one that slants, is none, and a shorter one is a table's border or the like.
+pub fn detect_horizontal_rules(page: ParsedPage) -> Vec<Rect> {
+    let rules: Vec<Rect> = []
+    if page.page_width <= 0.0 { return rules }
+    let min_width = page.page_width * HR_MIN_WIDTH_FRACTION
+    for g in page.graphics {
+        let .Stroke { x1, y1, x2, y2, width, .. } = g else { continue }
+        let slant = (y1 - y2).abs()
+        if slant > HR_MAX_THICKNESS_PT || width > HR_MAX_THICKNESS_PT || (x1 - x2).abs() < min_width { continue }
+        let y = (y1 + y2) * 0.5
+        let left = x1.min(x2)
+        let right = x1.max(x2)
+        // through a line of text, or just below it
+        let marks_text = page.projected_lines.any { l =>
+            y >= l.bbox.y - 1.0 && y <= l.bbox.y + l.bbox.height + HR_UNDERLINE_PROXIMITY_PT
+                && left >= l.bbox.x - 4.0 && right <= l.bbox.x + l.bbox.width + 4.0
+        }
+        if marks_text { continue }
+        rules.push(Rect { x: left, y, width: (right - left).max(0.0), height: slant.max(width) })
+    }
+    rules.sort_by { a, b => total_cmp(a.y, b.y) }
+    // some files draw a rule twice
+    rules.dedup_by { a, b => (a.y - b.y).abs() < 1.0 }
+    rules
+}

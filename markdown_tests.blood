@@ -1,0 +1,71 @@
+/// Lines and pages for the tests of the Markdown rules. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/test_helpers.rs.
+namespace bloodparse;
+
+/// A line of text whose characters are half as wide as `size`.
+priv fn plain_line(text: str, x: f32, y: f32, h: f32, size: f32) -> ProjectedLine {
+    ProjectedLine {
+        text: text.clone()
+        rtl: is_rtl_text(text)
+        bbox: Rect { x, y, width: text.char_count().to_f32() * (size * 0.5), height: h }
+        anchor: .Left
+        indent_x: x
+        dominant_font_size: size
+        font_size_is_estimated: false
+        heading_font_size: .None
+        dominant_font_name: .Some("Arial")
+        all_bold: false
+        all_italic: false
+        all_mono: false
+        all_strike: false
+        spans: [TextItem.default()]
+        span_item_indices: [0]
+        region_path: []
+        mcid: .None
+        in_figure: false
+    }
+}
+
+/// A line of spans, each a text with its place and font.
+priv fn styled_line(spans: [(str, f32, str)], y: f32, size: f32) -> ProjectedLine {
+    let text = ""
+    let items: Vec<TextItem> = []
+    let box: Option<Rect> = .None
+    for s in spans {
+        if !text.is_empty() { text.push(" ") }
+        text.push(s.0)
+        let it = text_item(s.0, s.1, y, s.0.char_count().to_f32() * size * 0.5, size)
+        it.font_size = .Some(size)
+        it.font_name = .Some(s.2.clone())
+        Rect.extend(mut box, Rect { x: it.x, y, width: it.width, height: size })
+        items.push(it)
+    }
+    let line = plain_line(text, spans[0].1, y, size, size)
+    line.bbox = box.unwrap_or(Rect {})
+    line.span_item_indices = Vec.from_fn(items.len()) { i => i }
+    line.spans = items
+    line
+}
+
+/// The same in one font, with wide spaces in the text as layout leaves between cells.
+priv fn line_with_spans(cells: [(str, f32)], y: f32, size: f32) -> ProjectedLine {
+    let line = styled_line(cells.to_vec().map { c => (c.0.clone(), c.1, "Arial") }, y, size)
+    line.text = std.text.join(cells.to_vec().map { c => c.0.clone() }, "   ")
+    line
+}
+
+priv fn page_of(move lines: Vec<ProjectedLine>) -> ParsedPage {
+    ParsedPage { page_number: 1, page_width: 612.0, page_height: 792.0, text: "", text_items: [], projected_lines: lines }
+}
+
+/// A page 100 points high, so the bands for running lines are its first and last 12.
+priv fn header_footer_page(n: u64, header: str, footer: str, body: str) -> ParsedPage {
+    let page = page_of([
+        plain_line(header, 50.0, 5.0, 8.0, 8.0)
+        plain_line(body, 50.0, 50.0, 10.0, 10.0)
+        plain_line(footer, 50.0, 92.0, 6.0, 6.0)
+    ])
+    page.page_number = n
+    page.page_height = 100.0
+    page
+}

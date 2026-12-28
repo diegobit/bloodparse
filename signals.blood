@@ -1,0 +1,236 @@
+/// What the Markdown text rules say about a document, its pages and each line, for
+/// `scripts/compare_signals.py`, which compares it with what `scripts/dump_signals.rs` writes.
+/// It has every rule, also those that nothing else uses yet.
+namespace bloodparse;
+
+@derive(std.Json)
+struct DocumentSignals { body_size: f32, heading_sizes: Vec<HeadingSize>, running: Vec<str> }
+
+@derive(std.Json)
+struct ParagraphSignals { raw: str, inline: str, bbox: Option<Rect>, items: Vec<u64>, is_uniform: bool, bold: bool, italic: bool }
+
+@derive(std.Json)
+struct PageSignals {
+    page_number: u64
+    chrome: Vec<u64>
+    margin_numbers: Vec<u64>
+    rules: Vec<Rect>
+    is_toc: bool
+    listed: Vec<u64>
+    is_turned: bool
+    text_kept: Option<f32>
+    /// Each from the lines that continue one another.
+    paragraphs: Vec<ParagraphSignals>
+    /// All lines joined.
+    all_text: str
+    lines: Vec<LineSignals>
+}
+
+@derive(std.Json)
+struct MarkerSignals { ordered: bool, marker: str, rest: str, item: str }
+
+@derive(Copy, std.Json)
+struct ContinuesSignals { paragraph: bool, heading: bool, item: bool, word: bool }
+
+@derive(std.Json)
+struct CellSignals { x: f32, end: f32, text: str, bold: bool, items: Vec<u64>, edges: Vec<f32> }
+
+/// `item` counts from 1.
+@derive(std.Json)
+struct PieceSignals { x: f32, end: f32, text: str, item: Option<u64>, words: u64 }
+
+@derive(std.Json)
+struct LineSignals {
+    inline: str
+    style: Option<SpanStyle>
+    is_bold: bool
+    starts_bold: bool
+    marker: Option<MarkerSignals>
+    lettered: Option<MarkerSignals>
+    is_caption: bool
+    is_attribution: bool
+    is_section_number: bool
+    toc_number: Option<i32>
+    is_toc_entry: bool
+    is_toc_title: bool
+    is_bold_heading: bool
+    is_numbered_heading: bool
+    size_level: Option<u8>
+    tag_level: Option<u8>
+    /// The bookmark of the line, counted from 1, and the one found without it.
+    bookmark: Option<u64>
+    next_bookmark: Option<u64>
+    title: str
+    repeated_as: str
+    is_turned: bool
+    is_header: bool
+    is_footer: bool
+    /// Whether it goes on with the line before it.
+    continues: Option<ContinuesSignals>
+    ends_sentence: bool
+    ends_hyphenated: bool
+    ends_open_hyphen: bool
+    cell_text: str
+    is_label: bool
+    is_value: bool
+    is_label_row: bool
+    items: Vec<u64>
+    cells: Vec<CellSignals>
+    pieces: Vec<PieceSignals>
+    /// The line split where the pieces of the line before it start.
+    by_words: Vec<Option<Vec<str>>>
+    by_gaps: Vec<Option<Vec<str>>>
+    by_place: Option<Vec<str>>
+}
+
+/// A line of JSON for the document, then one for each page.
+fn signal_lines(pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>) -> Vec<str> {
+    let body = compute_body_size(pages)
+    let sizes = build_heading_map(pages, body)
+    let running = compute_header_footer_set(pages)
+    let keys = running.items_view().to_vec()
+    keys.sort()
+    let out = [std.json.encode(DocumentSignals { body_size: body, heading_sizes: sizes.clone(), running: keys })].to_vec()
+    for page in pages {
+        let own = outline.filter { o => o.page_index >= 0 && o.page_index.to_u64() + 1 == page.page_number }
+        out.push(std.json.encode(page_signals(page, body, sizes, running, own)))
+    }
+    out
+}
+
+priv fn in_order(found: Set<u64>) -> Vec<u64> {
+    let out = found.items_view().to_vec()
+    out.sort()
+    out
+}
+
+priv fn page_signals(page: ParsedPage, body: f32, sizes: Vec<HeadingSize>, running: Set<str>, outline: Vec<OutlineTarget>) -> PageSignals {
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    let rows = Vec.from_fn(lines.len()) { i => split_cells(lines[i]).map { c => Cell.of(c.text) } }
+    let run = TableRun { start: 0, end: lines.len(), body_start: 0, block: .Table { header: .None, rows } }
+    let paragraphs: Vec<ParagraphSignals> = []
+    let all = ""
+    let p = ParaAccum { last: 0 }
+    for i in 0..lines.len() {
+        append_inline_continuation(mut all, lines[i].text, render_line_inline(lines[i]))
+        if i > 0 && !continues_paragraph(lines[i - 1], lines[i]) {
+            paragraphs.push(paragraph_signals(p))
+            p = ParaAccum { last: i }
+        }
+        append_to_paragraph(mut p, lines, i)
+    }
+    if !lines.is_empty() { paragraphs.push(paragraph_signals(p)) }
+    PageSignals {
+        page_number: page.page_number
+        chrome: in_order(detect_single_page_chrome(page, body))
+        margin_numbers: in_order(detect_margin_line_numbers(page, body))
+        rules: detect_horizontal_rules(page)
+        is_toc: page_is_toc(page)
+        listed: in_order(detect_ordered_list_lines(lines, Set.new()))
+        is_turned: rotated_text_is_content(page)
+        text_kept: run_text_kept(run, lines)
+        paragraphs
+        all_text: all
+        lines: Vec.from_fn(lines.len()) { i => line_signals(page, i, sizes, running, outline) }
+    }
+}
+
+priv fn paragraph_signals(p: ParaAccum) -> ParagraphSignals {
+    let style = p.uniform.unwrap_or((false, false))
+    ParagraphSignals {
+        raw: p.raw.clone()
+        inline: p.inline.clone()
+        bbox: p.bbox
+        items: p.item_indices.clone()
+        is_uniform: p.uniform.is_some()
+        bold: style.0
+        italic: style.1
+    }
+}
+
+priv fn marker_signals(line: ProjectedLine, found: Option<ListMarker>) -> Option<MarkerSignals> {
+    let .Some(m) = found else { return .None }
+    .Some(MarkerSignals {
+        ordered: m.ordered
+        marker: m.marker.clone()
+        rest: m.rest.clone()
+        item: render_list_item_text(line, m.marker, m.rest)
+    })
+}
+
+priv fn line_signals(page: ParsedPage, i: u64, sizes: Vec<HeadingSize>, running: Set<str>, outline: Vec<OutlineTarget>) -> LineSignals {
+    let lines: view Vec<ProjectedLine> = page.projected_lines
+    let line: view ProjectedLine = lines[i]
+    let text: view str = line.text
+    let words = words_of(text)
+    let marker = parse_list_marker(line.text)
+    let prev: Option<u64> = if i > 0 { .Some(i - 1) } else { .None }
+    let is_numbered = false
+    if marker is .Some(m) { is_numbered = looks_like_numbered_bold_heading(lines, i, prev, m.rest) }
+    let bookmark = outline_heading_match(line, page.page_height, outline, text, .None)
+    let next_bookmark: Option<u64> = .None
+    if bookmark.is_some() { next_bookmark = outline_heading_match(line, page.page_height, outline, text, bookmark) }
+    let continues: Option<ContinuesSignals> = .None
+    let anchors: Vec<f32> = []
+    if i > 0 {
+        continues = .Some(ContinuesSignals {
+            paragraph: continues_paragraph(lines[i - 1], line)
+            heading: continues_heading(lines[i - 1], line)
+            item: continues_list_item(lines[i - 1], line)
+            word: continues_hyphen_wrap(lines[i - 1], line)
+        })
+        let before = line_pieces(lines[i - 1])
+        for k in 1..before.len() { anchors.push(before[k].x) }
+    }
+    let pieces = line_pieces(line)
+    LineSignals {
+        inline: render_line_inline(line)
+        style: line_uniform_style(line)
+        is_bold: line_all_bold(line)
+        starts_bold: line_starts_bold(line)
+        marker: marker_signals(line, marker)
+        lettered: marker_signals(line, ordered_marker(text))
+        is_caption: is_caption_line(text)
+        is_attribution: is_attribution_line(text)
+        is_section_number: !words.is_empty() && is_section_number_prefix(words[0])
+        toc_number: toc_entry_arabic_number(text)
+        is_toc_entry: looks_like_toc_entry(text)
+        is_toc_title: is_toc_title(text)
+        is_bold_heading: looks_like_bold_heading(lines, i, prev)
+        is_numbered_heading: is_numbered
+        size_level: heading_level_for(heading_size_of(line), sizes)
+        tag_level: struct_heading_level(line, page.struct_nodes)
+        bookmark: bookmark.map { move k => k + 1 }
+        next_bookmark: next_bookmark.map { move k => k + 1 }
+        title: normalize_outline_text(text)
+        repeated_as: normalize_for_repetition(text)
+        is_turned: is_rotated_line(line)
+        is_header: is_running_header(line, page, running)
+        is_footer: is_running_footer(line, page, running)
+        continues
+        ends_sentence: ends_sentence_final(text)
+        ends_hyphenated: ends_hyphenated(text)
+        ends_open_hyphen: ends_open_hyphen(text)
+        cell_text: escape_table_cell(text)
+        is_label: is_alpha_dominant(text)
+        is_value: is_value_like(text)
+        is_label_row: is_column_label_row(words.map { w => Cell.of(w) })
+        items: line_items_in_reading_order(line)
+        cells: split_cells(line).map { c => cell_signals(c) }
+        pieces: pieces.map { p =>
+            PieceSignals { x: p.x, end: p.end_x, text: p.text.clone(), item: p.item_index.map { move k => k + 1 }, words: p.words.len() }
+        }
+        by_words: pieces.map { p => split_words_at_x_anchors(p.words, anchors, 6.0, false) }
+        by_gaps: pieces.map { p => split_words_at_x_anchors(p.words, anchors, 6.0, true) }
+        by_place: split_text_at_x_anchors(text, line.bbox.x, line.bbox.width, anchors)
+    }
+}
+
+priv fn cell_signals(c: TableCell) -> CellSignals {
+    let edges: Vec<f32> = []
+    for r in c.item_x_ranges {
+        edges.push(r.0)
+        edges.push(r.1)
+    }
+    CellSignals { x: c.start_x, end: c.end_x, text: c.text.clone(), bold: c.bold, items: c.text_item_indices.clone(), edges }
+}

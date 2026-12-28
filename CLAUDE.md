@@ -9,6 +9,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - `scripts/compare_items.py -v` compares every text item and page field with LiteParse's, before layout, and
   `scripts/compare_layout.py -v` compares the pages after it. They read the hidden command
   `bp dump FILE [--layout] [--markdown]`
+- `scripts/compare_signals.py -v` compares what the Markdown text rules say about each page and line
+  (`bp dump FILE --signals`)
 - `scripts/compare_extras.py` compares the opt-in extras, image files and metadata (`bp dump FILE --metadata`)
 - `blood test` loads PDFium, so run `sudo ldconfig "$PWD/vendor/lib"` once, or tests stop with
   "libpdfium.so" not found
@@ -35,7 +37,8 @@ A Blood port of LiteParse 2.26.0 (Rust). The goal is the same output, checked ag
 - Start each ported file with a comment naming its Rust source file.
 - `fixtures/expected` is LiteParse's own output (`--no-ocr`), and `fixtures/items` what it reads before
   layout (made with `scripts/dump_items.rs`); `fixtures/layout` is the pages after layout, gzipped (made with
-  `scripts/dump_layout.rs`). `fixtures/extras` is its extras, image digests and metadata for generated PDFs
+  `scripts/dump_layout.rs`). `fixtures/signals` is what its Markdown text rules say (made with
+  `scripts/dump_signals.rs`). `fixtures/extras` is its extras, image digests and metadata for generated PDFs
   (saved with `scripts/compare_extras.py --save`). `fixtures/shapes` is its output for fonts it doesn't trust,
   with a made-up glyph database (from `scripts/dump_shapes.rs`). Never edit any of them to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`. Text rules work on

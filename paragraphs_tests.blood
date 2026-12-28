@@ -1,0 +1,66 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/paragraphs.rs.
+namespace bloodparse;
+
+priv fn one_span(text: str, x: f32, font: str, y: f32, size: f32) -> ProjectedLine {
+    styled_line([(text.clone(), x, font.clone())], y, size)
+}
+
+priv fn definition(y: f32) -> ProjectedLine {
+    styled_line([("Term.", 50.0, "Arial-Bold"), (" explanation", 90.0, "Arial")], y, 12.0)
+}
+
+test "a bold word after a sentence and some space starts a paragraph" {
+    let before = one_span("Previous sentence.", 50.0, "Arial", 0.0, 12.0)
+    assert !continues_paragraph(before, definition(23.83))
+    assert continues_paragraph(before, definition(14.0))
+    assert continues_paragraph(one_span("Previous sentence", 50.0, "Arial", 0.0, 12.0), definition(23.83))
+}
+
+priv fn joined(first: str, next: str) -> str {
+    let text = first.clone()
+    dehyphenate_join(mut text, next, next)
+    text
+}
+
+test "a hyphen within a word stays, without a space" {
+    assert joined("2-Chloro-5-ethyl-6-methylpyridine-3-", "carbonitrile 4a") == "2-Chloro-5-ethyl-6-methylpyridine-3-carbonitrile 4a"
+    assert joined("a well-", "Known case") == "a well-Known case"
+    assert joined("ranges 5 -", "10") == "ranges 5 - 10"
+}
+
+test "a hyphen that cuts a word goes" {
+    assert joined("co-", "operate") == "cooperate"
+    assert joined("Vitamin-", "A") == "Vitamin-A"
+}
+
+test "bold text and numbered clauses go on in the next line" {
+    let step = one_span("1 Place your Villager on a tile that has at least one", 28.0, "CeraPro-Bold", 50.0, 11.0)
+    assert continues_paragraph(step, one_span("free segment.", 37.0, "CeraPro-Regular", 62.0, 11.0))
+    let dash = one_span("13. Invoice - AC/DC Revival -", 70.0, "Times-Roman", 100.0, 12.0)
+    assert continues_paragraph(dash, one_span("400 €.", 70.0, "Times-Bold", 114.0, 12.0))
+    let heading = one_span("Introduction", 50.0, "Arial-Bold", 50.0, 12.0)
+    assert !continues_paragraph(heading, one_span("The quick brown fox.", 50.0, "Arial", 64.0, 12.0))
+    let clause = one_span("22.1.1 USA Climbing shall organize the Collegiate", 63.0, "Arial", 100.0, 11.0)
+    let rest = one_span("Qualification Series competitions.", 99.0, "Arial", 111.5, 11.0)
+    assert continues_paragraph(clause, rest)
+    assert !continues_paragraph(rest, one_span("22.1.2 Each Division should arrange events.", 63.0, "Arial", 126.0, 11.0))
+    let version = one_span("Since OpenAI launched ChatGPT-", 70.0, "Times", 100.0, 10.0)
+    assert continues_paragraph(version, one_span("3.5 in November 2022.", 50.0, "Times", 112.0, 10.0))
+}
+
+test "a paragraph keeps one style, or marks each" {
+    let lines = [
+        one_span("All of this is archi-", 50.0, "Arial-Bold", 0.0, 10.0)
+        one_span("tecture", 50.0, "Arial-Bold", 12.0, 10.0)
+        one_span("and plain", 50.0, "Arial", 24.0, 10.0)
+    ].to_vec()
+    let p = ParaAccum { last: 0 }
+    append_to_paragraph(mut p, lines, 0)
+    append_to_paragraph(mut p, lines, 1)
+    assert p.raw == "All of this is architecture"
+    assert p.inline == "**All of this is architecture**"
+    assert p.uniform == .Some((true, false))
+    append_to_paragraph(mut p, lines, 2)
+    assert p.inline == "**All of this is architecture** and plain"
+    assert p.uniform.is_none() && p.last == 2 && p.item_indices.len() == 3
+}

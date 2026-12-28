@@ -1,0 +1,331 @@
+/// How a line falls into cells, and what makes them a table's. Ported from the parts of LiteParse
+/// crates/liteparse/src/markdown_layout/tables.rs that all ways to find a table share.
+namespace bloodparse;
+
+/// A table has at least this many columns.
+pub const TABLE_MIN_COLUMNS: u64 = 3
+
+/// A gap of more than this many font sizes starts a new cell.
+const TABLE_CELL_GAP_FONT_MULTIPLIER: f32 = 1.0
+
+/// The share of its cells that a row needs text in to be a row of labels.
+const TABLE_ROW_MIN_FILL: f32 = 0.9
+
+/// Within a run of text, the narrowest gap between columns is at least this many times the
+/// widest space between words. Justified text reaches about 1.3; real columns begin at 3.4.
+const SPAN_GUTTER_MIN_RATIO: f32 = 2.5
+
+/// And at least this wide, in points.
+const SPAN_GUTTER_MIN_PT: f32 = 3.0
+
+/// A space between words counts as at least this many font sizes, or one that kerning closed
+/// would make gaps of all the others.
+const SPAN_GUTTER_MIN_ORDINARY_EM: f32 = 0.2
+
+/// A run of text, or what lies between two column gaps in it.
+pub struct SpanPiece {
+    x: f32
+    end_x: f32
+    text: str
+    /// Its run, as its place in the line's `spans`.
+    span: u64 = 0
+    /// The boxes of its words, left to right. Empty unless they make up `text` exactly.
+    words: Vec<WordBox>
+    /// Its run's place in the page's `text_items`, where the line knows it.
+    item_index: Option<u64> = .None
+}
+
+/// The word boxes of a run, if they make up its text exactly. Layout may add those of a merged
+/// neighbour, which lie outside the run and are left out.
+pub fn verified_words(it: TextItem) -> Option<Vec<WordBox>> {
+    let right = it.x + it.width.max(0.0)
+    let words: Vec<WordBox> = []
+    for w in it.words {
+        let centre = w.x + w.width.max(0.0) / 2.0
+        if !is_blank(w.text) && centre >= it.x - 1.0 && centre <= right + 1.0 { words.push(w.clone()) }
+    }
+    if words.is_empty() || words_text(words) != collapse_whitespace(it.text) { return .None }
+    .Some(words)
+}
+
+priv fn words_text(words: [WordBox]) -> str {
+    let out = ""
+    for w in words {
+        out.push(" ")
+        out.push(w.text)
+    }
+    collapse_whitespace(out)
+}
+
+/// Splits a run at the column gaps within it, as PDFium often reads a whole table row as one.
+/// They are gaps between its words that stand out from the others; in one piece if none does,
+/// or without at least three word boxes to tell. Only `line_pieces` sets `span` and `item_index`.
+pub fn split_span_at_gutters(it: TextItem) -> Vec<SpanPiece> {
+    let words = verified_words(it).unwrap_or([])
+    if gutter_width(it, words) is .Some(least) {
+        let pieces: Vec<SpanPiece> = []
+        let from: u64 = 0
+        for i in 1..=words.len() {
+            if i < words.len() && !(word_gap(words, i) >= least) { continue }
+            pieces.push(SpanPiece {
+                x: words[from].x
+                end_x: words[i - 1].x + words[i - 1].width.max(0.0)
+                text: words_text(words[from..i])
+                words: words[from..i].to_vec()
+            })
+            from = i
+        }
+        if pieces.len() >= 2 { return pieces }
+    }
+    [SpanPiece { x: it.x, end_x: it.x + it.width.max(0.0), text: collapse_whitespace(it.text), words }]
+}
+
+/// The space before word `i`.
+priv fn word_gap(words: Vec<WordBox>, i: u64) -> f32 { words[i].x - (words[i - 1].x + words[i - 1].width.max(0.0)) }
+
+/// The narrowest gap that parts columns: where the sorted gaps grow by the largest ratio.
+priv fn gutter_width(it: TextItem, words: Vec<WordBox>) -> Option<f32> {
+    if words.len() < 3 { return .None }
+    let gaps = Vec.from_fn(words.len() - 1) { i => word_gap(words, i + 1) }
+    gaps.sort_by { a, b => total_cmp(a, b) }
+    let floor = it.font_size.unwrap_or(it.height).max(1.0) * SPAN_GUTTER_MIN_ORDINARY_EM
+    let least: Option<f32> = .None
+    let best = SPAN_GUTTER_MIN_RATIO
+    for i in 1..gaps.len() {
+        if gaps[i] < SPAN_GUTTER_MIN_PT { continue }
+        let ratio = gaps[i] / gaps[i - 1].max(floor)
+        if ratio >= best {
+            best = ratio
+            least = .Some(gaps[i])
+        }
+    }
+    least
+}
+
+/// All pieces of a line, left to right.
+pub fn line_pieces(line: ProjectedLine) -> Vec<SpanPiece> {
+    let out: Vec<SpanPiece> = []
+    for i in 0..line.spans.len() {
+        if is_blank(line.spans[i].text) { continue }
+        for piece in move split_span_at_gutters(line.spans[i]) {
+            piece.span = i
+            piece.item_index = (try line.span_item_indices.get(i)).ok()
+            out.push(piece)
+        }
+    }
+    out.sort_by { a, b => total_cmp(a.x, b.x) }
+    out
+}
+
+/// One cell of a line, from the runs in it.
+pub struct TableCell {
+    start_x: f32
+    end_x: f32
+    text: str
+    /// More than half of its characters are bold.
+    bold: bool
+    /// The items it was read from, in reading order.
+    text_item_indices: Vec<u64>
+    /// The left and right edge of each of them. Empty when not known.
+    item_x_ranges: Vec<(f32, f32)>
+}
+
+/// A table on a page, or what looks like one.
+pub struct TableRun {
+    /// Its lines, from `start` up to but without `end`.
+    start: u64
+    end: u64
+    /// The first line below its header.
+    body_start: u64
+    block: Block
+    /// Lines of text between the header and the body that are not part of the table. They go
+    /// before it, top to bottom, or their text would be lost.
+    interstitials: Vec<Cell> = []
+    /// The drawn grid, or else the space around its lines.
+    bbox: Option<Rect> = .None
+    /// The items of a `Block.GridFallback`. Those of a table are on its cells.
+    item_indices: Vec<u64> = []
+    /// For a drawn table with merged cells, how many cells had text before they were merged.
+    /// `merge_table_runs` compares tables by it. It also tells that the table read as one then.
+    filled_without_merges: Option<u64> = .None
+}
+
+/// A line's items as its text reads: from the right on a right-to-left line.
+pub fn line_items_in_reading_order(line: ProjectedLine) -> Vec<u64> {
+    let items = line.span_item_indices.clone()
+    if line.rtl { items.reverse() }
+    items
+}
+
+/// A line's cells: its runs, joined where the gap between them is not wide.
+pub fn split_cells(line: ProjectedLine) -> Vec<TableCell> {
+    let order: Vec<u64> = []
+    for i in 0..line.spans.len() {
+        if !is_blank(line.spans[i].text) { order.push(i) }
+    }
+    order.sort_by { a, b => total_cmp(line.spans[a].x, line.spans[b].x) }
+    let size = if line.dominant_font_size > 0.0 { line.dominant_font_size } else { line.bbox.height.max(1.0) }
+    let cells: Vec<TableCell> = []
+    let from: u64 = 0
+    for k in 1..=order.len() {
+        if k < order.len() {
+            let before: view TextItem = line.spans[order[k - 1]]
+            let gap = line.spans[order[k]].x - (before.x + before.width.max(0.0))
+            if !(gap > size * TABLE_CELL_GAP_FONT_MULTIPLIER) { continue }
+        }
+        cells.push(join_spans(line, order[from..k]))
+        from = k
+    }
+    cells
+}
+
+/// One cell from the spans of `line` in `order`.
+priv fn join_spans(line: ProjectedLine, order: [u64]) -> TableCell {
+    let last: view TextItem = line.spans[order[order.len() - 1]]
+    let cell = TableCell {
+        start_x: line.spans[order[0]].x
+        end_x: last.x + last.width.max(0.0)
+        text: ""
+        bold: false
+        text_item_indices: []
+        item_x_ranges: []
+    }
+    let text = ""
+    let bold: u64 = 0
+    let all: u64 = 0
+    for i in order {
+        let it: view TextItem = line.spans[i]
+        text.push(" ")
+        text.push(it.text)
+        if i < line.span_item_indices.len() {
+            let index = line.span_item_indices[i]
+            cell.text_item_indices.push(index)
+            cell.item_x_ranges.push((it.x, it.x + it.width.max(0.0)))
+        }
+        let n = it.text.char_count()
+        all += n
+        if is_bold_item(it) { bold += n }
+    }
+    cell.text = collapse_whitespace(text)
+    cell.bold = bold * 2 > all
+    cell
+}
+
+/// Whether `text` has more letters than digits, as a label does.
+pub fn is_alpha_dominant(text: str) -> bool {
+    let cs = to_chars(text)
+    (cs.filter { c => is_alphabetic(c) }).len() > (cs.filter { c => is_ascii_digit(c) }).len()
+}
+
+/// Whether each column of `row` has a label of its own: nearly all have text, mostly words, none
+/// a measured value, and no cell spans others.
+pub fn is_column_label_row(row: Vec<Cell>) -> bool {
+    let filled: u64 = 0
+    let labels: u64 = 0
+    for c in row {
+        if c.covered || is_value_like(c.text) { return false }
+        if is_blank(c.text) { continue }
+        filled += 1
+        if is_alpha_dominant(c.text) { labels += 1 }
+    }
+    filled > 0 && filled.to_f32() >= TABLE_ROW_MIN_FILL * row.len().to_f32() && labels * 2 >= filled
+}
+
+/// A table that keeps less than this share of its lines' text is better left as text.
+pub const TABLE_MIN_TEXT_KEPT: f32 = 0.7
+
+/// The share of its lines' characters, without spaces, that a table keeps. Repeated headers can
+/// make it more than 1. `.None` for another block, or no text.
+pub fn run_text_kept(run: TableRun, lines: Vec<ProjectedLine>) -> Option<f32> {
+    let .Table { header, rows } = run.block else { return .None }
+    if run.start > run.end || run.end > lines.len() { return .None }
+    let all: u64 = 0
+    for i in run.start..run.end { all += ink_count(lines[i].text) }
+    if all == 0 { return .None }
+    let kept = ink_of_cells(run.interstitials)
+    if header is .Some(cells) { kept += ink_of_cells(cells) }
+    for row in rows { kept += ink_of_cells(row) }
+    .Some(kept.to_f32() / all.to_f32())
+}
+
+priv fn ink_of_cells(cells: Vec<Cell>) -> u64 {
+    let n: u64 = 0
+    for c in cells { n += ink_count(c.text) }
+    n
+}
+
+/// Whether `text` is shaped like a measured value: "2.28", "1,240", "$5", "3%" or a dash. A plain
+/// number is not, as headers have years and codes.
+pub fn is_value_like(text: str) -> bool {
+    let cs = to_chars(trim_both(text))
+    if cs.is_empty() { return false }
+    if (cs.all { c => c == '-' || c == '—' || c == '–' }) || (cs.any { c => c == '$' || c == '%' || c == '±' }) { return true }
+    for i in 2..cs.len() {
+        if (cs[i - 1] == '.' || cs[i - 1] == ',') && is_ascii_digit(cs[i - 2]) && is_ascii_digit(cs[i]) { return true }
+    }
+    false
+}
+
+/// Splits words into one text more than there are `anchors`, each at the word that starts
+/// closest to its anchor. `.None` when that is farther than `tolerance`, or when there are too
+/// few words. With `need_gutter` the gap before the word must also be wider than a space.
+pub fn split_words_at_x_anchors(words: Vec<WordBox>, anchors: Vec<f32>, tolerance: f32, need_gutter: bool) -> Option<Vec<str>> {
+    if anchors.is_empty() || words.len() < anchors.len() + 1 { return .None }
+    let cuts: Vec<u64> = []
+    for x in anchors {
+        let best: Option<u64> = .None
+        for k in 1..words.len() {
+            if cuts.contains(k) { continue }
+            if best is .Some(b) && total_cmp((words[k].x - x).abs(), (words[b].x - x).abs()) != .Less { continue }
+            best = .Some(k)
+        }
+        let k = best?
+        if (words[k].x - x).abs() > tolerance { return .None }
+        if need_gutter && word_gap(words, k) < (words[k].height.min(words[k - 1].height) * 0.5).max(SPAN_GUTTER_MIN_PT) {
+            return .None
+        }
+        cuts.push(k)
+    }
+    cuts.sort()
+    cuts.push(words.len())
+    let from: u64 = 0
+    let out: Vec<str> = []
+    for k in cuts {
+        out.push(words_text(words[from..k]))
+        from = k
+    }
+    .Some(out)
+}
+
+/// The same for a text without word boxes: at the space closest to each anchor, if all its
+/// characters were equally wide. Parts may be empty.
+pub fn split_text_at_x_anchors(text: str, x: f32, width: f32, anchors: Vec<f32>) -> Option<Vec<str>> {
+    let cs = to_chars(text)
+    if cs.is_empty() || anchors.is_empty() { return .None }
+    let cuts: Vec<u64> = []
+    for anchor in anchors {
+        let best: Option<(u64, f32)> = .None
+        for k in 0..cs.len() {
+            if !is_whitespace(cs[k]) || cuts.contains(k) { continue }
+            let d = (x + (k.to_f32() / cs.len().to_f32()) * width.max(1.0) - anchor).abs()
+            if best is .Some(b) && !(d < b.1) { continue }
+            best = .Some((k, d))
+        }
+        cuts.push(best?.0)
+    }
+    cuts.sort()
+    cuts.push(cs.len())
+    let from: u64 = 0
+    let out: Vec<str> = []
+    for k in cuts {
+        out.push(trim_both(from_chars(cs[from..k])).to_owned())
+        from = k
+    }
+    .Some(out)
+}
+
+/// Splits a run that covers several columns, `covered` among `tracks`, into a text for each.
+pub fn split_span_at_anchors(it: TextItem, covered: Vec<u64>, tracks: Vec<f32>) -> Option<Vec<str>> {
+    if covered.len() < 2 { return .None }
+    split_text_at_x_anchors(it.text, it.x, it.width, Vec.from_fn(covered.len() - 1) { i => tracks[covered[i + 1]] })
+}

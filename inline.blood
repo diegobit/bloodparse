@@ -1,0 +1,333 @@
+/// Emphasis, links and escapes within a line. Ported from LiteParse
+/// crates/liteparse/src/markdown_layout/inline.rs.
+namespace bloodparse;
+
+@derive(Copy, Eq, Default, Show, std.Json)
+pub struct SpanStyle {
+    bold: bool = false
+    italic: bool = false
+    mono: bool = false
+    strike: bool = false
+    underline: bool = false
+    sup: bool = false
+    sub: bool = false
+}
+
+pub fn SpanStyle.of(it: TextItem) -> SpanStyle {
+    SpanStyle {
+        bold: is_bold_item(it)
+        italic: is_italic_item(it)
+        mono: is_mono_item(it)
+        strike: it.strike
+        underline: it.underline
+        sup: it.sup
+        sub: it.sub
+    }
+}
+
+/// Part of a text, by its bytes: a formula with its dollar signs, or what lies between two.
+@derive(Copy)
+pub struct MathRun { math: bool, from: u64, to: u64 }
+
+/// Splits `s` at its formulas (`$…$`), by pandoc's rule: no space after the opening sign or
+/// before the closing one, and no digit after that, so "$5 to $10" stays text. A digit may
+/// follow what is plainly LaTeX.
+pub fn math_runs(s: str) -> Vec<MathRun> {
+    let runs: Vec<MathRun> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let .Some(close) = math_end(s, i) else {
+            i += 1
+            continue
+        }
+        if from < i { runs.push(MathRun { math: false, from, to: i }) }
+        runs.push(MathRun { math: true, from: i, to: close + 1 })
+        i = close + 1
+        from = i
+    }
+    if from < s.len() { runs.push(MathRun { math: false, from, to: s.len() }) }
+    runs
+}
+
+/// Where the formula that opens at byte `i` closes, if one does.
+priv fn math_end(s: str, i: u64) -> Option<u64> {
+    if s.byte(i) != '$' || (i > 0 && s.byte(i - 1) == '\\') || i + 1 >= s.len() { return .None }
+    let next = s.byte(i + 1)
+    if std.text.is_ascii_space(next) || next == '$' { return .None }
+    let j = try { s.find_from("$", i + 1)? } catch { std.NotFound { .. } => return .None }
+    let before = s.byte(j - 1)
+    if std.text.is_ascii_space(before) || before == '\\' { return .None }
+    let latex = false
+    for k in i + 1..j {
+        let b = s.byte(k)
+        if b == '\\' || b == '^' || b == '_' || b == '{' { latex = true }
+    }
+    if !latex && j + 1 < s.len() && std.text.is_ascii_digit(s.byte(j + 1)) { return .None }
+    .Some(j)
+}
+
+/// Escapes what Markdown would read as emphasis, and only that. An underscore within a word
+/// never is, so `snake_case` stays as it is, and so do formulas.
+pub fn escape_inline(s: str) -> str {
+    if !s.contains("\\") && !s.contains("*") && !s.contains("_") { return s.clone() }
+    let out = std.text.with_capacity(s.len() + 8)
+    for run in math_runs(s) {
+        if run.math {
+            out.push(s[run.from..run.to])
+            continue
+        }
+        let cs = to_chars(s[run.from..run.to])
+        for i in 0..cs.len() {
+            let c = cs[i]
+            let in_word = c == '_' && i > 0 && i + 1 < cs.len() && is_alphanumeric(cs[i - 1]) && is_alphanumeric(cs[i + 1])
+            if (c == '\\' || c == '*' || c == '_') && !in_word { out.push("\\") }
+            out.push_char(as_char(c))
+        }
+    }
+    out
+}
+
+/// Escapes a table cell's text, so that the table keeps its columns. In a formula only `|` is
+/// escaped. From crates/liteparse/src/markdown_layout/tables.rs.
+pub fn escape_table_cell(s: str) -> str {
+    let out = ""
+    for run in math_runs(s) {
+        let part = s[run.from..run.to].clone()
+        if !run.math { part = part.replace("\\", "\\\\") }
+        out.push(part.replace("|", "\\|").replace("\n", " "))
+    }
+    out
+}
+
+/// `text` as Markdown in one style. Backslashes do nothing within code, so code is not escaped.
+priv fn render_span(text: str, style: SpanStyle) -> str {
+    let styled = if style.mono { code_span(text) } else {
+        let body = escape_inline(text)
+        // a footnote marker or an index gets the tag of its script alone
+        let marks = if style.sup || style.sub { "" } else { emphasis_marks(style.bold, style.italic) }
+        "$marks$body$marks"
+    }
+    if style.sup { styled = "<sup>$styled</sup>" } else if style.sub { styled = "<sub>$styled</sub>" }
+    if style.underline { styled = "<u>$styled</u>" }
+    if style.strike { styled = "~~$styled~~" }
+    styled
+}
+
+priv fn emphasis_marks(bold: bool, italic: bool) -> str {
+    if bold && italic { "***" } else if bold { "**" } else if italic { "*" } else { "" }
+}
+
+/// Code between backticks: more of them than follow each other within it, or it would end early.
+priv fn code_span(text: str) -> str {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for i in 0..text.len() {
+        run = if text.byte(i) == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    if longest == 0 { return "`$text`" }
+    let fence = std.text.repeat("`", longest + 1)
+    "$fence $text $fence"
+}
+
+/// A link. An address with spaces or parentheses needs angle brackets.
+pub fn apply_link(inner: str, url: str) -> str {
+    if url.contains(" ") || url.contains("\t") || url.contains("(") || url.contains(")") { "[$inner](<$url>)" } else { "[$inner]($url)" }
+}
+
+/// One of a line's spans, or one of the pieces it was merged from.
+@derive(Copy)
+priv struct PieceAt { span: u64, piece: Option<u64> }
+
+priv fn piece_at(line: ProjectedLine, p: PieceAt) -> view TextItem {
+    if p.piece is .Some(k) { line.spans[p.span].style_pieces[k] } else { line.spans[p.span] }
+}
+
+/// Adds the pieces of span `i` that show something: itself, unless pieces of it kept their style.
+priv fn push_pieces(mut out: Vec<PieceAt>, line: ProjectedLine, i: u64) {
+    let it: view TextItem = line.spans[i]
+    if it.style_pieces.is_empty() {
+        if !is_blank(it.text) { out.push(PieceAt { span: i, piece: .None }) }
+        return
+    }
+    for k in 0..it.style_pieces.len() {
+        if !is_blank(it.style_pieces[k].text) { out.push(PieceAt { span: i, piece: .Some(k) }) }
+    }
+}
+
+priv fn styled_pieces(line: ProjectedLine) -> Vec<PieceAt> {
+    let out: Vec<PieceAt> = []
+    for i in 0..line.spans.len() { push_pieces(mut out, line, i) }
+    out
+}
+
+/// The same in reading order. On a line with right-to-left letters the spans are ordered as
+/// layout ordered them for the line's text, and a merged span's pieces stay as they were joined.
+priv fn pieces_in_order(line: ProjectedLine) -> Vec<PieceAt> {
+    if line.rtl || (!line.text.is_ascii() && (to_chars(line.text).any { c => is_rtl_char(c) })) {
+        let order = Vec.from_fn(line.spans.len()) { i => i }
+        order.sort_by { a, b => total_cmp(line.spans[a].x, line.spans[b].x) }
+        let out: Vec<PieceAt> = []
+        for o in reading_order(order.map { i => bidi_piece(line.spans[i]) }, line.rtl) { push_pieces(mut out, line, order[o.0]) }
+        return out
+    }
+    let out = styled_pieces(line)
+    out.sort_by { a, b => total_cmp(piece_at(line, a).x, piece_at(line, b).x) }
+    out
+}
+
+/// A line as Markdown. One in a single style, without links, is wrapped as a whole; otherwise
+/// each run of a style is.
+pub fn render_line_inline(line: ProjectedLine) -> str {
+    let pieces = pieces_in_order(line)
+    if pieces.is_empty() { return collapse_whitespace(line.text) }
+    let styles = pieces.map { p => SpanStyle.of(piece_at(line, p)) }
+    if (styles.all { s => s == styles[0] }) && (pieces.all { p => piece_at(line, p).link.is_none() }) {
+        let text = collapse_whitespace(line.text)
+        return if text.is_empty() { text } else { render_span(text, styles[0]) }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < pieces.len() {
+        let j = i + 1
+        while j < pieces.len() && styles[j] == styles[i] && piece_at(line, pieces[j]).link == piece_at(line, pieces[i]).link { j += 1 }
+        let text = ""
+        for k in i..j {
+            if !text.is_empty() && !text.ends_with(" ") { text.push(" ") }
+            text.push(trim_both(piece_at(line, pieces[k]).text))
+        }
+        let rendered = render_span(collapse_whitespace(text), styles[i])
+        if piece_at(line, pieces[i]).link is .Some(url) { rendered = apply_link(rendered, url) }
+        // a style that changes within a word gets no space
+        if !out.is_empty() && !out.ends_with(" ")
+            && (i == 0 || are_separated(piece_at(line, pieces[i - 1]), piece_at(line, pieces[i]), line.text)) {
+            out.push(" ")
+        }
+        out.push(rendered)
+        i = j
+    }
+    out
+}
+
+/// Whether a space separates two pieces that follow each other. The line's text says so when it
+/// has their touching words only joined or only apart. It sets scripts off, though, so there,
+/// and otherwise, the gap decides: a space is a quarter em or more.
+priv fn are_separated(a: TextItem, b: TextItem, line_text: str) -> bool {
+    if !is_script_item(a) && !is_script_item(b) {
+        let before = words_of(a.text)
+        let after = words_of(b.text)
+        if !before.is_empty() && !after.is_empty() {
+            let last: view str = before[before.len() - 1]
+            let first: view str = after[0]
+            let apart = line_text.contains("$last $first")
+            if apart != line_text.contains("$last$first") { return apart }
+        }
+    }
+    let gap = if b.x < a.x { a.x - (b.x + b.width) } else { b.x - (a.x + a.width) }
+    gap > a.height.min(b.height) * 0.125
+}
+
+/// A list item's text as Markdown, without its marker. `rest` is the line's text after it.
+pub fn render_list_item_text(line: ProjectedLine, marker: str, rest: str) -> str {
+    if line_uniform_style(line) is .Some(style) { return render_span(collapse_whitespace(rest), style) }
+    let full = render_line_inline(line)
+    for wrap in ["***", "**", "*", "`", ""] {
+        let prefix = "$wrap$marker$wrap "
+        if full.starts_with(prefix) { return full[prefix.len()..].clone() }
+    }
+    escape_inline(collapse_whitespace(rest))
+}
+
+/// Adds the next line to a text already in Markdown, joining a word broken at its end as
+/// `dehyphenate_join` does. Emphasis or a link that goes on in the next line stays one: the
+/// marks that close and open it again are dropped.
+pub fn append_inline_continuation(mut text: str, next_raw: str, next_inline: str) {
+    let skip: u64 = 0
+    if text.ends_with("</u>") && next_inline.starts_with("<u>") && !next_inline.starts_with("<u></u>") {
+        drop_end(mut text, 4)
+        skip = 3
+    }
+    if continued_emphasis(text, next_inline[skip..]) is .Some(n) {
+        drop_end(mut text, n)
+        skip += n
+    }
+    if continued_link(text, next_inline[skip..]) is .Some(n) {
+        drop_end(mut text, n)
+        skip += 1
+    }
+    dehyphenate_join(mut text, collapse_whitespace(next_raw), next_inline[skip..])
+}
+
+priv fn drop_end(mut s: str, bytes: u64) {
+    let kept = s[..s.len() - bytes].clone()
+    s = kept
+}
+
+/// The length of the `](url)` that ends `prev`, when `next` starts with a link to the same
+/// address. Labels with a bracket in them don't count, as it could be the text's own.
+priv fn continued_link(prev: str, next: str) -> Option<u64> {
+    if !prev.ends_with(")") || !next.starts_with("[") { return .None }
+    let close_at = (try prev.rfind("](")).ok()?
+    let close: view str = prev[close_at..]
+    let open_at = (try prev[..close_at].rfind("[")).ok()?
+    if prev[open_at + 1..close_at].contains("]") { return .None }
+    let label_end = (try next.find(close)).ok()?
+    let label: view str = next[1..label_end]
+    if label.contains("[") || label.contains("]") { return .None }
+    .Some(close.len())
+}
+
+/// The length of the emphasis mark that ends `prev` and starts `next`, when text stands on both
+/// sides of the two.
+priv fn continued_emphasis(prev: str, next: str) -> Option<u64> {
+    let marks: [u8; 2] = ['*', '~']
+    for mark in marks {
+        let n: u64 = 0
+        while n < prev.len() && prev.byte(prev.len() - 1 - n) == mark { n += 1 }
+        let head: u64 = 0
+        while head < next.len() && next.byte(head) == mark { head += 1 }
+        if n == 0 || n != head || (if mark == '*' { n > 3 } else { n != 2 }) { continue }
+        let before = last_char(prev[..prev.len() - n])
+        let after = first_char(next[head..])
+        let is_seam = n < prev.len() && head < next.len() && !is_whitespace(before) && before != '\\' && !is_whitespace(after)
+        return if is_seam { .Some(n) } else { .None }
+    }
+    .None
+}
+
+/// The style that all of a line shares. `.None` also for a line with a link, which wraps only
+/// its own words.
+pub fn line_uniform_style(line: ProjectedLine) -> Option<SpanStyle> {
+    let pieces = styled_pieces(line)
+    if pieces.is_empty() || (pieces.any { p => piece_at(line, p).link.is_some() }) { return .None }
+    let first = SpanStyle.of(piece_at(line, pieces[0]))
+    if (pieces.all { p => SpanStyle.of(piece_at(line, p)) == first }) { .Some(first) } else { .None }
+}
+
+/// Whether all of a line is bold, and none of it code. Italics may vary.
+pub fn line_all_bold(line: ProjectedLine) -> bool {
+    let seen = false
+    for it in line.spans {
+        if is_blank(it.text) { continue }
+        if is_mono_item(it) || !is_bold_item(it) { return false }
+        seen = true
+    }
+    seen
+}
+
+/// Whether the piece a reader starts with is bold.
+pub fn line_starts_bold(line: ProjectedLine) -> bool {
+    let first: Option<PieceAt> = .None
+    for p in styled_pieces(line) {
+        let sooner = true
+        if first is .Some(f) {
+            let (a, b) = (piece_at(line, p).x, piece_at(line, f).x)
+            sooner = if line.rtl { total_cmp(a, b) == .Greater } else { total_cmp(a, b) == .Less }
+        }
+        if sooner { first = .Some(p) }
+    }
+    let .Some(f) = first else { return false }
+    let it: view TextItem = piece_at(line, f)
+    !is_mono_item(it) && is_bold_item(it)
+}

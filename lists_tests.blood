@@ -1,0 +1,85 @@
+/// Ported from the tests in LiteParse crates/liteparse/src/markdown_layout/lists.rs.
+namespace bloodparse;
+
+/// A marker and its text, as "ordered|marker|rest", or "" for none.
+priv fn marker_of(text: str) -> str {
+    let .Some(m) = parse_list_marker(text) else { return "" }
+    "${m.ordered}|${m.marker}|${m.rest}"
+}
+
+test "bullets and dashes mark list items" {
+    assert marker_of("• item one") == "false|•|item one"
+    assert marker_of("- We pioneer") == "false|-|We pioneer"
+    assert marker_of("– We pioneer") == "false|–|We pioneer"
+    assert marker_of("— We pioneer") == "false|—|We pioneer"
+    assert marker_of("-5") == ""
+    assert marker_of("-foo") == ""
+}
+
+test "numbers mark list items" {
+    assert marker_of("1. first") == "true|1.|first"
+    assert marker_of("12) twelfth") == "true|12)|twelfth"
+}
+
+test "prose has no marker" {
+    assert marker_of("This sentence.") == ""
+    assert marker_of("2023 was a year") == ""
+    assert marker_of("1.5x growth") == ""
+}
+
+test "Roman numerals have their values" {
+    assert roman_value("i") == .Some(1)
+    assert roman_value("iv") == .Some(4)
+    assert roman_value("ix") == .Some(9)
+    assert roman_value("xiv") == .Some(14)
+    assert roman_value("q") == .None
+}
+
+priv fn letters_of(text: str) -> str {
+    let .Some(m) = split_ordered_marker(text) else { return "" }
+    "${m.body}|${m.marker}|${m.rest}"
+}
+
+test "lettered markers split off" {
+    assert letters_of("a. hello") == "a|a.|hello"
+    assert letters_of("iv) hello") == "iv|iv)|hello"
+    assert letters_of("(a) hello") == "a|(a)|hello"
+    assert letters_of("i.e. therefore") == ""
+    assert letters_of("a.") == ""
+}
+
+/// The lines in a lettered list, where each text is 20 points below the one before.
+priv fn listed(lines: [(str, f32)]) -> Vec<u64> {
+    let all = Vec.from_fn(lines.len()) { i => plain_line(lines[i].0, lines[i].1, 100.0 + i.to_f32() * 20.0, 11.0, 10.0) }
+    detect_ordered_list_lines(all, Set.new()).items_view().to_vec()
+}
+
+test "letters and Roman numerals in sequence are lists" {
+    let found = listed([("a. first item", 20.0), ("b. second item", 20.0), ("c. third item", 20.0),
+        ("i. sub one", 40.0), ("ii. sub two", 40.0), ("iii. sub three", 40.0)])
+    assert found.len() == 6
+}
+
+test "one letter alone, or initials, are no list" {
+    assert listed([("A. Background", 20.0), ("Some prose about the background of the matter at hand.", 20.0)]).is_empty()
+    assert listed([("J. Smith reported the findings to the committee.", 20.0), ("M. Jones seconded the motion without objection.", 20.0)]).is_empty()
+}
+
+test "letters far apart are no list" {
+    let lines: Vec<(str, f32)> = [("a. opening clause", 20.0)]
+    for _ in 0..14 { lines.push(("ordinary body prose line here", 20.0)) }
+    lines.push(("b. much later clause", 20.0))
+    assert listed(lines).is_empty()
+}
+
+test "lines in a table are no list" {
+    let lines = [
+        plain_line("(a) first footnote of the table below the divider rule", 20.0, 100.0, 11.0, 10.0)
+        plain_line("(b) second footnote of the table below the divider rule", 20.0, 120.0, 11.0, 10.0)
+    ].to_vec()
+    let covered: Set<u64> = Set.new()
+    assert detect_ordered_list_lines(lines, covered).len() == 2
+    covered.insert(0)
+    covered.insert(1)
+    assert detect_ordered_list_lines(lines, covered).len() == 0
+}

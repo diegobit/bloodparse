@@ -53,9 +53,9 @@ def diffs(want, got, path=""):
 
 
 def check(dumps, markdown, pdf):
-    want = [json.loads(l) for l in read(dumps, pdf.stem).splitlines()]
+    want = [json.loads(l) for l in read(dumps, pdf.stem).split("\n") if l]
     run = subprocess.run([ROOT / "bp", "dump", pdf, "--layout", *(["--markdown"] if markdown else [])], capture_output=True, text=True, env=env)
-    got = [json.loads(l) for l in run.stdout.splitlines()]
+    got = [json.loads(l) for l in run.stdout.split("\n") if l]
     notes, bad_pages, fields = [], abs(len(want) - len(got)), set()
     if run.returncode or bad_pages:
         notes.append(f"exit {run.returncode}, {len(got)} of {len(want)} pages {run.stderr[-200:]}")
