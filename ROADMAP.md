@@ -166,7 +166,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Scans whose hidden text is clearly good are no longer read whole by the built-in OCR. It reads five lines of each page,
       and the text is kept if it has their words. On a busy 4-core machine a scanned book of 568 pages (Origin of Species)
       went from 790 to 212 s of processor time. Not for text in which fewer than 90% of
-      the letters are in words, nor where something is covered in the picture; `DIFFERENCES.md` says what gets through
+      the letters are in words, nor where something is covered in the picture; `DIFFERENCES.md` says what gets through.
+      Asking for 95% was tried, for a journal page whose headings are misread (olmOCR-bench `02e31046…page_2`), and left:
+      of 69 pages from other scans with a share near that only 2 changed, and neither got better. A better rule would also have to compare how
+      many words each reading has
 - [x] What the built-in OCR does with a whole page before it reads goes faster over the white of the page, with the same
       words, boxes and confidences to the last bit (`scripts/tesseract_pictures.patch`): turning it into black and white,
       looking for drawn lines and finding outlines. On 123 lecture slides at 150 dpi, whose own text is painted white
@@ -175,6 +178,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Text in scripts that OCR isn't set to read, such as Thai, Arabic or Hindi, is no longer replaced by what an English OCR
       makes of it (`unread_scripts.blood`). Known: a page whose font mixes several scripts up, as some in Telugu and Bengali
       do, is still replaced, and neither text is of use there. `is-complex` still calls all these pages garbled
+- [x] The built-in OCR loads its language data for English in about 25 ms in place of 75, and in 9 in place of 73 if the program did
+      so before, with the same results (`scripts/tesseract_loading.patch`). Tesseract made a table of characters that look
+      alike each time, which only its engine from before version 4 reads, and copied the data more often than it needs. Every PDF with a page for OCR
+      gains this once per worker, so short ones gain most: of 3,303 PDFs, the 1,327 that took 0.08 to 0.4 s of processor time went from
+      0.144 to 0.083 s in the middle
 - [x] The built-in OCR loads its language data, 15 MB for English, once for each page that is read at the same time, and no
       longer for every page. That saves about 0.1 s of processor time a page, about half of it where there is little text to
       read, as on slides and most pages of born-digital reports. On 4 busy cores, in processor time: 123 slides of a lecture
@@ -335,6 +343,14 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
   - [x] PowerPoint (`.pptx`, `.pptm`): titles, lists with their bullets and numbers, tables, links, charts with their numbers,
         the words of diagrams, speaker notes and comments. Tried on 99 files from Apache POI's tests: 87 are read, and the
         12 others are damaged or made to do harm
+- [ ] A page that can't be drawn should cost only its OCR, not the document. Of pdf.js's 1,136 test files, `jpx_numcomps.pdf` ends the
+      program inside PDFium while a page is drawn for OCR, and `tiling-pattern-tiny-steps.pdf` and `tiling-pattern-large.pdf` take
+      longer than two minutes. All three are fine with `--no-ocr`, and LiteParse does the same. None of 2,167 PDFs from the
+      accuracy tests did. It takes drawing in a second program, which can be stopped and may crash: PDFium only stops
+      between two objects of a page, and a single one can take that long
+- [ ] Less OCR for pages where only a few characters have no meaning, such as the apostrophes of one font. The whole page is read again for
+      those: on arXiv 2005.14165, two such pages take 1.9 and 1.2 s by themselves, and most with a chart 0.2 s. Painting over the lines that are fine would
+      do, if what is read of the others gets no worse
 - [ ] Our own PDF reader, in place of PDFium for the text (`--pdf-reader auto`, [ARCHITECTURE.md](ARCHITECTURE.md#our-own-pdf-reader)). An
       experiment, and off by default. Of 34,668 pages from the tests of PDF programs, contracts and other collections, it read 33,944,
       with the same characters as PDFium on every one, and left the others to PDFium (`scripts/compare_readers.py`)

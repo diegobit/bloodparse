@@ -1,0 +1,117 @@
+diff --git a/src/ccmain/tessedit.cpp b/src/ccmain/tessedit.cpp
+index c751888..701a78f 100644
+--- a/src/ccmain/tessedit.cpp
++++ b/src/ccmain/tessedit.cpp
+@@ -200,14 +200,17 @@ bool Tesseract::init_tesseract_lang_data(const std::string &arg0,
+ #ifndef DISABLED_LEGACY_ENGINE
+ 
+   // Setup initial unichar ambigs table and read universal ambigs.
+-  UNICHARSET encoder_unicharset;
+-  encoder_unicharset.CopyFrom(unicharset);
+   unichar_ambigs.InitUnicharAmbigs(unicharset, use_ambigs_for_adaption);
+-  unichar_ambigs.LoadUniversal(encoder_unicharset, &unicharset);
+-
+-  if (!tessedit_ambigs_training && mgr->GetComponent(TESSDATA_AMBIGS, &fp)) {
+-    unichar_ambigs.LoadUnicharAmbigs(encoder_unicharset, &fp, ambigs_debug_level,
+-                                     use_ambigs_for_adaption, &unicharset);
++  // Only the legacy engine looks at them, and reading them takes most of the time to load a language.
++  if (tessedit_ocr_engine_mode != OEM_LSTM_ONLY) {
++    UNICHARSET encoder_unicharset;
++    encoder_unicharset.CopyFrom(unicharset);
++    unichar_ambigs.LoadUniversal(encoder_unicharset, &unicharset);
++
++    if (!tessedit_ambigs_training && mgr->GetComponent(TESSDATA_AMBIGS, &fp)) {
++      unichar_ambigs.LoadUnicharAmbigs(encoder_unicharset, &fp, ambigs_debug_level,
++                                       use_ambigs_for_adaption, &unicharset);
++    }
+   }
+ 
+   // Init ParamsModel.
+diff --git a/src/ccutil/serialis.cpp b/src/ccutil/serialis.cpp
+index d9c9a8d..06ba018 100644
+--- a/src/ccutil/serialis.cpp
++++ b/src/ccutil/serialis.cpp
+@@ -165,6 +165,18 @@ bool TFile::Open(const char *data, size_t size) {
+   return true;
+ }
+ 
++void TFile::OpenInPlace(const std::vector<char> *data) {
++  if (data_is_owned_) {
++    delete data_;
++    data_is_owned_ = false;
++  }
++  // Only writing changes the data, and OpenWrite puts other data in its place.
++  data_ = const_cast<std::vector<char> *>(data);
++  offset_ = 0;
++  is_writing_ = false;
++  swap_ = false;
++}
++
+ bool TFile::Open(FILE *fp, int64_t end_offset) {
+   offset_ = 0;
+   auto current_pos = std::ftell(fp);
+diff --git a/src/ccutil/serialis.h b/src/ccutil/serialis.h
+index d6e4a99..36c5d11 100644
+--- a/src/ccutil/serialis.h
++++ b/src/ccutil/serialis.h
+@@ -69,6 +69,9 @@ public:
+   bool Open(const char *filename, FileReader reader);
+   // From an existing memory buffer.
+   bool Open(const char *data, size_t size);
++  // Reads from the given data itself, not from a copy. It has to stay as it is until this TFile is
++  // destroyed or opens something else.
++  void OpenInPlace(const std::vector<char> *data);
+   // From an open file and an end offset.
+   bool Open(FILE *fp, int64_t end_offset);
+   // Sets the value of the swap flag, so that FReadEndian does the right thing.
+diff --git a/src/ccutil/tessdatamanager.cpp b/src/ccutil/tessdatamanager.cpp
+index 8ab2650..0058731 100644
+--- a/src/ccutil/tessdatamanager.cpp
++++ b/src/ccutil/tessdatamanager.cpp
+@@ -103,16 +103,21 @@ bool TessdataManager::Init(const char *data_file_name) {
+       return false;
+     }
+   }
+-  return LoadMemBuffer(data_file_name, &data[0], data.size());
++  return LoadBuffer(data_file_name, data);
+ }
+ 
+ // Loads from the given memory buffer as if a file.
+ bool TessdataManager::LoadMemBuffer(const char *name, const char *data, int size) {
++  return LoadBuffer(name, std::vector<char>(data, data + size));
++}
++
++bool TessdataManager::LoadBuffer(const char *name, const std::vector<char> &data) {
++  const int size = data.size();
+   // TODO: This method supports only the proprietary file format.
+   Clear();
+   data_file_name_ = name;
+   TFile fp;
+-  fp.Open(data, size);
++  fp.OpenInPlace(&data);
+   uint32_t num_entries;
+   if (!fp.DeSerialize(&num_entries)) {
+     return false;
+@@ -239,7 +244,7 @@ bool TessdataManager::GetComponent(TessdataType type, TFile *fp) const {
+   if (entries_[type].empty()) {
+     return false;
+   }
+-  fp->Open(&entries_[type][0], entries_[type].size());
++  fp->OpenInPlace(&entries_[type]);
+   fp->set_swap(swap_);
+   return true;
+ }
+diff --git a/src/ccutil/tessdatamanager.h b/src/ccutil/tessdatamanager.h
+index 01bfebe..af2c3db 100644
+--- a/src/ccutil/tessdatamanager.h
++++ b/src/ccutil/tessdatamanager.h
+@@ -221,6 +221,9 @@ public:
+   bool ExtractToFile(const char *filename);
+ 
+ private:
++  // Loads from the given data, which it doesn't copy first.
++  bool LoadBuffer(const char *name, const std::vector<char> &data);
++
+   // Use libarchive.
+   bool LoadArchiveFile(const char *filename);
+ 

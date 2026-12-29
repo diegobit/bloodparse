@@ -55,6 +55,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
   timed on. That was on one machine
 - The built-in OCR takes about half the time, with the same words
+- Short PDFs with a page for the built-in OCR take about 40% less time if there is little to read, as its language data loads faster
 - Slides and pages with little text no longer wait for OCR when they show only text, lines and boxes: lecture slides of 123
   pages went from 1.6 to 0.5 seconds
 - Scans whose hidden text is clearly good take a quarter to a third of the processor time, as OCR reads only five lines of each page
