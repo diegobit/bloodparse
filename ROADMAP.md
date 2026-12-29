@@ -172,6 +172,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       looking for drawn lines and finding outlines. On 123 lecture slides at 150 dpi, whose own text is painted white
       first, this took 39 ms of processor time a page and takes 9; reading what is left took 15 and takes 14. Scans full
       of text gain next to nothing
+- [x] Text in scripts that OCR isn't set to read, such as Thai, Arabic or Hindi, is no longer replaced by what an English OCR
+      makes of it (`unread_scripts.blood`). Known: a page whose font mixes several scripts up, as some in Telugu and Bengali
+      do, is still replaced, and neither text is of use there. `is-complex` still calls all these pages garbled
 - [x] The built-in OCR loads its language data, 15 MB for English, once for each page that is read at the same time, and no
       longer for every page. That saves about 0.1 s of processor time a page, about half of it where there is little text to
       read, as on slides and most pages of born-digital reports. On 4 busy cores, in processor time: 123 slides of a lecture

@@ -1,0 +1,78 @@
+/// Text of a page in a script that OCR can't read, and text that a broken font only makes look like one.
+namespace bloodparse;
+
+/// Thai with stray signs in its words, where the font had no Unicode for a joined form.
+const THAI: str = "ส(นักงาน การประ(กันสุข)ภาพ นักศึก(ษาแล(ะบุคลา(กร"
+
+priv fn line(text: str, y: f32) -> TextItem { TextItem { text: text.clone(), x: 10.0, y, width: 200.0, height: 10.0 } }
+
+/// A reading of the line at `y`, on a page of 72 dpi.
+priv fn read_at(text: str, y: f32, confidence: f32) -> OcrResult {
+    OcrResult { text: text.clone(), bbox: [20.0, y + 1.0, 190.0, y + 9.0], confidence }
+}
+
+/// The texts of a page after merging `results` into it.
+priv fn merged_texts(items: Vec<TextItem>, results: Vec<OcrResult>) -> Vec<str> needs { std.sys.Stdio } fails { ParseError } {
+    let pages: Vec<Page> = [Page { page_number: 1, page_width: 300.0, page_height: 300.0, text_items: items.clone() }]
+    merge_ocr_results(mut pages, [PageOcrOutcome { page_number: 1, dpi: 72.0, results: results.clone() }], false, false)?
+    pages[0].text_items.map { it => it.text.clone() }
+}
+
+test "text in a script that OCR isn't sure of stays" {
+    provide { std.sys.Stdio.Null } {
+        let items: Vec<TextItem> = [line(THAI, 10.0), line("3,206", 40.0)]
+        assert page_is_garbled(Page { page_number: 1, page_width: 300.0, page_height: 300.0, text_items: items.clone() })
+        // what lies between the lines, such as a picture, is still read, but only if that is sure
+        let got = merged_texts(items, [read_at("dl 31h oa bpls wea Ussan fail", 10.0, 0.4), read_at("3,206", 40.0, 0.9), read_at("Hospital", 80.0, 0.9), read_at("jl Sb", 120.0, 0.5)])?
+        assert got == [THAI.clone(), "3,206", "Hospital"].to_vec()
+    }
+}
+
+test "text that a broken font puts in another script gives way to OCR" {
+    provide { std.sys.Stdio.Null } {
+        let want = "The minister may by order declare the particulars"
+        assert merged_texts([line(THAI, 10.0)], [read_at(want, 10.0, 0.95)])? == [want].to_vec()
+    }
+}
+
+test "text gives way to an engine that reads its script" {
+    provide { std.sys.Stdio.Null } {
+        let want = "สำนักงาน การประกันสุขภาพ นักศึกษาและบุคลากร"
+        assert merged_texts([line(THAI, 10.0)], [read_at(want, 10.0, 0.7)])? == [want].to_vec()
+    }
+}
+
+test "a sure reading that the text agrees with speaks for the text" {
+    provide { std.sys.Stdio.Null } {
+        let cell = "$THAI PANTNAGAR"
+        assert merged_texts([line(cell, 10.0)], [read_at("PANTNAGAR", 10.0, 0.95), read_at("Fe ea fT", 10.0, 0.3)])? == [cell].to_vec()
+    }
+}
+
+test "the rest of the page is judged without that text" {
+    provide { std.sys.Stdio.Null } {
+        let broken = "hZeY qXkW bTrD mKpL gHsF cVnB wQzX dRtG pLkJ fDsM hZeY qXkW bTrD"
+        let want = "The rest of this page is in English"
+        assert merged_texts([line(THAI, 10.0), line(broken, 60.0)], [read_at("dl 31h oa", 10.0, 0.4), read_at(want, 60.0, 0.95)])? == [THAI.clone(), want].to_vec()
+    }
+}
+
+test "letters scattered over many scripts are no language" {
+    provide { std.sys.Stdio.Null } {
+        let broken = "สกน(กงาน عبدع(عبدع கனக(கனக दकम(दकमक దకమ(దకమక"
+        let texts = merged_texts([line(broken, 10.0)], [read_at("Ladd Jy OSC Led", 10.0, 0.4)])?
+        assert texts == ["Ladd Jy OSC Led"].to_vec()
+    }
+}
+
+test "text that wasn't to be dropped takes no part" {
+    provide { std.sys.Stdio.Null } {
+        // clean Thai beside a font without Unicode, whose place only a doubtful reading fills
+        let clean = "สำนักงาน การประกันสุขภาพ นักศึกษาและบุคลากร"
+        let lost = TextItem { has_unicode_map_error: true, ..line("abc", 60.0) }
+        let pages: Vec<Page> = [Page { page_number: 1, page_width: 300.0, page_height: 300.0, text_items: [line(clean, 10.0), lost] }]
+        let o = PageOcrOutcome { page_number: 1, dpi: 72.0, results: [read_at("fu 27", 60.0, 0.4)], has_native_text: false }
+        merge_ocr_results(mut pages, [o], false, false)?
+        assert pages[0].text_items.map { it => it.text.clone() } == [clean, "fu 27"].to_vec()
+    }
+}

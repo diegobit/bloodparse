@@ -31,6 +31,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 ### Different from LiteParse
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
 - Pages that show only text, lines and boxes aren't read by the built-in OCR, which made up letters such as "Il" from them
+- Pages in Thai, Arabic, Hindi and other scripts keep their own text where OCR set to English would replace it with nonsense
 - SVG files don't show pictures from other files, unless `--svg-linked-pictures` is given
 - Markdown and text of a Word, Excel or PowerPoint file come from the file itself, not from a PDF of it
 - Tables of numbers keep their rows and columns in Markdown more often, where LiteParse puts several rows in one cell or finds no

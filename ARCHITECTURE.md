@@ -43,7 +43,8 @@ two files have the same name, and this page names them without their folder.
    text already read, lines and boxes, `ocr_engine.blood` has the others read, and `ocr_merge.blood` puts the results among
    the page's own text. `hidden_text.blood` keeps the hidden text of a scan if it is as good and none of it is covered, and
    `ocr_lines.blood` joins words to lines. `clear_hidden_text.blood` is the quick way for hidden text that is clearly good:
-   OCR reads only five lines. None of the four is from LiteParse.
+   OCR reads only five lines. `unread_scripts.blood` keeps text in scripts that OCR can't read. None of the five is from
+   LiteParse.
 4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
    lines (`lines.blood`) and draws them on a grid of characters (`grid.blood`).
 5. **Table model,** only if there is one: `table_model_stage.blood`.

@@ -1,0 +1,72 @@
+/// Keeps a page's own text in a script that the OCR engine can't read. Not in LiteParse.
+///
+/// The joined letters of scripts such as Arabic, Thai or Hindi often look garbled, as fonts lack a Unicode for some of
+/// them. An engine set to English then reads such a page as Latin letters by chance, and is hardly ever sure of them.
+/// Where a broken font turns English into letters of another script, it is sure of nearly all it reads.
+namespace bloodparse;
+
+/// Letters a page needs in other scripts before their text is looked at. Formulas have some too.
+const UNREAD_MIN_LETTERS: u64 = 30
+/// A reading as sure as this counts.
+const UNREAD_SURE: f32 = 0.8
+
+/// Most of the letters in other scripts have to be of one. A broken font scatters them over many.
+const UNREAD_ONE_SCRIPT: f32 = 0.8
+
+/// Which of the items that `scope` drops are text in a script that `read`, given with their boxes on the page, didn't
+/// read. Empty if there are none.
+fn unread_script_items(items: Vec<TextItem>, scope: GarbledScope, read: Vec<(Rect, OcrResult)>) -> Vec<bool> {
+    let other = Vec.filled(items.len(), false)
+    let (letters, visible, lost) = (0u64, 0u64, 0u64)
+    let scripts = ScriptCounts {}
+    for i in 0..items.len() {
+        let cs = to_chars(items[i].text)
+        if !is_in_other_script(cs) || !(is_unusable_native(items[i]) || scope.has(items[i].font_name)) { continue }
+        for c in cs { if other_script_letters([c]) == 1 { scripts.add(script_of(c)) } }
+        other[i] = true
+        letters += other_script_letters(cs)
+        visible += count_visible(cs)
+        lost += count_of(cs, 0xFFFD)
+    }
+    if letters < UNREAD_MIN_LETTERS || letters < lost { return [] }
+    let most: u64 = 0
+    for c in scripts.counts { most = std.num.max(most, c.1) }
+    if most.to_f32() < letters.to_f32() * UNREAD_ONE_SCRIPT { return [] }
+    let (chars, sure, latin, foreign) = (0u64, 0u64, 0u64, 0u64)
+    for r in read {
+        let over: Option<u64> = .None
+        for i in 0..items.len() {
+            if other[i] && holds_middle_of(item_box(items[i]), r.0) {
+                over = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = over else { continue }
+        // an English name beside the Hindi one: the text says the same, so it is sound
+        if r.1.confidence >= UNREAD_SURE && items[at].text.contains(r.1.text.trim()) { continue }
+        let cs = to_chars(r.1.text)
+        let n = count_visible(cs)
+        chars += n
+        if r.1.confidence >= UNREAD_SURE { sure += n }
+        latin += count_letters_and_vowels(cs).0
+        foreign += other_script_letters(cs)
+    }
+    // the engine knows other scripts, or the letters on the page are Latin
+    if foreign > latin || (sure * 2 >= chars && sure * 4 >= visible) { return [] }
+    other
+}
+
+/// Whether a good part of the letters are of other scripts than Latin, two of them side by side.
+priv fn is_in_other_script(cs: [u32]) -> bool {
+    let n = other_script_letters(cs)
+    if n < 2 || n * 4 <= count_letters_and_vowels(cs).0 { return false }
+    for i in 1..cs.len() {
+        if other_script_letters(cs[i - 1..i + 1]) == 2 { return true }
+    }
+    false
+}
+
+priv fn holds_middle_of(outer: Rect, r: Rect) -> bool {
+    let (x, y) = (r.x + r.width / 2.0, r.y + r.height / 2.0)
+    x >= outer.x && x <= outer.x + outer.width && y >= outer.y && y <= outer.y + outer.height
+}

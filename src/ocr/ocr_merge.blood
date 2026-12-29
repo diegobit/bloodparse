@@ -94,7 +94,12 @@ priv fn PixelFrame.box_of(f: PixelFrame, r: OcrResult) -> Rect {
 }
 
 priv fn merge_page(mut page: Page, o: PageOcrOutcome, emit_words: bool) {
-    let partial = drop_unusable_text(mut page, o.replace_native)
+    let first = PixelFrame { scale: 72.0 / o.dpi, deskew: .None, center: (page.page_width / 2.0, page.page_height / 2.0) }
+    let scope = if o.replace_native { GarbledScope.WholePage } else { garbled_scope(page) }
+    let unread = if o.replace_native { [] } else { unread_script_items(page.text_items, scope, o.results.map { r => (first.box_of(r), r.clone()) }) }
+    // text that OCR can't read shows that the page has text of its own
+    let has_native_text = o.has_native_text || !unread.is_empty()
+    let partial = drop_unusable_text(mut page, scope, unread)
     // Readings are compared with the page's own text only. Lines of a scan touch each other, and would push each
     // other out.
     let native = page.text_items.len()
@@ -113,10 +118,11 @@ priv fn merge_page(mut page: Page, o: PageOcrOutcome, emit_words: bool) {
     for r in o.results {
         if r.confidence <= 0.1 { continue }
         let cs = to_chars(r.text)
-        if o.has_native_text && !partial && (r.confidence < 0.6 || (!native_cjk && is_lone_cjk(cs))) { continue }
+        if !unread.is_empty() && r.confidence < 0.6 { continue }
+        if has_native_text && !partial && (r.confidence < 0.6 || (!native_cjk && is_lone_cjk(cs))) { continue }
         if is_foreign_fragment(cs, scripts) { continue }
         let box = frame.box_of(r)
-        if o.has_native_text && is_rule_artifact(cs, box.width, box.height) { continue }
+        if has_native_text && is_rule_artifact(cs, box.width, box.height) { continue }
         let own = page.text_items.view_of()[..native]
         if partial {
             if native_width_coverage(own, box) >= PARTIAL_NATIVE_COVERAGE { continue }
@@ -140,13 +146,24 @@ priv fn merge_page(mut page: Page, o: PageOcrOutcome, emit_words: bool) {
             i > native || !superseded[i - 1]
         }
     }
-    if !o.has_native_text { set_upright(mut page) }
+    if !has_native_text { set_upright(mut page) }
 }
 
 /// Drops text that decodes to garbage, so that it doesn't keep out what OCR reads in its place. Answers whether only
-/// some fonts went.
-priv fn drop_unusable_text(mut page: Page, all: bool) -> bool {
-    let scope = if all { GarbledScope.WholePage } else { garbled_scope(page) }
+/// some fonts went. The items that `unread` marks stay, and the others are judged without them.
+priv fn drop_unusable_text(mut page: Page, scope: GarbledScope, unread: Vec<bool>) -> bool {
+    if !unread.is_empty() {
+        let before = page.text_items.len()
+        let rest = Page { page_number: page.page_number, page_width: page.page_width, page_height: page.page_height, text_items: [] }
+        for i in 0..before { if !unread[i] { rest.text_items.push(page.text_items[i].clone()) } }
+        let left = if scope is .WholePage { garbled_scope(rest) } else { scope.clone() }
+        let i: u64 = 0
+        page.text_items.retain { it =>
+            i += 1
+            unread[i - 1] || !(is_unusable_native(it) || left.has(it.font_name))
+        }
+        return page.text_items.len() < before
+    }
     match scope {
         .WholePage => {
             page.text_items = []
