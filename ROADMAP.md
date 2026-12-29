@@ -127,6 +127,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] Markdown with `--extract-images` no longer slows down with the square of the pictures shown again. A made-up PDF of
+      1,000 pages took 22.2 s of processor time with the same 20 small pictures on each page, and now takes 3.3 s; with 40
+      pictures it was 46.3 s and is 3.3 s. With one logo on each page it is 3.0 s instead of 3.8 s
 - [x] Blocks of one colour in a page's picture (`detect_screenshot_rects`, an option of the Node, Python and WebAssembly
       packages that is off unless asked for) are found in time that grows with the number of pixels, also under a slanted
       edge. A screenshot of a 960 x 540 pt slide with one large triangle took 621 ms at 150 dpi and takes 31, and of one

@@ -111,20 +111,40 @@ pub fn resolve_soft_hyphens(text: str) -> str {
 /// Points figures of an image that the document has twice at the one that is written to a file, in
 /// each page and in the whole `text`.
 pub fn canonicalize_image_refs(mut pages: Vec<ParsedPage>, mut text: str, images: Vec<ExtractedImage>) {
-    let renames: Vec<(str, str)> = []
+    let names: Map<str, str> = Map.new()
     for image in images {
-        let .Some(id) = image.duplicate_of else { continue }
-        for first in images {
-            if first.id == id {
-                renames.push(("![](img_${image.id}.${image.format})", "![](${first.name})"))
-                break
-            }
-        }
+        if !names.contains(image.id) { names.insert(image.id.clone(), image.name.clone()) }
     }
-    for r in renames {
-        for page in mut pages {
-            if page.markdown.contains(r.0) { page.markdown = page.markdown.replace(r.0, r.1) }
-        }
-        if text.contains(r.0) { text = text.replace(r.0, r.1) }
+    // LiteParse replaces one name after the other, so a new name that a later image has too changes again. From the
+    // last image to the first, each name goes straight to where it ends up
+    let renames: Map<str, str> = Map.new()
+    let i = images.len()
+    while i > 0 {
+        i -= 1
+        let .Some(id) = images[i].duplicate_of else { continue }
+        let .Some(first) = names.lookup(id) else { continue }
+        renames.insert("img_${images[i].id}.${images[i].format}", renames.lookup(first).unwrap_or(first))
     }
+    if renames.len() == 0 { return }
+    for page in mut pages {
+        if page.markdown.contains(FIGURE_START) { page.markdown = rename_figures(page.markdown, renames) }
+    }
+    if text.contains(FIGURE_START) { text = rename_figures(text, renames) }
+}
+
+const FIGURE_START: str = "![]("
+
+/// One pass over the text, however many `renames` there are, as a document can show a picture on every page.
+priv fn rename_figures(text: str, renames: Map<str, str>) -> str {
+    let parts = text.split_views(FIGURE_START.clone())
+    let out = ""
+    out.push(parts[0])
+    for part in parts[1..] {
+        out.push(FIGURE_START)
+        if (try part.find(")")).ok() is .Some(end) && renames.lookup(part[..end]) is .Some(name) {
+            out.push(name)
+            out.push(part[end..])
+        } else { out.push(part) }
+    }
+    out
 }

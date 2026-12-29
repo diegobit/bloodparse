@@ -107,3 +107,68 @@ test "a figure of a duplicate image names the file of the first" {
     assert text == "intro\n\n![](img_p1_1.jpg)\n\noutro"
     assert pages[0].markdown == text
 }
+
+test "only whole figures of a duplicate are renamed" {
+    let images = [file_image("p1_1", .None), file_image("p2_1", .Some("p1_1")), file_image("p2_2", .Some("p1_1"))].to_vec()
+    // the name of a duplicate starts that of another picture, stands as text, or follows a figure that never ends
+    let text = "![](img_p2_1.png)![](img_p2_2.png) ![](img_p2_10.png) ![](img_p2_1.pngx) img_p2_1.png [a](img_p2_1.png) "
+    text.push("![a](img_p2_1.png) `![](img_p2_1.png)` ![](![](img_p2_1.png) ![](img_p2_1.png")
+    let pages = [page_of([]), page_of([])].to_vec()
+    pages[0].markdown = text.clone()
+    pages[1].markdown = "no figure"
+    canonicalize_image_refs(mut pages, mut text, images)
+    let want = "![](img_p1_1.png)![](img_p1_1.png) ![](img_p2_10.png) ![](img_p2_1.pngx) img_p2_1.png [a](img_p2_1.png) "
+    want.push("![a](img_p2_1.png) `![](img_p1_1.png)` ![](![](img_p1_1.png) ![](img_p2_1.png")
+    assert text == want && pages[0].markdown == want && pages[1].markdown == "no figure"
+}
+
+test "a figure is renamed again only by a later image" {
+    // b becomes a before a becomes c, and d becomes b after b was replaced
+    let images = [file_image("b", .Some("a")), file_image("a", .Some("c")), file_image("c", .None), file_image("d", .Some("b"))].to_vec()
+    let pages: Vec<ParsedPage> = []
+    let text = "![](img_a.png) ![](img_b.png) ![](img_c.png) ![](img_d.png)"
+    canonicalize_image_refs(mut pages, mut text, images)
+    assert text == "![](img_c.png) ![](img_c.png) ![](img_c.png) ![](img_b.png)"
+}
+
+/// One replacement after the other, as LiteParse does it.
+priv fn renamed_in_turn(move text: str, images: Vec<ExtractedImage>) -> str {
+    for image in images {
+        let .Some(id) = image.duplicate_of else { continue }
+        for first in images {
+            if first.id != id { continue }
+            text = text.replace("![](img_${image.id}.${image.format})", "![](${first.name})")
+            break
+        }
+    }
+    text
+}
+
+priv fn pick(mut random: u64, n: u64) -> u64 {
+    random = random * 48271 % 2147483647
+    random % n
+}
+
+test "made-up texts are renamed as by one replacement after the other" (seed: u64) {
+    let random = seed * 7919 + 1
+    let ids = ["p1_1", "p1_10", "p1_2", "p2_1", "p2_11"]
+    let bits = ["![](", "![](img_", "img_", ")", ".png", ".jpg", "!", "[]", "(", "\n", "`", "é", " a "]
+    for _ in 0..500 {
+        let images: Vec<ExtractedImage> = []
+        for _ in 0..pick(mut random, 7) {
+            let image = file_image(ids[pick(mut random, 5)], if pick(mut random, 3) == 0 { .None } else { .Some(ids[pick(mut random, 5)].clone()) })
+            if pick(mut random, 4) == 0 { image.format = "jpg" }
+            image.name = "img_${image.id}.${image.format}"
+            images.push(image)
+        }
+        let text = ""
+        for _ in 0..pick(mut random, 30) {
+            if pick(mut random, 2) == 0 { text.push("![](img_${ids[pick(mut random, 5)]}.png)") } else if pick(mut random, 3) == 0 { text.push(ids[pick(mut random, 5)]) } else { text.push(bits[pick(mut random, 13)]) }
+        }
+        let want = renamed_in_turn(text.clone(), images)
+        let pages = [page_of([])].to_vec()
+        pages[0].markdown = text.clone()
+        canonicalize_image_refs(mut pages, mut text, images)
+        assert text == want && pages[0].markdown == want
+    }
+}
