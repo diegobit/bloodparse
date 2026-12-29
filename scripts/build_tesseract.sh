@@ -10,7 +10,7 @@ work="$PWD/vendor/tesseract-build"
 key=$(cat scripts/build_tesseract.sh scripts/tesseract_lines.patch | cksum)
 [ "$(cat "$root/done" 2>/dev/null)" = "$key" ] && exit 0
 command -v cmake >/dev/null || { echo "CMake is needed to build Tesseract" >&2; exit 1; }
-rm -rf "$root" "$work"
+rm -rf "$root" "$work" vendor/start # which has a copy that programs are linked with; scripts/setup.sh makes it again
 mkdir -p "$root" "$work"
 
 # name, address, tag, commit

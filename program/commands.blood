@@ -303,7 +303,7 @@ priv fn office_reader(s: str) -> OfficeReader fails { CommandError } {
     fail .Usage("invalid value '$s' for '--office-reader <OFFICE_READER>': expected auto, direct or libreoffice")
 }
 
-fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails { CommandError } {
+fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError } {
     // usage errors come first, as LiteParse finds them while reading the arguments
     let ocr_server_headers = headers(c.ocr_server_header)?
     let ocr_backend = backend(c.ocr_backend)?
@@ -327,7 +327,7 @@ fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails {
         preserve_very_small_text: c.preserve_small_text
         password: c.password.clone()
         quiet: c.quiet
-        num_workers: c.num_workers ?? workers
+        num_workers: c.num_workers ?? AS_MANY_WORKERS_AS_FIT
         extract_images: c.extract_images
         image_output_dir: c.image_output_dir.clone()
         extract_links: !c.no_links
@@ -349,7 +349,7 @@ fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails {
     }
 }
 
-fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConfig fails { CommandError } {
+fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { CommandError } {
     let ocr_server_headers = headers(c.ocr_server_header)?
     let ocr_backend = backend(c.ocr_backend)?
     let format = output_format(c.format)?
@@ -369,7 +369,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
         dpi: c.dpi
         password: c.password.clone()
         quiet: c.quiet
-        num_workers: c.num_workers ?? workers
+        num_workers: c.num_workers ?? AS_MANY_WORKERS_AS_FIT
         extract_images: c.extract_images
         table_model: c.table_model.clone()
         extract_annotations: c.extract_annotations
@@ -414,7 +414,7 @@ pub fn run(args: Vec<str>) -> u8 needs { CallerWatch, Pdfium, Resvg, Tesseract, 
 }
 
 fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
-    let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
+    let config = c.config()?
     let result = if c.file == "-" {
         let data = read_stdin()?
         try { parse_data(data, config)? } catch { e => fail failed(e) }
@@ -469,7 +469,7 @@ priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CommandE
 }
 
 fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
-    let config = c.config(default_num_workers(std.tasks.Tasks.width()))?
+    let config = c.config()?
     // this would fail for every file in the same way
     try { check_ported(config)? } catch { e => fail failed(e) }
     let extension = match config.output_format {

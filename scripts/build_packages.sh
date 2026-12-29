@@ -39,7 +39,9 @@ for package in packages/python/bloodparse packages/node; do
   fi
   cp vendor/LICENSE "$engine/licenses/pdfium/LICENSE"
   cp vendor/licenses/* "$engine/licenses/pdfium/"
-  cp packages/licenses/* "$engine/licenses/"
+  cp packages/licenses/leptonica.txt "$engine/licenses/"
+  # a Mac has a C++ library of its own, which the program loads
+  [ "$(uname -s)" = Darwin ] || cp packages/licenses/gcc-runtime.txt "$engine/licenses/"
   cp vendor/resvg/licenses.txt "$engine/licenses/resvg.txt"
   cp LICENSE "$engine/licenses/tesseract.txt" # Apache-2.0, like bloodparse
   cp "$blood/LICENSE" "$engine/licenses/blood.txt"

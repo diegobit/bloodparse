@@ -215,6 +215,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       2024) plain text took 0.73 to 0.90 times as long as LiteParse, where it took 0.92 to 1.18 times before. For 57 of
       the CUAD contracts in turn it took 0.70 to 0.73 times as long, before 1.03. What it gives didn't change. Markdown
       of the 10-K takes 0.96 times as long as LiteParse, before 1.19
+- [x] A faster start on Linux, for small Office files: PDFium, Tesseract, the C++ library and libm are only loaded or prepared for
+      files that need them, and cores are only counted for PDFs. On 114 Word, Excel and PowerPoint files from Apache POI's
+      tests, Markdown took 1.7 ms at the median, where it took 3.1 before. The Blood program bloodling takes 1.9 ms as released
+      (0.1.0-beta.1) and 1.8 built from its source of 2026-12-28, so the two are close. That was on one machine; on others the
+      times and the gaps differ. What bloodparse gives didn't change
 - [x] A test of accuracy: words, reading order and tables on 1,788 real pages with known answers, for bloodparse, LiteParse
       and four other programs (`scripts/accuracy.py`, [docs/accuracy.md](docs/accuracy.md)). It finds the most words, and
       scored the same as LiteParse then. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns

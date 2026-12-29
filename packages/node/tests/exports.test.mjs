@@ -63,8 +63,9 @@ for (const [label, load] of [
 }
 
 test("the package has the licenses of what is in it", () => {
+  const gcc = process.platform === "linux" ? ["engine/licenses/gcc-runtime.txt"] : [];
   for (const name of ["LICENSE", "NOTICE", "engine/licenses/tesseract.txt", "engine/licenses/leptonica.txt",
-    "engine/licenses/blood.txt", "engine/licenses/pdfium/LICENSE"]) {
+    "engine/licenses/blood.txt", "engine/licenses/pdfium/LICENSE", ...gcc]) {
     assert.ok(readFileSync(join(packageDir, name)).length > 0, name);
   }
 });

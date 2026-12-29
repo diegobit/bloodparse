@@ -50,3 +50,40 @@ test "skipping" {
     x.skip(s)
     assert x.next(s) == .Start && x.is(s, "d")
 }
+
+test "a tag ends at the same place however long it is" {
+    // the end of a tag is looked for 32 bytes at a time, so each part comes at every place in those
+    for n in 0..70u64 {
+        let pad = "y".repeat(n)
+        for s in ["<a $pad='>'/><b/>", "<a c=\"$pad>'\" d='\"$pad>' e=''><b/>", "<a c='1' d=\"$pad\" ><b/>", "<a $pad><b/>"] {
+            let x = XmlScan {}
+            assert x.next(s) == .Start && x.is(s, "a")
+            if x.closing { let _ = x.next(s) }
+            assert x.next(s) == .Start && x.is(s, "b")
+        }
+        assert events("<a c='$pad>").ends_with("broken") && events("<a c='$pad'").ends_with("broken")
+    }
+}
+
+test "skipping past anything" {
+    for inside in ["", "<c/>", "<c></c>", "<b><b/></b>", "<!-- </b> --><c>", "<![CDATA[</b></b>]]>", "<?x </b>?>", "x > y", "<c d='</b>'></c>", "<c d='/'><c/></c>"] {
+        let s = if inside == "<!-- </b> --><c>" { "<a><b>$inside</c></b><d/></a>" } else { "<a><b>$inside</b><d/></a>" }
+        let x = XmlScan {}
+        let _ = x.next(s)
+        let _ = x.next(s)
+        x.skip(s)
+        assert x.is(s, "b") && !x.broken
+        assert x.next(s) == .Start && x.is(s, "d")
+    }
+    let s = "<a><b/><d/></a>"
+    let x = XmlScan {}
+    let _ = x.next(s)
+    let _ = x.next(s)
+    x.skip(s)
+    assert x.next(s) == .Start && x.is(s, "d")
+    let cut = "<a><b><c"
+    let y = XmlScan {}
+    let _ = y.next(cut)
+    y.skip(cut)
+    assert y.broken && y.next(cut) == .Done
+}

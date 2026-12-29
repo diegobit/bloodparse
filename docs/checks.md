@@ -99,3 +99,9 @@ Edit the script, not the file.
 `tesseract_lines.patch` makes Tesseract read several lines at once, with the same results, and bloodparse doesn't link against one
 built without it. The second pins resvg and two of its parts to LiteParse's versions, so change them together with the
 reference; `resvg_licenses.py` collects their licences.
+
+On Linux it then runs `build_start_libraries.sh`, or goes on without it where that fails. It makes `vendor/start/lib`, which programs
+here are linked with first, so that a small Office file isn't kept waiting for what only PDFs need. PDFium and libm are loaded at the
+first call of one of their functions (`start/late_library.S`, `start/late_library.c`), and Tesseract and the C++ library prepare
+themselves in `TessBaseAPICreate` (`start/tesseract_start.c`), so no C++ code may run before that. `readelf -d bp` should name only
+`libc` and `ld-linux`. After a change to `build_tesseract.sh` or `start`, run `setup.sh` again. A Mac loads everything at the start.

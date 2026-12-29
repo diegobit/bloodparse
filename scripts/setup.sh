@@ -48,6 +48,9 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 scripts/build_tesseract.sh # takes a few minutes the first time
 scripts/build_resvg.sh
+if [ -z "$libraries" ] && [ "$(uname -s)" = Linux ]; then
+  scripts/build_start_libraries.sh || echo "Going on without vendor/start: programs built here work, but start about a millisecond later" >&2
+fi
 if [ -n "$libraries" ]; then
   cp "vendor/lib/$lib" vendor/tesseract/lib/libtesseract.a vendor/tesseract/lib/libleptonica.a vendor/resvg/lib/libresvg.a "$libraries"
   # a program looks for it where it says it is, which must not be this checkout

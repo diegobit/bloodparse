@@ -90,15 +90,16 @@ const ONNX_BOOL: i32 = 9
 /// The models that are open, by their file and threads.
 priv struct OpenModels { all: Map<str, OnnxModel> }
 
-/// Uses the library at `named`, or without it the one that comes with a model. `threads` is how many are shared.
-pub layer OnnxRuntime.Library(move named: Option<str>, threads: u64): OnnxRuntime needs { OnnxCalls } {
+/// Uses the library at `named`, or without it the one that comes with a model. Models share
+/// `threads` threads, or one for each core.
+pub layer OnnxRuntime.Library(move named: Option<str>, threads: Option<u64>): OnnxRuntime needs { OnnxCalls, std.tasks.Tasks } {
     let models: std.sync.Shared<std.sync.Mutex<OpenModels>> = std.sync.Shared.new_mutex<OpenModels>(OpenModels { all: Map.new() });
     fn open(model: str, threads_of: OnnxThreads) -> OnnxModel fails { BadTableModel } {
         let key = match threads_of { .One => "1 $model", .Shared => "shared $model" }
         let library = named ?? "${folder_of(model)}${onnx_library_beside()}"
         std.sync.Shared.with_mutex<OpenModels, Result<OnnxModel, BadTableModel>>(models, |mut o: OpenModels| {
             if o.all.get_view(key) is .Some(m) { return .Ok(m.to_owned()) }
-            let opened = try open_onnx_model(model, library, threads, threads_of)
+            let opened = try open_onnx_model(model, library, threads ?? std.tasks.Tasks.width(), threads_of)
             if opened is .Ok(m) { o.all.insert(key.clone(), m.clone()) }
             opened
         })?
@@ -328,11 +329,11 @@ priv fn OnnxModel.tensor(m: OnnxModel, data: [f32], shape: [i64]) -> u64 needs {
     value
 }
 
-/// How many threads models share: what the environment variable that LiteParse reads says, or one for each core.
-pub fn shared_threads() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+/// How many threads models share, if the environment variable that LiteParse reads says so.
+pub fn named_shared_threads() -> Option<u64> needs { std.sys.Env } {
     if std.sys.Env.var("ORT_INTRA_OP_NUM_THREADS") is .Some(n) {
         let named: Option<u64> = try std.num.parse_u64(n)
-        if named is .Some(count) { if count > 0 { return count } }
+        if named is .Some(count) { if count > 0 { return named } }
     }
-    std.tasks.Tasks.width()
+    .None
 }

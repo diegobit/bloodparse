@@ -48,6 +48,7 @@ scripts/check_docs.py                  # after a change to the docs, or to which
   it, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
 
 ## The library and the program
+- `bp` must start fast on Office files: do nothing there that only PDFs need (docs/checks.md).
 - The library is `src`, sorted into folders ([ARCHITECTURE.md](ARCHITECTURE.md)) that mean nothing to Blood: file names
   stay unique. Other projects fetch the whole repository. `program` (the command line) and `wasm` are packages of the
   workspace. All share the namespace `bloodparse`, so a name of `program` used in the library passes `blood check` here and

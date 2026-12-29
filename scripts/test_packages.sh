@@ -42,7 +42,9 @@ own_library() {
     loaded=$(DYLD_PRINT_LIBRARIES=1 "$1/bloodparse" --version 2>&1)
     [[ $loaded == *"$folder/libpdfium.dylib"* ]]
   else
-    [[ $(ldd "$1/bloodparse") == *"libpdfium.so => $1/libpdfium.so"* ]]
+    # it is loaded once a PDF is read
+    loaded=$(LD_DEBUG=files "$1/bloodparse" parse --no-ocr "$root/fixtures/pdf/$(ls "$root/fixtures/pdf" | grep -m 1 'pdf$')" 2>&1 >/dev/null)
+    [[ $loaded == *"calling init: $1/libpdfium.so"* ]]
   fi || { echo "$1: loads another PDFium" >&2; return 1; }
 }
 
