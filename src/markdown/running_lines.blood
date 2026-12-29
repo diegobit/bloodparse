@@ -78,11 +78,12 @@ priv fn normalize_ascii(s: str) -> str {
 priv struct Repeats { pages: u64, last: Option<u64>, is_chrome: bool }
 
 /// The running lines of a document: their normalized text after "h:" for the top of the page or
-/// "f:" for the bottom, as a page number there must not remove a number elsewhere.
-pub fn compute_header_footer_set(pages: Vec<ParsedPage>) -> Set<str> {
-    let out: Set<str> = Set.new()
+/// "f:" for the bottom, as a page number there must not remove a number elsewhere. `Map` and `Set` have no secret, so whoever
+/// makes a document could choose lines that make them slow.
+pub fn compute_header_footer_set(pages: Vec<ParsedPage>) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
     if pages.len() < HEADER_FOOTER_MIN_PAGES { return out }
-    let seen: Map<str, Repeats> = Map.new()
+    let seen: std.BTreeMap<str, Repeats> = std.BTreeMap.new()
     for page in pages {
         for line in page.projected_lines {
             let at_top = is_in_header_band(line, page)
@@ -93,12 +94,11 @@ pub fn compute_header_footer_set(pages: Vec<ParsedPage>) -> Set<str> {
             for band in ["h", "f"] {
                 if !(if band == "h" { at_top } else { at_bottom }) { continue }
                 let key = "$band:$text"
-                let k = seen.ensure(key, Repeats { pages: 0, last: .None, is_chrome: false })
-                seen.with_value_mut(k) { mut r =>
-                    if r.last != .Some(page.page_number) { r.pages += 1 }
-                    r.last = .Some(page.page_number)
-                    r.is_chrome = r.is_chrome || is_chrome
-                }
+                let r = seen.get_cloned(key) ?? Repeats { pages: 0, last: .None, is_chrome: false }
+                if r.last != .Some(page.page_number) { r.pages += 1 }
+                r.last = .Some(page.page_number)
+                r.is_chrome = r.is_chrome || is_chrome
+                seen.insert(key, r)
             }
         }
     }
@@ -393,17 +393,17 @@ priv fn is_beside_text(run: Vec<MarginNumber>, lines: Vec<ProjectedLine>, max_he
 }
 
 /// Whether `line` is at the top of its page and repeats there on others.
-pub fn is_running_header(line: ProjectedLine, page: ParsedPage, running: Set<str>) -> bool {
+pub fn is_running_header(line: ProjectedLine, page: ParsedPage, running: std.BTreeSet<str>) -> bool {
     is_in_header_band(line, page) && may_repeat(line.text, running) && running.contains("h:${normalize_for_repetition(line.text)}")
 }
 
 /// Whether `line` is at the bottom of its page and repeats there on others.
-pub fn is_running_footer(line: ProjectedLine, page: ParsedPage, running: Set<str>) -> bool {
+pub fn is_running_footer(line: ProjectedLine, page: ParsedPage, running: std.BTreeSet<str>) -> bool {
     is_in_footer_band(line, page) && may_repeat(line.text, running) && running.contains("f:${normalize_for_repetition(line.text)}")
 }
 
 /// Whether one of `running` starts with the same character, as far as that is quick to tell.
-priv fn may_repeat(text: str, running: Set<str>) -> bool {
+priv fn may_repeat(text: str, running: std.BTreeSet<str>) -> bool {
     // looking the text up takes the same time however many there are
     if running.len() > 16 { return true }
     let t = trim_front(text)
@@ -412,6 +412,7 @@ priv fn may_repeat(text: str, running: Set<str>) -> bool {
     if b >= 0x80 { return true }
     if b >= 'A' && b <= 'Z' { b += 32 }
     if std.text.is_ascii_digit(b) { b = '#' }
-    for key in running.items_view() { if key.len() > 2 && key.byte(2) == b { return true } }
-    false
+    let any = false
+    running.for_each { key => if key.len() > 2 && key.byte(2) == b { any = true } }
+    any
 }

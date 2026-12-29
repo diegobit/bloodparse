@@ -79,11 +79,11 @@ scripts/check_docs.py                  # after a change to the docs, or to which
 - After a change, run `compare_readers.py` and `fuzz_reader.py`.
 
 ## Files from strangers
-- Any document may be made to do harm. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
+- Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
   arithmetic that can't overflow, as Blood stops the program then.
 - Everything unpacked from an Office file is counted by `ZipPackage.spend`. What a file names once and uses often, such as a
   link or a string, can fill memory from a few KB, so count what is written with `check_written` while it is made. Work that
-  grows with the square of the input needs a limit.
+  grows with the square of the input needs a limit. Names from a file go in `BTreeMap`: `Map` has no secret.
 - An Office file that our reader doesn't understand is `Unreadable`, and LibreOffice tries it. `--office-reader libreoffice` gives what
   LiteParse gives. Our reader has no LiteParse to match: its tests and `ARCHITECTURE.md` say what it should do.
 - `scripts/build_resvg.sh` adds `bloodparse_block_linked_files`, which keeps SVG files from showing other files. Doug chose that.

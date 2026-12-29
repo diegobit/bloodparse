@@ -303,19 +303,20 @@ priv fn is_large(line: ProjectedLine, body_size: f32) -> bool {
 /// The document's heading sizes, largest first: those above the body's whose lines look like
 /// headings and don't repeat.
 pub fn build_heading_map(pages: Vec<ParsedPage>, body_size: f32) -> Vec<HeadingSize> {
-    let repeats: Map<str, u64> = Map.new()
+    let repeats: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for page in pages {
         for line in page.projected_lines {
             if !is_large(line, body_size) { continue }
-            let k = repeats.ensure(lower_text(collapse_whitespace(line.text)), 0)
-            repeats.with_value_mut(k) { mut n => n += 1 }
+            let text = lower_text(collapse_whitespace(line.text))
+            let n = repeats.get_cloned(text) ?? 0
+            repeats.insert(text, n + 1)
         }
     }
     let counts: Map<u32, SizeCount> = Map.new()
     for page in pages {
         for line in page.projected_lines {
             if !is_large(line, body_size) { continue }
-            if repeats.lookup(lower_text(collapse_whitespace(line.text))) is .Some(n) && n >= REPEATED_HEADING_LINE_MIN { continue }
+            if repeats.get_cloned(lower_text(collapse_whitespace(line.text))) is .Some(n) && n >= REPEATED_HEADING_LINE_MIN { continue }
             let size = heading_size_of(line)
             let (letters, all) = letter_count(line.text)
             let k = counts.ensure(size_key(size), SizeCount { size })

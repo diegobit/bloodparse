@@ -36,7 +36,7 @@ struct DocStyle {
 
 struct DocStyles {
     all: Vec<DocStyle> = []
-    places: Map<str, u64> = Map.new()
+    places: std.BTreeMap<str, u64> = std.BTreeMap.new()
     /// The paragraph style of those that name none.
     usual: Option<u64> = .None
 }
@@ -151,7 +151,7 @@ fn read_word_styles(s: [u8]) -> DocStyles fails { OfficeError } {
 /// Gives each style what those have that it is based on.
 priv fn DocStyles.fill_in(mut w: DocStyles) {
     let own: Vec<(RunLook, ParagraphLook, Option<u64>)> = []
-    for a in w.all { own.push((a.run, a.paragraph, w.places.lookup(a.based_on))) }
+    for a in w.all { own.push((a.run, a.paragraph, w.places.get_cloned(a.based_on))) }
     for i in 0..w.all.len() {
         let next = own[i].2
         let steps: u64 = 0
@@ -198,7 +198,7 @@ struct WordNumbering {
     shapes: Vec<ListShape> = []
     lists: Vec<WordList> = []
     /// Where each list is, by its number in the file.
-    list_places: Map<u64, u64> = Map.new()
+    list_places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
 }
 
 /// The highest number that a list may start at.
@@ -250,7 +250,7 @@ priv fn read_list_level(s: [u8], mut x: XmlScan) -> ListLevel {
 
 fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { OfficeError } {
     let out = WordNumbering {}
-    let places: Map<u64, u64> = Map.new()
+    let places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
     let shape: Option<u64> = .None
     let list: Option<u64> = .None
     let level: u64 = 0
@@ -268,7 +268,7 @@ fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { Offi
                     shape = .None
                     list = x.number_of(s, "numId")
                 } else if x.is(s, "abstractNumId") {
-                    if list is .Some(id) && x.number_of(s, "val") is .Some(a) && places.lookup(a) is .Some(k) {
+                    if list is .Some(id) && x.number_of(s, "val") is .Some(a) && places.get_cloned(a) is .Some(k) {
                         out.list_places.insert(id, out.lists.len())
                         out.lists.push(WordList { shape: k })
                     }
@@ -276,7 +276,7 @@ fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { Offi
                     if shape is .Some(k) { out.shapes[k].style = x.text_of(s, "val") }
                 } else if x.is(s, "lvlOverride") { level = x.number_of(s, "ilvl") ?? LIST_LEVELS }
                 else if x.is(s, "startOverride") {
-                    if list is .Some(id) && x.number_of(s, "val") is .Some(n) && out.list_places.lookup(id) is .Some(at) && level < LIST_LEVELS {
+                    if list is .Some(id) && x.number_of(s, "val") is .Some(n) && out.list_places.get_cloned(id) is .Some(at) && level < LIST_LEVELS {
                         out.lists[at].starts.push((level, std.num.min(n, MOST_START)))
                     }
                 } else if x.is(s, "lvl") {
@@ -284,7 +284,7 @@ fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { Offi
                     let l = read_list_level(s, mut x)
                     if at >= LIST_LEVELS { continue }
                     if shape is .Some(k) { out.shapes[k].levels[at] = l }
-                    else if list is .Some(id) && out.list_places.lookup(id) is .Some(i) { if out.lists[i].own.len() < 2 * LIST_LEVELS { out.lists[i].own.push((at, l)) } }
+                    else if list is .Some(id) && out.list_places.get_cloned(id) is .Some(i) { if out.lists[i].own.len() < 2 * LIST_LEVELS { out.lists[i].own.push((at, l)) } }
                 }
             }
             _ => {}
@@ -294,9 +294,9 @@ fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { Offi
     // a shape that only names a style has the levels of that style's list
     for k in 0..out.shapes.len() {
         if out.shapes[k].style.is_empty() { continue }
-        let .Some(at) = styles.places.lookup(out.shapes[k].style) else { continue }
+        let .Some(at) = styles.places.get_cloned(out.shapes[k].style) else { continue }
         let .Some(id) = styles.all[at].paragraph.list else { continue }
-        let .Some(l) = out.list_places.lookup(id) else { continue }
+        let .Some(l) = out.list_places.get_cloned(id) else { continue }
         let levels = out.shapes[out.lists[l].shape].levels.clone()
         out.shapes[k].levels = levels
     }
@@ -305,7 +305,7 @@ fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { Offi
 
 /// Counts the next paragraph of a list, and gives its number or bullet.
 fn WordNumbering.next_mark(mut w: WordNumbering, id: u64, level: u64) -> Option<ListMark> {
-    let at = w.list_places.lookup(id)?
+    let at = w.list_places.get_cloned(id)?
     if level >= LIST_LEVELS { return .None }
     let shape = w.lists[at].shape
     let starts_anew: Option<u64> = .None

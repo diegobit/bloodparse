@@ -3,7 +3,8 @@
 
 Looks at every Markdown file but those in fixtures, for links and anchors that lead nowhere, names of files in `backticks`
 that no file has, source files that ARCHITECTURE.md doesn't name, scripts that docs/checks.md doesn't, and an AGENTS.md of
-more than 8 KiB, as agents read it at the start of every task. Needs only Python and Git."""
+more than 8 KiB, as agents read it at the start of every task. Also for `Map` and `Set` in the
+Office reader, which may not be used there (ARCHITECTURE.md). Needs only Python and Git."""
 import fnmatch, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -73,6 +74,11 @@ if (ROOT / "CLAUDE.md").read_text() != "@AGENTS.md\n":
     problems.append("CLAUDE.md: should only point to AGENTS.md, with the line @AGENTS.md")
 if (size := (ROOT / "AGENTS.md").stat().st_size) > 8192:
     problems.append(f"AGENTS.md: {size} bytes, more than 8192. Move details to docs")
+
+for f in files:
+    # these have no secret, so whoever makes a file could choose names that all collide, and reading it would take minutes
+    if f.startswith("src/office/") and re.search(r"(?<!BTree)\b(?:Ordered)?(?:Map|Set)(?:<|\.new)", (ROOT / f).read_text()):
+        problems.append(f"{f}: uses Map or Set for what a file names. Take std.BTreeMap or std.BTreeSet")
 
 print("\n".join(problems) or f"{len(docs)} documents: every link and file name leads somewhere")
 sys.exit(bool(problems))

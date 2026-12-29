@@ -15,7 +15,7 @@ priv struct Workbook {
     strings: SharedStrings
     formats: CellFormats
     /// The names of those who write threaded comments, by id.
-    people: Map<str, str>
+    people: std.BTreeMap<str, str>
     /// How many sheets have nothing that belongs to them.
     missing: u64
 }
@@ -43,7 +43,7 @@ priv fn open_workbook(mut z: ZipPackage, d: [u8], name: str) -> Workbook fails {
                         missing += 1
                         continue
                     }
-                    let .Some(r) = by_id.lookup(id) else { fail .Unreadable("a sheet is missing in the file") }
+                    let .Some(r) = by_id.get_cloned(id) else { fail .Unreadable("a sheet is missing in the file") }
                     if !is_sheet_kind(r.kind) { continue }
                     if sheets.len() == MOST_PAGES { fail .TooLarge("the file has more than $MOST_PAGES sheets") }
                     sheets.push(SheetEntry { name: x.text_of(s, "name"), part: r.target, hidden: state == "hidden" || state == "veryHidden", chart: r.kind == "chartsheet" })
@@ -57,7 +57,7 @@ priv fn open_workbook(mut z: ZipPackage, d: [u8], name: str) -> Workbook fails {
     if first_of_kind(relations, "styles") is .Some(p) && z.read_xml(d, p)? is .Some(t) { formats = read_cell_formats(t, from_1904)? }
     let strings = SharedStrings {}
     if first_of_kind(relations, "sharedStrings") is .Some(p) && z.read_large_xml(d, p)? is .Some(t) { strings = read_shared_strings(t)? }
-    let people: Map<str, str> = Map.new()
+    let people: std.BTreeMap<str, str> = std.BTreeMap.new()
     if first_of_kind(relations, "person") is .Some(p) && z.read_xml(d, p)? is .Some(t) {
         let y = XmlScan {}
         while true {
@@ -183,7 +183,7 @@ priv fn table_place(s: [u8]) -> Option<CellRange> {
 priv fn sheet_links(sheet: SheetData, relations: [Relation]) -> CellTexts {
     let out = CellTexts {}
     if sheet.links.is_empty() && sheet.formula_links.is_empty() { return out }
-    let urls: Map<str, u64> = Map.new()
+    let urls: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for r in relations {
         if !r.external || r.kind != "hyperlink" || r.target.is_empty() { continue }
         urls.insert(r.id.clone(), out.urls.len())
@@ -192,7 +192,7 @@ priv fn sheet_links(sheet: SheetData, relations: [Relation]) -> CellTexts {
     // single cells are found at once, so links over a few cells become links of each
     let steps: u64 = 0
     for (r, id) in sheet.links {
-        let .Some(url) = urls.lookup(id) else { continue }
+        let .Some(url) = urls.get_cloned(id) else { continue }
         let count = (r.bottom - r.top + 1).to_u64() * (r.right - r.left + 1).to_u64()
         if count > 10_000 && out.wide_links.len() < 100 {
             out.wide_links.push((r, url))
@@ -221,7 +221,7 @@ priv fn push_drawing(mut z: ZipPackage, d: [u8], part: str, options: OfficeOptio
             .Picture { about } => push_picture(mut out, "Picture", about, options)
             .Chart { id, about } => {
                 let title = ""
-                if relations.lookup(id) is .Some(r) && z.read_xml(d, r.target)? is .Some(c) { title = chart_title(c) }
+                if relations.get_cloned(id) is .Some(r) && z.read_xml(d, r.target)? is .Some(c) { title = chart_title(c) }
                 push_picture(mut out, "Chart", if title.is_empty() { about.clone() } else { title }, options)
             }
         }
@@ -253,9 +253,9 @@ fn push_picture(mut out: std.bytes.Bytes, kind: str, about: str, options: Office
 priv struct SheetComment { row: u32, column: u32, by: str, text: str }
 
 /// Adds the comments of a sheet as a list, those of threads with their answers.
-priv fn push_comments(mut z: ZipPackage, d: [u8], relations: [Relation], people: Map<str, str>, hidden: HiddenPlaces, options: OfficeOptions, mut out: std.bytes.Bytes) fails { OfficeError } {
+priv fn push_comments(mut z: ZipPackage, d: [u8], relations: [Relation], people: std.BTreeMap<str, str>, hidden: HiddenPlaces, options: OfficeOptions, mut out: std.bytes.Bytes) fails { OfficeError } {
     let all: Vec<SheetComment> = []
-    let threads: Set<u64> = Set.new()
+    let threads: std.BTreeSet<u64> = std.BTreeSet.new()
     for r in relations {
         if r.kind != "threadedComment" || r.external { continue }
         let .Some(s) = z.read_xml(d, r.target)? else { continue }
@@ -325,7 +325,7 @@ priv fn read_notes(s: [u8]) -> Vec<SheetComment> fails { OfficeError } {
 }
 
 /// Reads `xl/threadedComments/threadedComment1.xml`.
-priv fn read_threads(s: [u8], people: Map<str, str>) -> Vec<SheetComment> fails { OfficeError } {
+priv fn read_threads(s: [u8], people: std.BTreeMap<str, str>) -> Vec<SheetComment> fails { OfficeError } {
     let out: Vec<SheetComment> = []
     let at: Option<(u32, u32)> = .None
     let by = ""
@@ -337,7 +337,7 @@ priv fn read_threads(s: [u8], people: Map<str, str>) -> Vec<SheetComment> fails 
             .Start => {
                 if x.is(s, "threadedComment") {
                     at = if x.attribute(s, "ref") is .Some(v) { cell_place(v) } else { .None }
-                    by = people.lookup(x.text_of(s, "personId")) ?? ""
+                    by = people.get_cloned(x.text_of(s, "personId")) ?? ""
                 } else if x.is(s, "text") {
                     let text = std.bytes.Bytes.new()
                     while x.next(s) == .Text { push_xml_text(mut text, s[x.from..x.to], x.raw) }

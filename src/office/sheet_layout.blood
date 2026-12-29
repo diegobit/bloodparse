@@ -14,7 +14,7 @@ struct SheetBlock {
 
 /// Which rows and columns don't show.
 struct HiddenPlaces {
-    rows: Set<u32> = Set.new()
+    rows: std.BTreeSet<u32> = std.BTreeSet.new()
     columns: Vec<bool> = []
 }
 
@@ -109,9 +109,9 @@ fn sheet_blocks(sheet: SheetData, cells: [SheetCell], tables: [CellRange], hidde
     let out: Vec<SheetBlock> = []
     let wide = wide_tables(cells, tables)
     let of_table: Vec<Vec<u32>> = wide.map { _ => [] }
-    let bottoms: Map<u64, u32> = Map.new()
+    let bottoms: std.BTreeMap<u64, u32> = std.BTreeMap.new()
     for m in sheet.merges { if m.bottom > m.top { bottoms.insert((m.top.to_u64() << 16) + m.left.to_u64(), m.bottom) } }
-    let hidden_rows = hidden.rows.items()
+    let hidden_rows = hidden.rows.to_vec_cloned()
     hidden_rows.sort()
     let current: Vec<u32> = []
     // the last row that the block reaches, also with a merged cell
@@ -141,7 +141,7 @@ fn sheet_blocks(sheet: SheetData, cells: [SheetCell], tables: [CellRange], hidde
         if current.is_empty() { reach = 0 }
         current.push(i.to_u32())
         reach = std.num.max(reach, c.row)
-        if !bottoms.is_empty() && bottoms.lookup((c.row.to_u64() << 16) + c.column.to_u64()) is .Some(b) { reach = std.num.max(reach, b) }
+        if !bottoms.is_empty() && bottoms.get_cloned((c.row.to_u64() << 16) + c.column.to_u64()) is .Some(b) { reach = std.num.max(reach, b) }
     }
     if !current.is_empty() { out.push(block_of(cells, current)) }
     for t in of_table { if !t.is_empty() { out.push(block_of(cells, t.clone())) } }

@@ -37,7 +37,7 @@ priv struct WordReader {
     styles: DocStyles
     numbering: WordNumbering
     /// Those of the part that is read.
-    relations: Map<str, Relation>
+    relations: std.BTreeMap<str, Relation>
     links: Vec<str> = []
     /// How many bytes these take.
     linked: u64 = 0
@@ -45,11 +45,11 @@ priv struct WordReader {
     /// Foot notes and end notes in the order in which they are mentioned, by their ids.
     footnotes: Vec<str> = []
     endnotes: Vec<str> = []
-    note_numbers: Map<str, u64> = Map.new()
+    note_numbers: std.BTreeMap<str, u64> = std.BTreeMap.new()
     comments: Vec<str> = []
     /// Comments whose text is being read, with that text, and those that are through.
     open: Vec<(str, std.bytes.Bytes)> = []
-    quoted: Map<str, str> = Map.new()
+    quoted: std.BTreeMap<str, str> = std.BTreeMap.new()
     sections: Vec<WordSection> = []
     line: OfficeLine = OfficeLine {}
     nested: u64 = 0
@@ -164,7 +164,7 @@ priv fn WordReader.read_run_look(mut r: WordReader, s: [u8], mut x: XmlScan) -> 
                     continue
                 }
                 depth += 1
-                if x.is(s, "rStyle") { if r.styles.places.lookup_bytes(x.attribute(s, "val") ?? b"") is .Some(k) { style = r.styles.all[k].run } }
+                if x.is(s, "rStyle") { if by_bytes(r.styles.places, x.attribute(s, "val") ?? b"") is .Some(k) { style = r.styles.all[k].run } }
                 else if x.is(s, "rFonts") { if is_sign_font(x.attribute(s, "ascii") ?? b"") { r.sign_font = x.text_of(s, "ascii") } }
                 else { own.take(s, x) }
             }
@@ -195,7 +195,7 @@ priv fn read_paragraph_look(mut r: WordReader, s: [u8], mut x: XmlScan) -> WordP
                 }
                 depth += 1
                 if x.is(s, "pStyle") {
-                    if r.styles.places.lookup_bytes(x.attribute(s, "val") ?? b"") is .Some(k) { out = WordParagraph { look: r.styles.all[k].paragraph, run: r.styles.all[k].run } }
+                    if by_bytes(r.styles.places, x.attribute(s, "val") ?? b"") is .Some(k) { out = WordParagraph { look: r.styles.all[k].paragraph, run: r.styles.all[k].run } }
                 } else if x.is(s, "rPr") { in_mark = true }
                 else if in_mark { if x.is(s, "del") || x.is(s, "moveFrom") { out.goes_on = true } }
                 else if x.is(s, "framePr") { if x.attribute(s, "dropCap") is .Some(v) && v != b"none" { out.goes_on = true } }
@@ -322,7 +322,7 @@ priv fn read_word_paragraph(mut r: WordReader, mut z: ZipPackage, d: [u8], s: [u
                 if x.is(s, "r") { continue }
                 if x.is(s, "hyperlink") {
                     link = 0
-                    if r.relations.lookup_bytes(x.attribute(s, "id") ?? b"") is .Some(to) && to.external {
+                    if by_bytes(r.relations, x.attribute(s, "id") ?? b"") is .Some(to) && to.external {
                         let anchor = x.text_of(s, "anchor")
                         link = r.link_to(if anchor.is_empty() { to.target.clone() } else { "${to.target}#$anchor" })?
                     }
@@ -400,7 +400,7 @@ priv fn WordReader.take_sign(mut r: WordReader, s: [u8], x: XmlScan, look: Optio
         let end = x.is(s, "endnoteReference")
         let id = x.text_of(s, "id")
         let key = "${if end { "e" } else { "f" }}$id"
-        let number = r.note_numbers.lookup(key) ?? 0
+        let number = r.note_numbers.get_cloned(key) ?? 0
         if number == 0 {
             if end { r.endnotes.push(id) } else { r.footnotes.push(id) }
             number = if end { r.endnotes.len() } else { r.footnotes.len() }
@@ -606,7 +606,7 @@ priv fn read_word_drawing(mut r: WordReader, mut z: ZipPackage, d: [u8], s: [u8]
                 else if x.is(s, "chart") {
                     let title = about.clone()
                     let part: Option<Vec<u8>> = .None
-                    if r.relations.lookup_bytes(x.attribute(s, "id") ?? b"") is .Some(to) && !to.external { part = z.read_xml(d, to.target)? }
+                    if by_bytes(r.relations, x.attribute(s, "id") ?? b"") is .Some(to) && !to.external { part = z.read_xml(d, to.target)? }
                     if part is .Some(c) {
                         let own = chart_title(c)
                         if !own.is_empty() { title = own }
@@ -616,7 +616,7 @@ priv fn read_word_drawing(mut r: WordReader, mut z: ZipPackage, d: [u8], s: [u8]
                     if part is .Some(c) { push_chart_data(mut out, c, r.options.markdown)? }
                     r.count(out.text.len() - from)?
                 } else if x.is(s, "relIds") {
-                    if r.relations.lookup_bytes(x.attribute(s, "dm") ?? b"") is .Some(to) && !to.external && z.read_xml(d, to.target)? is .Some(c) {
+                    if by_bytes(r.relations, x.attribute(s, "dm") ?? b"") is .Some(to) && !to.external && z.read_xml(d, to.target)? is .Some(c) {
                         let y = XmlScan {}
                         let _ = y.next_element(c)
                         push_word_words(mut r, mut out, read_drawn_text(c, mut y))?
@@ -769,7 +769,7 @@ priv fn read_word_table(mut r: WordReader, mut z: ZipPackage, d: [u8], s: [u8], 
 priv fn push_running_text(mut r: WordReader, mut z: ZipPackage, d: [u8], relations: [Relation], headers: bool, mut out: OfficeOut) fails { OfficeError } {
     let even: Option<bool> = .None
     let parts: Vec<str> = []
-    let known: Set<str> = Set.new()
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
     let by_id = relations_by_id(relations)
     for i in 0..r.sections.len() {
         for k in 0..r.sections[i].parts.len() {
@@ -782,13 +782,13 @@ priv fn push_running_text(mut r: WordReader, mut z: ZipPackage, d: [u8], relatio
                 }
                 if even != .Some(true) { continue }
             }
-            if by_id.lookup(id) is .Some(to) && !to.external && !known.contains(to.target) {
+            if by_id.get_cloned(id) is .Some(to) && !to.external && !known.contains(to.target) {
                 known.insert(to.target.clone())
                 parts.push(to.target)
             }
         }
     }
-    let seen: Set<str> = Set.new()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     r.in_header = true
     for p in parts {
         let .Some(s) = z.read_xml(d, p)? else { continue }
@@ -821,8 +821,8 @@ priv fn has_even_pages(s: [u8]) -> bool {
 }
 
 /// Where each element called `name` starts, by its id.
-priv fn elements_by_id(s: [u8], name: str) -> Map<str, XmlScan> fails { OfficeError } {
-    let out: Map<str, XmlScan> = Map.new()
+priv fn elements_by_id(s: [u8], name: str) -> std.BTreeMap<str, XmlScan> fails { OfficeError } {
+    let out: std.BTreeMap<str, XmlScan> = std.BTreeMap.new()
     let x = XmlScan {}
     while true {
         match x.next(s) {
@@ -852,7 +852,7 @@ priv fn push_word_notes(mut r: WordReader, mut z: ZipPackage, d: [u8], relations
     while i < (if end { r.endnotes.len() } else { r.footnotes.len() }) {
         let id = if end { r.endnotes[i].clone() } else { r.footnotes[i].clone() }
         i += 1
-        let .Some(x) = places.lookup(id) else {
+        let .Some(x) = places.get_cloned(id) else {
             r.missing_notes += 1
             continue
         }
@@ -888,13 +888,13 @@ priv fn push_word_comments(mut r: WordReader, mut z: ZipPackage, d: [u8], relati
     if lost > 0 { r.notes.push("$lost ${if lost == 1 { "comment was" } else { "comments were" }} left out, as the text doesn't say where") }
     let markdown = r.options.markdown
     for id in r.comments.clone() {
-        let .Some(x) = places.lookup(id) else { continue }
+        let .Some(x) = places.get_cloned(id) else { continue }
         let by = x.text_of(s, "author").trim().clone()
         let words = OfficeOut { cell: true }
         r.fields = []
         read_word_blocks(mut r, mut z, d, s, mut x, mut words)?
         r.end_line(mut words)?
-        let about = one_line(r.quoted.lookup(id) ?? "")
+        let about = one_line(r.quoted.get_cloned(id) ?? "")
         if about.len() > MOST_QUOTED { about = "${about[..about.floor_char_boundary(MOST_QUOTED)]}…" }
         out.begin(.Item)
         out.text.push_str(if markdown { "- Comment" } else { "Comment" })

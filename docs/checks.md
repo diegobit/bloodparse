@@ -77,7 +77,7 @@ reader and PDFium took for each part.
 | `build_packages.sh`, `test_packages.sh` | Build the Node and Python packages with `./bp` inside, and install and test them |
 | `test_blood_package.sh` | Builds and tests `packages/blood/sample`, a project that depends on this one through Git |
 | `build_wasm.sh`, `check_wasm_browser.mjs` | Build `packages/wasm` (needs clang, lld and llvm, and `scripts/setup.sh` or its short form `scripts/setup.sh --wasm` first), and try it in Chromium. `node --test packages/wasm/package.test.mjs` tests it |
-| `check_docs.py` | Finds links and names of files in the docs that lead nowhere, and files the docs don't mention |
+| `check_docs.py` | Finds links and names of files in the docs that lead nowhere, files the docs don't mention, and `Map` or `Set` in the Office reader |
 
 `blood test` leaves out one test on a Mac, as macOS allows no file names that aren't UTF-8.
 

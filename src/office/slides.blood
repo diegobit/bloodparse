@@ -13,11 +13,11 @@ priv struct SlideReader {
     options: OfficeOptions
     /// Layouts and masters, and where they are by their parts.
     looks: Vec<SlideLook> = []
-    look_places: Map<str, u64> = Map.new()
+    look_places: std.BTreeMap<str, u64> = std.BTreeMap.new()
     /// The layout of the slide that is read.
     layout: Option<u64> = .None
     /// Those of the part that is read.
-    relations: Map<str, Relation> = Map.new()
+    relations: std.BTreeMap<str, Relation> = std.BTreeMap.new()
     links: Vec<str> = []
     /// How many bytes all links took so far.
     linked: u64 = 0
@@ -26,7 +26,7 @@ priv struct SlideReader {
     line: OfficeLine = OfficeLine {}
     title: OfficeOut = OfficeOut {}
     /// Texts at the foot of slides, which mostly are the same on each.
-    footers: Set<str> = Set.new()
+    footers: std.BTreeSet<str> = std.BTreeSet.new()
     in_notes: bool = false
     written: u64 = 0
     compared: u64 = 0
@@ -55,7 +55,7 @@ fn read_presentation(mut z: ZipPackage, d: [u8], main: str, s: [u8], options: Of
                 if !x.is(s, "sldId") { continue }
                 if slides.len() == MOST_PAGES { fail .TooLarge("the file has more than $MOST_PAGES slides") }
                 let part: Option<str> = .None
-                if by_id.lookup_bytes(x.relation_id(s) ?? b"") is .Some(to) && !to.external { part = .Some(to.target.clone()) }
+                if by_bytes(by_id, x.relation_id(s) ?? b"") is .Some(to) && !to.external { part = .Some(to.target.clone()) }
                 slides.push(part)
             }
             _ => {}
@@ -92,8 +92,8 @@ fn read_presentation(mut z: ZipPackage, d: [u8], main: str, s: [u8], options: Of
 }
 
 /// The names of those who wrote comments, by their ids.
-priv fn read_slide_people(mut z: ZipPackage, d: [u8], relations: [Relation]) -> Map<str, str> fails { OfficeError } {
-    let out: Map<str, str> = Map.new()
+priv fn read_slide_people(mut z: ZipPackage, d: [u8], relations: [Relation]) -> std.BTreeMap<str, str> fails { OfficeError } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
     for r in relations {
         if r.external || r.kind != "commentAuthors" && r.kind != "authors" { continue }
         let .Some(s) = z.read_xml(d, r.target)? else { continue }
@@ -112,7 +112,7 @@ priv fn read_slide_people(mut z: ZipPackage, d: [u8], relations: [Relation]) -> 
 
 /// Reads a layout or a master once, and gives its place among all looks.
 priv fn SlideReader.look_of_part(mut r: SlideReader, mut z: ZipPackage, d: [u8], part: str, is_layout: bool) -> Option<u64> fails { OfficeError } {
-    if r.look_places.lookup(part) is .Some(k) { return .Some(k) }
+    if r.look_places.get_cloned(part) is .Some(k) { return .Some(k) }
     let .Some(s) = z.read_xml(d, part)? else { return .None }
     let look = read_slide_look(s)?
     r.placeholders += look.placeholders.len()
@@ -125,7 +125,7 @@ priv fn SlideReader.look_of_part(mut r: SlideReader, mut z: ZipPackage, d: [u8],
 }
 
 /// The text of slide number `number`, whose part has the text `s`.
-priv fn read_slide(mut r: SlideReader, mut z: ZipPackage, d: [u8], part: str, s: [u8], number: u64, people: Map<str, str>) -> str fails { OfficeError } {
+priv fn read_slide(mut r: SlideReader, mut z: ZipPackage, d: [u8], part: str, s: [u8], number: u64, people: std.BTreeMap<str, str>) -> str fails { OfficeError } {
     let relations = read_relations(mut z, d, part)?
     r.layout = .None
     if first_of_kind(relations, "slideLayout") is .Some(p) { r.layout = r.look_of_part(mut z, d, p, true)? }
@@ -168,7 +168,7 @@ priv fn SlideReader.part_text(mut r: SlideReader, mut z: ZipPackage, d: [u8], pa
 
 /// The same by the id of its relation.
 priv fn SlideReader.related_text(mut r: SlideReader, mut z: ZipPackage, d: [u8], id: [u8]) -> Option<Vec<u8>> fails { OfficeError } {
-    if r.relations.lookup_bytes(id) is .Some(to) && !to.external { return r.part_text(mut z, d, to.target)? }
+    if by_bytes(r.relations, id) is .Some(to) && !to.external { return r.part_text(mut z, d, to.target)? }
     r.missing_parts += 1
     .None
 }
@@ -494,7 +494,7 @@ priv fn SlideReader.read_slide_run(mut r: SlideReader, s: [u8], mut x: XmlScan, 
                 depth += 1
                 if (x.is(s, "latin") || x.is(s, "sym")) && is_sign_font(x.attribute(s, "typeface") ?? b"") { r.sign_font = x.text_of(s, "typeface") }
                 if !x.is(s, "hlinkClick") || !r.options.links || !r.options.markdown { continue }
-                if r.relations.lookup_bytes(x.attribute(s, "id") ?? b"") is .Some(to) && to.external && !to.target.is_empty() {
+                if by_bytes(r.relations, x.attribute(s, "id") ?? b"") is .Some(to) && to.external && !to.target.is_empty() {
                     let n = r.links.len()
                     if n == 0 || r.links[n - 1] != to.target {
                         // two addresses may take turns any number of times
@@ -565,7 +565,7 @@ priv fn SlideReader.read_slide_table(mut r: SlideReader, s: [u8], mut x: XmlScan
 }
 
 /// Adds the comments on a slide, each before its answers.
-priv fn SlideReader.push_slide_comments(mut r: SlideReader, s: [u8], people: Map<str, str>, mut out: OfficeOut) fails { OfficeError } {
+priv fn SlideReader.push_slide_comments(mut r: SlideReader, s: [u8], people: std.BTreeMap<str, str>, mut out: OfficeOut) fails { OfficeError } {
     let markdown = r.options.markdown
     let all: Vec<(str, str)> = []
     // the comments that are read; the answers to one stand before its own text
@@ -578,7 +578,7 @@ priv fn SlideReader.push_slide_comments(mut r: SlideReader, s: [u8], people: Map
             .Start => {
                 if x.is(s, "cm") || x.is(s, "reply") {
                     open.push(all.len())
-                    let by = people.lookup(x.text_of(s, "authorId")) ?? ""
+                    let by = people.get_cloned(x.text_of(s, "authorId")) ?? ""
                     // each comment has a copy of the name
                     size += by.len()
                     check_written(size)?

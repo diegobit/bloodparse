@@ -42,12 +42,12 @@ pub struct ZipPart {
 pub struct ZipPackage {
     parts: Vec<ZipPart>
     /// Where each is in `parts`, by its name as `known_name` writes it.
-    places: Map<str, u64>
+    places: std.BTreeMap<str, u64>
     /// How many bytes may still be unpacked.
     left: u64 = MOST_UNPACKED
     left_again: u64 = MOST_UNPACKED_AGAIN
     /// Where the parts start that were unpacked already.
-    unpacked: Map<u64, bool>
+    unpacked: std.BTreeMap<u64, bool>
 }
 
 priv fn bad_package() -> OfficeError { .Unreadable("the file is damaged, or no Word, Excel or PowerPoint file") }
@@ -81,7 +81,7 @@ pub fn ZipPackage.open(d: [u8]) -> ZipPackage fails { OfficeError } {
     if !holds(d, from, size) { fail bad_package() }
     if count > MOST_PARTS { fail .TooLarge("the file has more than $MOST_PARTS parts") }
     let parts: Vec<ZipPart> = []
-    let places: Map<str, u64> = Map.new()
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let i = from
     for _ in 0..count {
         if !holds(d, i, 46) || d[i..i + 4] != b"PK\x01\x02" { fail bad_package() }
@@ -93,11 +93,12 @@ pub fn ZipPackage.open(d: [u8]) -> ZipPackage fails { OfficeError } {
         let part = ZipPart { name_from: i + 46, name_len, method: le16(d, i + 10), crc: le32(d, i + 16).to_u32(), packed: le32(d, i + 20), size: le32(d, i + 24), at: le32(d, i + 42) }
         read_large_numbers(d, i + 46 + name_len, extra_len, mut part)?
         let name = known_name(d[i + 46..i + 46 + name_len])
-        if !places.contains(name) { places.insert(name, parts.len()) }
+        // of two parts with one name, the first counts
+        if places.replace(name, parts.len()) is .Some(first) { places.insert(known_name(d[i + 46..i + 46 + name_len]), first) }
         parts.push(part)
         i = next
     }
-    ZipPackage { parts, places, unpacked: Map.new() }
+    ZipPackage { parts, places, unpacked: std.BTreeMap.new() }
 }
 
 /// Sizes and places of 4 GB and more stand in an extra field, and only those.
@@ -131,7 +132,7 @@ priv fn known_name(name: [u8]) -> str {
 
 /// The part called `name`, such as "xl/workbook.xml".
 pub fn ZipPackage.find(z: ZipPackage, name: str) -> Option<ZipPart> {
-    let i = z.places.lookup(known_name(name))?
+    let i = z.places.get_cloned(known_name(name))?
     .Some(z.parts[i])
 }
 
@@ -172,12 +173,17 @@ pub fn ZipPackage.read(mut z: ZipPackage, d: [u8], p: ZipPart) -> Vec<u8> fails 
 /// A part that is XML, as UTF-8, or `.None` if there is no part of this name. Those that may be large, as they hold the text
 /// of the file, take `read_large_xml`: what is read from the others takes many times their size.
 pub fn ZipPackage.read_xml(mut z: ZipPackage, d: [u8], name: str) -> Option<Vec<u8>> fails { OfficeError } {
-    if z.find(name) is .Some(p) && p.size > MOST_SMALL_PART { fail .TooLarge("a part of the file unpacks to more than ${MOST_SMALL_PART >> 20} MB") }
-    z.read_large_xml(d, name)?
+    let .Some(p) = z.find(name) else { return .None }
+    if p.size > MOST_SMALL_PART { fail .TooLarge("a part of the file unpacks to more than ${MOST_SMALL_PART >> 20} MB") }
+    z.read_part(d, p)?
 }
 
 pub fn ZipPackage.read_large_xml(mut z: ZipPackage, d: [u8], name: str) -> Option<Vec<u8>> fails { OfficeError } {
     let .Some(p) = z.find(name) else { return .None }
+    z.read_part(d, p)?
+}
+
+priv fn ZipPackage.read_part(mut z: ZipPackage, d: [u8], p: ZipPart) -> Option<Vec<u8>> fails { OfficeError } {
     let out = z.read(d, p)?
     if !is_known_encoding(out) { fail other_encoding() }
     .Some(if out.len() >= 2 && (out[0] == 0xFF && out[1] == 0xFE || out[0] == 0xFE && out[1] == 0xFF) { utf16_as_utf8(out) } else { move out })

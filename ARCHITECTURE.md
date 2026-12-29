@@ -132,6 +132,8 @@ PDF if the file can't be read. These files have no pages and no places in points
 
 1. `zip_package.blood` finds the parts in the ZIP file, checks them and limits what they may unpack to. `xml_scan.blood` walks
    through their XML without a tree. `office_document.blood` has what Office formats share: relations between parts, and escaping.
+   What a file names or numbers itself, such as links, styles and cells, is kept in `BTreeMap` and `BTreeSet`. `Map` and `Set`
+   have no secret, so a file could be made whose names all collide there, and 1 MB took a minute. `check_docs.py` looks for them.
 2. `workbook.blood` reads the list of sheets, then each sheet. `sheet_cells.blood` turns its XML into cells of 16 bytes that
    point into one long text; a large sheet is unpacked and read a megabyte at a time. `number_format.blood` writes numbers
    and dates as Excel shows them.
