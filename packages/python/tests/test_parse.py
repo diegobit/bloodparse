@@ -264,10 +264,12 @@ def test_the_reader_of_pdfs(pdfs):
         parser = LiteParse(ocr_enabled=False, quiet=True, include_complexity=True, pdf_reader=reader, **options)
         return parser.parse(pdfs / f"{name}.pdf")
 
-    # our own reader reads the first without PDFium, and leaves the page of the second to it
-    for name in ["diagonal_column", "filled_acroform"]:
+    # our own reader reads the files in `alone` without PDFium. On a Mac it leaves slanted text to it, and everywhere the form
+    alone = ["sample"] if sys.platform == "darwin" else ["sample", "diagonal_column"]
+    for name in ["sample", "diagonal_column", "filled_acroform"]:
         assert read(name, "auto") == read(name, "pdfium")
-    assert read("diagonal_column", "blood") == read("diagonal_column", "pdfium")
+    for name in alone:
+        assert read(name, "blood") == read(name, "pdfium")
     with pytest.raises(ParseError, match="own PDF reader can't read page 1"):
         read("filled_acroform", "blood")
     with pytest.raises(ParseError, match="needs PDFium, so pdf_reader can't be blood"):

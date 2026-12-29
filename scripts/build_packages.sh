@@ -51,6 +51,9 @@ with open(sys.argv[1], "r+b") as file:
     file.write(program)
 PYTHON
     fi
+    # Apple's linker notes for debuggers which files the parts came from, with their folders. strip warns that it ends the
+    # signature, which is made again below, so what it says is shown only if it fails.
+    said=$(strip -S "$engine/bloodparse" 2>&1) || { echo "strip failed: $said" >&2; exit 1; }
     install_name_tool -id "@loader_path/$pdfium" "$engine/$pdfium"
     codesign --force --sign - "$engine/$pdfium" "$engine/bloodparse" # only so that they start: signed by nobody
   fi

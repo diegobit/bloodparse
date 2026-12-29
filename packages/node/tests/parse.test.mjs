@@ -228,9 +228,10 @@ test("the reader of PDFs", async () => {
   assert.equal(new LiteParse().getConfig().pdfReader, "auto");
   assert.throws(() => new LiteParse({ pdfReader: "mupdf" }), /^Error: invalid pdfReader: mupdf \(expected 'pdfium', 'auto', or 'blood'\)$/);
   const read = (pdfReader, name, options) => new LiteParse({ ...QUIET, includeComplexity: true, pdfReader, ...options }).parse(pdf(name));
-  // our own reader reads the first without PDFium, and leaves the page of the second to it
-  for (const name of ["diagonal_column", "filled_acroform"]) assert.deepEqual(await read("auto", name), await read("pdfium", name), name);
-  assert.deepEqual(await read("blood", "diagonal_column"), await read("pdfium", "diagonal_column"));
+  // our own reader reads the files in `alone` without PDFium. On a Mac it leaves slanted text to it, and everywhere the form
+  const alone = process.platform === "darwin" ? ["sample"] : ["sample", "diagonal_column"];
+  for (const name of ["sample", "diagonal_column", "filled_acroform"]) assert.deepEqual(await read("auto", name), await read("pdfium", name), name);
+  for (const name of alone) assert.deepEqual(await read("blood", name), await read("pdfium", name), name);
   await assert.rejects(read("blood", "filled_acroform"), /own PDF reader can't read page 1/);
   await assert.rejects(read("blood", "diagonal_column", { extractAnnotations: true }), /needs PDFium, so pdf_reader can't be blood/);
 });
