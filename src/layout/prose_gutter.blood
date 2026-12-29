@@ -50,9 +50,8 @@ priv fn cuts_across_columns(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, cut: 
 }
 
 /// The cut that sets two columns of prose free, or parts them. `clear` gets the clear runs of all gutters.
-priv fn find_prose_gutter(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>, mut clear: Vec<GutterRun>) -> Option<Cut> {
-    if idxs.len() < 2 * PROSE_MIN_LINES || bbox.width < 2.0 * PROSE_MIN_WIDTH * median_h { return .None }
-    let found = stretches(items, idxs, median_h)
+priv fn find_prose_gutter(found: Vec<Stretch>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>, mut clear: Vec<GutterRun>) -> Option<Cut> {
+    if found.is_empty() || bbox.width < 2.0 * PROSE_MIN_WIDTH * median_h { return .None }
     // a figure above or below all text is in no cut's way
     let (top, bottom) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
     for p in found {
@@ -80,24 +79,20 @@ pub fn has_prose_gutter(items: Vec<ProjectedTextItem>, page_width: f32) -> bool 
     for i in 0..items.len() { if !items[i].item.text.is_empty() { idxs.push(i) } }
     if idxs.len() < 2 * PROSE_MIN_LINES { return false }
     let median_h = median_line_height(items, idxs)
-    !gutter_runs(stretches(items, idxs, median_h), Rect { x: 0.0, y: 0.0, width: page_width, height: 0.0 }, median_h, []).is_empty()
+    !gutter_runs(stretches(items, cut_texts(items), sort_items(items, sorted_by_y_x(items, idxs), median_h), median_h), Rect { x: 0.0, y: 0.0, width: page_width, height: 0.0 }, median_h, []).is_empty()
 }
 
-priv fn stretches(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<Stretch> {
+/// The stretches of a region, row by row; none when it has too few items for two columns.
+priv fn stretches(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, sorted: SortedItems, median_h: f32) -> Vec<Stretch> {
+    if sorted.by_y.len() < 2 * PROSE_MIN_LINES { return [] }
     let least = (PROSE_GUTTER * median_h).max(PROSE_GUTTER_PT)
-    let sorted = sorted_by_y_x(items, idxs)
     let out: Vec<Stretch> = []
     let number: u64 = 0
-    for r in row_ranges(items, sorted, row_tolerance(median_h)) {
-        let row = sorted.slice(r.0, r.1)
-        row.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+    for r in sorted.rows {
         let first = out.len()
-        for i in row {
+        for i in sorted.by_x.view_of()[r.0..r.1] {
             let it: view TextItem = items[i].item
-            let (letters, others) = (0u64, 0u64)
-            for c in it.text.chars() {
-                if is_alphabetic(c) { letters += if c >= 0x2E80 { 2 } else { 1 } } else if !is_whitespace(c) { others += 1 }
-            }
+            let (letters, others) = (texts[i].letters, texts[i].others)
             let right = it.x + it.width.max(0.0)
             let bottom = it.y + it.height.max(0.0)
             if out.len() > first && it.x - out[out.len() - 1].right < least {
@@ -228,9 +223,8 @@ priv fn tears_text(stretches: Vec<Stretch>, y: f32, x: f32, median_h: f32) -> bo
 }
 
 /// How many lines of running text start left of `x` and go on past where most text right of it starts.
-priv fn crossing_prose_lines(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, x: f32, median_h: f32) -> u64 {
+priv fn crossing_prose_lines(found: Vec<Stretch>, x: f32, median_h: f32) -> u64 {
     let reach = 3.0 * median_h.max(4.0)
-    let found = stretches(items, idxs, median_h)
     let starts: Vec<f32> = []
     for p in found { if p.left >= x { starts.push(p.left) } }
     if starts.is_empty() { return 0 }

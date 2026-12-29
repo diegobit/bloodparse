@@ -144,7 +144,7 @@ priv fn cut_6pt_gutter(line_h: f32) -> Option<Cut> {
         items.push(item_at("right column text", 256.0, y, 200.0, line_h))
     }
     let bbox = Rect { x: 50.0, y: 100.0, width: 406.0, height: 8.0 * line_h * 1.25 }
-    find_valley_cut(items, all_of(items), bbox, .Vertical, line_h, [])
+    find_valley_cut(items, cut_texts(items), all_of(items), bbox, .Vertical, line_h, [])
 }
 
 test "the least gutter is narrower for small print" {
@@ -167,7 +167,7 @@ test "a narrow gutter splits no column off a table" {
         items.push(item_at("1,746 1,754 1,761 1,769", 80.0, y, 400.0, 7.0))
     }
     let bbox = Rect { x: 50.0, y: 100.0, width: 430.0, height: 270.0 }
-    assert find_valley_cut(items, all_of(items), bbox, .Vertical, 7.0, []).is_none()
+    assert find_valley_cut(items, cut_texts(items), all_of(items), bbox, .Vertical, 7.0, []).is_none()
 }
 
 test "narrow gutters between a table's columns don't split it" {
@@ -179,7 +179,7 @@ test "narrow gutters between a table's columns don't split it" {
         for col in 0..5u64 { items.push(item_at("12,345.6", 207.0 + col.to_f32() * 37.0, y, 30.0, 7.0)) }
     }
     let bbox = Rect { x: 50.0, y: 100.0, width: 342.0, height: 324.0 }
-    assert find_valley_cut(items, all_of(items), bbox, .Vertical, 7.0, []).is_none()
+    assert find_valley_cut(items, cut_texts(items), all_of(items), bbox, .Vertical, 7.0, []).is_none()
 }
 
 test "a figure across the page is cut around" {
@@ -226,21 +226,21 @@ test "the parts of a table between banners are not cut into columns" {
     let bbox = root_bbox(items, all, 612.0, 792.0)
     let median_h = median_line_height(items, all)
     let is_tabular = false
-    assert find_column_cut(items, all, bbox, median_h, mut is_tabular).is_none()
+    assert find_column_cut(items, cut_texts(items), sort_items(items, sorted_by_y_x(items, all), median_h), bbox, median_h, mut is_tabular).is_none()
     assert is_tabular
 
     // the first section on its own is too short to look like a table
     let first = Vec.from_fn(21) { i => i }
     let is_first_tabular = false
-    assert find_column_cut(items, first, bbox, median_h, mut is_first_tabular).is_none()
+    assert find_column_cut(items, cut_texts(items), sort_items(items, sorted_by_y_x(items, first), median_h), bbox, median_h, mut is_first_tabular).is_none()
     assert !is_first_tabular
-    let found = find_banner_cut(items, all, bbox, median_h)
+    let found = find_banner_cut(items, sorted_by_y_x(items, all), bbox, median_h)
     assert found.is_some()
     let banner = found ?? Cut { axis: .Vertical, position: 0.0, source: .Banner }
     assert banner.axis == .Horizontal
     assert banner.position > 134.0 && banner.position < 150.0
     let (top, _) = split_bbox(bbox, banner)
-    assert find_valley_cut(items, first, top, .Vertical, median_h, []).is_some()
+    assert find_valley_cut(items, cut_texts(items), first, top, .Vertical, median_h, []).is_some()
 
     let tree = cut_page(items)
     assert split_axis(tree) == .Some(CutAxis.Horizontal)
@@ -292,7 +292,7 @@ test "columns of ragged lines part beside a column of equation numbers" {
         items.push(item_at("words of the right column", 350.0, y, width, 10.0))
     }
     let tabular = false
-    let cut = find_column_cut(items, all_of(items), Rect { x: 50.0, y: 100.0, width: 490.0, height: 276.0 }, 10.0, mut tabular)
+    let cut = find_column_cut(items, cut_texts(items), sort_items(items, sorted_by_y_x(items, all_of(items)), 10.0), Rect { x: 50.0, y: 100.0, width: 490.0, height: 276.0 }, 10.0, mut tabular)
     assert !tabular && cut is .Some(c) && c.position > 340.0 && c.position <= 350.0
 }
 

@@ -23,8 +23,6 @@ const XY_NARROW_GUTTER_MIN_SIDE_LINES: f32 = 8.0
 const XY_MIN_H_VALLEY_FACTOR: f32 = 1.4
 const XY_MAX_DEPTH: u32 = 12
 const XY_MIN_ITEMS_TO_CUT: u64 = 4
-/// The lines a cut must leave on each side.
-const XY_MIN_LINES_PER_SIDE: u64 = 2
 /// A vertical cut must beat the horizontal one by this to come first.
 const XY_V_PREFERENCE_MARGIN: f32 = 1.1
 /// The least share of its region's width that a banner, such as a title, covers.
@@ -67,14 +65,13 @@ pub struct Cut { axis: CutAxis, position: f32, score: f32 = 0.0, source: CutSour
 /// `tables` those whose rows aren't read in the order in which they were drawn.
 pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, obstacles: Vec<Rect>, figures: Vec<Rect>, tables: Vec<Rect> = []) -> Region {
     let all: Vec<u64> = []
+    let texts = cut_texts(items)
     let (rtl, ltr) = (0u64, 0u64)
     for i in 0..items.len() {
         if items[i].item.text.is_empty() || is_isolated_footer(items, i, page_width, page_height) { continue }
         all.push(i)
-        for c in items[i].item.text.chars() {
-            if !is_alphabetic(c) { continue }
-            if is_rtl_char(c) { rtl += 1 } else { ltr += 1 }
-        }
+        rtl += texts[i].rtl
+        ltr += texts[i].alphabetic - texts[i].rtl
     }
     if all.is_empty() {
         return leaf_region(Rect { x: 0.0, y: 0.0, width: page_width.max(1.0), height: page_height.max(1.0) }, all)
@@ -83,7 +80,8 @@ pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, 
     let median_h = median_line_height(items, all)
     // the stored text of a scan is in order already
     if items[all[0]].item.of_scan && rtl <= 2 * ltr && stream_runs(items, all, median_h).len() <= STREAM_MOST_RUNS { return stream_region(items, all, bbox, median_h, tables_by_rows(items, all, tables, median_h, page_height)) }
-    let root = cut_region(items, all, bbox, 0, false, false, median_h, obstacles, page_width > page_height)
+    let by_y = sorted_by_y_x(items, all)
+    let root = cut_region(items, texts, all, by_y, bbox, 0, false, false, median_h, obstacles, page_width > page_height)
     if rtl > 2 * ltr { with_columns_rtl(root) } else { with_stream_order(items, move root, median_h, figures, tables, page_height) }
 }
 
@@ -135,19 +133,12 @@ priv fn median_line_height(items: Vec<ProjectedTextItem>, idxs: Vec<u64>) -> f32
 /// Items this much apart in y are still one row.
 priv fn row_tolerance(median_h: f32) -> f32 { (median_h * 0.5).max(2.0) }
 
-priv fn distinct_lines(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> u64 {
-    if idxs.is_empty() { return 0 }
-    let ys = idxs.map { i => items[i].item.y }
-    ys.sort_by { a, b => total_cmp(a, b) }
-    let lines: u64 = 1
-    let last = ys[0]
-    for y in ys {
-        if (y - last).abs() > row_tolerance(median_h) {
-            lines += 1
-            last = y
-        }
-    }
-    lines
+/// Whether the items make no more than one line: all lie as high as the highest.
+priv fn is_one_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> bool {
+    let top = std.f32.INFINITY
+    for i in idxs { top = top.min(items[i].item.y) }
+    let tol = row_tolerance(median_h)
+    idxs.all { i => !((items[i].item.y - top).abs() > tol) }
 }
 
 /// Left, top, right and bottom of the part of `r` within `bbox`, if any.
@@ -177,7 +168,7 @@ priv fn add_density(mut density: Vec<f32>, from: f32, to: f32, origin: f32, buck
 /// The best valley along `axis`, if one is wide enough. Text weighs by its characters, so a
 /// heading weighs no more than body text. Figures weigh as wide as they are, which favours cuts
 /// around them; a cut through one is never taken.
-priv fn find_valley_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, axis: CutAxis, median_h: f32, obstacles: Vec<Rect>) -> Option<Cut> {
+priv fn find_valley_cut(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs: Vec<u64>, bbox: Rect, axis: CutAxis, median_h: f32, obstacles: Vec<Rect>) -> Option<Cut> {
     let across = axis == .Horizontal
     let origin = if across { bbox.y } else { bbox.x }
     let length = if across { bbox.height } else { bbox.width }
@@ -188,7 +179,7 @@ priv fn find_valley_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rec
         let it: view TextItem = items[i].item
         let from = if across { it.y } else { it.x }
         let to = from + (if across { it.height } else { it.width }).max(0.0)
-        add_density(mut density, from, to, origin, bucket, std.num.max(it.text.char_count(), 1).to_f32())
+        add_density(mut density, from, to, origin, bucket, std.num.max(texts[i].chars, 1).to_f32())
     }
     for ob in obstacles {
         let .Some((x0, y0, x1, y1)) = clipped(ob, bbox) else { continue }
@@ -199,14 +190,20 @@ priv fn find_valley_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rec
         }
     }
 
+    let least_pt = if across {
+        median_h * XY_MIN_H_VALLEY_FACTOR
+    } else {
+        (median_h * XY_MIN_V_VALLEY_FACTOR).clamp(XY_MIN_V_VALLEY_FLOOR_PT, XY_MIN_V_VALLEY_PT)
+    }
+    let least = std.num.max((least_pt / bucket).ceil().to_u64(), 1)
+    if !may_have_valley(density, least) { return .None }
+
     // above 0, floats are in the order of their bits
-    let filled: Vec<u32> = []
+    let filled: Vec<u32> = Vec.with_capacity(density.len())
     for d in density {
         if d > 0.0 { filled.push(d.to_bits()) }
     }
-    if filled.is_empty() { return .None }
-    filled.sort()
-    let median = std.f32.from_bits(filled[filled.len() / 2])
+    let median = std.f32.from_bits(middle_bits(filled))
     let threshold = median * XY_T_DENS
     // only valleys inside the content count, not the space around it
     let .Some(first) = density.find_index { d => d > threshold } else { return .None }
@@ -214,12 +211,6 @@ priv fn find_valley_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rec
     while !(density[last] > threshold) { last -= 1 }
     if last <= first + 1 { return .None }
 
-    let least_pt = if across {
-        median_h * XY_MIN_H_VALLEY_FACTOR
-    } else {
-        (median_h * XY_MIN_V_VALLEY_FACTOR).clamp(XY_MIN_V_VALLEY_FLOOR_PT, XY_MIN_V_VALLEY_PT)
-    }
-    let least = std.num.max((least_pt / bucket).ceil().to_u64(), 1)
     let valleys: Vec<(u64, u64)> = []
     let i = first + 1
     while i <= last {
@@ -247,6 +238,26 @@ priv fn find_valley_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rec
         if !cuts_obstacle(axis, position, bbox, obstacles) { best = .Some(Cut { axis, position, score, source: .Valley }) }
     }
     best
+}
+
+/// Whether `least` buckets in a row, with text before and after them, may be a valley. The median is only as large as the
+/// largest density, so where none are that empty beside it, there is no need to find it.
+priv fn may_have_valley(density: Vec<f32>, least: u64) -> bool {
+    let most: f32 = 0.0
+    for d in density { if d > most { most = d } }
+    let limit = most * XY_T_DENS
+    // buckets in a row, once there was text
+    let (empty, inside) = (0u64, false)
+    let found = false
+    for d in density {
+        if d > 0.0 {
+            if found { return true }
+            inside = true
+        }
+        empty = if inside && d <= limit { empty + 1 } else { 0 }
+        if empty >= least { found = true }
+    }
+    false
 }
 
 /// Whether a cut runs through an obstacle, more than a point from its edge.
@@ -299,10 +310,10 @@ priv fn row_ranges(items: Vec<ProjectedTextItem>, sorted: Vec<u64>, tol: f32) ->
 }
 
 /// The x that parts the region into columns, `.None` when it has one column.
-priv fn column_cut_x(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> Option<f32> {
-    if find_valley_cut(items, idxs, bbox, .Vertical, median_h, obstacles) is .Some(c) { return .Some(c.position) }
+priv fn column_cut_x(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, by_y: Vec<u64>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> Option<f32> {
+    if find_valley_cut(items, texts, by_y, bbox, .Vertical, median_h, obstacles) is .Some(c) { return .Some(c.position) }
     let tabular = false
-    if find_column_cut(items, idxs, bbox, median_h, mut tabular) is .Some(c) { .Some(c.position) } else { .None }
+    if find_column_cut(items, texts, sort_items(items, by_y.clone(), median_h), bbox, median_h, mut tabular) is .Some(c) { .Some(c.position) } else { .None }
 }
 
 /// A cut that takes out lines across the gutter at `gutter`: a heading or a float between runs
@@ -312,12 +323,14 @@ priv fn column_cut_x(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, 
 ///
 /// With `prose`, whole paragraphs may cross it: then what lines up beside each other above or below them is a table.
 /// LiteParse cuts such paragraphs in two.
-priv fn find_crossing_line_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, gutter: f32, median_h: f32, prose: bool) -> Option<Cut> {
+///
+/// `by_y` has the items from top to bottom; it makes no difference which of two at the same height comes first.
+priv fn find_crossing_line_cut(items: Vec<ProjectedTextItem>, by_y: Vec<u64>, gutter: f32, median_h: f32, prose: bool) -> Option<Cut> {
     let tol = row_tolerance(median_h)
     let reach = 3.0 * median_h.max(4.0)
     // top, bottom, and whether it crosses
     let bands: Vec<(f32, f32, bool)> = []
-    for i in sorted_by_y(items, idxs) {
+    for i in by_y {
         let it: view TextItem = items[i].item
         let top = it.y
         let bottom = it.y + it.height.max(0.0)
@@ -344,15 +357,16 @@ priv fn find_crossing_line_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, gu
 }
 
 /// A cut beside a banner: one or more wide lines on their own with clear space above and below,
-/// such as a title over columns that a figure joins.
-priv fn find_banner_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32) -> Option<Cut> {
-    if bbox.width <= 1.0 || idxs.len() < 2 { return .None }
+/// such as a title over columns that a figure joins. `by_y` has the items from top to bottom, in any order at the same
+/// height.
+priv fn find_banner_cut(items: Vec<ProjectedTextItem>, by_y: Vec<u64>, bbox: Rect, median_h: f32) -> Option<Cut> {
+    if bbox.width <= 1.0 || by_y.len() < 2 { return .None }
     let tol = row_tolerance(median_h)
     let clearance = (median_h * XY_BANNER_CLEARANCE_FACTOR).max(8.0)
     let least = XY_BANNER_WIDTH_FRACTION * bbox.width
     // top, bottom, left, right
     let bands: Vec<(f32, f32, f32, f32)> = []
-    for i in sorted_by_y(items, idxs) {
+    for i in by_y {
         let it: view TextItem = items[i].item
         let bottom = it.y + it.height.max(0.0)
         let right = it.x + it.width.max(0.0)
@@ -392,16 +406,15 @@ priv fn find_banner_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rec
     .None
 }
 
-/// The items on either side of a cut.
-priv fn split_items(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, cut: Cut, median_h: f32) -> (Vec<u64>, Vec<u64>) {
+/// The items on either side of a cut. `idxs` are those of `sorted`, in whatever order they are to stay.
+priv fn split_items(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, sorted: SortedItems, cut: Cut) -> (Vec<u64>, Vec<u64>) {
     let before: Vec<u64> = []
     let after: Vec<u64> = []
     if cut.source == .Columns || cut.source == .Index {
-        let sorted = sorted_by_y_x(items, idxs)
-        let rows = row_ranges(items, sorted, row_tolerance(median_h))
+        let by_y = sorted.by_y.view_of()
         let (with_text, straddling) = (0u64, 0u64)
-        for r in rows {
-            let row = sorted.view_of()[r.0..r.1]
+        for r in sorted.rows {
+            let row = by_y[r.0..r.1]
             let left = row.any { i => items[i].item.x < cut.position }
             let right = row.any { i => items[i].item.x >= cut.position }
             if left || right { with_text += 1 }
@@ -414,8 +427,8 @@ priv fn split_items(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, cut: Cut, med
             return (before, after)
         }
         // The cut lies inside one column, whose lines may come in pieces: they stay whole.
-        for r in rows {
-            let row = sorted.view_of()[r.0..r.1]
+        for r in sorted.rows {
+            let row = by_y[r.0..r.1]
             let left = row.any { i => items[i].item.x < cut.position }
             for i in row {
                 if left { before.push(i) } else { after.push(i) }
@@ -432,10 +445,10 @@ priv fn split_items(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, cut: Cut, med
 }
 
 /// Whether `thin` is one line that lies across the gutter of the columns in `wide`, such as an
-/// authors' line over a two-column body.
-priv fn spans_columns(items: Vec<ProjectedTextItem>, thin: Vec<u64>, wide: Vec<u64>, wide_bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> bool {
-    if distinct_lines(items, thin, median_h) > 1 || distinct_lines(items, wide, median_h) < XY_MIN_LINES_PER_SIDE { return false }
-    let .Some(x) = column_cut_x(items, wide, wide_bbox, median_h, obstacles) else { return false }
+/// authors' line over a two-column body. Both have their items as `sorted_by_y_x` has them.
+priv fn spans_columns(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, thin: Vec<u64>, wide: Vec<u64>, wide_bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> bool {
+    if !is_one_line(items, thin, median_h) || is_one_line(items, wide, median_h) { return false }
+    let .Some(x) = column_cut_x(items, texts, wide, wide_bbox, median_h, obstacles) else { return false }
     let left = std.f32.INFINITY
     let right = std.f32.NEG_INFINITY
     for i in thin {
@@ -447,33 +460,35 @@ priv fn spans_columns(items: Vec<ProjectedTextItem>, thin: Vec<u64>, wide: Vec<u
 
 /// The cuts to try, best first. `tabular` tells that the region holds a table, whose gutters
 /// must not be cut.
-priv fn cut_candidates(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, inherited_tabular: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool, mut tabular: bool) -> Vec<Cut> {
+priv fn cut_candidates(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, sorted: SortedItems, bbox: Rect, inherited_tabular: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool, mut tabular: bool) -> Vec<Cut> {
+    let idxs: view Vec<u64> = sorted.by_y
+    let found = stretches(items, texts, sorted, median_h)
     let cuts: Vec<Cut> = []
-    if find_signature_cut(items, idxs, median_h) is .Some(c) { cuts.push(c) }
-    if is_slide && !inherited_tabular && find_panel_cut(items, idxs, bbox, median_h, obstacles) is .Some(c) { cuts.push(c) }
+    if find_signature_cut(items, texts, sorted, median_h) is .Some(c) { cuts.push(c) }
+    if is_slide && !inherited_tabular && find_panel_cut(found, idxs.len(), bbox, median_h, obstacles) is .Some(c) { cuts.push(c) }
     if find_banner_cut(items, idxs, bbox, median_h) is .Some(c) { cuts.push(c) }
-    let h = find_valley_cut(items, idxs, bbox, .Horizontal, median_h, obstacles)
-    let v = find_valley_cut(items, idxs, bbox, .Vertical, median_h, obstacles)
+    let h = find_valley_cut(items, texts, idxs, bbox, .Horizontal, median_h, obstacles)
+    let v = find_valley_cut(items, texts, idxs, bbox, .Vertical, median_h, obstacles)
     let region_tabular = false
-    let column = find_column_cut(items, idxs, bbox, median_h, mut region_tabular)
+    let column = find_column_cut(items, texts, sorted, bbox, median_h, mut region_tabular)
     tabular = region_tabular || (inherited_tabular && column.is_none())
     // A line across the gutter parts runs of columns, so it is cut out first. Else the columns
     // of all sections join, and the heading between them is cut in two.
     let gutter = if v.is_some() { v } else { column }
     if !tabular && gutter is .Some(g) && find_crossing_line_cut(items, idxs, g.position, median_h, false) is .Some(c) { cuts.push(c) }
     // paragraphs across a column that only line starts show
-    let torn = v.is_none() && column is .Some(c) && c.source == .Columns && crossing_prose_lines(items, idxs, c.position, median_h) >= PROSE_MIN_LINES
+    let torn = v.is_none() && column is .Some(c) && c.source == .Columns && crossing_prose_lines(found, c.position, median_h) >= PROSE_MIN_LINES
     if torn && column is .Some(c) {
         if find_crossing_line_cut(items, idxs, c.position, median_h, true) is .Some(h) { cuts.push(h) }
         column = .None
         // signatures and addresses beside each other are columns, figures a table
-        if has_number_cells(items, idxs) { tabular = true }
+        if has_number_cells(texts, idxs) { tabular = true }
     }
     let is_index = column is .Some(c) && c.source == .Index
     let column_first = is_index || (v.is_none() && h.is_none())
     let h_first = if h is .Some(a) && v is .Some(b) { b.score <= a.score * XY_V_PREFERENCE_MARGIN } else { true }
     let runs: Vec<GutterRun> = []
-    let prose = find_prose_gutter(items, idxs, bbox, median_h, obstacles, mut runs)
+    let prose = find_prose_gutter(found, bbox, median_h, obstacles, mut runs)
     if prose is .Some(c) && v.is_none() { cuts.push(c) }
     if column_first && column is .Some(c) { cuts.push(c) }
     if h_first && h is .Some(c) { cuts.push(c) }
@@ -489,28 +504,31 @@ priv fn cut_candidates(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect
 }
 
 /// `keep_columns` tells that signature blocks were cut off from the region. What is left may be a table, which only
-/// now has room for a cut between its columns.
-priv fn cut_region(items: Vec<ProjectedTextItem>, move idxs: Vec<u64>, bbox: Rect, depth: u32, inherited_tabular: bool, keep_columns: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool) -> Region {
-    let is_small = idxs.len() <= XY_MIN_ITEMS_TO_CUT && find_signature_cut(items, idxs, median_h).is_none()
-    if is_small || depth >= XY_MAX_DEPTH { return leaf_region(bbox, idxs) }
+/// now has room for a cut between its columns. `by_y` has the items as `sorted_by_y_x` does, and `idxs` in the order in
+/// which a leaf gets them.
+priv fn cut_region(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, move idxs: Vec<u64>, move by_y: Vec<u64>, bbox: Rect, depth: u32, inherited_tabular: bool, keep_columns: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool) -> Region {
+    let is_small = idxs.len() <= XY_MIN_ITEMS_TO_CUT
+    if depth >= XY_MAX_DEPTH || (is_small && !has_label_pairs(texts, idxs)) { return leaf_region(bbox, idxs) }
+    let sorted = sort_items(items, by_y, median_h)
+    if is_small && find_signature_cut(items, texts, sorted, median_h).is_none() { return leaf_region(bbox, idxs) }
     let tabular = false
-    let cuts = cut_candidates(items, idxs, bbox, inherited_tabular, median_h, obstacles, is_slide, mut tabular)
+    let cuts = cut_candidates(items, texts, sorted, bbox, inherited_tabular, median_h, obstacles, is_slide, mut tabular)
     let has_columns = cuts.any { c => c.axis == .Vertical && c.source != .Signatures }
     for cut in cuts {
         if keep_columns && cut.axis == .Vertical && cut.source != .Signatures && cut.source != .Prose { continue }
-        let (before, after) = split_items(items, idxs, cut, median_h)
+        let (before, after) = split_items(items, idxs, sorted, cut)
         if before.is_empty() || after.is_empty() { continue }
         if cut.axis == .Vertical && cut.source != .Index
             && (are_page_numbers(items, before, after, median_h) || are_labels(items, before, after, median_h)) { continue }
         let (first_box, second_box) = split_bbox(bbox, cut)
+        let (first_by_y, second_by_y) = split_items(items, sorted.by_y, sorted, cut)
         // Only a banner of the whole page may be a single line. Further down, a single line cut
         // out of a column would tear the text around it.
         if cut.source != .Prose && cut.source != .Panels && cut.source != .Signatures && !(cut.source == .Banner && depth == 0) {
-            let few = distinct_lines(items, before, median_h) < XY_MIN_LINES_PER_SIDE
-                || distinct_lines(items, after, median_h) < XY_MIN_LINES_PER_SIDE
+            let few = is_one_line(items, before, median_h) || is_one_line(items, after, median_h)
             if few && (cut.axis == .Vertical
-                || !(spans_columns(items, before, after, second_box, median_h, obstacles)
-                    || spans_columns(items, after, before, first_box, median_h, obstacles))) {
+                || !(spans_columns(items, texts, first_by_y, second_by_y, second_box, median_h, obstacles)
+                    || spans_columns(items, texts, second_by_y, first_by_y, first_box, median_h, obstacles))) {
                 continue
             }
         }
@@ -522,8 +540,8 @@ priv fn cut_region(items: Vec<ProjectedTextItem>, move idxs: Vec<u64>, bbox: Rec
         } else {
             let inherits = tabular && cut.axis == .Horizontal && cut.source != .Panels && cut.source != .Signatures
             let keep = keep_columns || (cut.source == .Signatures && cut.axis == .Horizontal && !has_columns)
-            children.push(cut_region(items, before, first_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
-            children.push(cut_region(items, after, second_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
+            children.push(cut_region(items, texts, before, first_by_y, first_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
+            children.push(cut_region(items, texts, after, second_by_y, second_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
         }
         return Region { bbox, kind: RegionKind.Split { axis: cut.axis, children } }
     }
@@ -577,10 +595,7 @@ priv fn is_label(cs: Vec<u32>) -> bool {
 }
 
 /// Whether at least a fifth of the items are numbers.
-priv fn has_number_cells(items: Vec<ProjectedTextItem>, idxs: Vec<u64>) -> bool {
-    let numbers = idxs.count { i =>
-        let cs = trimmed_chars(items[i].item.text)
-        (cs.any { c => is_ascii_digit(c) }) && !(cs.any { c => is_alphabetic(c) })
-    }
+priv fn has_number_cells(texts: Vec<CutText>, idxs: Vec<u64>) -> bool {
+    let numbers = idxs.count { i => texts[i].digits > 0 && texts[i].alphabetic == 0 }
     numbers * 5 >= idxs.len()
 }

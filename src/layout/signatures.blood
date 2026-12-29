@@ -22,8 +22,9 @@ const SIGNATURE_CELL_GAP: f32 = 1.5
 priv struct SignatureRow { top: f32, bottom: f32, starts: Vec<f32>, ends: Vec<f32>, pair: Option<(f32, f32)> }
 
 /// The cut that sets signature blocks free from the text above or below them, or parts them.
-priv fn find_signature_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Option<Cut> {
-    let rows = signature_rows(items, idxs, median_h)
+priv fn find_signature_cut(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, sorted: SortedItems, median_h: f32) -> Option<Cut> {
+    if !has_label_pairs(texts, sorted.by_y) { return .None }
+    let rows = signature_rows(items, texts, sorted, median_h)
     let from = 0u64
     while from < rows.len() {
         let .Some((_, x)) = rows[from].pair else {
@@ -73,6 +74,11 @@ priv fn find_signature_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median
     .None
 }
 
+/// Whether there are enough texts with a colon for `SIGNATURE_MIN_LINES` lines with a label twice.
+priv fn has_label_pairs(texts: Vec<CutText>, idxs: Vec<u64>) -> bool {
+    (idxs.count { i => texts[i].has_colon }) >= 2 * SIGNATURE_MIN_LINES
+}
+
 /// Whether anything lies over the place where the second block starts.
 priv fn crosses(r: SignatureRow, x: f32, median_h: f32) -> bool {
     for k in 0..r.starts.len() { if r.starts[k] < x - median_h && r.ends[k] > x - 1.0 { return true } }
@@ -84,21 +90,18 @@ priv fn in_both_blocks(r: SignatureRow, x: f32, median_h: f32) -> bool {
     (r.starts.any { s => (s - x).abs() <= median_h }) && (r.starts.any { s => s < x - median_h })
 }
 
-priv fn signature_rows(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<SignatureRow> {
+priv fn signature_rows(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, sorted: SortedItems, median_h: f32) -> Vec<SignatureRow> {
     let out: Vec<SignatureRow> = []
-    let sorted = sorted_by_y_x(items, idxs)
-    for range in row_ranges(items, sorted, row_tolerance(median_h)) {
-        let row = sorted.slice(range.0, range.1)
-        row.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+    for range in sorted.rows {
         let r = SignatureRow { top: std.f32.INFINITY, bottom: std.f32.NEG_INFINITY, starts: [], ends: [], pair: .None }
         let labels: Vec<str> = []
         let (has_value, has_cell_between) = (false, false)
-        for i in row {
+        for i in sorted.by_x.view_of()[range.0..range.1] {
             let it: view TextItem = items[i].item
-            if is_blank(it.text) { continue }
+            if texts[i].ink == 0 { continue }
             r.top = r.top.min(it.y)
             r.bottom = r.bottom.max(it.y + it.height)
-            let label = label_with_colon(it.text)
+            let label = if texts[i].has_colon { label_with_colon(it.text) } else { "" }
             let same: Option<u64> = labels.find_index { l => l == label }
             // text before the first label makes it a cell of a table
             if !label.is_empty() && r.pair.is_none() && same == .Some(0) && !has_cell_between { r.pair = .Some((r.starts[0], it.x)) }

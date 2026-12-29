@@ -1,0 +1,69 @@
+/// Tests of what the searches for a cut read once.
+namespace bloodparse;
+
+test "what a text looks like is what the tests of single texts say" {
+    let texts = ["", "  ", "x", " (22) ", "(A.2)", "(see above)", "+ b", "+ 5", "+5", ")", "=", "= c", "28.6±10.3", "$", "12", " 1234 ", "1 2", "12345",
+        "Name: J. Oduya", "中文字", "中 文", "שלום", "a\u{A0}", "\u{A0}é ", "which defines the", "ab1cd é2", "[a@z`Z{", ", B =", "—", "\u{2212} y"]
+    for s in texts {
+        let t = read_cut_text(s)
+        let cs = trimmed_chars(s)
+        assert t.chars == s.char_count()
+        assert t.ink == cs.len()
+        assert t.alphabetic == cs.count { c => is_alphabetic(c) }
+        assert t.rtl == cs.count { c => is_alphabetic(c) && is_rtl_char(c) }
+        assert t.letters == run_letters(s) && t.letters == t.alphabetic + cs.count { c => is_alphabetic(c) && c >= 0x2E80 }
+        assert t.others == cs.count { c => !is_alphabetic(c) && !is_whitespace(c) }
+        assert t.digits == cs.count { c => is_ascii_digit(c) }
+        assert t.has_colon == s.contains(":")
+        assert t.is_value == cs.all { c => is_value_char(c) }
+        assert t.is_fragment == is_formula_fragment(s)
+        assert t.is_equation_number == is_equation_number(s)
+        assert t.is_inline_math == starts_like_inline_math(s)
+        for n in 0..6u64 { assert has_letters(s, n) == (t.alphabetic >= n) }
+    }
+}
+
+test "items are sorted into rows, and each from left to right" {
+    // the second row slants up to the right, and two items lie at one place
+    let items: Vec<ProjectedTextItem> = [item_at("d", 90.0, 118.0, 10.0, 10.0), item_at("a", 10.0, 100.0, 10.0, 10.0), item_at("c", 10.0, 120.0, 10.0, 10.0),
+        item_at("b", 50.0, 100.0, 10.0, 10.0), item_at("e", 90.0, 118.0, 10.0, 10.0)]
+    let sorted = sort_items(items, sorted_by_y_x(items, all_of(items)), 10.0)
+    assert sorted.by_y == [1, 3, 0, 4, 2]
+    assert sorted.rows == [(0, 2), (2, 5)]
+    assert sorted.by_x == [1, 3, 2, 0, 4]
+}
+
+test "the middle number is the one of the sorted list" {
+    assert middle_bits([7]) == 7
+    assert middle_bits([9, 2]) == 9
+    assert middle_bits([5, 5, 5, 5]) == 5
+    assert middle_bits([std.u32.MAX, 0, 3]) == 3
+    let xs: Vec<u32> = []
+    let x: u32 = 1
+    for _ in 0..200u64 {
+        x = (x * 1103 + 12345) % 65521
+        xs.push(x % 97 * (x % 7))
+        let sorted = xs.clone()
+        sorted.sort()
+        assert middle_bits(xs.clone()) == sorted[sorted.len() / 2]
+    }
+}
+
+test "only a stretch with little text between texts may be a valley" {
+    assert may_have_valley([9.0, 0.0, 0.0, 9.0], 2)
+    assert !may_have_valley([9.0, 0.0, 0.0, 9.0], 3)
+    // some text is let through, up to a tenth of the most
+    assert may_have_valley([4.0, 0.0, 0.5, 9.0], 2)
+    assert !may_have_valley([4.0, 0.0, 2.0, 9.0], 2)
+    // the space around all text is none
+    assert !may_have_valley([0.0, 0.0, 9.0, 9.0, 0.0, 0.0], 1)
+    assert !may_have_valley([0.0, 0.0], 1)
+}
+
+test "items make one line up to half a line height apart" {
+    let items: Vec<ProjectedTextItem> = [item_at("a", 10.0, 104.0, 10.0, 10.0), item_at("b", 50.0, 100.0, 10.0, 10.0), item_at("c", 90.0, 105.5, 10.0, 10.0)]
+    assert is_one_line(items, [0, 1], 10.0)
+    assert is_one_line(items, [0, 2], 10.0)
+    assert !is_one_line(items, [0, 1, 2], 10.0)
+    assert is_one_line(items, [], 10.0)
+}

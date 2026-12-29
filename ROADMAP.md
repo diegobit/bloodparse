@@ -132,6 +132,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       the whole file was held in memory; it is still read whole for form fields (as in LiteParse) and for the document
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
+- [x] The search for columns looks at each text once, not again in every region, and sorts a page once (`cut_text.blood`), with
+      the output unchanged: 3 to 9% fewer processor instructions for six documents to Markdown (counted before the letters
+      of a page went faster)
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
 - [x] A run no longer waits for hours for an OCR server that is down: once the server has refused every connection for five
       minutes, the pages left are sent once instead of ten times. A scan of 100 pages fails after 312 seconds, not 2,291;

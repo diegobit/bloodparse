@@ -155,6 +155,8 @@ priv fn build_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, path: Vec<u16>
     let heights = SizeVotes {}
     let font_heights = SizeVotes {}
     let names: Map<str, u64> = Map.new()
+    // most lines have one font, which needs no votes
+    let has_one_font = sorted.all { i => items[i].item.font_name == items[sorted[0]].item.font_name }
     let anchors: [u64; 4] = [0, 0, 0, 0]
     let (total, bold, italic, mono, ocr) = (0u64, 0u64, 0u64, 0u64, 0u64)
     let mcid: Option<i32> = .None
@@ -177,7 +179,7 @@ priv fn build_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, path: Vec<u16>
         if it.font_size is .Some(s) && s > 0.0 { sizes.add(s, n) }
         heights.add(it.height, n)
         if it.font_height is .Some(h) && h > 1.5 { font_heights.add(h, n) }
-        if it.font_name is .Some(name) { names.insert(name.clone(), (names.lookup(name) ?? 0) + n) }
+        if !has_one_font && it.font_name is .Some(name) { names.insert(name.clone(), (names.lookup(name) ?? 0) + n) }
         if is_bold_item(it) { bold += n }
         if is_italic_item(it) { italic += n }
         if is_mono_item(it) { mono += n }
@@ -204,7 +206,7 @@ priv fn build_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, path: Vec<u16>
         dominant_font_size: if is_real_size { size } else { heights.winner() ?? 0.0 }
         font_size_is_estimated: !is_real_size || is_ocr
         heading_font_size: if is_real_size { .None } else { font_heights.winner() }
-        dominant_font_name: top_font(names)
+        dominant_font_name: if has_one_font { items[sorted[0]].item.font_name.clone() } else { top_font(names) }
         all_bold: bold * 2 > total
         all_italic: italic * 2 > total
         all_mono: mono * 2 > total
@@ -221,6 +223,15 @@ priv fn build_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, path: Vec<u16>
 
 /// The items' texts in reading order, a space apart, and whether the line reads right to left.
 priv fn line_text(items: Vec<ProjectedTextItem>, sorted: Vec<u64>) -> (str, bool) {
+    // ASCII is read from left to right
+    if (sorted.all { i => items[i].item.text.is_ascii() }) {
+        let line = ""
+        for i in sorted {
+            if !line.is_empty() && !line.ends_with(" ") { line.push(" ") }
+            line.push(items[i].item.text)
+        }
+        return (line, false)
+    }
     let pieces = sorted.map { i => bidi_piece(items[i].item) }
     let rtl = is_rtl_pieces(pieces)
     let text = ""
