@@ -265,7 +265,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       times and the gaps differ. What bloodparse gives didn't change
 - [x] A faster start on a Mac: PDFium is only loaded for files that need it, as it brings some 600 of the system's libraries. On one
       Mac (M2 Pro) ten small Word files took 38 ms, where they took 63 before, one run of the program each. Loading PDFium later
-      takes a little longer: a one-page PDF went from 8.7 to 9.2 ms. What bloodparse gives didn't change
+      takes a little longer: a one-page PDF went from 8.7 to 9.2 ms. What bloodparse gives didn't change.
+      The peak of resident memory went from 15.0 to 9.7 MiB for a Word file, but from 18.8 to 24.5 for a one-page PDF and from 34 to
+      40 for 121 pages to text. Of these 6 MiB, 0.2 are the program's own (its "footprint"). The rest are pages of the system's
+      libraries that all programs share, which macOS reads when it loads a library later. Apple's `-delay-l` and the other ways
+      of `dlopen` that were tried cost the same
 - [x] A test of accuracy: words, reading order and tables on 1,788 real pages with known answers, for bloodparse, LiteParse
       and four other programs (`scripts/accuracy.py`, [docs/accuracy.md](docs/accuracy.md)). It finds the most words, and
       scored the same as LiteParse then. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns
