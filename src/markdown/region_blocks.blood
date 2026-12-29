@@ -17,6 +17,8 @@ pub struct PageRules {
     is_toc: bool
     /// Text set sideways is what the page shows, and no stamp in the margin.
     is_turned: bool
+    /// The page's horizontal rules.
+    drawn: Vec<Rect> = []
 }
 
 /// No rule or figure stands so many rows above a table or closer: its header may be there.
@@ -261,13 +263,18 @@ priv fn lines_to_blocks(own_lines: Vec<ProjectedLine>, runs: Vec<TableRun>, move
     interruptions.retain { b => b.is_table || !(bands.any { t => b.y >= t.0 && b.y <= t.1 }) }
 
     // the tables were found with the sideways pieces, and keep them
-    let lines = own_lines.clone()
-    if !rules.is_turned {
+    if !rules.is_turned && (own_lines.any { l => l.spans.any { it => is_sideways(it.rotation) } }) {
+        let lines = own_lines.clone()
         for i in 0..own_lines.len() {
             if !covered.contains(i) && without_stray_sideways(own_lines[i]) is .Some(l) { lines[i] = l.clone() }
         }
+        return flow_of(lines, runs, interruptions, page, rules, covered, listed)
     }
+    flow_of(own_lines, runs, interruptions, page, rules, covered, listed)
+}
 
+/// The blocks of the lines, but for those of tables (`covered`) and of lists (`listed`), and with the interruptions.
+priv fn flow_of(lines: Vec<ProjectedLine>, runs: Vec<TableRun>, move interruptions: Vec<Interruption>, page: ParsedPage, rules: PageRules, covered: Set<u64>, listed: Set<u64>) -> Vec<PositionedBlock> {
     let flow = Flow { interruptions }
     let heading: Option<HeadingRun> = .None
     let title: Option<TitleLines> = .None

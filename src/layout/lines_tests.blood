@@ -254,6 +254,8 @@ test "a fixed pitch means code only in Latin text fonts" {
     assert !is_mono("č", 5, "TT288o00")
     // the name decides whatever the flags say
     assert is_mono("x = 1", 4, "CourierNewPSMT")
+    for n in ["Consolas", "ABCDEF+Menlo-Regular", "DejaVuSansMono", "Source Code Pro", "Inconsolata", "xHack", "Fira Code"] { assert is_mono("x", 4, n) }
+    for n in ["", "Couri", "mono", "SourceCode", "FiraSans", "Hac"] { assert !is_mono("x", 4, n) }
 }
 
 test "turned groups at one x follow their place, then the input" {
@@ -330,4 +332,74 @@ test "Hebrew very far down the page doesn't stop layout" {
     let lines = form_lines([item_at("שלום", 10.0, 5.0, 30.0, 10.0), item_at("שלום", 10.0, 1.0e20, 30.0, 10.0)],
         6.0, 10.0, 612.0, 792.0, false)
     assert line_texts(flat(lines)) == ["שלום", "שלום"]
+}
+
+/// Which of the texts on a line are marked as raised: each a text with its top and height, and whether it was read by OCR.
+priv fn raised(texts: [(str, f32, f32, bool)]) -> Vec<bool> {
+    let line: Vec<ProjectedTextItem> = []
+    for t in texts {
+        let p = item_at(t.0, 40.0 + line.len().to_f32() * 60.0, t.1, 60.0, t.2)
+        if t.3 { p.item.confidence = .Some(0.9) }
+        line.push(p)
+    }
+    mark_script_items(mut line)
+    line.map { p => p.item.sup }
+}
+
+test "a raised mark is found up to 78% of its line's height" {
+    assert raised([("Some words", 100.0, 10.0, false), ("1", 99.0, 7.5, false)]) == [false, true]
+    assert raised([("Some words", 100.0, 10.0, false), ("1", 99.0, 7.9, false)]) == [false, false]
+    // the tallest is a letter alone, and the body is between both
+    assert raised([("A", 95.0, 15.0, false), ("some words", 100.0, 10.0, false), ("2", 99.0, 7.5, false)]) == [false, false, true]
+    // a box without height and text read by OCR don't count
+    assert raised([("Some words", 100.0, 10.0, false), ("x", 100.0, 0.0, true), ("1", 99.0, 7.5, false)]) == [false, false, true]
+    assert raised([("Some words", 100.0, 10.0, true), ("1", 99.0, 7.5, false)]) == [false, false]
+    assert raised([("Some words", 100.0, 10.0, false), ("1", 99.0, 7.5, true)]) == [false, false]
+}
+
+test "quick looks at a text agree with going through its characters" {
+    for s in ["", " ", "a b", "\u{A0}é ", "\u{2003}\u{200B}", "\u{3000}中", "𝐀 𞤀", "سنة 5", "٣", "שלום", "\u{FB1D}", "\u{FEFF}", "\u{85}Â", "ᛁ\u{1680}", "\u{7BF}"] {
+        assert ink_count(s) == (to_chars(s).filter { c => !is_whitespace(c) }).len()
+        assert has_rtl_letter_in(s) == (to_chars(s).any { c => is_rtl_char(c) })
+        assert has_rtl_text(text_item(s, 0.0, 0.0, 1.0, 1.0)) == has_rtl_word(to_chars(s))
+    }
+}
+
+test "numbers of a table are known by all of their text" {
+    for s in ["1,234.5", " $-12", "0.77**", "15%", "\u{A0}-.5", ",12", ".25"] { assert is_table_number(s) }
+    for s in ["", "7", "  ", "a12", "(12)", "%", "$-", "12a", "1.2.3", "**"] { assert !is_table_number(s) }
+}
+
+/// The size of a line of texts, each with its own.
+priv fn size_of_line(texts: [(str, f32)]) -> f32 {
+    let items = texts.to_vec().map { t =>
+        let p = item_at(t.0, 40.0, 100.0, 20.0, 10.0)
+        p.item.font_size = .Some(t.1)
+        p
+    }
+    build_line(items, Vec.from_fn(items.len()) { i => i }, [], [], true).dominant_font_size
+}
+
+test "a line has the size of most characters, and of two with as many the larger" {
+    assert size_of_line([("aaa", 10.0), ("bbb", 12.0)]) == 12.0
+    assert size_of_line([("bbb", 12.0), ("aaa", 10.0)]) == 12.0
+    // 10 and 10.001 are one size, named by its first
+    assert size_of_line([("aaa", 10.0), ("bbbb", 12.0), ("aa", 10.001)]) == 10.0
+}
+
+test "a line of thousands of sizes is counted like one of a few" {
+    // around where a map takes over, and far more than would be quick to search one by one
+    for many in [15u64, 16, 17, 18, 20000] {
+        let size: fn(u64) -> f32 = { i => 5.0f32 + i.to_f32() * 0.5 }
+        let texts: Vec<(str, f32)> = []
+        for _ in 0u64..2 { for i in 0..many { texts.push(("a", size(i))) } }
+        // of as many characters each, the largest
+        assert size_of_line(texts) == size(many - 1)
+        // one more of the first, or of one in the middle
+        for i in [0u64, many / 2] {
+            let more = texts.clone()
+            more.push(("a", size(i)))
+            assert size_of_line(more) == size(i)
+        }
+    }
 }

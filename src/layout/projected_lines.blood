@@ -100,23 +100,36 @@ priv fn is_ocr_line_below(a: TextItem, b: TextItem) -> bool {
 }
 
 /// Sizes with the number of characters set in each, by hundredths of a point.
-priv struct SizeVotes { sizes: Map<u32, (f32, u64)> }
+priv struct SizeVotes {
+    sizes: Vec<(u32, f32, u64)> = []
+    /// Where each is in the list, once it is long.
+    places: Map<u32, u64> = Map.new()
+}
+
+/// Lines have a size or two, and a list that short is quicker than a map.
+const FEW_SIZES: u64 = 16
 
 priv fn SizeVotes.add(mut v: SizeVotes, size: f32, n: u64) {
     let key = (size.max(0.0) * 100.0).round().to_u32()
-    let (first, count) = v.sizes.lookup(key) ?? (size, 0)
-    v.sizes.insert(key, (first, count + n))
+    let at = if v.sizes.len() > FEW_SIZES { v.places.lookup(key) } else { v.sizes.find_index { s => s.0 == key } }
+    if at is .Some(i) {
+        v.sizes[i] = (key, v.sizes[i].1, v.sizes[i].2 + n)
+        return
+    }
+    v.sizes.push((key, size, n))
+    let count = v.sizes.len()
+    if count > FEW_SIZES { for i in (if count == FEW_SIZES + 1 { 0 } else { count - 1 })..count { v.places.insert(v.sizes[i].0, i) } }
 }
 
 /// The size of most characters, the larger one of two equals.
 priv fn SizeVotes.winner(v: SizeVotes) -> Option<f32> {
     let best: Option<f32> = .None
     let (most, best_key) = (0u64, 0u32)
-    v.sizes.for_each { key, vote =>
-        if best.is_none() || vote.1 > most || (vote.1 == most && key > best_key) {
-            best = .Some(vote.0)
-            most = vote.1
-            best_key = key
+    for vote in v.sizes {
+        if best.is_none() || vote.2 > most || (vote.2 == most && vote.0 > best_key) {
+            best = .Some(vote.1)
+            most = vote.2
+            best_key = vote.0
         }
     }
     best
@@ -138,9 +151,9 @@ priv fn top_font(names: Map<str, u64>) -> Option<str> {
 priv fn build_line(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, path: Vec<u16>, figures: Vec<Rect>, has_native_text: bool) -> ProjectedLine {
     let sorted = idxs.clone()
     sorted.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
-    let sizes = SizeVotes { sizes: Map.new() }
-    let heights = SizeVotes { sizes: Map.new() }
-    let font_heights = SizeVotes { sizes: Map.new() }
+    let sizes = SizeVotes {}
+    let heights = SizeVotes {}
+    let font_heights = SizeVotes {}
     let names: Map<str, u64> = Map.new()
     let anchors: [u64; 4] = [0, 0, 0, 0]
     let (total, bold, italic, mono, ocr) = (0u64, 0u64, 0u64, 0u64, 0u64)

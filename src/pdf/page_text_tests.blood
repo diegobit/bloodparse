@@ -112,6 +112,41 @@ test "each font name has one place for its spaces" {
     assert spaces.fonts.len() == 2
 }
 
+test "a font is garbled when a tenth of 20 characters or more is odd" {
+    let chars: Vec<RawChar> = []
+    let fonts: Vec<Option<u64>> = []
+    // font, characters, how many of them are odd
+    let counts: [(u64, u64, u64)] = [(0, 20, 2), (3, 19, 19), (5, 30, 2), (6, 30, 3)]
+    for f in counts {
+        for i in 0..f.1 {
+            chars.push(RawChar { unicode: if i < f.2 { 0xE001 } else { 'a' } })
+            fonts.push(.Some(f.0))
+        }
+    }
+    // these don't count: made up by PDFium, spaces, and characters without a font
+    let ignored: [(i32, u32, Option<u64>)] = [(1, 0xE001, .Some(5)), (0, 32, .Some(3)), (0, 0xE001, .None)]
+    for c in ignored {
+        chars.push(RawChar { kind: c.0, unicode: c.1 })
+        fonts.push(c.2)
+    }
+    let found = garbage_fonts(chars, fonts)
+    assert found.len() == 2 && found.contains(0) && found.contains(6)
+}
+
+test "a font is coded in Unicode when nine tenths of 3 characters or more map to their code" {
+    let chars: Vec<RawChar> = []
+    let fonts: Vec<Option<u64>> = []
+    let counts: [(u64, u64, u64)] = [(1, 10, 9), (2, 10, 8), (4, 2, 2), (5, 3, 3)]
+    for f in counts {
+        for i in 0..f.1 {
+            chars.push(RawChar { unicode: 'a', code: if i < f.2 { 'a' } else { 7 } })
+            fonts.push(.Some(f.0))
+        }
+    }
+    let found = unicode_coded_fonts(chars, fonts)
+    assert found.len() == 2 && found.contains(1) && found.contains(5)
+}
+
 /// Whether a font is garbage that has `bad` codes for private use after `good` letters, beside a font of ten letters.
 priv fn is_garbage(good: u64, bad: u64) -> bool {
     let chars: Vec<RawChar> = []

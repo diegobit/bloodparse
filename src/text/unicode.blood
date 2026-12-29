@@ -125,6 +125,9 @@ priv fn trimmed(cs: [u32]) -> str {
     from_chars(cs[from..to])
 }
 
+/// `is_whitespace` for a byte of UTF-8 that is a character of its own.
+priv fn is_ascii_space_byte(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
 /// The characters of `s` without the whitespace around it.
 priv fn trimmed_chars(s: str) -> Vec<u32> { to_chars(trim_both(s)) }
 
@@ -174,6 +177,11 @@ priv fn words_of(s: str) -> Vec<str> {
     let from: u64 = 0
     let at: u64 = 0
     while at < s.len() {
+        // no character of ASCII above the space is one, and most text is that
+        if s.byte(at) > ' ' && s.byte(at) < 0x80 {
+            at += 1
+            continue
+        }
         let d = std.text.decode_char(s, at)
         if is_whitespace(d.c) {
             if from < at { out.push(s[from..at].clone()) }
@@ -183,6 +191,49 @@ priv fn words_of(s: str) -> Vec<str> {
     }
     if from < at { out.push(s[from..at].clone()) }
     out
+}
+
+/// `words_of(s).len()`.
+priv fn word_count(s: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        let space = b == ' ' || (b >= 9 && b <= 13)
+        let len: u64 = 1
+        if may_start_space(b) {
+            let d = std.text.decode_char(s, at)
+            space = is_whitespace(d.c)
+            len = d.len
+        }
+        if !space && !inside { n += 1 }
+        inside = !space
+        at += len
+    }
+    n
+}
+
+/// Whether a whitespace character of several bytes may start with `b`.
+@inline(always)
+priv fn may_start_space(b: u8) -> bool { b == 0xC2 || b == 0xE1 || b == 0xE2 || b == 0xE3 }
+
+/// Whether the words of `s` have one space between them and none around.
+priv fn has_single_spaces(s: str) -> bool {
+    let after_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b > ' ' {
+            if may_start_space(b) && is_whitespace(std.text.decode_char(s, i).c) { return false }
+            after_space = false
+            continue
+        }
+        if b == ' ' {
+            if after_space { return false }
+            after_space = true
+        } else if b >= 9 && b <= 13 { return false } else { after_space = false }
+    }
+    !after_space
 }
 
 /// Adds the lowercase form of one character, which is two for İ.

@@ -70,7 +70,9 @@ priv fn math_end(s: str, i: u64) -> Option<u64> {
 /// Escapes what Markdown would read as emphasis, and only that. An underscore within a word
 /// never is, so `snake_case` stays as it is, and so do formulas.
 pub fn escape_inline(s: str) -> str {
-    if !s.contains("\\") && !s.contains("*") && !s.contains("_") { return s.clone() }
+    let bytes: [u8] = s
+    let marked = bytes.any { b => b == '\\' || b == '*' || b == '_' }
+    if !marked { return s.clone() }
     let out = std.text.with_capacity(s.len() + 8)
     for run in math_runs(s) {
         if run.math {
@@ -106,6 +108,7 @@ priv fn render_span(text: str, style: SpanStyle) -> str {
         let body = escape_inline(text)
         // a footnote marker or an index gets the tag of its script alone
         let marks = if style.sup || style.sub { "" } else { emphasis_marks(style.bold, style.italic) }
+        if marks.is_empty() && !style.sup && !style.sub && !style.underline && !style.strike { return body }
         "$marks$body$marks"
     }
     if style.sup { styled = "<sup>$styled</sup>" } else if style.sub { styled = "<sub>$styled</sub>" }
@@ -180,6 +183,10 @@ priv fn pieces_in_order(line: ProjectedLine) -> Vec<PieceAt> {
 /// A line as Markdown. One in a single style, without links, is wrapped as a whole; otherwise
 /// each run of a style is.
 pub fn render_line_inline(line: ProjectedLine) -> str {
+    if line.spans.len() == 1 && line.spans[0].style_pieces.is_empty() && line.spans[0].link.is_none() && !is_blank(line.spans[0].text) {
+        let text = collapse_whitespace(line.text)
+        return if text.is_empty() { text } else { render_span(text, SpanStyle.of(line.spans[0])) }
+    }
     let pieces = pieces_in_order(line)
     if pieces.is_empty() { return collapse_whitespace(line.text) }
     let styles = pieces.map { p => SpanStyle.of(piece_at(line, p)) }
@@ -299,6 +306,9 @@ priv fn continued_emphasis(prev: str, next: str) -> Option<u64> {
 /// The style that all of a line shares. `.None` also for a line with a link, which wraps only
 /// its own words.
 pub fn line_uniform_style(line: ProjectedLine) -> Option<SpanStyle> {
+    if line.spans.len() == 1 && line.spans[0].style_pieces.is_empty() {
+        return if is_blank(line.spans[0].text) || line.spans[0].link.is_some() { .None } else { .Some(SpanStyle.of(line.spans[0])) }
+    }
     let pieces = styled_pieces(line)
     if pieces.is_empty() || (pieces.any { p => piece_at(line, p).link.is_some() }) { return .None }
     let first = SpanStyle.of(piece_at(line, pieces[0]))

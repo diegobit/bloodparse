@@ -233,10 +233,24 @@ priv fn starts_region(lines: Vec<ProjectedLine>, joined: Vec<JoinedRows>, i: u64
     lines[i].region_path != lines[i - 1].region_path || (joined.any { j => j.start == i || j.end == i })
 }
 
+/// The lines of each region.
+priv fn split_by_region(move lines: Vec<ProjectedLine>, joined: Vec<JoinedRows>) -> Vec<Vec<ProjectedLine>> {
+    let ends = (Vec.from_fn(lines.len()) { i => i + 1 }).filter { to => to == lines.len() || starts_region(lines, joined, to) }
+    let out: Vec<Vec<ProjectedLine>> = []
+    let own: Vec<ProjectedLine> = []
+    let at: u64 = 0
+    for l in move lines {
+        own.push(l)
+        at += 1
+        if at == ends[out.len()] { out.push(std.mem.take(mut own)) }
+    }
+    out
+}
+
 /// The page's rules, figures and tables across regions, from the top.
-priv fn page_interruptions(page: ParsedPage, image_mode: ImageMode, move tables: Vec<Interruption>) -> Vec<Interruption> {
+priv fn page_interruptions(page: ParsedPage, drawn: Vec<Rect>, image_mode: ImageMode, move tables: Vec<Interruption>) -> Vec<Interruption> {
     let out: Vec<Interruption> = []
-    for r in detect_horizontal_rules(page) {
+    for r in drawn {
         out.push(Interruption { y: r.y, is_table: false, block: PositionedBlock { block: .HorizontalRule, bbox: .Some(r) } })
     }
     if image_mode != .Off {
@@ -252,33 +266,44 @@ priv fn page_interruptions(page: ParsedPage, image_mode: ImageMode, move tables:
 
 priv fn is_foot(line: ProjectedLine) -> bool { line.region_path.len() == 1 && line.region_path[0] == FOOTER_PATH }
 
-/// The blocks of a page, in reading order.
-pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlock> {
+/// The blocks of a page, in reading order. Takes the lines out of the page, as copying them costs more than most of
+/// what follows. `all_words` are the words of these lines, from `words_by_line`.
+pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec<PageWord>) -> Vec<PositionedBlock> {
     let dropped = running_lines_from_the_edges(page, options.running, options.chrome)
+    // what needs all of the lines comes before they are taken
+    let is_toc = is_contents_page(page)
+    let is_turned = rotated_text_is_content(page)
+    let drawn = detect_horizontal_rules(page)
     let lines: Vec<ProjectedLine> = []
     let footers: Vec<PositionedBlock> = []
-    for i in 0..page.projected_lines.len() {
-        if dropped.contains(i) { continue }
-        let line: view ProjectedLine = page.projected_lines[i]
+    let kept: Vec<u64> = []
+    let i: u64 = 0
+    for line in move std.mem.take(mut page.projected_lines) {
+        i += 1
+        if dropped.contains(i - 1) { continue }
         // Page numbers at the foot come last. In a table's region they could spoil the table.
         if !footers.is_empty() || is_foot(line) {
             footers.push(block_of_line(.Paragraph { text: line.text.clone(), bold: false, italic: false }, line))
-        } else { lines.push(page.projected_lines[i].clone()) }
+        } else {
+            lines.push(line)
+            kept.push(i - 1)
+        }
     }
     let rules = PageRules {
         segs: extract_rule_segments(page.graphics)
         sizes: options.sizes.clone()
         outline: options.outline.clone()
-        is_toc: is_contents_page(page)
-        is_turned: rotated_text_is_content(page)
+        is_toc
+        is_turned
+        drawn
     }
     let learned = place_model_tables(page, lines)
     lines = without_lines(lines, learned.used)
-    let (found, before) = number_tables_of(page, lines, rules, options.image_mode)
+    let words = if learned.used.is_empty() { settled_words(words_of_lines(all_words, kept), page_label(lines, page.page_width)) } else { page_words(lines, page.page_width) }
+    let (found, before) = number_tables_of(page, lines, words, rules, options.image_mode)
     let tables = std.mem.take(mut learned.found)
     let known_footers = footers.len()
     if !found.is_empty() {
-        let words = page_words(lines, page.page_width)
         if !rules.is_turned {
             for n in move turned_names(lines, found) { tables.push(Interruption { y: found[n.0].top + 0.1, is_table: false, block: n.1 }) }
         }
@@ -303,9 +328,9 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
 }
 
 /// The tables of numbers on the page that the other ways to find tables miss or read worse, and the page's blocks without
-/// them, if these were needed to tell.
-priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, rules: PageRules, image_mode: ImageMode) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
-    let parts = number_pages(lines, page.page_width)
+/// them, if these were needed to tell. `words` are those of the lines, which the tables count.
+priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, words: Vec<PageWord>, rules: PageRules, image_mode: ImageMode) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
+    let parts = pages_of_words(words.clone(), page.page_width)
     let found: Vec<NumberTable> = []
     if may_have_columns(lines) {
         for part in parts {
@@ -363,15 +388,14 @@ priv fn classify_lines(move lines: Vec<ProjectedLine>, page: ParsedPage, rules: 
         joined = found
     }
 
-    let interruptions = page_interruptions(page, image_mode, tables)
+    let interruptions = page_interruptions(page, rules.drawn, image_mode, tables)
     let next: u64 = 0
     let blocks: Vec<PositionedBlock> = []
     // where the blocks of each region start
     let starts: Vec<u64> = []
     let from: u64 = 0
-    for to in 1..=lines.len() {
-        if to < lines.len() && !starts_region(lines, joined, to) { continue }
-        let own_lines = lines.slice(from, to)
+    for own_lines in move split_by_region(lines, joined) {
+        let to = from + own_lines.len()
         let top = std.f32.INFINITY
         let bottom = -std.f32.INFINITY
         for l in own_lines {
@@ -402,10 +426,12 @@ priv fn classify_lines(move lines: Vec<ProjectedLine>, page: ParsedPage, rules: 
     }
 
     let out: Vec<PositionedBlock> = []
-    for pb in stitch_regions(blocks, starts) {
-        let block = pb.block.clone()
-        block = if has_covered_cells(block) { defer_table_cleanup(block) } else { decorate_table(clean_table(block), page.text_items) }
-        out.push(PositionedBlock { block, bbox: pb.bbox, text_item_indices: pb.text_item_indices.clone() })
+    for pb in move stitch_regions(blocks, starts) {
+        if pb.block is .Table { .. } || pb.block is .MergedTable { .. } {
+            let block = pb.block.clone()
+            pb.block = if has_covered_cells(block) { defer_table_cleanup(block) } else { decorate_table(clean_table(block), page.text_items) }
+        }
+        out.push(pb)
     }
     out
 }

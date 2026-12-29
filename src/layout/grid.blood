@@ -166,12 +166,7 @@ pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page
     for block in blocks { align_turned_items(mut g, block) }
     for block in blocks { fix_sparse_block(mut g.raw, block) }
 
-    let text = ""
-    for i in 0..g.raw.len() {
-        if i > 0 { text.push("\n") }
-        let (end, _) = trailing_space(g.raw[i].text)
-        text.push(g.raw[i].text[0..end])
-    }
+    let text = rendered_text(g.raw)
     let signals = if with_signals { signal_items(g) } else { [] }
     let out: Vec<ProjectedTextItem> = []
     let li: u64 = 0
@@ -192,7 +187,7 @@ pub fn project_to_grid(move boxes: Vec<ProjectedTextItem>, page_width: f32, page
         li += 1
     }
     clean_projected_items(mut out, page_width, page_height)
-    GridPage { items: out, text: clean_rendered_text(text), signals }
+    GridPage { items: out, text, signals }
 }
 
 priv fn signal_items(g: Grid) -> Vec<SignalItem> {
@@ -943,6 +938,43 @@ priv fn compress_wide_spaces(line: str, min_run: u64, width: u64) -> str {
     out
 }
 
+/// The drawn lines as text, without spaces at their ends and cleaned as `clean_rendered_text` does.
+priv fn rendered_text(raw: Vec<GridLine>) -> str {
+    // where a text holds one of these, the lines have to be split or changed first
+    let is_plain = !(raw.any { l => l.text.contains("\n") || l.text.contains("\0") })
+    if !is_plain {
+        return clean_rendered_text(std.text.join(raw.map { l => l.text[0..trailing_space(l.text).0].clone() }, "\n"))
+    }
+    let (first, last) = (raw.len(), 0u64)
+    let (margin, size) = (std.u64.MAX, 0u64)
+    for i in 0..raw.len() {
+        size += raw[i].text.len() + 1
+        if is_blank(raw[i].text) { continue }
+        margin = std.num.min(margin, leading_space(raw[i].text))
+        first = std.num.min(first, i)
+        last = i
+    }
+    let out = std.text.with_capacity(size)
+    for i in first..std.num.min(last + 1, raw.len()) {
+        if i > first { out.push("\n") }
+        let at = byte_of_char(raw[i].text, margin)
+        let (end, _) = trailing_space(raw[i].text)
+        // a line that ends within the margin holds only space
+        if at < end { out.push(raw[i].text[at..end]) }
+    }
+    out
+}
+
+/// How many characters of whitespace `s` starts with.
+priv fn leading_space(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if !is_whitespace(c) { break }
+        n += 1
+    }
+    n
+}
+
 /// The text without the page's empty margins at the top, bottom and left, and with spaces for
 /// NUL characters.
 priv fn clean_rendered_text(text: str) -> str {
@@ -952,12 +984,7 @@ priv fn clean_rendered_text(text: str) -> str {
     let margin = std.u64.MAX
     for i in 0..lines.len() {
         if ink_count(lines[i]) == 0 { continue }
-        let lead: u64 = 0
-        for c in lines[i].chars() {
-            if !is_whitespace(c) { break }
-            lead += 1
-        }
-        margin = std.num.min(margin, lead)
+        margin = std.num.min(margin, leading_space(lines[i]))
         first = std.num.min(first, i)
         last = i
     }

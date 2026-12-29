@@ -22,7 +22,10 @@ pub fn apply_layout(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, con
             outline: outline.filter { o => o.page_index >= 0 && o.page_index.to_u64() + 1 == page.page_number }
             image_mode: config.image_mode
         }
-        let blocks = page_blocks(page, options)
+        // finding the blocks takes the lines, which others may still read
+        let kept = if config.pages_unused && !config.extract_blocks { [] } else { page.projected_lines.clone() }
+        let blocks = page_blocks(mut page, options)
+        page.projected_lines = kept
         // a page without any gives an empty list, as it was asked for
         if config.extract_blocks { page.blocks = .Some(layout_blocks(page, blocks ?? [])) }
         if !markdown { continue }
@@ -36,9 +39,9 @@ pub fn apply_layout(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, con
 /// The lines that look like running headers and footers on the page alone, and the line numbers in
 /// its margin.
 priv fn page_chrome(page: ParsedPage, body: f32, keep_running: bool) -> Set<u64> {
-    let out = detect_margin_line_numbers(page, body)
+    // the lines that look like running ones come with the numbers, on a page with a height
+    let out = if keep_running || page.page_height <= 0.0 { detect_margin_line_numbers(page, body) } else { detect_single_page_chrome(page, body) }
     if !keep_running {
-        for i in detect_single_page_chrome(page, body).items_view() { out.insert(i) }
         for i in model_chrome(page).items_view() { out.insert(i) }
     }
     out
@@ -48,17 +51,22 @@ priv fn page_markdown(page: ParsedPage, blocks: Option<Vec<PositionedBlock>>) ->
     if blocks is .Some(b) { resolve_soft_hyphens(render_blocks(b, page.text_items)) } else { render_plain_lines(page.text.lines()) }
 }
 
-/// The blocks of a page as they are written, or `.None` for one without lines, whose text is written as it is.
-pub fn page_blocks(page: ParsedPage, options: BlockOptions) -> Option<Vec<PositionedBlock>> {
+/// The blocks of a page as they are written, or `.None` for one without lines, whose text is written as it is. Takes the
+/// lines out of the page.
+pub fn page_blocks(mut page: ParsedPage, options: BlockOptions) -> Option<Vec<PositionedBlock>> {
     // a page may show only pictures
     if page.projected_lines.is_empty() && (options.image_mode == .Off || placed_images(page).is_empty()) { return .None }
-    let blocks = classify_page(page, options)
+    // the headings of tables need the words of all lines, which `classify_page` takes
+    let words = words_by_line(page.projected_lines)
+    let foot = page_label(page.projected_lines, page.page_width)
+    let blocks = classify_page(mut page, options, words)
     if (blocks.all { b => b.block is .HorizontalRule || b.block is .Figure { .. } }) {
         // rules alone would stay when all text was running headers
         blocks.retain { b => !(b.block is .HorizontalRule) }
     }
     let split = split_repeated_header_tables(dedupe_rules(blocks))
-    let merged = with_headings(part_side_tables(mend_tables(merge_spanned_tables(split, page.text_items), page.text_items), page), page)
+    let merged = part_side_tables(mend_tables(merge_spanned_tables(split, page.text_items), page.text_items), page)
+    if (merged.any { b => b.block is .Table { .. } }) { merged = with_headings(merged, page, settled_words(words, foot)) }
     .Some(splice_soft_hyphens(rejoin_paragraphs_around_figures(unwrap_numbered_list_tables(merged))))
 }
 

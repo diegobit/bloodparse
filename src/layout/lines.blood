@@ -40,10 +40,21 @@ pub fn form_lines(move items: Vec<ProjectedTextItem>, median_width: f32, median_
 
 priv fn snap_y(y: f32, step: f32) -> i64 { (y / step).round().to_i64() }
 
-priv fn has_rtl_letter_in(s: str) -> bool { !s.is_ascii() && (to_chars(s).any { c => is_rtl_char(c) }) }
+priv fn has_rtl_letter_in(s: str) -> bool {
+    if s.is_ascii() { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        // no right-to-left letter starts with another byte
+        if b < 0xD6 || !(b <= 0xE0 || b == 0xEF || b == 0xF0) { continue }
+        let u: u32 = std.text.decode_char(s, i).c
+        if is_rtl_char(u) { return true }
+    }
+    false
+}
 
 /// See `has_rtl_word`.
-priv fn has_rtl_text(it: TextItem) -> bool { !it.text.is_ascii() && has_rtl_word(to_chars(it.text)) }
+priv fn has_rtl_text(it: TextItem) -> bool { has_rtl_letter_in(it.text) && has_rtl_word(to_chars(it.text)) }
 
 /// `is_rtl_text` for the items' texts together.
 priv fn is_rtl_items(items: Vec<ProjectedTextItem>) -> bool {
@@ -82,9 +93,11 @@ priv fn is_plain_latin(p: ProjectedTextItem) -> bool {
         return false
     }
     if p.item.text.is_ascii() { return true }
-    to_chars(p.item.text).all { c =>
-        c <= 0x024F || (c >= 0x1E00 && c <= 0x1EFF) || (c >= 0xFB00 && c <= 0xFB06) || !is_alphabetic(c)
+    for ch in p.item.text.chars() {
+        let c: u32 = ch
+        if !(c <= 0x024F || (c >= 0x1E00 && c <= 0x1EFF) || (c >= 0xFB00 && c <= 0xFB06) || !is_alphabetic(c)) { return false }
     }
+    true
 }
 
 /// The gap between two items in one font on one baseline, before layout rounded their widths.
@@ -225,6 +238,13 @@ priv fn belongs_to_line(line: Vec<ProjectedTextItem>, p: ProjectedTextItem, top:
 
 /// A number as tables have them: "1,234.5", "$-12", "0.77**", "15%". One digit is not enough.
 priv fn is_table_number(s: str) -> bool {
+    // most text is no number by its first character
+    for ch in s.chars() {
+        let c: u32 = ch
+        if is_whitespace(c) { continue }
+        if !(is_ascii_digit(c) || c == '$' || c == '-' || c == '.' || c == ',' || c == '%') { return false }
+        break
+    }
     let cs = to_chars(s)
     let (i, end) = (0u64, cs.len())
     while i < end && is_whitespace(cs[i]) { i += 1 }
@@ -287,6 +307,7 @@ priv fn word_join(prev: ProjectedTextItem, cur: ProjectedTextItem, use_native_ga
     if is_other_run(prev, cur) || !((cur.item.y - prev.item.y).abs() <= 1.5) { return .None }
     let gap = cur.item.x - prev.item.x - prev.item.width
     if is_decimal_tail(prev.item, cur.item, gap) { return .Some("") }
+    if !(gap <= MERGE_THRESHOLD) && !(gap < prev.item.width / std.num.max(prev.item.text.char_count(), 1).to_f32()) { return .None }
     if is_table_number(prev.item.text) && is_table_number(cur.item.text) { return .None }
     if gap <= MERGE_THRESHOLD {
         // Between two letters any gap is a space that PDFium left out ("of" "the").

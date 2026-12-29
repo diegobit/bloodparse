@@ -61,18 +61,26 @@ test "blocks point at the page's items" {
         items.push(TextItem { text: t.0.clone(), x: 50.0, y: t.1, width: 200.0, height: t.2, font_size: .Some(t.2), font_name: .Some("Arial") })
     }
     let page = project_page(page_with(items), false)
-    let blocks = page_blocks(page, BlockOptions { sizes: build_heading_map([page.clone()], compute_body_size([page.clone()])) }).get()?
+    let options = BlockOptions { sizes: build_heading_map([page.clone()], compute_body_size([page.clone()])) }
+    let blocks = page_blocks(mut page, options).get()?
     assert blocks.len() == 2 && blocks[0].block is .Heading { .. } && blocks[1].block is .Paragraph { .. }
     assert blocks.map { b => b.text_item_indices.clone() } == [[0], [1, 2, 3]]
     assert page.text_items[0].text == "Heading For The Page"
 }
 
+/// The Markdown of a page on its own.
+priv fn plain_markdown(page: ParsedPage) -> str {
+    let own = page.clone()
+    let blocks = page_blocks(mut own, BlockOptions {})
+    page_markdown(own, blocks)
+}
+
 test "a page without lines shows its plain text" {
     let page = page_of([])
     page.text = "    hello   world\n\n\n  a_b *c*\n"
-    assert page_markdown(page, page_blocks(page, BlockOptions {})) == "hello   world\n\na_b \\*c\\*"
+    assert plain_markdown(page) == "hello   world\n\na_b \\*c\\*"
     page.text = " \n\n"
-    assert page_markdown(page, page_blocks(page, BlockOptions {})) == ""
+    assert plain_markdown(page) == ""
 }
 
 test "a large first line is the title" {
@@ -171,4 +179,15 @@ test "made-up texts are renamed as by one replacement after the other" (seed: u6
         canonicalize_image_refs(mut pages, mut text, images)
         assert text == want && pages[0].markdown == want
     }
+}
+
+test "the pages keep their lines when someone may read them" {
+    let page = page_of([plain_line("One line of body prose here.", 50.0, 80.0, 10.0, 10.0)])
+    let (kept, taken, listed) = ([page.clone()].to_vec(), [page.clone()].to_vec(), [page.clone()].to_vec())
+    let whole = apply_layout(mut kept, [], LiteParseConfig {}, true)
+    assert whole == "One line of body prose here."
+    assert kept[0].projected_lines.len() == 1 && kept[0].markdown == whole
+    assert apply_layout(mut taken, [], LiteParseConfig { pages_unused: true }, true) == whole
+    assert apply_layout(mut listed, [], LiteParseConfig { pages_unused: true, extract_blocks: true }, true) == whole
+    assert listed[0].projected_lines.len() == 1 && (listed[0].blocks ?? []).len() == 1
 }

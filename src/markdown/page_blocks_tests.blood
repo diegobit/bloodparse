@@ -2,13 +2,20 @@
 /// of the learned models.
 namespace bloodparse;
 
+/// The blocks of a page that keeps its lines.
+priv fn blocks_of_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlock> {
+    let own = page.clone()
+    let words = words_by_line(own.projected_lines)
+    classify_page(mut own, options, words)
+}
+
 /// The blocks of a page, with the headings that its own sizes make.
 priv fn sized_blocks(page: ParsedPage) -> Vec<PositionedBlock> {
     let body = compute_body_size([page.clone()])
-    classify_page(page, BlockOptions { sizes: build_heading_map([page.clone()], body) })
+    blocks_of_page(page, BlockOptions { sizes: build_heading_map([page.clone()], body) })
 }
 
-priv fn default_blocks(page: ParsedPage) -> Vec<PositionedBlock> { classify_page(page, BlockOptions {}) }
+priv fn default_blocks(page: ParsedPage) -> Vec<PositionedBlock> { blocks_of_page(page, BlockOptions {}) }
 
 priv fn page_with_rules(move lines: Vec<ProjectedLine>, move graphics: Vec<GraphicPrimitive>) -> ParsedPage {
     let page = page_of(move lines)
@@ -334,7 +341,7 @@ test "running headers and footers are left out" {
         header_footer_page(2, "Acme Confidential", "Page 2 of 2", "Second page body.")
     ].to_vec()
     let sizes = build_heading_map(pages, compute_body_size(pages))
-    let text = render_blocks(classify_page(pages[0], BlockOptions { sizes, running: compute_header_footer_set(pages) }), [])
+    let text = render_blocks(blocks_of_page(pages[0], BlockOptions { sizes, running: compute_header_footer_set(pages) }), [])
     assert text.contains("First page body.") && !text.contains("Acme Confidential") && !text.contains("Page 1 of 2")
 }
 
@@ -346,7 +353,7 @@ test "a heading that turns out too long keeps the paragraph below it" {
         plain_line("Patient reports mild symptoms.", 50.0, 118.0, 10.0, 10.0)
         plain_line(second, 50.0, 130.0, 14.0, 14.0)
     ])
-    let text = render_blocks(classify_page(page, BlockOptions { sizes: [HeadingSize { size: 14.0, level: 2 }] }), [])
+    let text = render_blocks(blocks_of_page(page, BlockOptions { sizes: [HeadingSize { size: 14.0, level: 2 }] }), [])
     assert text.find("Patient reports mild symptoms.")? < text.find("Follow-up visit")?
 }
 
@@ -355,11 +362,11 @@ test "a heading that turns out too long becomes a paragraph with all items" {
     let lines = [line_of_item(first, 50.0, 50.0, 14.0, 0), line_of_item("But the continuation line pushes the combined run far over the limit", 50.0, 66.0, 14.0, 1)].to_vec()
     for i in 0..10 { lines.push(line_of_item("plain body text keeps the size map honest and body-dominant here.", 50.0, 300.0 + i.to_f32() * 12.0, 10.0, 2 + i)) }
     let sizes = build_heading_map([page_of(lines.clone())], 10.0)
-    let blocks = classify_page(page_of(lines.clone()), BlockOptions { sizes: sizes.clone() })
+    let blocks = blocks_of_page(page_of(lines.clone()), BlockOptions { sizes: sizes.clone() })
     assert blocks[0].block is .Paragraph { .. } && blocks[0].text_item_indices == [0, 1]
     assert blocks[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 80.0
     lines.remove(1)?
-    assert classify_page(page_of(lines), BlockOptions { sizes })[0].block is .Heading { .. }
+    assert blocks_of_page(page_of(lines), BlockOptions { sizes })[0].block is .Heading { .. }
 }
 
 /// Not from LiteParse's tests: there the heading's box takes in the line that doesn't go on with it, and the paragraph
@@ -370,11 +377,11 @@ test "a heading's box has the lines of the heading" {
     let lines: Vec<ProjectedLine> = [line_of_item(words, 50.0, 50.0, 14.0, 0), line_of_item("and goes on for about as many in the next one", 50.0, 66.0, 14.0, 1), line_of_item("while the third line makes it far too long", 50.0, 82.0, 14.0, 2)]
     // only the first line has a level, from its bookmark
     let outline: Vec<OutlineTarget> = [OutlineTarget { level: 2, title: words, page_index: 0, y_pdf: .None }]
-    let blocks = classify_page(page_of(lines.clone()), BlockOptions { outline })
+    let blocks = blocks_of_page(page_of(lines.clone()), BlockOptions { outline })
     assert blocks.len() == 2 && blocks[0].block is .Heading { .. } && blocks[0].text_item_indices == [0, 1]
     assert blocks[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 80.0
     // with a level, all three are a note in larger type
-    let note = classify_page(page_of(lines), BlockOptions { sizes })
+    let note = blocks_of_page(page_of(lines), BlockOptions { sizes })
     assert note.len() == 1 && note[0].block is .Paragraph { .. } && note[0].text_item_indices == [0, 1, 2]
     assert note[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 96.0
 }
@@ -498,4 +505,13 @@ test "a page's number close below a table comes after it" {
     let blocks = default_blocks(page)
     assert cells_of_table(blocks) == [["Year", "Boats", "Crew"], ["Oslo", "1,204", "310"], ["Bergen", "980", "455"], ["Hamar", "412", "120"]]
     assert blocks.len() == 2 && blocks[1].block is .Paragraph { text: "15", .. }
+}
+
+test "a stray sideways letter leaves a line that has slanted letters too" {
+    let line = styled_line([("Stamp", 20.0, "Arial"), ("An italic start", 60.0, "Arial"), ("and the rest of the line in upright type.", 150.0, "Arial")], 100.0, 10.0)
+    line.spans[0].rotation = 90.0
+    line.spans[1].rotation = 12.0
+    line.spans[1].height = 5.0
+    assert !is_rotated_line(line)
+    assert render_blocks(default_blocks(page_of([line])), []) == "An italic start and the rest of the line in upright type."
 }

@@ -43,3 +43,28 @@ test "text and characters turn into each other in pieces of any length" {
     assert from_chars(['a', 0xD800, 'b', 0x110000]) == "a\u{FFFD}b\u{FFFD}"
     assert trimmed_chars("\u{2003} a é\n") == ['a', ' ', 'é']
 }
+
+test "words are parted by the whitespace of ASCII too, and by no other control character" {
+    assert words_of("a\tb\u{B}c\u{C}d\r\ne") == ["a", "b", "c", "d", "e"]
+    assert words_of("a\u{1C}b\u{0} \u{7F}é\u{2003}~") == ["a\u{1C}b\u{0}", "\u{7F}é", "~"]
+}
+
+test "short ways for spaces agree with the words of a text" {
+    for s in ["", " ", "a", "a b", " a b", "a b ", "a  b", "a\tb", "a\u{A0}b", "é b", "a\u{2003}", "\u{1680}x", "\u{3000}", "Â £5", "–—…",
+        "a\u{85}b", "中\u{3000}文", "ᛁ ⁠x", "a\u{1C}b", "\u{0}", "\n", "İ  ß"] {
+        assert word_count(s) == words_of(s).len()
+        let joined = std.text.join(words_of(s), " ")
+        assert collapse_whitespace(s) == joined
+        assert has_single_spaces(s) == (joined == s && !s.is_empty())
+    }
+}
+
+test "bold names are found anywhere in a font's name" {
+    for n in ["Arial-Bold", "ABCDEF+ArialBlack", "Heavy", "xSemibold", "Demibold-Italic", "BBold", "NimbusRomNo9L-Medi", "ABCDEF+CMBX10"] {
+        assert font_is_bold(.Some(n.clone()), .None)
+    }
+    for n in ["", "B", "Bol", "Arial-bold", "Helvetica", "Blac", "SemiboLd", "Medium"] {
+        assert !font_is_bold(.Some(n.clone()), .None)
+    }
+    assert font_is_bold(.None, .Some(262144)) && !font_is_bold(.None, .Some(4))
+}

@@ -86,3 +86,4 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
   scans with many pages hardly gain, as OCR already uses all cores
 - The program in the packages for Linux takes 5 to 10% less processor time on PDFs that have text, without OCR, and the one for
   macOS 4 to 9% less on all but very short ones
+- PDF to Markdown takes a tenth to a third less processor time, with the same output

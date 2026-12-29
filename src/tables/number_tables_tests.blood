@@ -8,6 +8,8 @@ priv fn pieces_line(y: f32, pieces: [(str, f32)]) -> ProjectedLine {
     line
 }
 
+priv fn number_pages(lines: Vec<ProjectedLine>, width: f32) -> Vec<NumberPage> { pages_of_words(page_words(lines, width), width) }
+
 /// The cells of each table of numbers in `lines`, its rows as "a | b".
 priv fn found_tables(lines: [ProjectedLine]) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
@@ -516,4 +518,43 @@ test "the text of a name over several columns counts once, without its tags" {
     row[2].text_item_indices = [1]
     row[3].text_item_indices = [2]
     assert old_table(.Table { header: .None, rows: [row] }, Map.new()).all == 8
+}
+
+test "a word's first character tells no more than all of them" {
+    let values: [str] = ["N/A", "n/a", "NM", "N/M", "5", "−5", "(3.2)", "$1,000", "€5", "£3", "¥4", "±5", "—", "---", "___", "23-Jan-07", "2x", "<5"]
+    for v in values { assert is_value_word(v) }
+    let others: [str] = ["", "n/m", "x", "x2", "É5", "é", "漢", "1.", "2)", "(650)", "2.9.1", "----", "5a", "Jan-07"]
+    for v in others { if v != "(650)" { assert !is_value_word(v) } }
+    assert is_area_code("(650)") && is_area_code("(86-21)") && !is_area_code("(65)") && !is_area_code("650") && !is_area_code("") && !is_area_code("(") && !is_area_code("(a50)")
+    let strokes: [str] = ["", "-", "---", "----", "=—_-", "—", "————", "--a-", "a---", "---–", "|---"]
+    for s in strokes {
+        let cs = to_chars(s)
+        let only = cs.all { c => c == '-' || c == '=' || c == '_' || c == 0x2014 }
+        assert has_only_strokes(s) == only && is_drawn_line(s) == (only && cs.len() > 3)
+    }
+}
+
+test "words read once for all lines are those of the lines that are kept" {
+    // typed text, a phone number that starts on a line of its own, a dropped line between its parts, a sideways line and the page's number
+    let lines = [
+        pieces_line(100.0, [("Harbour", 72.0), ("office", 112.0)])
+        pieces_line(114.0, [("(650)", 72.0)])
+        pieces_line(128.0, [("Copy", 72.0), ("1,204", 200.0)])
+        pieces_line(142.0, [("378-6500", 72.0), ("$", 200.0), ("310", 210.0)])
+        pieces_line(156.0, [("Stamp", 72.0)])
+        pieces_line(170.0, [("- 15 -", 290.0)])
+    ].to_vec()
+    lines[4].spans[0].rotation = 90.0
+    let all = words_by_line(lines)
+    for kept in [[0u64, 1, 2, 3, 4, 5].to_vec(), [0u64, 1, 3, 5].to_vec(), [1u64, 3].to_vec(), [2u64].to_vec()] {
+        let own = kept.map { i => lines[i].clone() }
+        let foot = page_label(own, 612.0)
+        let (got, want) = (settled_words(words_of_lines(all, kept), foot), page_words(own, 612.0))
+        assert got.len() == want.len()
+        for i in 0..got.len() {
+            let (a, b): (view PageWord, view PageWord) = (got[i], want[i])
+            assert a.text == b.text && a.x == b.x && a.right == b.right && a.top == b.top && a.bottom == b.bottom && a.space == b.space
+            assert a.is_value == b.is_value && a.is_bold == b.is_bold && a.line == b.line && a.span == b.span && a.item == b.item
+        }
+    }
 }

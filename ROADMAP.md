@@ -233,6 +233,14 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       was changed since and a damaged one, unless a rebuilt copy is read, which stays open like any other. After about 1
       MB of its pages a document is opened again, so that memory stays low. It can still take more than before: 84 MB in
       place of 44 in the worst case seen
+- [x] Markdown copies lines less often and goes through each text fewer times, with the output unchanged. Without OCR, in
+      processor time on a busy machine: Apple's 10-K (121 pages) went from 547 to 468 ms, the GPT-3 paper (75) from 410 to
+      353 ms, IRS Publication 17 (142) from 2,454 to 2,244 ms and a volume of the CFR (849) from 4,932 to 4,330 ms. Plain
+      text gains next to nothing
+- [x] Finding tables makes fewer lists and reads a page's words once, with the output unchanged. With the step above, in
+      processor time (LiteParse / before / after): Apple's 10-K 500 / 580 / 502 ms, the GPT-3 paper 422 / 529 / 409 ms, the
+      BERT paper (16 pages) 162 / 205 / 158 ms, a contract (18) 68 / 58 / 48 ms, IRS Publication 17 2.26 / 3.60 / 2.34 s and
+      the volume of the CFR 4.13 / 6.97 / 5.11 s, which still takes longer than with LiteParse
 
 ## LiteParse's own bugs
 - [x] Those noticed while porting are fixed; see [DIFFERENCES.md](DIFFERENCES.md). Three change results saved from

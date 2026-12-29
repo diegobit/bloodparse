@@ -73,9 +73,9 @@ priv fn after_space(text: str, at: u64) -> u64 {
 
 priv fn words_text(words: [WordBox]) -> str {
     let out = ""
-    for w in words {
-        out.push(" ")
-        out.push(w.text)
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(words[i].text)
     }
     collapse_whitespace(out)
 }
@@ -182,24 +182,37 @@ pub fn line_items_in_reading_order(line: ProjectedLine) -> Vec<u64> {
 
 /// A line's cells: its runs, joined where the gap between them is not wide.
 pub fn split_cells(line: ProjectedLine) -> Vec<TableCell> {
+    let (order, ends) = cell_runs(line)
+    let cells: Vec<TableCell> = Vec.with_capacity(ends.len())
+    let from: u64 = 0
+    for to in ends {
+        cells.push(join_spans(line, order[from..to]))
+        from = to
+    }
+    cells
+}
+
+/// How many cells `split_cells` finds. Most lines have too few for a table, which is quicker to tell without their text.
+pub fn count_cells(line: ProjectedLine) -> u64 { cell_runs(line).1.len() }
+
+/// The line's spans from the left, but for blank ones, and where in these each cell ends.
+priv fn cell_runs(line: ProjectedLine) -> (Vec<u64>, Vec<u64>) {
     let order: Vec<u64> = []
     for i in 0..line.spans.len() {
         if !is_blank(line.spans[i].text) { order.push(i) }
     }
     order.sort_by { a, b => total_cmp(line.spans[a].x, line.spans[b].x) }
     let size = if line.dominant_font_size > 0.0 { line.dominant_font_size } else { line.bbox.height.max(1.0) }
-    let cells: Vec<TableCell> = []
-    let from: u64 = 0
+    let ends: Vec<u64> = []
     for k in 1..=order.len() {
         if k < order.len() {
             let before: view TextItem = line.spans[order[k - 1]]
             let gap = line.spans[order[k]].x - (before.x + before.width.max(0.0))
             if !(gap > size * TABLE_CELL_GAP_FONT_MULTIPLIER) { continue }
         }
-        cells.push(join_spans(line, order[from..k]))
-        from = k
+        ends.push(k)
     }
-    cells
+    (order, ends)
 }
 
 /// One cell from the spans of `line` in `order`.
@@ -218,7 +231,7 @@ priv fn join_spans(line: ProjectedLine, order: [u64]) -> TableCell {
     let all: u64 = 0
     for i in order {
         let it: view TextItem = line.spans[i]
-        text.push(" ")
+        if !text.is_empty() { text.push(" ") }
         text.push(it.text)
         if i < line.span_item_indices.len() {
             let index = line.span_item_indices[i]

@@ -33,6 +33,7 @@ const LINE_ABOVE_MAX_INDENT: f32 = 2.5
 /// `s` in lowercase, with single spaces and each number as `#`, so that "Page 1 of 6" and
 /// "Page 2 of 6" are equal.
 pub fn normalize_for_repetition(s: str) -> str {
+    if s.is_ascii() { return normalize_ascii(s) }
     let t = lower_text(collapse_whitespace(s))
     let out = ""
     let from: u64 = 0
@@ -48,8 +49,33 @@ pub fn normalize_for_repetition(s: str) -> str {
     out
 }
 
-/// What is known of a repeated text.
-priv struct Repeats { pages: Set<u64>, is_chrome: bool }
+/// The same in one go, for ASCII.
+priv fn normalize_ascii(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let after_space = false
+    let in_number = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || (b >= 9 && b <= 13) {
+            after_space = true
+            continue
+        }
+        if after_space && !out.is_empty() {
+            out.push(" ")
+            in_number = false
+        }
+        after_space = false
+        let is_digit = std.text.is_ascii_digit(b)
+        if is_digit && in_number { continue }
+        in_number = is_digit
+        if is_digit { out.push("#") } else { out.push_char(as_char(lower_char(b.to_u32()))) }
+    }
+    out
+}
+
+/// What is known of a repeated text: on how many pages it is, and the last of these.
+@derive(Copy)
+priv struct Repeats { pages: u64, last: Option<u64>, is_chrome: bool }
 
 /// The running lines of a document: their normalized text after "h:" for the top of the page or
 /// "f:" for the bottom, as a page number there must not remove a number elsewhere.
@@ -67,9 +93,10 @@ pub fn compute_header_footer_set(pages: Vec<ParsedPage>) -> Set<str> {
             for band in ["h", "f"] {
                 if !(if band == "h" { at_top } else { at_bottom }) { continue }
                 let key = "$band:$text"
-                let k = seen.ensure(key, Repeats { pages: Set.new(), is_chrome: false })
+                let k = seen.ensure(key, Repeats { pages: 0, last: .None, is_chrome: false })
                 seen.with_value_mut(k) { mut r =>
-                    r.pages.insert(page.page_number)
+                    if r.last != .Some(page.page_number) { r.pages += 1 }
+                    r.last = .Some(page.page_number)
                     r.is_chrome = r.is_chrome || is_chrome
                 }
             }
@@ -80,7 +107,7 @@ pub fn compute_header_footer_set(pages: Vec<ParsedPage>) -> Set<str> {
         let others: u64 = 0
         let keys: Vec<str> = []
         seen.for_each { key, r =>
-            if key.starts_with(band) && r.pages.len().to_f32() >= enough {
+            if key.starts_with(band) && r.pages.to_f32() >= enough {
                 if !r.is_chrome { others += 1 }
                 keys.push(key.clone())
             }
@@ -104,16 +131,32 @@ priv fn matches_chrome_pattern(text: str) -> bool {
     let t = trim_both(text).to_owned()
     if t.is_empty() { return false }
     let lower = lower_text(t)
-    for part in ["http://", "https://", " www.", "doi:", "doi.org/", "please cite this article",
-        "contents lists available at", "available online at", "downloaded from", "©", "copyright ",
-        "all rights reserved"] {
-        if lower.contains(part) { return true }
-    }
+    if has_chrome_phrase(lower) { return true }
     if lower.starts_with("www.") || (lower.starts_with("page ") && lower.len() > 5 && std.text.is_ascii_digit(lower.byte(5))) {
         return true
     }
     if t.len() <= 4 && is_digits(t) { return true }
     has_volume(lower) || (t.len() <= 120 && has_year(lower) && has_digit_range(t))
+}
+
+/// Whether `lower` has words that only running lines have. Goes through it once, as most lines have none.
+priv fn has_chrome_phrase(lower: str) -> bool {
+    for i in 1..lower.len() {
+        let b = lower.byte(i - 1)
+        if !(b == 'h' || b == ' ' || b == 'd' || b == 'p' || b == 'c' || b == 'a' || b == 0xC2) { continue }
+        let next = lower.byte(i)
+        let found = match b {
+            'h' => next == 't' && (lower[i - 1..].starts_with("http://") || lower[i - 1..].starts_with("https://"))
+            ' ' => next == 'w' && lower[i - 1..].starts_with(" www.")
+            'd' => next == 'o' && (lower[i - 1..].starts_with("doi:") || lower[i - 1..].starts_with("doi.org/") || lower[i - 1..].starts_with("downloaded from"))
+            'p' => next == 'l' && lower[i - 1..].starts_with("please cite this article")
+            'c' => next == 'o' && (lower[i - 1..].starts_with("contents lists available at") || lower[i - 1..].starts_with("copyright "))
+            'a' => (next == 'v' && lower[i - 1..].starts_with("available online at")) || (next == 'l' && lower[i - 1..].starts_with("all rights reserved"))
+            _ => next == 0xA9
+        }
+        if found { return true }
+    }
+    false
 }
 
 /// Whether a word starts at byte `i`.
@@ -125,7 +168,7 @@ priv fn has_volume(lower: str) -> bool {
     while last_digit > 0 && !std.text.is_ascii_digit(lower.byte(last_digit - 1)) { last_digit -= 1 }
     for i in 0..lower.len() {
         if i + 4 >= last_digit { return false }
-        if !starts_word(lower, i) || lower.byte(i) != 'v' || lower.byte(i + 1) != 'o' || lower.byte(i + 2) != 'l' { continue }
+        if lower.byte(i) != 'v' || !starts_word(lower, i) || lower.byte(i + 1) != 'o' || lower.byte(i + 2) != 'l' { continue }
         let after = lower.byte(i + 3)
         if after == '.' || after == ' ' || after == ',' { return true }
     }
@@ -188,10 +231,10 @@ pub fn detect_single_page_chrome(page: ParsedPage, body_size: f32) -> Set<u64> {
     let lines: view Vec<ProjectedLine> = page.projected_lines
     if lines.is_empty() || page.page_height <= 0.0 { return out }
     for i in 0..lines.len() {
-        // projection sets turned lines upright in a frame of their own
-        if !matches_chrome_pattern(lines[i].text) || is_rotated_line(lines[i]) { continue }
         let at_top = is_in_outer_band(page, i, true)
         if !at_top && !is_in_outer_band(page, i, false) { continue }
+        // projection sets turned lines upright in a frame of their own
+        if !matches_chrome_pattern(lines[i].text) || is_rotated_line(lines[i]) { continue }
         let gap = SP_ISOLATION_GAP_RATIO * (if body_size > 0.0 { body_size } else { lines[i].bbox.height.max(1.0) })
         if is_isolated(page, i, at_top, gap) && trim_both(lines[i].text).char_count() <= 200 && !is_part_of_text(lines, i) { out.insert(i) }
     }
@@ -351,10 +394,24 @@ priv fn is_beside_text(run: Vec<MarginNumber>, lines: Vec<ProjectedLine>, max_he
 
 /// Whether `line` is at the top of its page and repeats there on others.
 pub fn is_running_header(line: ProjectedLine, page: ParsedPage, running: Set<str>) -> bool {
-    is_in_header_band(line, page) && running.contains("h:${normalize_for_repetition(line.text)}")
+    is_in_header_band(line, page) && may_repeat(line.text, running) && running.contains("h:${normalize_for_repetition(line.text)}")
 }
 
 /// Whether `line` is at the bottom of its page and repeats there on others.
 pub fn is_running_footer(line: ProjectedLine, page: ParsedPage, running: Set<str>) -> bool {
-    is_in_footer_band(line, page) && running.contains("f:${normalize_for_repetition(line.text)}")
+    is_in_footer_band(line, page) && may_repeat(line.text, running) && running.contains("f:${normalize_for_repetition(line.text)}")
+}
+
+/// Whether one of `running` starts with the same character, as far as that is quick to tell.
+priv fn may_repeat(text: str, running: Set<str>) -> bool {
+    // looking the text up takes the same time however many there are
+    if running.len() > 16 { return true }
+    let t = trim_front(text)
+    if t.is_empty() { return false }
+    let b = t.byte(0)
+    if b >= 0x80 { return true }
+    if b >= 'A' && b <= 'Z' { b += 32 }
+    if std.text.is_ascii_digit(b) { b = '#' }
+    for key in running.items_view() { if key.len() > 2 && key.byte(2) == b { return true } }
+    false
 }

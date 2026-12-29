@@ -213,3 +213,37 @@ test "a list of contents beside the text of the page is no table" {
     table.block.block = .Table { header: .None, rows }
     assert !is_contents_beside_text(table)
 }
+
+test "words are counted as by reading each character" {
+    // U+2FFF, U+3000, U+FAFF, U+FB00 and U+1F600 are around the ends of what counts as Chinese or Japanese
+    let texts: [str] = ["", " ", "a", " two  words ", "漢字かな", "漢字 ab", "漢字の表 a", "é ü", "\u{2FFF}\u{2FFF}", "\u{3000}\u{3000}", "\u{FAFF}", "\u{FB00}", "\u{F000}", "\u{1F600} \u{1F600}", "a\u{A0}b\tc", "漢 字 a b c"]
+    for t in texts {
+        let cs = to_chars(t)
+        let wide = (cs.filter { c => c >= 0x3000 && c < 0xFB00 }).len()
+        let n = if wide * 2 > cs.len() { 1 + wide / 3 } else { (t.split(" ").filter { w => !w.is_empty() }).len() }
+        assert text_words(t) == n
+    }
+    // a cell has as many as its text
+    let page = number_pages([pieces_line(100.0, [("漢字かな", 72.0), ("漢字", 120.0), ("a", 160.0), ("bc", 190.0)])], 612.0)[0].clone()
+    let all: Vec<u64> = Vec.from_fn(page.words.len()) { i => i }
+    assert page.words.len() == 4
+    for from in 0..=4 { for to in from..=4 {
+        let own = all[from..to].to_vec()
+        assert cell_words(page, own) == text_words(cell_text(page, own))
+    } }
+    assert cell_text(page, all) == "漢字かな 漢字 a bc"
+}
+
+test "a space or height is held against the middle one without sorting" {
+    let nan = std.f32.INFINITY - std.f32.INFINITY
+    let lists: Vec<Vec<f32>> = [[2.0], [1.0, 3.0], [3.0, 1.0, 2.0], [2.0, 2.0, 2.0, 2.0], [-1.0, 0.0, 5.0, 4.0], [nan, 1.0, 3.0], [1.0, nan], [-nan, 4.0]]
+    let spaces: [f32] = [-2.0, 0.0, 1.7, 3.3, 3.4, 3.5, 5.0, 5.1, 6.8, 9.0, nan]
+    for all in lists { for s in spaces { assert is_below_middle(s, all) == (s < 1.7 * middle_space(all)) } }
+    // and so is the largest
+    lists.append_move([[1.0, 1.6], [1.0, 1.7], [1.0, 1.0, 1.7], [1.0, 1.7, 1.7], [1.0, 1.0, 1.7, 1.7], [9.0, 9.0, 20.0, 9.0], [1.0, 1.0, 1.0, nan], [-nan, -nan, 1.0, 1.0, 2.0]])
+    for all in lists {
+        let largest = all.clone()
+        largest.sort_by { a, b => total_cmp(a, b) }
+        assert is_largest_far_above(all) == (largest[largest.len() - 1] > 1.6 * middle_space(all))
+    }
+}

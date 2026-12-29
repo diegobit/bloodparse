@@ -75,23 +75,28 @@ fn garbage_fonts(chars: [RawChar], fonts: [Option<u64>]) -> Set<u64> {
     out
 }
 
+/// Counts a character of the font at place `f`, and whether it is one of those looked for.
+priv fn count_of_font(mut counts: Vec<(u64, u64)>, f: u64, is_wanted: bool) {
+    if f >= counts.len() { counts.append_move(Vec.filled(f + 1 - counts.len(), (0, 0))) }
+    counts[f].0 += 1
+    if is_wanted { counts[f].1 += 1 }
+}
+
 /// The composite fonts whose codes are Unicode themselves (the text layer Tesseract writes):
 /// nine tenths of the glyphs with a mapping map to their own code. `fonts` holds the font of
 /// each character that has a composite one.
 priv fn unicode_coded_fonts(chars: [RawChar], fonts: [Option<u64>]) -> Set<u64> {
-    let mapped: Map<u64, u64> = Map.new()
-    let same: Map<u64, u64> = Map.new()
+    // by a font's place: its characters with a mapping, and those mapped to their own code
+    let counts: Vec<(u64, u64)> = []
     for i in 0..chars.len() {
-        let c = chars[i]
+        let c: view RawChar = chars[i]
         if c.is_generated() || c.is_unmapped() || c.unicode <= 0x20 { continue }
         let .Some(f) = fonts[i] else { continue }
-        mapped.insert(f, (mapped.lookup(f) ?? 0) + 1)
-        if c.unicode == c.code { same.insert(f, (same.lookup(f) ?? 0) + 1) }
+        count_of_font(mut counts, f, c.unicode == c.code)
     }
     let out: Set<u64> = Set.new()
-    for f in mapped.keys_view() {
-        let n = mapped.lookup(f) ?? 0
-        if n >= 3 && (same.lookup(f) ?? 0) * 10 >= n * 9 { let _ = out.insert(f) }
+    for f in 0..counts.len() {
+        if counts[f].0 >= 3 && counts[f].1 * 10 >= counts[f].0 * 9 { let _ = out.insert(f) }
     }
     out
 }

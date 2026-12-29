@@ -7,6 +7,41 @@ test "page numbers and case do not tell repeated lines apart" {
     assert normalize_for_repetition("Confidential") == "confidential"
 }
 
+test "ASCII text is made comparable as other text is" {
+    // a letter outside ASCII takes the long way, and stays as it is
+    for s in ["", "7", "12 34", "a1b22c", "  Page\t1\n of 6  ", "1 2", "12a", "\u{1}X\u{7F}", "A-1.5", " ", "x  9"] {
+        let long = normalize_for_repetition("é $s")
+        let short = normalize_for_repetition(s)
+        assert long == (if short.is_empty() { "é" } else { "é $short" })
+    }
+    assert normalize_for_repetition("  Page\t1\n of  12  ") == "page # of #"
+}
+
+test "each phrase of running lines is found wherever it stands" {
+    let phrases: [str] = ["http://", "https://", " www.", "doi:", "doi.org/", "please cite this article", "contents lists available at",
+        "available online at", "downloaded from", "©", "copyright ", "all rights reserved"]
+    for p in phrases {
+        assert has_chrome_phrase(p) && has_chrome_phrase("é$p") && has_chrome_phrase("ddocc hpa${p}x")
+        // without its last character it is none
+        let cs = to_chars(p)
+        assert !has_chrome_phrase(from_chars(cs[0..cs.len() - 1]))
+    }
+    for s in ["", "h", "®", "copyrights", "www.a", "doing", "a http:/ b", "Â"] { assert !has_chrome_phrase(s) }
+}
+
+test "a repeated line is known by its first character, whatever that is" {
+    for head in ["Émile Zola", "7 of 9", "ACME", "  indented", "\u{A0}wide", "§ 12", "Kelvin"] {
+        let pages = three_pages(head, "")
+        assert is_running_header(pages[1].projected_lines[0], pages[1], compute_header_footer_set(pages))
+    }
+}
+
+test "a line twice on one page is on one page" {
+    let pages = three_pages("", "")
+    for _ in 0..2 { pages[0].projected_lines.push(plain_line("Draft", 50.0, 10.0, 10.0, 10.0)) }
+    assert compute_header_footer_set(pages).len() == 0
+}
+
 priv fn three_pages(header: str, footer: str) -> Vec<ParsedPage> {
     Vec.from_fn(3) { i => header_footer_page(i + 1, header, footer.replace("#", "${i + 1}"), "Body ${i + 1}.") }
 }
