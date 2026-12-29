@@ -1,8 +1,8 @@
 # bloodparse in a Blood project
 
 bloodparse can be a dependency of another Blood project, straight from its Git repository. Blood 0.0.26 has no central
-registry, so a version is a Git tag. **There is no tag yet, and the repository is private**, so for now this only works for
-those with access, with a commit in place of the tag. [sample](sample) is a whole project that does it.
+registry, so a version is a Git tag. **There is no tag yet**, so for now give a
+commit in place of the tag. [sample](sample) is a whole project that does it.
 
 ## What Blood doesn't do for you
 **It doesn't bring the native libraries.** bloodparse needs PDFium, Tesseract (with Leptonica) and resvg, all of them, also for
@@ -60,8 +60,7 @@ Package {
 ```
 
 Then run `blood pkg lock`. Blood asks for each of these permissions, as the package runs LibreOffice for Office files, talks to
-OCR servers and calls C code. Use the same version of Blood, 0.0.26: others may not read this code. A private repository also
-needs Git credentials, for example with `gh auth setup-git`.
+OCR servers and calls C code. Use the same version of Blood, 0.0.26: others may not read this code.
 
 ## Using it
 

@@ -21,7 +21,7 @@ Measured on 2026-12-29 with the bloodparse that first had `table_headings.blood`
 tables because it writes none, as its README says.
 
 ## Scans
-Pages with fewer than 50 letters in the file. Only bloodparse and LiteParse have OCR.
+Pages with fewer than 50 letters in the file. Of these programs, in these versions, only bloodparse and LiteParse have OCR.
 
 | What | Pages | bloodparse | LiteParse | pdfblood | bloody-markitdown | bpdf (sn41lz) | bpdf (aligunesv) | bloodparse, no OCR | LiteParse, no OCR |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|

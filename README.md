@@ -38,8 +38,8 @@
 
 > [!WARNING]
 > **Early work, on a pre-alpha language: don't use it in production.** It is tested on Linux x86-64, and on
-> one Mac with Apple Silicon ([what differs there](docs/usage.md#on-a-mac)). Real paper scans and photos are untested, but
-> for a few pages.
+> one Mac with Apple Silicon ([what differs there](docs/usage.md#on-a-mac)). Old and handwritten
+> scans are read [badly](docs/accuracy.md#scans), and photos are hardly tested.
 
 ## Quick start
 
@@ -112,7 +112,8 @@ run it again.
 The aim is the output that LiteParse gives, byte for byte, or better. Its own saved results are in this repository, and every change is
 checked against them.
 
-- **510 real contracts, 9,348 pages.** Text, JSON and Markdown equalled LiteParse's on every one.
+- **510 real contracts, 9,348 pages.** Before the changes below, text, JSON and Markdown equalled LiteParse's
+  on every one.
 - **Then better, on purpose.** Two faults that those contracts showed in both programs are fixed here since, along with other
   bugs of LiteParse. Tables of numbers are read by a step of our own, which keeps rows apart that LiteParse puts in one cell,
   and columns of text are mixed less often.
