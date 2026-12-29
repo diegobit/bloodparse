@@ -19,7 +19,7 @@ if [ "$(cat $tools/done 2>/dev/null)" != 1 ]; then
 fi
 
 # the program, the library it loads from its own folder, and the licenses of what is in them
-blood="${BLOOD_HOME:-$HOME/.blood}/toolchains/v0.0.25"
+blood="${BLOOD_HOME:-$HOME/.blood}/toolchains/v0.0.26"
 for package in packages/python/bloodparse packages/node; do
   engine=$package/engine
   rm -rf "$engine"

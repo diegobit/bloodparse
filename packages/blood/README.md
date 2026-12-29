@@ -1,6 +1,6 @@
 # bloodparse in a Blood project
 
-bloodparse can be a dependency of another Blood project, straight from its Git repository. Blood 0.0.25 has no central
+bloodparse can be a dependency of another Blood project, straight from its Git repository. Blood 0.0.26 has no central
 registry, so a version is a Git tag. **There is no tag yet, and the repository is private**, so for now this only works for
 those with access, with a commit in place of the tag. [sample](sample) is a whole project that does it.
 
@@ -40,7 +40,7 @@ In `package.blood`, with the tag or, until there is one, `rev: "..."` and a full
 Package {
     name: "sample"
     entry: "sample.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     deps: [
         Dep {
             name: "bloodparse"
@@ -60,7 +60,7 @@ Package {
 ```
 
 Then run `blood pkg lock`. Blood asks for each of these permissions, as the package runs LibreOffice for Office files, talks to
-OCR servers and calls C code. Use the same version of Blood, 0.0.25: others may not read this code. A private repository also
+OCR servers and calls C code. Use the same version of Blood, 0.0.26: others may not read this code. A private repository also
 needs Git credentials, for example with `gh auth setup-git`.
 
 ## Using it

@@ -67,8 +67,8 @@ the short version.
   more with `gh api -X PATCH` after opening it: the footer stays, but its link becomes a general one.
 
 ## Blood
-- Pinned to 0.0.25 in `package.blood`. The language changes often; don't bump it as part of other work.
-- It is newer than most training data. Read `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md` before
+- Pinned to 0.0.26 in `package.blood`. The language changes often; don't bump it as part of other work.
+- It is newer than most training data. Read `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` before
   writing Blood, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
 
 ## The library and the program

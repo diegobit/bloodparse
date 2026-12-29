@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/doug-andrade/bloodparse/actions/workflows/ci.yml"><img src="https://github.com/doug-andrade/bloodparse/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood_0.0.25-c8102e?labelColor=1b0f11" alt="Written in Blood 0.0.25"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood_0.0.26-c8102e?labelColor=1b0f11" alt="Written in Blood 0.0.26"></a>
   <a href="ROADMAP.md"><img src="https://img.shields.io/badge/ports-LiteParse_2.26.0-c8102e?labelColor=1b0f11" alt="Ports LiteParse 2.26.0"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/runs_on-Linux_x86--64_|_macOS_arm64-8a0c1f?labelColor=1b0f11" alt="Runs on Linux x86-64 and macOS arm64"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-8a0c1f?labelColor=1b0f11" alt="License: Apache-2.0"></a>
