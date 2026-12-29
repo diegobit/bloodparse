@@ -1,0 +1,72 @@
+namespace bloodparse;
+
+const FONT_IS_ODD: Option<Refusal> = .Some(.FontKind)
+
+/// What the font that object 1 is gets refused for by its values. Object 9 isn't there, 2 is a stream and 3 a name.
+priv fn values_refusal(font: str) -> Option<Refusal> fails { Refusal } {
+    let f = file_of_objects([font.clone(), "<</Flags 4/Length 1>>stream\nx\nendstream", "/WinAnsiEncoding", "null"])?
+    let dict = f.object(1)?
+    (try f.check_font_values(dict)).err()
+}
+
+test "a font is refused for a value of another kind" {
+    let descriptor = "/Flags 4/ItalicAngle -1.5/StemV 80/Ascent 700/Descent -200/CapHeight 700/FontBBox[0 -200 900 700]"
+    let one = "/Type/Font/Subtype/Type1/BaseFont/A"
+    let good = [
+        "<<$one>>"
+        "<<$one/Encoding 3 0 R/FirstChar 65/LastChar 66/Widths[500 1.5]/ToUnicode 2 0 R/FontDescriptor<<$descriptor/FontFile 2 0 R>>>>"
+        "<<$one/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[65/A/B 65/C]>>>>"
+        "<</Subtype/Type3/FontMatrix[1 0 0 1 0 0]/FontBBox[0 0 1 1]/CharProcs<<>>/Resources<<>>>>"
+    ]
+    for font in good { assert "$font ${values_refusal(font)?}" == "$font Option.None" }
+    let bad = [
+        // a text for a name, which PDFium takes, and LiteParse's own functions in it don't
+        "BaseFont(A)", "Encoding(WinAnsiEncoding)", "Encoding<</BaseEncoding(WinAnsiEncoding)>>"
+        // null and objects that aren't there are values for PDFium in some places
+        "Encoding null", "Encoding 9 0 R", "Encoding 4 0 R", "ToUnicode null", "ToUnicode 9 0 R", "FirstChar null", "Widths null"
+        "FontDescriptor null", "FontDescriptor<</Flags null>>", "FontDescriptor<</Flags 9 0 R>>", "FontDescriptor<</Descent null>>"
+        "FontDescriptor<</MissingWidth 9 0 R>>", "FontDescriptor<</FontFile2 null>>", "Encoding<</BaseEncoding null>>"
+        // the dictionary of a stream
+        "FontDescriptor 2 0 R", "Encoding 2 0 R"
+        "FontDescriptor<</Flags true>>", "FontDescriptor<</FontBBox[0 0 (a) 1]>>", "FontDescriptor<</FontFile/A>>"
+        "Encoding<</Differences[65/A[]/B]>>", "Encoding<</Differences[65/A true/B]>>", "Encoding<</Differences[65/A 65/ ]>>"
+        "Encoding<</Differences[65.5/A]>>", "Encoding<</Differences[-1/A]>>", "Encoding<</Differences[65/A null/B]>>"
+        "Encoding<</Differences 65>>", "Widths[500 null]", "FirstChar(65)"
+        "FontDescriptor<</Ascent 2147483647>>", "FontDescriptor<</StemV -2147483648>>", "Widths[99999999]"
+    ]
+    for value in bad { assert "$value ${values_refusal("<</Subtype/TrueType/$value>>")?}" == "$value ${FONT_IS_ODD}" }
+    for value in ["FontMatrix[1 0 0 1]", "FontMatrix null", "FontBBox 9 0 R", "CharProcs 2 0 R", "CharProcs null", "Resources null"] {
+        assert "$value ${values_refusal("<</Subtype/Type3/$value>>")?}" == "$value ${FONT_IS_ODD}"
+    }
+}
+
+priv fn two_byte_text(inner: str) -> str {
+    "<</Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</Subtype/CIDFontType2/BaseFont/A$inner>>]>>"
+}
+
+test "so is one with two bytes per code" {
+    let good = "/DW 500/W[1[500 600.5]3 4 700]/CIDSystemInfo<</Ordering(Identity)>>/CIDToGIDMap/Identity/FontDescriptor<</Flags 4>>"
+    assert values_refusal(two_byte_text(good))? is .None
+    let bad = [
+        "/DW null", "/DW 9 0 R", "/DW 4 0 R", "/DW 2147483647", "/W null", "/W[1[null]]", "/W[1 null 3 4 500]", "/W[2[-2147483648]]"
+        "/W[1 2 (a)]", "/FontDescriptor 2 0 R", "/FontDescriptor null", "/CIDSystemInfo 2 0 R", "/CIDSystemInfo null"
+        "/CIDSystemInfo<</Ordering/Japan1>>", "/CIDSystemInfo<</Ordering null>>", "/CIDToGIDMap null", "/CIDToGIDMap 9 0 R"
+        "/FontDescriptor<</Flags null>>"
+    ]
+    for inner in bad { assert "$inner ${values_refusal(two_byte_text(inner))?}" == "$inner ${FONT_IS_ODD}" }
+    assert values_refusal("<</Subtype/Type0/Encoding null/DescendantFonts[<<>>]>>")? == .Some(.FontKind)
+    assert values_refusal("<</Subtype/Type0/Encoding/Identity-H/DescendantFonts[2 0 R]>>")? == .Some(.FontKind)
+}
+
+test "a TrueType font with a Chinese name has two bytes per code unless it has a FontFile2" {
+    for key in ["FontFile", "FontFile3"] {
+        let f = file_of_objects([
+            "<</Subtype/TrueType/BaseFont/#CB#CE#CC#E5/FontDescriptor<</$key 2 0 R>>>>", "<</Length 1>>stream\nx\nendstream"
+        ])?
+        let fonts = DocumentFonts.new()
+        assert (try fonts.open(mut f, .Ref(1))).err() == .Some(.FontKind)
+    }
+    let f = file_of_objects(["<</Subtype/TrueType/BaseFont/#CB#CE#CC#E5>>"])?
+    let fonts = DocumentFonts.new()
+    assert (try fonts.open(mut f, .Ref(1))).err() == .Some(.FontKind)
+}

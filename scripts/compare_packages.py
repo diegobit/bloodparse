@@ -54,7 +54,8 @@ CONFIGS = [
 
 # with the default LiteParse can't say
 OWN_OPTIONS = {"svg_linked_pictures": "False", "svgLinkedPictures": False, "office_reader": "'auto'", "officeReader": "auto",
-               "include_hidden_cells": "False", "includeHiddenCells": False}
+               "include_hidden_cells": "False", "includeHiddenCells": False,
+               "pdf_reader": "'pdfium'", "pdfReader": "pdfium"}
 
 
 def camel(name):

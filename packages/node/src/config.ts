@@ -63,6 +63,11 @@ function officeReader(v: unknown): string {
   throw new Error(`invalid officeReader: ${v} (expected 'auto', 'direct', or 'libreoffice')`);
 }
 
+function pdfReader(v: unknown): string {
+  if (v === "pdfium" || v === "auto" || v === "blood") return v;
+  throw new Error(`invalid pdfReader: ${v} (expected 'pdfium', 'auto', or 'blood')`);
+}
+
 function pageRequestFields(v: unknown): Record<string, Record<string, string>> {
   const out: Record<string, Record<string, string>> = {};
   for (const [page, value] of Object.entries(object(v))) {
@@ -138,6 +143,7 @@ const OPTIONS: { [K in keyof Required<LiteParseConfig>]: [unknown, Check] } = {
   svgLinkedPictures: [false, bool],
   officeReader: ["auto", officeReader],
   includeHiddenCells: [false, bool],
+  pdfReader: ["pdfium", pdfReader],
 };
 
 /** `cropBox` as `crop_box`. */

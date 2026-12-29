@@ -146,6 +146,16 @@ so read it first. A `.bin` file runs as it is. An `.onnx` file needs [ONNX Runti
 program runs what is in that file, so only name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
 Without this option, the model of an installed ocria-nano is used.
 
+`--pdf-reader auto` reads PDFs with bloodparse's own reader instead of PDFium. It is new and an experiment, and PDFium stays the default.
+The output is meant to be the same: a page that our reader doesn't understand in full goes to PDFium. One thing can differ: with
+`--extract-text-metadata`, the last digits of `rotation` of slanted text, such as 11.0000515 for 11.000052. `--pdf-reader blood` reads no
+page with PDFium, and stops with an error that says which page or option needs it, and why. `parse`, `batch-parse` and `is-complex` have the option.
+
+Some things still need PDFium: the pictures for OCR, screenshots and table models, and the options for form fields,
+annotations, image files and most other extras. With `auto`, PDFium does all that. `blood` refuses it, but for the pictures for OCR, which
+PDFium draws there too. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
+looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with right-to-left text.
+
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.
 

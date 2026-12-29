@@ -1,0 +1,68 @@
+/// Reads the pages of a document with our own reader, so that PDFium has to open it only for the pages left over.
+namespace bloodparse;
+
+/// What our reader gives of a document.
+pub struct OwnParts {
+    total_pages: u32
+    creator: Option<str>
+    producer: Option<str>
+    bookmarks: Vec<Bookmark>
+    pages: Vec<ExtractedPage> = []
+    /// Of `pages`, in their order, if OCR comes later or the configuration asks for it.
+    complexity: Vec<PageComplexity> = []
+    /// The numbers of the pages that it doesn't understand in full, and why.
+    left: Vec<(u32, Refusal)> = []
+}
+
+/// Files larger than this are PDFium's, which reads only what it needs of a file.
+const MOST_OWN_BYTES: u64 = 1 << 30
+
+/// What a message says of a page that is refused.
+pub fn Refusal.message(r: Refusal) -> str {
+    match r {
+        .Damaged => "its structure isn't as it should be"
+        .Encrypted => "it needs another password, or it is encrypted in a way that isn't read"
+        .Filter => "it is packed in a way that isn't read"
+        .TooLarge => "it goes over a limit"
+        .FontKind => "a font is of a kind that isn't read"
+        .FontNotEmbedded => "a font isn't in the file"
+        .FontProgram => "a font isn't understood"
+        .Command => "a command isn't understood"
+        .TextOrder => "the order of its text needs PDFium"
+        .Extras => "it has something besides text that needs PDFium"
+        .Color => "it has a colour that needs PDFium"
+    }
+}
+
+/// Reads the pages with `numbers`, counted from 1, or those that `config` chooses. `only_all` stops at the first that is left over.
+fn read_own_parts(move data: Vec<u8>, config: LiteParseConfig, targets: Option<Set<u32>>, max_pages: u64, only_all: bool) -> OwnParts needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
+    let reader = OwnReader.open(move data, config.password)?
+    let total = reader.pages.len().to_u32()
+    let out = OwnParts {
+        total_pages: total
+        creator: reader.file.info_text(b"Creator")?
+        producer: reader.file.info_text(b"Producer")?
+        // nobody will read them, and finding them can take long
+        bookmarks: if config.outline_unused && !config.extract_blocks { [] } else { reader.file.bookmarks(PageNumbers.of(reader.pages))? }
+    }
+    let options = PageOptions.from_config(config)
+    let with_complexity = config.ocr_enabled || config.include_complexity
+    let count: u64 = 0
+    for i in 0..total {
+        if count >= max_pages { break }
+        if targets is .Some(t) && !t.contains(i + 1) { continue }
+        count += 1
+        match (try reader.page(i.to_u64(), options, with_complexity)) {
+            .Ok(read) => {
+                let (page, complexity) = read
+                out.pages.push(move page)
+                if complexity is .Some(c) { out.complexity.push(c) }
+            }
+            .Err(why) => {
+                out.left.push((i + 1, why))
+                if only_all { break }
+            }
+        }
+    }
+    out
+}

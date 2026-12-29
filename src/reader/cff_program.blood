@@ -1,0 +1,726 @@
+/// Reads CFF fonts, bare or in an OpenType file, with names for their glyphs or with CIDs.
+///
+/// Written from Adobe Technical Note 5176. FreeType's src/cff decides where a font breaks its rules. Fonts of several
+/// designs, and those whose matrix does more than scale and lean, aren't read.
+namespace bloodparse;
+
+/// An INDEX: pieces of data by number.
+@derive(Copy)
+priv struct CffIndex {
+    count: u32 = 0
+    /// The bytes of an offset, 1 to 4.
+    width: u64 = 1
+    offsets: u64 = 0
+    /// Where offset 0 would be: 1 before the first piece.
+    base: u64 = 0
+    /// Where the next thing in the file starts.
+    end: u64 = 0
+}
+
+/// What an OpenType file says around its CFF font.
+priv struct SfntWrapper {
+    /// It has the tables that a whole font has. Without them everything comes from the CFF font.
+    whole: bool = false
+    metrics: SfntMetrics = SfntMetrics {}
+    maps: Vec<CharMap> = []
+}
+
+priv const MOST_CFF_PARTS: u32 = 256
+/// Offsets of subroutines and strings that are looked through, in one font.
+priv const MOST_CFF_OFFSETS: u64 = 2_000_000
+
+priv fn CffIndex.offset(x: CffIndex, data: [u8], i: u32) -> u64 {
+    let at = x.offsets + i.to_u64() * x.width
+    let v: u64 = 0
+    for k in 0..x.width { v = (v << 8) | data[at + k].to_u64() }
+    v
+}
+
+priv fn read_index(data: [u8], at: u64) -> Option<CffIndex> {
+    let count = be16(data, at)?
+    if count == 0 { return .Some(CffIndex { offsets: at + 2, base: at + 2, end: at + 2 }) }
+    if at + 2 >= data.len() { return .None }
+    let width = data[at + 2].to_u64()
+    if width < 1 || width > 4 { return .None }
+    let offsets = at + 3
+    let pieces = offsets + (count.to_u64() + 1) * width
+    if pieces > data.len() { return .None }
+    let x = CffIndex { count, width, offsets, base: pieces - 1 }
+    let size = x.offset(data, count)
+    if size == 0 || size - 1 > data.len() - pieces { return .None }
+    x.end = pieces + size - 1
+    .Some(x)
+}
+
+/// A piece as FreeType finds glyphs: an offset of 0 is skipped, and one that goes back makes an empty piece.
+priv fn index_piece(x: CffIndex, data: [u8], i: u32) -> Option<(u64, u64)> {
+    if i >= x.count { return .None }
+    let first = x.offset(data, i)
+    if first == 0 { return .Some((0, 0)) }
+    let k = i + 1
+    let after = x.offset(data, k)
+    while after == 0 && k < x.count {
+        k += 1
+        after = x.offset(data, k)
+    }
+    let most = data.len() - x.base
+    if after > most { after = most }
+    if after <= first { return .Some((0, 0)) }
+    .Some((x.base + first, x.base + after))
+}
+
+/// Whether so many offsets are 0 that going over them for each piece would take long.
+priv fn has_many_gaps(x: CffIndex, data: [u8]) -> bool {
+    let gaps: u64 = 0
+    for i in 1..=x.count {
+        if x.offset(data, i) == 0 { gaps += 1 }
+    }
+    gaps > 100
+}
+
+/// Whether the offsets go up from 1 and stay in the data. FreeType repairs others in ways that aren't done here, and an
+/// empty string has the text of the next there, so `with_empty` says whether those are fine.
+priv fn CffIndex.is_orderly(x: CffIndex, data: [u8], with_empty: bool, mut looked: u64) -> bool {
+    if x.count == 0 { return true }
+    looked += x.count.to_u64()
+    if looked > MOST_CFF_OFFSETS { return false }
+    let before = x.offset(data, 0)
+    if before != 1 { return false }
+    for i in 1..=x.count {
+        let next = x.offset(data, i)
+        if next < before || (next == before && !with_empty) { return false }
+        before = next
+    }
+    true
+}
+
+/// The matrix of a font or a part of one, if all it does is scale, and maybe make letters lean.
+@derive(Copy)
+priv struct CffScale { given: bool = false, factor: i64 = 0x10000, units: i64 = 0, slant: i32 = 0 }
+
+/// What is used of a DICT.
+priv struct CffDict {
+    box: [i64; 4] = [0; 4]
+    scale: CffScale = CffScale {}
+    charset: i64 = 0
+    encoding: i64 = 0
+    charstrings: i64 = 0
+    private_size: i64 = 0
+    private_at: i64 = 0
+    has_cids: bool = false
+    parts: i64 = 0
+    part_select: i64 = 0
+    subrs: i64 = 0
+    default_width: i64 = 0
+    nominal_width: i64 = 0
+}
+
+/// Reads the DICT of a font or, if `private`, its Private DICT.
+priv fn read_cff_dict(data: [u8], start: u64, end: u64, private: bool) -> Option<CffDict> {
+    let dict = CffDict {}
+    let b: [u8] = data[start..end]
+    // Where the first numbers before an operator are.
+    let args: [u64; 6] = [0; 6]
+    let count: u64 = 0
+    // Read as FreeType reads it, so that numbers from the end on are 0.
+    let at: u64 = 0
+    let most: u64 = if private { 97 } else { 96 }
+    while at < b.len() {
+        let v = b[at]
+        if count >= most { return .None }
+        if v >= 27 && v != 31 && v != 255 {
+            if count < 6 { args[count] = at }
+            count += 1
+            at += 1
+            if v == 30 {
+                while at < b.len() && b[at] >> 4 != 15 && b[at] & 15 != 15 { at += 1 }
+                if at >= b.len() { break }
+                at += 1
+            } else if v == 28 {
+                at += 2
+            } else if v == 29 {
+                // FreeType reads a negative one as positive, but not on Windows.
+                if at < b.len() && b[at] > 127 { return .None }
+                at += 4
+            } else if v > 246 {
+                at += 1
+            }
+            continue
+        }
+        let op = v.to_u32()
+        if v == 12 {
+            at += 1
+            if at >= b.len() { return .None }
+            op = 0x100 | b[at].to_u32()
+        }
+        at += 1
+        let known = if private {
+            op == 10 || op == 11 || (op >= 0x109 && op <= 0x10B) || (op >= 0x10E && op <= 0x113) || (op >= 19 && op <= 21)
+        } else {
+            op <= 5 || op == 13 || (op >= 15 && op <= 18) || (op >= 0x100 && op <= 0x108) || (op >= 0x114 && op <= 0x116)
+                || (op >= 0x11E && op <= 0x127)
+        }
+        if known && count == 0 { return .None }
+        if private {
+            match op {
+                19 => { dict.subrs = cff_number(b, args[0]) }
+                20 => { dict.default_width = cff_number(b, args[0]) }
+                21 => { dict.nominal_width = cff_number(b, args[0]) }
+                _ => {}
+            }
+        } else {
+            match op {
+                5 => {
+                    if count < 4 { return .None }
+                    for i in 0u64..4 { dict.box[i] = fixed_rounded(cff_fixed(b, args[i])) }
+                }
+                15 => { dict.charset = cff_number(b, args[0]) }
+                16 => { dict.encoding = cff_number(b, args[0]) }
+                17 => { dict.charstrings = cff_number(b, args[0]) }
+                18 => {
+                    if count < 2 { return .None }
+                    dict.private_size = cff_number(b, args[0])
+                    dict.private_at = cff_number(b, args[1])
+                    if dict.private_size < 0 || dict.private_at < 0 { return .None }
+                }
+                // Charstrings of Type 1 in a CFF font.
+                0x106 => if cff_number(b, args[0]) != 2 { return .None }
+                0x107 => {
+                    if count < 6 { return .None }
+                    dict.scale = cff_matrix(b, args)?
+                }
+                // Several designs, or a font made from another.
+                0x114 | 0x118 | 0x119 | 0x11A => return .None
+                0x11E => {
+                    if count < 3 || cff_number(b, args[0]) == 0xFFFF { return .None }
+                    dict.has_cids = true
+                }
+                0x124 => { dict.parts = cff_number(b, args[0]) }
+                0x125 => { dict.part_select = cff_number(b, args[0]) }
+                _ => {}
+            }
+        }
+        count = 0
+    }
+    .Some(dict)
+}
+
+/// A whole number, or a real one without what is behind its point.
+priv fn cff_number(b: [u8], at: u64) -> i64 { if b[at] == 30 { cff_real(b, at) >> 16 } else { cff_whole(b, at) } }
+
+/// A number as 16.16, which has room for up to 32767.
+priv fn cff_fixed(b: [u8], at: u64) -> i64 {
+    if b[at] == 30 { return cff_real(b, at) }
+    let v = cff_whole(b, at)
+    if v > 0x7FFF { 0x7FFFFFFF } else if v < -0x7FFF { -0x7FFFFFFF } else { v * 65536 }
+}
+
+/// 0 if it is cut off.
+priv fn cff_whole(b: [u8], at: u64) -> i64 {
+    let v = b[at].to_i64()
+    if v == 28 { return if at + 3 > b.len() { 0 } else { be16(b, at + 1).unwrap_or(0).to_i16().to_i64() } }
+    if v == 29 { return if at + 5 > b.len() { 0 } else { be32(b, at + 1).unwrap_or(0).to_i32().to_i64() } }
+    if v < 247 { return v - 139 }
+    if at + 1 >= b.len() { return 0 }
+    let low = b[at + 1].to_i64()
+    if v < 251 { (v - 247) * 256 + low + 108 } else { -(v - 251) * 256 - low - 108 }
+}
+
+priv const CFF_TENS: [i64; 10] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
+
+/// The digits of a real number. FreeType keeps about 10 of them, and the rest of its rounding is in how they are used.
+@derive(Copy)
+priv struct CffReal {
+    digits: i64 = 0
+    negative: bool = false
+    exponent: i64 = 0
+    /// How many digits are before and behind the point.
+    before: i64 = 0
+    behind: i64 = 0
+    /// The exponent has no room: 1 for too large, -1 for too small.
+    beyond: i32 = 0
+}
+
+priv fn read_cff_real(b: [u8], at: u64) -> CffReal {
+    let r = CffReal {}
+    let half = (at + 1) * 2
+    let added: i64 = 0
+    let nibble: u8 = 15
+    loop {
+        if half / 2 >= b.len() { return CffReal {} }
+        nibble = if half % 2 == 0 { b[half / 2] >> 4 } else { b[half / 2] & 15 }
+        half += 1
+        if nibble == 14 {
+            r.negative = true
+        } else if nibble > 9 {
+            break
+        } else if r.digits >= 0xCCCCCCC {
+            added += 1
+        } else if nibble != 0 || r.digits != 0 {
+            r.before += 1
+            r.digits = r.digits * 10 + nibble.to_i64()
+        }
+    }
+    if nibble == 10 {
+        loop {
+            if half / 2 >= b.len() { return CffReal {} }
+            nibble = if half % 2 == 0 { b[half / 2] >> 4 } else { b[half / 2] & 15 }
+            half += 1
+            if nibble >= 10 { break }
+            if nibble == 0 && r.digits == 0 {
+                added -= 1
+            } else if r.digits < 0xCCCCCCC && r.behind < 9 {
+                r.behind += 1
+                r.digits = r.digits * 10 + nibble.to_i64()
+            }
+        }
+    }
+    if nibble == 11 || nibble == 12 {
+        let down = nibble == 12
+        loop {
+            if half / 2 >= b.len() { return CffReal {} }
+            nibble = if half % 2 == 0 { b[half / 2] >> 4 } else { b[half / 2] & 15 }
+            half += 1
+            if nibble >= 10 { break }
+            if r.exponent > 1000 {
+                r.beyond = if down { -1 } else { 1 }
+            } else {
+                r.exponent = r.exponent * 10 + nibble.to_i64()
+            }
+        }
+        if down { r.exponent = -r.exponent }
+    }
+    r.exponent += added
+    r
+}
+
+/// A real number as 16.16.
+priv fn cff_real(b: [u8], at: u64) -> i64 {
+    let r = read_cff_real(b, at)
+    if r.digits == 0 { return 0 }
+    let before = r.before + r.exponent
+    let behind = r.behind - r.exponent
+    let digits = r.digits
+    let value: i64 = 0
+    if r.beyond > 0 || (r.beyond == 0 && before > 5) {
+        value = 0x7FFFFFFF
+    } else if r.beyond == 0 && before >= -5 {
+        if before < 0 {
+            digits /= CFF_TENS[(-before).to_u64()]
+            behind += before
+        }
+        if behind == 10 {
+            digits /= 10
+            behind -= 1
+        }
+        if behind > 0 {
+            // FreeType has 9 at the most here.
+            if behind <= 9 && digits / CFF_TENS[behind.to_u64()] <= 0x7FFF {
+                value = fixed_quotient(digits, CFF_TENS[behind.to_u64()])
+            }
+        } else if behind >= -9 {
+            digits *= CFF_TENS[(-behind).to_u64()]
+            value = if digits > 0x7FFF { 0x7FFFFFFF } else { digits << 16 }
+        }
+    }
+    if r.negative { -value } else { value }
+}
+
+/// A number of a matrix, as 16.16 and a power of ten.
+priv fn cff_scaled(b: [u8], at: u64) -> (i64, i64) {
+    if b[at] != 30 {
+        let v = cff_whole(b, at)
+        if v <= 0x7FFF { return (v * 65536, 0) }
+        let size: u64 = 5
+        while size < 10 && v >= CFF_TENS[size] { size += 1 }
+        return if v / CFF_TENS[size - 5] > 0x7FFF {
+            (fixed_quotient(v, CFF_TENS[size - 4]), size.to_i64() - 4)
+        } else {
+            (fixed_quotient(v, CFF_TENS[size - 5]), size.to_i64() - 5)
+        }
+    }
+    let r = read_cff_real(b, at)
+    if r.digits == 0 { return (0, 0) }
+    // The matrix is refused then, as its power is out of bounds.
+    if r.beyond != 0 { return (1, 100) }
+    let size = r.behind + r.before
+    let exponent = r.exponent + r.before
+    let digits = r.digits
+    let value: i64 = 0
+    if size <= 5 {
+        if digits > 0x7FFF {
+            value = fixed_quotient(digits, 10)
+            exponent -= size - 1
+        } else {
+            let whole = std.num.min(exponent, 5)
+            if exponent > 0 && whole > size {
+                exponent -= whole
+                digits *= CFF_TENS[(whole - size).to_u64()]
+                if digits > 0x7FFF {
+                    digits /= 10
+                    exponent += 1
+                }
+            } else {
+                exponent -= size
+            }
+            value = digits << 16
+        }
+    } else {
+        // There are 10 digits at the most.
+        let over = std.num.min(size - 5, 8).to_u64()
+        if digits / CFF_TENS[over] > 0x7FFF {
+            value = fixed_quotient(digits, CFF_TENS[over + 1])
+            exponent -= 4
+        } else {
+            value = fixed_quotient(digits, CFF_TENS[over])
+            exponent -= 5
+        }
+    }
+    (if r.negative { -value } else { value }, exponent)
+}
+
+/// `.None` for a matrix that does more than scale both ways alike and lean, or one that FreeType would replace.
+priv fn cff_matrix(b: [u8], args: [u64; 6]) -> Option<CffScale> {
+    let (xx, xx_power) = cff_scaled(b, args[0])
+    let (yy, yy_power) = cff_scaled(b, args[3])
+    for i in [1u64, 4, 5] {
+        if cff_scaled(b, args[i]).0 != 0 { return .None }
+    }
+    if xx != yy || xx_power != yy_power || xx <= 0 || xx > 0x7FFFFFFF || xx_power > 0 || xx_power < -9 { return .None }
+    let (xy, xy_power) = cff_scaled(b, args[2])
+    let slant: i64 = 0
+    if xy != 0 {
+        // Only the usual kind: 0.001, and less than that to the side.
+        if xx != 0x10000 || xy_power > xx_power || xx_power - xy_power > 9 { return .None }
+        let by = CFF_TENS[(xx_power - xy_power).to_u64()]
+        slant = (if xy < 0 { xy - by / 2 } else { xy + by / 2 }) / by
+        if slant > 0x10000 || slant < -0x10000 { return .None }
+    }
+    .Some(CffScale { given: true, factor: xx, units: CFF_TENS[(-xx_power).to_u64()], slant: slant.to_i32() })
+}
+
+/// Makes the factor 1, and changes the units to fit.
+priv fn CffScale.evened(s: CffScale) -> CffScale {
+    if s.factor == 0x10000 || s.factor <= 0 { return s }
+    CffScale { given: s.given, factor: 0x10000, units: fixed_quotient(s.units, s.factor) }
+}
+
+/// The product of the font's matrix and that of a part of it, as units. The font's is even already.
+priv fn part_units(whole: CffScale, part: CffScale) -> i64 {
+    if !part.given { return whole.units }
+    if !whole.given { return part.evened().units }
+    let by: i64 = if whole.units > 1 && part.units > 1 { std.num.min(whole.units, part.units) } else { 1 }
+    let factor = (part.factor + by / 2) / by
+    if factor <= 0 || part.units > 1_000_000_000 || whole.units > 1_000_000_000 { return 0 }
+    CffScale { given: true, factor, units: (part.units * whole.units + by / 2) / by }.evened().units
+}
+
+/// Reads the CFF font that starts at `base`.
+priv fn read_cff_program(data: [u8], base: u64, wrapper: Option<SfntWrapper>) -> Option<FontProgram> {
+    let whole = if wrapper is .Some(w) { w.whole } else { false }
+    if base + 4 > data.len() || data[base] != 1 || data[base + 2] < 4 || data[base + 3] > 4 { return .None }
+    let looked: u64 = 0
+    let names = read_index(data, base + data[base + 2].to_u64())?
+    let tops = read_index(data, names.end)?
+    let strings = read_index(data, tops.end)?
+    let globals = read_index(data, strings.end)?
+    if names.count == 0 || names.count > tops.count || names.count > 1 { return .None }
+    if !strings.is_orderly(data, false, mut looked) || !globals.is_orderly(data, true, mut looked) { return .None }
+
+    let (top_start, top_end) = index_piece(tops, data, 0)?
+    let top = read_cff_dict(data, top_start, top_end, false)?
+    if top.charstrings <= 0 { return .None }
+    let glyphs = read_index(data, base + top.charstrings.to_u64())?
+    if glyphs.count == 0 || has_many_gaps(glyphs, data) { return .None }
+    let by_cid = top.has_cids && !whole
+
+    let units: i64 = 1000
+    if whole { if wrapper is .Some(w) { units = w.metrics.units_per_em.to_i64() } }
+    if !top.scale.given { top.scale.units = units }
+    top.scale = top.scale.evened()
+    if top.scale.units < 1 || top.scale.units > 0xFFFF { return .None }
+    // How the matrices of a font and its parts, or of the tables around it, go together then: too odd.
+    if top.scale.slant != 0 && (whole || top.has_cids) { return .None }
+
+    let font = CharstringFont {
+        glyphs: .Index(glyphs)
+        globals: .Index(globals)
+        global_bias: subr_bias(globals.count)
+        slant: top.scale.slant
+    }
+    if top.has_cids {
+        read_cff_parts(data, base, top, glyphs.count, mut font, mut looked)?
+    } else {
+        font.parts.push(read_cff_part(data, base, top, mut looked)?)
+    }
+
+    let p = FontProgram {
+        is_truetype: wrapper is .Some
+        units_per_em: top.scale.units.to_u32()
+        glyph_count: glyphs.count
+        has_glyph_names: !top.has_cids
+        ascender: ((top.box[3] + 0xFFFF) >> 16).to_i16().to_i32()
+        descender: (top.box[1] >> 16).to_i16().to_i32()
+        left: (top.box[0] >> 16).to_i32()
+        bottom: (top.box[1] >> 16).to_i32()
+        right: ((top.box[2] + 0xFFFF) >> 16).to_i32()
+        top: ((top.box[3] + 0xFFFF) >> 16).to_i32()
+    }
+    p.sids = read_charset(data, base, top.charset, glyphs.count)?
+    if by_cid {
+        let most: u32 = 0
+        for cid in p.sids { most = std.num.max(most, cid.to_u32()) }
+        let by = Vec.filled<u16>(most.to_u64() + 1, 0)
+        // Of several glyphs with one CID, the first is used.
+        for back in 0..p.sids.len() {
+            let i = p.sids.len() - 1 - back
+            by[p.sids[i].to_u64()] = i.to_u16()
+        }
+        p.cid_glyphs = by
+        p.glyph_count = most + 1
+    }
+    if !top.has_cids {
+        p.names = Vec.with_capacity(p.sids.len())
+        for sid in p.sids { p.names.push(sid_name(data, strings, sid.to_u32())) }
+    }
+    p.data = data.to_vec()
+    if !post_names_fit(p) { return .None }
+    index_names(mut p)
+    if wrapper is .Some(w) {
+        if w.whole {
+            let m = w.metrics
+            // The names of a font with CIDs come from its `post` table then, which no font does that way.
+            if top.has_cids && m.has_names { return .None }
+            // FreeType has the units of both, and mixes them if they aren't the same.
+            if top.scale.units != units { return .None }
+            p.ascender = m.ascender
+            p.descender = m.descender
+            p.left = m.left
+            p.bottom = m.bottom
+            p.right = m.right
+            p.top = m.top
+            if m.advance_count > 0 { font.advances = .Some(m) }
+        }
+        p.maps = w.maps.clone()
+    }
+    let has_unicode = false
+    for m in p.maps {
+        if m.platform == 0 || (m.platform == 3 && m.encoding_id == 1) { has_unicode = true }
+    }
+    if !has_unicode && top.has_cids && whole { return .None }
+    if !has_unicode && !top.has_cids {
+        if letters_of_names(p, p.names.len()) is .Some(letters) {
+            p.maps.push(CharMap { platform: 3, encoding_id: 1, encoding: .Unicode, codes: .Letters(letters) })
+        }
+    }
+    if !top.has_cids {
+        let codes = read_cff_encoding(data, base, top.encoding, p.sids)?
+        if !codes.is_empty() {
+            let (id, encoding): (u32, MapEncoding) = match top.encoding {
+                0 => (0, .AdobeStandard)
+                1 => (1, .AdobeExpert)
+                _ => (2, .AdobeCustom)
+            }
+            p.maps.push(CharMap { platform: 7, encoding_id: id, encoding, codes: .Codes(codes) })
+        }
+    }
+    p.shapes = .Charstrings(font)
+    .Some(p)
+}
+
+priv fn subr_bias(count: u32) -> i32 { if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 } }
+
+/// The Private DICT of a font or part, with its subroutines.
+priv fn read_cff_part(data: [u8], base: u64, dict: CffDict, mut looked: u64) -> Option<CharstringPart> {
+    let part = CharstringPart {}
+    if dict.private_at == 0 || dict.private_size == 0 { return .Some(part) }
+    let start = base + dict.private_at.to_u64()
+    let end = start + dict.private_size.to_u64()
+    if end > data.len() { return .None }
+    let inner = read_cff_dict(data, start, end, true)?
+    part.default_width = (inner.default_width << 16).to_i32()
+    part.nominal_width = (inner.nominal_width << 16).to_i32()
+    if inner.subrs != 0 {
+        if inner.subrs < 0 { return .None }
+        let subrs = read_index(data, start + inner.subrs.to_u64())?
+        if !subrs.is_orderly(data, true, mut looked) { return .None }
+        part.subrs = .Index(subrs)
+        part.bias = subr_bias(subrs.count)
+    }
+    .Some(part)
+}
+
+/// The parts of a font with CIDs, and which glyph is in which.
+priv fn read_cff_parts(
+    data: [u8], base: u64, top: CffDict, count: u32, mut font: CharstringFont, mut looked: u64
+) -> Option<()> {
+    if top.parts <= 0 || top.part_select <= 0 { return .None }
+    let parts = read_index(data, base + top.parts.to_u64())?
+    if parts.count == 0 || parts.count > MOST_CFF_PARTS { return .None }
+    for i in 0..parts.count {
+        let (start, end) = index_piece(parts, data, i)?
+        let dict = read_cff_dict(data, start, end, false)?
+        if dict.scale.slant != 0 || part_units(top.scale, dict.scale) != top.scale.units { return .None }
+        // FreeType takes a part that says it has CIDs itself for a font of them, and doesn't look at its Private DICT
+        font.parts.push(if dict.has_cids { CharstringPart {} } else { read_cff_part(data, base, dict, mut looked)? })
+    }
+    let at = base + top.part_select.to_u64()
+    if at >= data.len() { return .None }
+    let of = Vec.filled<u8>(count.to_u64(), 0)
+    match data[at] {
+        0 => {
+            if data.len() - at - 1 < count.to_u64() { return .None }
+            for i in 0..count.to_u64() { of[i] = data[at + 1 + i] }
+        }
+        3 => {
+            let ranges = be16(data, at + 1)?
+            if ranges == 0 || at + 5 + ranges.to_u64() * 3 > data.len() { return .None }
+            // FreeType stops at the first range that a glyph is before the end of.
+            let from: u32 = be16(data, at + 3)?
+            let filled: u32 = from
+            for r in 0..ranges.to_u64() {
+                let which = data[at + 5 + r * 3]
+                let to = be16(data, at + 6 + r * 3)?
+                // Ranges that go back: too odd.
+                if to < from { return .None }
+                for i in filled..std.num.min(to, count) { of[i.to_u64()] = which }
+                filled = std.num.max(filled, std.num.min(to, count))
+                from = to
+            }
+        }
+        _ => return .None
+    }
+    font.part_of = of
+    .Some(())
+}
+
+/// The string number or CID of each glyph.
+priv fn read_charset(data: [u8], base: u64, offset: i64, count: u32) -> Option<Vec<u16>> {
+    let sids: Vec<u16> = Vec.with_capacity(count.to_u64())
+    if offset < 0 { return .None }
+    if offset <= 2 {
+        let most: u32 = match offset {
+            0 => 229
+            1 => 166
+            _ => 87
+        }
+        if count > most { return .None }
+        for i in 0..count.to_u64() {
+            sids.push(match offset {
+                0 => i.to_u16()
+                1 => EXPERT_CHARSET[i]
+                _ => EXPERT_SUBSET_CHARSET[i]
+            })
+        }
+        return .Some(sids)
+    }
+    let at = base + offset.to_u64()
+    if at >= data.len() { return .None }
+    let format = data[at]
+    at += 1
+    sids.push(0)
+    if format == 0 {
+        if data.len() - at < (count.to_u64() - 1) * 2 { return .None }
+        for i in 0..count.to_u64() - 1 { sids.push(be16(data, at + i * 2)?.to_u16()) }
+        return .Some(sids)
+    }
+    if format > 2 { return .None }
+    while sids.len() < count.to_u64() {
+        let first = be16(data, at)?
+        let more: u32 = 0
+        if format == 1 {
+            if at + 2 >= data.len() { return .None }
+            more = data[at + 2].to_u32()
+            at += 3
+        } else {
+            more = be16(data, at + 2)?
+            at += 4
+        }
+        if first + more > 0xFFFF { more = 0xFFFF - first }
+        for k in 0..=more {
+            if sids.len() >= count.to_u64() { break }
+            sids.push((first + k).to_u16())
+        }
+    }
+    .Some(sids)
+}
+
+priv fn sid_name(data: [u8], strings: CffIndex, sid: u32) -> NameSource {
+    if sid < 391 { return .Standard(sid.to_u16()) }
+    let .Some((start, end)) = index_piece(strings, data, sid - 391) else { return .None }
+    let length: u64 = 0
+    while start + length < end && data[start + length] != 0 { length += 1 }
+    .Bytes(start.to_u32(), length.to_u32())
+}
+
+/// The glyphs of the 256 codes, or nothing if there is no map.
+priv fn read_cff_encoding(data: [u8], base: u64, offset: i64, sids: Vec<u16>) -> Option<Vec<u32>> {
+    if offset < 0 { return .None }
+    let codes = Vec.filled<u32>(256, 0)
+    if offset <= 1 {
+        let by_sid = Vec.filled<u32>(391, NO_UNICODE)
+        for i in 0..sids.len() {
+            let sid = sids[i].to_u64()
+            if sid < 391 && by_sid[sid] == NO_UNICODE { by_sid[sid] = i.to_u32() }
+        }
+        let any = false
+        for code in 0u64..256 {
+            let sid = if offset == 0 { STANDARD_ENCODING_SIDS[code] } else { EXPERT_ENCODING_SIDS[code] }
+            let glyph = by_sid[sid.to_u64()]
+            if glyph != NO_UNICODE && glyph != 0 {
+                codes[code] = glyph
+                any = true
+            }
+        }
+        return .Some(if any { codes } else { [] })
+    }
+    let at = base + offset.to_u64()
+    if at + 2 > data.len() { return .None }
+    let format = data[at]
+    let count = data[at + 1].to_u64()
+    at += 2
+    let used: u64 = 0
+    match format & 0x7F {
+        0 => {
+            if at + count > data.len() { return .None }
+            for i in 0..count {
+                if i + 1 < sids.len() { codes[data[at + i].to_u64()] = i.to_u32() + 1 }
+            }
+            used = count + 1
+            at += count
+        }
+        1 => {
+            let glyph: u64 = 1
+            if at + count * 2 > data.len() { return .None }
+            for _ in 0..count {
+                let first = data[at].to_u64()
+                let more = data[at + 1].to_u64()
+                at += 2
+                used = std.num.max(used, more + 1)
+                for code in first..first + more + 1 {
+                    if code < 256 && glyph < sids.len() { codes[code] = glyph.to_u32() }
+                    glyph += 1
+                }
+            }
+        }
+        _ => return .None
+    }
+    if format & 0x80 != 0 {
+        if at >= data.len() { return .None }
+        let more = data[at].to_u64()
+        if at + 1 + more * 3 > data.len() { return .None }
+        for i in 0..more {
+            let code = data[at + 1 + i * 3].to_u64()
+            let sid = be16(data, at + 2 + i * 3)?
+            if first_with_sid(sids, sid.to_u16()) is .Some(glyph) { codes[code] = glyph }
+        }
+    }
+    .Some(if used > 0 { codes } else { [] })
+}
+
+priv fn first_with_sid(sids: Vec<u16>, sid: u16) -> Option<u32> {
+    for i in 0..sids.len() {
+        if sids[i] == sid { return .Some(i.to_u32()) }
+    }
+    .None
+}

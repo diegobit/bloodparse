@@ -1,0 +1,121 @@
+/// Our own PDF reader: a file's pages without PDFium. A page that it doesn't fully understand is a `Refusal`.
+namespace bloodparse;
+
+pub struct OwnReader {
+    file: PdfFile
+    pages: Vec<FilePage>
+    fonts: DocumentFonts = DocumentFonts {}
+    /// Read when the first page asks for them.
+    priv labels: Option<PageLabels> = .None
+    priv tags: Option<TagTree> = .None
+    priv right_to_left: Option<bool> = .None
+}
+
+pub fn OwnReader.open(move data: Vec<u8>, password: Option<str>) -> OwnReader fails { Refusal } {
+    let file = PdfFile.open_with(move data, password)?
+    let pages = file.pages()?
+    OwnReader { file: move file, pages: move pages }
+}
+
+/// What page `index`, counted from 0, draws.
+pub fn OwnReader.draw(mut r: OwnReader, index: u64) -> DrawnPage needs { std.sys.Fs } fails { Refusal } {
+    if index >= r.pages.len() { fail .Damaged }
+    let page = r.pages[index]
+    match try draw_page(mut r.file, mut r.fonts, page) {
+        .Ok(drawn) => drawn
+        .Err(e) => {
+            // which fonts this machine has is looked up only for a file that lacks one
+            if !r.file.installed.is_wanted { fail e }
+            r.file.installed.read()
+            r.fonts.refused.clear()
+            draw_page(mut r.file, mut r.fonts, page)?
+        }
+    }
+}
+
+/// The characters of page `index`, counted from 0, and what the page draws.
+fn OwnReader.drawn_letters(mut r: OwnReader, index: u64) -> (DrawnPage, PageLetters) needs { std.sys.Fs } fails { Refusal } {
+    if index >= r.pages.len() { fail .Damaged }
+    let drawn = r.draw(index)?
+    if r.is_right_to_left()? { drawn.right_to_left = true }
+    let letters = page_letters(mut drawn, r.fonts.fonts)?
+    (move drawn, move letters)
+}
+
+priv fn OwnReader.is_right_to_left(mut r: OwnReader) -> bool fails { Refusal } {
+    if r.right_to_left is .Some(known) { return known }
+    let answer = r.file.reads_right_to_left()?
+    r.right_to_left = .Some(answer)
+    answer
+}
+
+/// The characters of page `index`, counted from 0.
+pub fn OwnReader.letters(mut r: OwnReader, index: u64) -> PageLetters needs { std.sys.Fs } fails { Refusal } {
+    let (_, letters) = r.drawn_letters(index)?
+    letters
+}
+
+/// Page `index`, counted from 0, as `extract_page_with` gives it. That function says what each step is for. `with_complexity`
+/// also judges whether it needs OCR.
+fn OwnReader.page(mut r: OwnReader, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
+    if index >= r.pages.len() { fail .Damaged }
+    let from = r.pages[index]
+    r.file.check_fields(from)?
+    let (drawn, letters) = r.drawn_letters(index)?
+    let turns = if drawn.rotation == 0 { 0u8 } else { own_upright_turns(drawn, letters)? }
+    if turns != 0 {
+        // the order of the text can depend on how the page is turned
+        drawn.rotation = (drawn.rotation + turns.to_i32()) % 4
+        letters = page_letters(mut drawn, r.fonts.fonts)?
+    }
+    let view = r.file.page_view(from, turns)?
+    let g = view.geometry
+    let number = index + 1
+
+    let links = if options.links { r.file.page_links(from, view)? } else { [] }
+    let paths = own_page_paths(drawn, view)?
+    // left out where PDFium's side leaves them out, as underlines decide which texts are joined
+    let graphics = if options.graphics { paths.graphics } else { [] }
+    let struct_nodes: Vec<StructNode> = []
+    if options.struct_nodes {
+        if r.tags.is_none() { r.tags = .Some(r.file.tag_tree(r.pages.len())?) }
+        if r.tags is .Some(_) {
+            let tags = r.tags.take()
+            if move tags is .Some(t) {
+                let nodes = try t.page_nodes(mut r.file, from, own_marked_boxes(drawn, view))
+                r.tags = .Some(move t)
+                struct_nodes = nodes?
+            }
+        }
+    }
+    let counts = letters.counts()
+    let image_refs = if options.image_refs { own_image_refs(drawn, view, counts, number) } else { [] }
+
+    let text = options.text
+    let extra_words = !text.emit_word_boxes && (has_text_lines(graphics) || !links.is_empty())
+    if extra_words { text.emit_word_boxes = true }
+    let own = r.fonts.own_letters(drawn, move letters, g.view)?
+    own.image_rules = own_image_rules(drawn, view)
+    let overhang: Vec<Rect> = []
+    let items = page_text_items(.Own(move own), g, r.is_right_to_left()?, .Some(paths.rules), text, mut overhang)
+    finish_items(mut items, links, graphics, extra_words)
+
+    if r.labels.is_none() { r.labels = .Some(r.file.page_labels()?) }
+    let label: Option<str> = .None
+    if r.labels is .Some(l) { label = l.label(mut r.file, index)? }
+    let page = Page {
+        page_number: number
+        auto_upright_turns: turns
+        page_label: label
+        page_width: g.width
+        page_height: g.height
+        text_items: items
+        formula_overhang: overhang
+        graphics
+        struct_nodes
+        image_refs
+    }
+    let complexity: Option<PageComplexity> = .None
+    if with_complexity { complexity = .Some(own_complexity(mut r.file, from, drawn, view, counts, page)?) }
+    (ExtractedPage { page, flattened: false, geometry: g }, complexity)
+}

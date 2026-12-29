@@ -1,0 +1,357 @@
+/// The paths and clips of a page as our own reader notes them: their points, boxes and which clips are rectangles.
+/// Ported from PDFium's cpdf_streamcontentparser.cpp, cpdf_pathobject.cpp, cpdf_clippath.cpp and cfx_path.cpp.
+namespace bloodparse;
+
+/// A path that is being built, with the point where its part started and the last one.
+struct OpenPath {
+    points: Vec<Segment> = []
+    start_x: f32 = 0.0
+    start_y: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+/// Two opposite corners of a rectangle.
+@derive(Copy)
+struct TwoCorners { a: (f32, f32), b: (f32, f32) }
+
+/// C++'s `std::min`, for its way with NaN.
+@inline
+fn smaller_float(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+/// C++'s `std::max`.
+@inline
+fn larger_float(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// `m` first, then `then`: PDFium's `m * then`, each sum in its order.
+@inline
+fn Matrix.followed_by(m: Matrix, then: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * then.a + m.b * then.c
+        b: m.a * then.b + m.b * then.d
+        c: m.c * then.a + m.d * then.c
+        d: m.c * then.b + m.d * then.d
+        e: m.e * then.a + m.f * then.c + then.e
+        f: m.e * then.b + m.f * then.d + then.f
+    }
+}
+
+/// The box around `r` once `m` has moved it, y up on both sides: PDFium's `TransformRect`.
+fn Matrix.moved_box(m: Matrix, r: RectF) -> RectF {
+    let (x, y) = m.apply(r.left, r.top)
+    let b = RectF { left: x, bottom: y, right: x, top: y }
+    b.take_in(m.apply(r.left, r.bottom))
+    b.take_in(m.apply(r.right, r.top))
+    b.take_in(m.apply(r.right, r.bottom))
+    b
+}
+
+@inline
+fn RectF.take_in(mut r: RectF, p: (f32, f32)) {
+    r.left = smaller_float(r.left, p.0)
+    r.bottom = smaller_float(r.bottom, p.1)
+    r.right = larger_float(r.right, p.0)
+    r.top = larger_float(r.top, p.1)
+}
+
+/// The box with its edges the right way round.
+priv fn RectF.righted(r: RectF) -> RectF {
+    let out = r
+    if r.left > r.right {
+        out.left = r.right
+        out.right = r.left
+    }
+    if r.bottom > r.top {
+        out.bottom = r.top
+        out.top = r.bottom
+    }
+    out
+}
+
+/// The box made larger by `by` on each side.
+fn RectF.widened(r: RectF, by: f32) -> RectF {
+    let o = r.righted()
+    RectF { left: o.left - by, bottom: o.bottom - by, right: o.right + by, top: o.top + by }
+}
+
+/// What two boxes share, an empty box if nothing: PDFium's `Intersect`.
+fn RectF.cut_to(r: RectF, other: RectF) -> RectF {
+    let (a, b) = (r.righted(), other.righted())
+    let c = RectF {
+        left: larger_float(a.left, b.left)
+        bottom: larger_float(a.bottom, b.bottom)
+        right: smaller_float(a.right, b.right)
+        top: smaller_float(a.top, b.top)
+    }
+    if c.left > c.right || c.bottom > c.top { RectF {} } else { c }
+}
+
+/// Whether the rectangle holds all of `r`.
+fn TwoCorners.holds(t: TwoCorners, r: RectF) -> bool {
+    let a = RectF { left: t.a.0, bottom: t.a.1, right: t.b.0, top: t.b.1 }.righted()
+    let b = r.righted()
+    b.left >= a.left && b.right <= a.right && b.bottom >= a.bottom && b.top <= a.top
+}
+
+/// Adds a point: PDFium's `AddPathPoint`.
+fn OpenPath.add(mut p: OpenPath, x: f32, y: f32, kind: i32) {
+    let n = p.points.len()
+    let follows_move = n > 0 && !p.points[n - 1].close && p.points[n - 1].kind == SEG_MOVE
+    if kind == SEG_MOVE && follows_move && p.x == x && p.y == y { return }
+    p.x = x
+    p.y = y
+    if kind == SEG_MOVE {
+        p.start_x = x
+        p.start_y = y
+        if follows_move {
+            p.points[n - 1].x = x
+            p.points[n - 1].y = y
+            return
+        }
+    } else if n == 0 {
+        return
+    }
+    p.points.push(Segment { kind, x, y, close: false })
+}
+
+fn OpenPath.add_last(mut p: OpenPath, x: f32, y: f32) {
+    p.x = x
+    p.y = y
+    if p.points.is_empty() { return }
+    p.points.push(Segment { kind: SEG_LINE, x, y, close: true })
+}
+
+fn OpenPath.add_curve(mut p: OpenPath, a: (f32, f32), b: (f32, f32), c: (f32, f32)) {
+    p.add(a.0, a.1, SEG_CURVE)
+    p.add(b.0, b.1, SEG_CURVE)
+    p.add(c.0, c.1, SEG_CURVE)
+}
+
+fn OpenPath.add_box(mut p: OpenPath, x: f32, y: f32, w: f32, h: f32) {
+    p.add(x, y, SEG_MOVE)
+    p.add(x + w, y, SEG_LINE)
+    p.add(x + w, y + h, SEG_LINE)
+    p.add(x, y + h, SEG_LINE)
+    p.add_last(x, y)
+}
+
+fn OpenPath.close(mut p: OpenPath) {
+    let n = p.points.len()
+    if n == 0 { return }
+    if p.start_x != p.x || p.start_y != p.y {
+        p.add_last(p.start_x, p.start_y)
+    } else {
+        p.points[n - 1].close = true
+    }
+}
+
+/// The five points that PDFium makes of a box.
+fn box_points(r: RectF) -> [Segment; 5] {
+    [
+        Segment { kind: SEG_MOVE, x: r.left, y: r.bottom, close: false }
+        Segment { kind: SEG_LINE, x: r.left, y: r.top, close: false }
+        Segment { kind: SEG_LINE, x: r.right, y: r.top, close: false }
+        Segment { kind: SEG_LINE, x: r.right, y: r.bottom, close: false }
+        Segment { kind: SEG_LINE, x: r.left, y: r.bottom, close: true }
+    ]
+}
+
+/// The box around points: PDFium's `GetBoundingBox`.
+fn points_box(points: [Segment]) -> RectF {
+    if points.len() == 0 { return RectF {} }
+    let r = RectF { left: points[0].x, bottom: points[0].y, right: points[0].x, top: points[0].y }
+    for i in 1..points.len() { r.take_in((points[i].x, points[i].y)) }
+    r
+}
+
+priv fn is_same_float(a: f32, b: f32) -> bool {
+    let d = (a - b).to_f64()
+    d < 0.0001 && d > -0.0001
+}
+
+priv fn is_same_point(a: Segment, b: Segment) -> bool { is_same_float(a.x, b.x) && is_same_float(a.y, b.y) }
+
+priv fn is_aslant(a: Segment, b: Segment) -> bool { !is_same_float(a.x, b.x) && !is_same_float(a.y, b.y) }
+
+/// Two opposite corners if the path is one upright rectangle: PDFium's `GetRectOppositeCorner`.
+fn rectangle_corners(points: [Segment]) -> Option<TwoCorners> {
+    let n = points.len()
+    if n < 4 { return .None }
+    if n > 5 || (n == 5 && !is_same_point(points[0], points[4])) {
+        let tidy = tidy_rectangle(points)
+        return corners_of(tidy)
+    }
+    corners_of(points)
+}
+
+priv fn corners_of(p: [Segment]) -> Option<TwoCorners> {
+    let n = p.len()
+    if n != 4 && n != 5 { return .None }
+    if n == 4 && !p[3].close { return .None }
+    if n == 5 && !is_same_point(p[0], p[4]) { return .None }
+    if is_same_point(p[0], p[2]) || is_same_point(p[1], p[3]) { return .None }
+    for i in 1..n {
+        if p[i].kind != SEG_LINE { return .None }
+    }
+    if is_aslant(p[1], p[0]) || is_aslant(p[2], p[1]) || is_aslant(p[3], p[2]) || is_aslant(p[0], p[3]) { return .None }
+    .Some(TwoCorners { a: (p[0].x, p[0].y), b: (p[2].x, p[2].y) })
+}
+
+/// Whether `b` lies between `a` and `c` on an upright or level line.
+priv fn is_on_the_way(a: Segment, b: Segment, c: Segment) -> bool {
+    if is_same_float(a.y, b.y) && is_same_float(b.y, c.y) { return (a.x < b.x && b.x < c.x) || (a.x > b.x && b.x > c.x) }
+    if is_same_float(a.x, b.x) && is_same_float(b.x, c.x) { return (a.y < b.y && b.y < c.y) || (a.y > b.y && b.y > c.y) }
+    false
+}
+
+/// The points without those that a rectangle doesn't need, none if too many are left: PDFium's `GetNormalizedPoints`.
+priv fn tidy_rectangle(points: [Segment]) -> Vec<Segment> {
+    let n = points.len()
+    let wanted: u64 = if is_same_point(points[0], points[n - 1]) { 5 } else { 4 }
+    if wanted == 4 && !points[n - 1].close { return [] }
+    let out: Vec<Segment> = [points[0]]
+    for i in 1..n {
+        if out.len() + (n - i) == wanted {
+            for k in i..n { out.push(points[k]) }
+            break
+        }
+        let p = points[i]
+        let last = out[out.len() - 1]
+        if p.kind == SEG_LINE && !last.close {
+            if !p.close {
+                if is_same_point(p, last) { continue }
+                if i + 1 < n && points[i + 1].kind == SEG_LINE && is_on_the_way(last, p, points[i + 1]) { continue }
+            } else if i + 1 == n {
+                if is_same_point(p, last) || is_on_the_way(last, p, points[0]) {
+                    out[out.len() - 1].close = true
+                    continue
+                }
+            }
+        }
+        if out.len() >= wanted { return [] }
+        out.push(p)
+    }
+    out
+}
+
+/// C's `hypotf`.
+priv fn length_of(x: f32, y: f32) -> f32 {
+    if x.is_infinite() || y.is_infinite() { return std.f32.INFINITY }
+    let (a, b) = (x.to_f64(), y.to_f64())
+    (a * a + b * b).sqrt().to_f32()
+}
+
+/// The box around a stroked path, which PDFium makes too large by half the width: its `GetBoundingBoxForStrokePath`.
+fn stroke_box(points: [Segment], width: f32) -> RectF {
+    let r = RectF { left: 100000.0, bottom: 100000.0, right: -100000.0, top: -100000.0 }
+    let n = points.len()
+    let i: u64 = 0
+    while i < n {
+        if points[i].kind == SEG_MOVE {
+            if i + 1 == n {
+                if points[i].close { r.take_in((points[i].x, points[i].y)) }
+                break
+            }
+            add_line_end(mut r, points[i + 1], points[i], width)
+        } else {
+            if points[i].kind == SEG_CURVE && !points[i].close && i + 2 < n {
+                r.take_in((points[i].x, points[i].y))
+                r.take_in((points[i + 1].x, points[i + 1].y))
+                i += 2
+            }
+            // no path starts with anything but a move
+            if i == 0 { break }
+            if i + 1 == n || points[i + 1].kind == SEG_MOVE {
+                add_line_end(mut r, points[i - 1], points[i], width)
+            } else {
+                add_line_joint(mut r, points[i - 1], points[i], points[i + 1], width)
+            }
+        }
+        i += 1
+    }
+    r
+}
+
+/// Takes in the end `b` of a line from `a`: PDFium's `UpdateLineEndPoints`.
+priv fn add_line_end(mut r: RectF, a: Segment, b: Segment, w: f32) {
+    if a.x == b.x {
+        if a.y == b.y {
+            r.take_in((b.x + w, b.y + w))
+            r.take_in((b.x - w, b.y - w))
+            return
+        }
+        let y = if b.y < a.y { b.y - w } else { b.y + w }
+        r.take_in((b.x + w, y))
+        r.take_in((b.x - w, y))
+        return
+    }
+    if a.y == b.y {
+        let x = if b.x < a.x { b.x - w } else { b.x + w }
+        r.take_in((x, b.y + w))
+        r.take_in((x, b.y - w))
+        return
+    }
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let len = length_of(dx, dy)
+    let x = b.x + w * dx / len
+    let y = b.y + w * dy / len
+    let across = w * dy / len
+    let up = w * dx / len
+    r.take_in((x - across, y + up))
+    r.take_in((x + across, y - up))
+}
+
+/// A line through two points as PDFium has it: how steep it is, where it crosses the y axis, and how far the edge of a stroke is
+/// above it.
+@derive(Copy)
+priv struct SlantedLine { steep: f32 = 0.0, crosses: f32 = 0.0, reach: f32 = 0.0 }
+
+@inline
+priv fn SlantedLine.at(l: SlantedLine, x: f32) -> f32 { l.steep * x + l.crosses }
+
+/// Takes in the joint of the lines from `a` to `b` and on to `c`: PDFium's `UpdateLineJoinPoints`.
+priv fn add_line_joint(mut r: RectF, a: Segment, b: Segment, c: Segment, w: f32) {
+    let near: f32 = 0.05
+    let first_upright = (a.x - b.x).abs() < near
+    let second_upright = (b.x - c.x).abs() < near
+    if first_upright && second_upright {
+        let y = b.y + w * (if b.y > a.y { 1.0 } else { -1.0 })
+        r.take_in((b.x + w, y))
+        r.take_in((b.x - w, y))
+        return
+    }
+    let first = SlantedLine {}
+    let second = SlantedLine {}
+    if !first_upright {
+        let (dx, dy) = (a.x - b.x, a.y - b.y)
+        first.steep = (b.y - a.y) / (b.x - a.x)
+        first.crosses = b.y - first.steep * b.x
+        first.reach = (w * length_of(dx, dy) / dx).abs()
+    }
+    if !second_upright {
+        let (dx, dy) = (c.x - b.x, c.y - b.y)
+        second.steep = dy / dx
+        second.crosses = b.y - second.steep * b.x
+        second.reach = (w * length_of(dx, dy) / dx).abs()
+    }
+    if first_upright {
+        let x = if c.x < a.x { a.x + w } else { a.x - w }
+        let y = if a.y < second.at(a.x) { second.at(x) + second.reach } else { second.at(x) - second.reach }
+        r.take_in((x, y))
+        return
+    }
+    if second_upright {
+        let x = if a.x < c.x { c.x + w } else { c.x - w }
+        let y = if c.y < first.at(c.x) { first.at(x) + first.reach } else { first.at(x) - first.reach }
+        r.take_in((x, y))
+        return
+    }
+    if (first.steep - second.steep).abs() < near {
+        if (b.x > a.x) == (c.x > b.x) { add_line_end(mut r, b, c, w) } else { add_line_end(mut r, a, b, w) }
+        return
+    }
+    let outer_first = if c.y < first.at(c.x) { first.crosses + first.reach } else { first.crosses - first.reach }
+    let outer_second = if a.y < second.at(a.x) { second.crosses + second.reach } else { second.crosses - second.reach }
+    let x = (outer_second - outer_first) / (first.steep - second.steep)
+    r.take_in((x, first.steep * x + outer_first))
+}

@@ -1,0 +1,96 @@
+/// What our own reader says of a whole document: its page labels, the programs that made it, and which way it reads. Ported from
+/// PDFium's cpdf_pagelabel.cpp and cpdf_viewerpreferences.cpp.
+namespace bloodparse;
+
+/// The labels of a document's pages.
+pub struct PageLabels {
+    /// `.None` in a document without labels.
+    priv ranges: Option<NumberTree> = .None
+}
+
+pub fn PdfFile.page_labels(mut f: PdfFile) -> PageLabels fails { Refusal } {
+    let catalog = f.catalog()?
+    let root = f.dict_for(catalog, b"PageLabels")?
+    if root.is_null() { return PageLabels {} }
+    let ranges = f.number_tree(root)?
+    // PDFium then takes the number it says for the start of a range
+    if !ranges.ends_right { fail .Damaged }
+    PageLabels { ranges: .Some(move ranges) }
+}
+
+/// The label of page `index`, counted from 0: `read_page_label`.
+pub fn PageLabels.label(l: PageLabels, mut f: PdfFile, index: u64) -> Option<str> fails { Refusal } {
+    let .Some(ranges) = l.ranges else { return .None }
+    let place = ranges.at_or_before(index.to_i32())
+    let range: PdfValue = if place is .Some(i) { f.resolve(ranges.values[i])? } else { .Null }
+    if !range.is_dict() { return .Some("${index + 1}") }
+    let first = ranges.keys[place ?? 0]
+    f.check_length(range, b"P", most_text_on_each(f.page_count, LONG_LABEL))?
+    let out = f.text_for(range, b"P")?
+    let number = index.to_i64() - first.to_i64() + f.whole_or(range, b"St", 1)?.to_i64()
+    let style = f.string_for(range, b"S")?
+    if style.len() == 1 { out.push(label_number(number, style[0])?) }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv const ROMAN: [(i64, str); 13] = [
+    (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")
+]
+
+priv fn label_number(number: i64, style: u8) -> str fails { Refusal } {
+    if number > 0x7FFFFFFF || number < -0x80000000 { fail .Damaged }
+    if style == 'D' { return "$number" }
+    let out = ""
+    if style == 'R' || style == 'r' {
+        let n = number % 1_000_000
+        for r in ROMAN {
+            while n >= r.0 {
+                out.push(r.1)
+                n -= r.0
+            }
+        }
+    } else if style == 'A' || style == 'a' {
+        if number < 0 { fail .Damaged }
+        if number == 0 { return "" }
+        let letter = [('a' + ((number - 1) % 26).to_u8())]
+        let one = std.text.from_utf8_lossy(letter)
+        for _ in 0..((number - 1) / 26 + 1) % 1000 { out.push(one) }
+    }
+    if style == 'R' || style == 'A' { std.text.ascii_upper_str(out) } else { out }
+}
+
+/// Whether the document asks to be shown right to left: `reads_right_to_left`.
+pub fn PdfFile.reads_right_to_left(mut f: PdfFile) -> bool fails { Refusal } {
+    let catalog = f.catalog()?
+    let wishes = f.dict_for(catalog, b"ViewerPreferences")?
+    f.says(wishes, b"Direction", b"R2L")?
+}
+
+/// What the document says of itself under `key`, such as the program that made it: `info_text`.
+pub fn PdfFile.info_text(mut f: PdfFile, key: [u8]) -> Option<str> fails { Refusal } {
+    let .Ref(n) = f.trailer_entry(b"Info") else { return .None }
+    let info = f.object(n)?
+    if !info.is_dict() { return .None }
+    let text = f.text_for(info, key)?
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// The place of each page by the number of its object, in the order of those numbers.
+pub struct PageNumbers { priv all: Vec<(u32, u32)> }
+
+pub fn PageNumbers.of(pages: [FilePage]) -> PageNumbers {
+    let all: Vec<(u32, u32)> = []
+    for i in 0..pages.len() { all.push((pages[i].number, i.to_u32())) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    PageNumbers { all: move all }
+}
+
+/// The place of the page that is object `number`.
+fn PageNumbers.find(p: PageNumbers, number: u32) -> Option<u32> {
+    let (low, high) = (0u64, p.all.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if p.all[mid].0 < number { low = mid + 1 } else { high = mid }
+    }
+    if low < p.all.len() && p.all[low].0 == number { .Some(p.all[low].1) } else { .None }
+}

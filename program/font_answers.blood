@@ -1,0 +1,215 @@
+/// Whether everything that the steps after the reader may ask of a page's letters and fonts has the same answer from our own
+/// reader as from PDFium. The characters themselves are compared in letters_dump.blood.
+///
+/// The names of glyphs and encodings show in no character, but `FontTable.decode` puts text right by them.
+namespace bloodparse;
+
+/// What is asked twice, once of each reader.
+priv struct AnswerCheck {
+    /// The place of the character that a question is about.
+    index: u64 = 0
+    found: Vec<LetterDifference> = []
+    /// The questions that differ already, as each of a page's letters may show the same fault.
+    fields: Set<str> = Set.new()
+}
+
+priv fn AnswerCheck.same(mut c: AnswerCheck, field: str, ours: str, pdfium: str) {
+    if ours == pdfium || !c.fields.insert(field.clone()) { return }
+    c.found.push(LetterDifference { index: c.index, field: field.clone(), ours: plain_answer(ours), pdfium: plain_answer(pdfium), around: "" })
+}
+
+/// Without what Blood writes around a value that may be missing.
+priv fn plain_answer(s: str) -> str {
+    if s == "Option.None" { return "none" }
+    let before = "Option.Some { value: "
+    if s.starts_with(before) { s[before.len()..s.len() - 2].clone() } else { s.clone() }
+}
+
+/// A number that doesn't show whether there is one, as no step tells the two apart.
+priv fn text_or_none(x: Option<str>) -> str { if x is .Some(s) { s.clone() } else { "" } }
+
+/// The tables of the fonts' own programs from glyphs to characters, by the checksum of the program: a book has the same on
+/// each page.
+pub struct ProgramTables { tables: Map<u32, Option<Map<u32, u32>>> = Map.new() }
+
+/// The character that the program's own table gives the glyph of `code`, as `char_in_font` looks it up.
+priv fn ProgramTables.char_of(mut t: ProgramTables, font: FontH, mut sum: Option<u32>, code: u32) -> Option<u32> needs { Pdfium } {
+    let glyph = Pdfium.font_glyph_index(font, code)
+    if glyph < 0 { return .None }
+    if sum.is_none() {
+        let data = font_program_bytes(font) ?? []
+        let s = std.hash.crc32c(data)
+        if !t.tables.contains(s) { t.tables.insert(s, if data.is_empty() { .None } else { reverse_cmap(data) }) }
+        sum = .Some(s)
+    }
+    let .Some(s) = sum else { return .None }
+    let .Some(found) = t.tables.get_view(s) else { return .None }
+    let .Some(chars) = found else { return .None }
+    chars.lookup(glyph.to_u32())
+}
+
+/// The first differences of a page. `ours` and `text` have the same characters. A refusal is one that a parse meets only here.
+fn answer_differences(mut r: OwnReader, i: u64, drawn: DrawnPage, ours: PageLetters, page: PageH, text: TextH, mut programs: ProgramTables) -> Vec<LetterDifference> needs { Pdfium, GlyphShapes } fails { Refusal } {
+    let view = r.file.page_view(r.pages[i], 0)?
+    let g = view.geometry
+    let chars = ours.chars.clone()
+    let its_chars = read_chars(text)
+    let own = r.fonts.own_letters(drawn, ours.clone(), g.view)?
+    own.image_rules = own_image_rules(drawn, view)
+    let a: LetterSource = .Own(move own)
+    let listed = ListedPage.of(page)
+    let b: LetterSource = .Pdfium(listed.clone(), text)
+    let c = AnswerCheck {}
+    let (table, its_table) = (a.font_table(), b.font_table())
+    let (cache, its_cache) = (MetaCache {}, MetaCache {})
+    let (clips, its_clips) = (a.clips(), b.clips())
+    // for each of our fonts, PDFium's
+    let pairs: Map<u64, u64> = Map.new()
+    let its_pairs: Map<u64, u64> = Map.new()
+    let asked: Set<(u64, u32)> = Set.new()
+    let sums: Map<u64, Option<u32>> = Map.new()
+    let fonts: Vec<Option<u64>> = []
+    let its_fonts: Vec<Option<u64>> = []
+    let codes: Vec<u32> = []
+    let code_places: Map<u32, u32> = Map.new()
+    let objects: Set<u64> = Set.new()
+    for k in 0..chars.len() {
+        c.index = k
+        let (x, y) = (chars[k], its_chars[k])
+        let font = a.font_of(mut table, k, x.object)
+        let its = b.font_of(mut its_table, k, y.object)
+        fonts.push(font)
+        its_fonts.push(its)
+        // nobody asks where a made-up letter stands
+        if !x.is_generated() {
+            c.same("matrix", "${a.matrix(k)}", "${b.matrix(k)}")
+            // PDFium takes it from the C library, and some of these round its last digit wrongly
+            if !is_same_angle(a.angle(k), b.angle(k), 6.3) { c.same("angle", "${a.angle(k)}", "${b.angle(k)}") }
+        }
+        if a.code_place(k) is .Some(place) && !code_places.contains(x.code) {
+            code_places.insert(x.code, place)
+            codes.push(x.code)
+        }
+        if x.object == 0 { continue }
+        load_meta(mut cache, mut table, a, k, x.object)
+        load_meta(mut its_cache, mut its_table, b, k, y.object)
+        if objects.insert(x.object) {
+            c.same_meta(cache.meta, its_cache.meta)
+            c.same("clip", clip_text(clips, x.object), clip_text(its_clips, y.object))
+        }
+        let (.Some(f), .Some(h)) = (font, its) else {
+            c.same("font", "$font", "$its")
+            continue
+        }
+        if !pairs.contains(f) && !its_pairs.contains(h) {
+            pairs.insert(f, h)
+            its_pairs.insert(h, f)
+            c.same_font(table.fonts[f], its_table.fonts[h])
+        }
+        c.same("font", "${pairs.lookup(f)}", "${Option<u64>.Some(h)}")
+        // asked only of a font without a base name
+        if table.fonts[f].base_name.is_none() || its_table.fonts[h].base_name.is_none() {
+            c.same("shown_font_name", text_or_none(a.shown_font_name(k)), text_or_none(b.shown_font_name(k)))
+        }
+        if x.is_generated() || !asked.insert((f, x.code)) { continue }
+        let .Pdfium(handle) = its_table.fonts[h].glyphs else { continue }
+        let own_font = drawn.runs[x.object - 1].font
+        r.fonts.see(own_font, x.code)?
+        c.same("glyph_name", text_or_none(r.fonts.glyph_name(own_font, x.code)), text_or_none(its_table.fonts[h].glyphs.name(x.code)))
+        c.same("glyph_index", "${r.fonts.glyph_number(own_font, x.code)}", "${Pdfium.font_glyph_index(handle, x.code)}")
+        let sum = sums.lookup(h) ?? .None
+        let its_char = programs.char_of(handle, mut sum, x.code)
+        sums.insert(h, sum)
+        c.same("glyph_char", "${r.fonts.glyph_char(own_font, x.code)}", "$its_char")
+    }
+    // a run that goes on in another font asks its first one for the width of the other's codes
+    for (f, h) in pairs.entries() {
+        for code in codes {
+            let place = code_places.lookup(code)
+            c.index = 0
+            c.same("width", "${code} ${table.advance(.Some(f), code, place, 1.0)}", "${code} ${its_table.advance(.Some(h), code, .None, 1.0)}")
+        }
+    }
+    let garbage = garbage_fonts(chars, fonts)
+    let its_garbage = garbage_fonts(its_chars, its_fonts)
+    for k in 0..chars.len() {
+        if chars[k].is_generated() { continue }
+        c.index = k
+        c.same("repaired text", "${table.decode(fonts[k], garbage, false, chars[k], chars[k].unicode)}", "${its_table.decode(its_fonts[k], its_garbage, false, its_chars[k], its_chars[k].unicode)}")
+    }
+    let (spaces, its_spaces) = (a.dropped_spaces(), DroppedSpaces {})
+    read_dropped_spaces(mut its_spaces, listed, g.view)
+    c.index = 0
+    c.same("dropped_spaces", spaces_text(spaces), spaces_text(its_spaces))
+    let is_right_to_left = drawn.right_to_left
+    let (overhang, its_overhang): (Vec<Rect>, Vec<Rect>) = ([], [])
+    let items = page_text_items(move a, g, is_right_to_left, .Some([]), ExtractOptions {}, mut overhang)
+    let its_items = page_text_items(move b, g, is_right_to_left, .Some([]), ExtractOptions {}, mut its_overhang)
+    c.same("items", "${items.len()}", "${its_items.len()}")
+    for k in 0..std.num.min(items.len(), its_items.len()) {
+        c.index = k
+        let its_item = its_items[k].clone()
+        if is_same_angle(items[k].rotation, its_item.rotation, 360.0) { its_item.rotation = items[k].rotation }
+        let (x, y) = item_parts(items[k], its_item)
+        // equal ones end up with the same part
+        c.same("item", x, y)
+    }
+    for d in mut c.found { d.around = text_around(its_chars, if d.field == "item" { 0 } else { d.index }) }
+    c.found
+}
+
+priv fn AnswerCheck.same_meta(mut c: AnswerCheck, a: ObjTextMeta, b: ObjTextMeta) {
+    c.same("font_name", "${a.font_name}", "${b.font_name}")
+    c.same("font_flags", "${a.font_flags}", "${b.font_flags}")
+    c.same("font_weight", "${a.font_weight}", "${b.font_weight}")
+    c.same("meta.font_size", "${a.font_size}", "${b.font_size}")
+    c.same("font_ascent", "${a.font_ascent}", "${b.font_ascent}")
+    c.same("font_descent", "${a.font_descent}", "${b.font_descent}")
+    c.same("font_em_metrics", "${a.font_em_metrics}", "${b.font_em_metrics}")
+    c.same("scale_y", "${a.scale_y}", "${b.scale_y}")
+    c.same("font_is_embedded", "${a.font_is_embedded}", "${b.font_is_embedded}")
+    c.same("font_name_is_buggy", "${a.font_name_is_buggy}", "${b.font_name_is_buggy}")
+    c.same("may_be_symbols", "${a.may_be_symbols}", "${b.may_be_symbols}")
+    c.same("fill_color", "${a.fill_color}", "${b.fill_color}")
+    c.same("stroke_color", "${a.stroke_color}", "${b.stroke_color}")
+    c.same("mcid", "${a.mcid}", "${b.mcid}")
+    c.same("font_space_width", "${a.font_space_width}", "${b.font_space_width}")
+}
+
+priv fn AnswerCheck.same_font(mut c: AnswerCheck, a: PdfFont, b: PdfFont) needs { Pdfium } {
+    c.same("base_font", "${a.base_name}", "${b.base_name}")
+    c.same("font_type", "${a.kind}", "${b.kind}")
+    c.same("embedded", "${a.embedded}", "${b.embedded}")
+    c.same("space_width", "${a.space_width}", "${b.space_width}")
+    c.same("em_metrics", "${a.em_metrics}", "${b.em_metrics}")
+    c.same("has_unicode", "${a.glyphs.has_unicode()}", "${b.glyphs.has_unicode()}")
+    c.same("encoding", a.glyphs.encoding(), b.glyphs.encoding())
+}
+
+/// Whether all clips of a letter were understood isn't compared, as nobody asks that of text.
+priv fn clip_text(c: ObjectClips, object: u64) -> str {
+    if c.bounds.lookup(object) is .Some(b) { "${b.left} ${b.bottom} ${b.right} ${b.top}" } else { "none" }
+}
+
+/// Whether two angles are the same but for their last digits, which depend on the C library that PDFium runs with. The signs of
+/// zeros have to be equal.
+priv fn is_same_angle(a: f32, b: f32, whole_turn: f32) -> bool { a.to_bits() == b.to_bits() || (a != b && (a - b).abs() <= whole_turn * 2e-7) }
+
+/// The first part of two items that differs, from the name of its field on.
+priv fn item_parts(a: TextItem, b: TextItem) -> (str, str) {
+    let (x, y) = (std.bytes.of_str(std.json.encode(a)), std.bytes.of_str(std.json.encode(b)))
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < x.len() && i < y.len() && x[i] == y[i] {
+        if x[i] == 0x22 && i > 0 && (x[i - 1] == 0x2C || x[i - 1] == 0x7B) { from = i }
+        i += 1
+    }
+    (std.text.from_utf8_lossy(x[from..std.num.min(x.len(), from + 100)]), std.text.from_utf8_lossy(y[from..std.num.min(y.len(), from + 100)]))
+}
+
+/// Their places in the order of drawing are numbered differently, which shows in the items.
+priv fn spaces_text(d: DroppedSpaces) -> str {
+    let out = "${d.spaces.len()}:"
+    for s in d.spaces { out.push(" ${s.x} ${s.y}") }
+    out
+}

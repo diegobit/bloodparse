@@ -26,8 +26,7 @@ pub enum Step { Char(u64), Space, Break }
 
 /// What is known of a page before its characters are joined; the same for both passes.
 pub struct PageSource {
-    page: ListedPage
-    text: TextH
+    from: LetterSource
     geometry: PageGeometry
     options: ExtractOptions
     /// The document asks to be shown right to left.
@@ -65,10 +64,13 @@ priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
 /// The text items of a page, in the order they are drawn, then its formulas. `rules` are the thin
 /// lines its paths draw, such as fraction bars; without them they are read if a formula may need them. `overhang` gets the
 /// letters of formulas that reach out of their items' boxes.
-pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions, mut overhang: Vec<Rect>) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
-    let chars = read_chars(text)
+pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions, mut overhang: Vec<Rect>) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
+    let chars = match from {
+        .Pdfium(_, text) => read_chars(text)
+        .Own(o) => o.letters.chars.clone()
+    }
     if chars.is_empty() { return [] }
-    let table = FontTable {}
+    let table = from.font_table()
     let fonts: Vec<Option<u64>> = []
     let composite: Vec<Option<u64>> = []
     let odd = false
@@ -77,7 +79,7 @@ pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, ri
     for i in 0..chars.len() {
         if chars[i].object != last_object {
             last_object = chars[i].object
-            last_font = table.of_char(text, i.to_i32(), last_object)
+            last_font = from.font_of(mut table, i, last_object)
         }
         let f = last_font
         fonts.push(f)
@@ -86,10 +88,9 @@ pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, ri
         if is_suspicious_unicode(chars[i].unicode) && !is_space_code(chars[i].unicode) { odd = true }
         if is_composite && chars[i].is_unmapped() { coded_needed = true }
     }
-    let clips = if options.keep_clipped_text { ObjectClips {} } else { text_clips(page) }
+    let clips = if options.keep_clipped_text { ObjectClips {} } else { from.clips() }
     let source = PageSource {
-        page: page.clone()
-        text
+        from: move from
         geometry
         options
         right_to_left
@@ -112,13 +113,13 @@ pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, ri
     }
     let actual = ActualTextOrder {}
     if (source.chars.any { c => c.kind == CHAR_ACTUAL_TEXT && (is_rtl_char(c.unicode) || is_combining_mark(c.unicode)) }) {
-        source.order = actual.line_order(page, source.chars)
+        source.order = actual.line_order(source.from, source.chars)
     }
     // PDFium turns Latin runs around in right-to-left lines
-    if (source.chars.any { c => is_rtl_char(c.unicode) }) && drawn_order(text, source.chars, source.order) is .Some(o) {
+    if (source.chars.any { c => is_rtl_char(c.unicode) }) && drawn_order(source.from, source.chars, source.order) is .Some(o) {
         source.order = .Some(o.clone())
     }
-    let dropped = DroppedSpaces {}
+    let dropped = source.from.dropped_spaces()
     let spaces = SpaceLog {}
     let items = extract_pass(source, mut table, mut actual, mut dropped, mut spaces)
     // Spaces set tighter than the font says show only once the page has printed a few, and the
@@ -150,7 +151,7 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
         if p.tracking.dropped.contains(i) { continue }
         if p.hidden.contains(i) { seg.flush(mut items); continue }
         let raw = p.chars[i]
-        let unicode = if actual.unicode(p.page, p.chars, i) is .Some(u) { u } else { glyphs.unicode(p.chars, i) }
+        let unicode = if actual.unicode(p.from, p.chars, i) is .Some(u) { u } else { glyphs.unicode(p.chars, i) }
         if p.skip_invisible && raw.render_mode == 3 { continue }
         let .Some(read) = read_char(p, mut table, mut cache, i, unicode) else { continue }
         let c = read.c
@@ -166,15 +167,14 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
         let loose = p.geometry.view.bounds(cluster ?? raw.loose)
         // no height: a decoration under a dot leader
         if loose.bottom - loose.top < 0.5 { continue }
-        load_meta(mut cache, mut table, p.text, i.to_i32(), raw.object)
-        let angle = Pdfium.char_angle(p.text, i.to_i32())
+        load_meta(mut cache, mut table, p.from, i, raw.object)
+        let angle = cache.angle_of(p.from, i, raw.object)
         let rotation = char_rotation_deg(angle, cache.meta.font_size, p.geometry.rotation)
         let frame = RunFrame.of(rotation)
         if seg.has_content && seg.frame != frame { seg.flush(mut items) }
         let baseline: Option<f32> = .None
-        let (ox, oy) = (0f64, 0f64)
-        if cluster.is_none() && Pdfium.char_origin(p.text, i.to_i32(), mut ox, mut oy) != 0 {
-            let (x, y) = p.geometry.view.apply(ox.to_f32(), oy.to_f32())
+        if cluster.is_none() && p.from.origin(i) is .Some(o) {
+            let (x, y) = p.geometry.view.apply(o.0, o.1)
             baseline = .Some(frame.y_of(x, y))
         }
         let strict = frame.to_frame(p.geometry.view.bounds(cluster ?? raw.ink()))
@@ -189,6 +189,7 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
             object: raw.object
             unmapped: raw.is_unmapped() && !read.recovered
             advance: 0.0
+            place: p.from.code_place(i)
             rotation
         }
         if !seg.has_content {
@@ -222,7 +223,7 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
         // LiteParse asks for the font here, and so takes the object's metrics from this character. A
         // space PDFium made up, asked first, would give the object an unscaled matrix.
         let unmapped = unicode >= 0x20 && raw.is_unmapped()
-        if unmapped { load_meta(mut cache, mut table, p.text, i.to_i32(), raw.object) }
+        if unmapped { load_meta(mut cache, mut table, p.from, i, raw.object) }
         if unmapped && p.fonts[i] is .Some(f) && table.fonts[f].kind.is_composite() && !p.coded.contains(f) {
             // the code of a composite font's glyph means nothing by itself: show that it is lost
             out.c = 0xFFFD
@@ -257,7 +258,7 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
     let wing = wingdings_char(out.c)
     let zapf = zapf_dingbats_char(out.c)
     if wing.is_some() || zapf.is_some() {
-        load_meta(mut cache, mut table, p.text, i.to_i32(), raw.object)
+        load_meta(mut cache, mut table, p.from, i, raw.object)
         if cache.meta.font_name is .Some(name) {
             if wing is .Some(w) && is_wingdings_font(name) { out.c = w } else if zapf is .Some(z) && is_zapf_dingbats_font(name) { out.c = z }
         }
@@ -267,11 +268,11 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
 
 priv fn start_run(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar, meta: ObjTextMeta) needs { Pdfium } {
     let size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
-    seg.start(SegChar { advance: table.advance(meta.font, ch.code, size), ..ch }, meta)
+    seg.start(SegChar { advance: table.advance(meta.font, ch.code, ch.place, size), ..ch }, meta)
 }
 
 priv fn append_char(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar) needs { Pdfium } {
-    seg.push_char(SegChar { advance: table.advance(seg.font, ch.code, seg.font_size), ..ch })
+    seg.push_char(SegChar { advance: table.advance(seg.font, ch.code, ch.place, seg.font_size), ..ch })
 }
 
 /// Whether a letter that went back against the writing direction did so to start another line.
@@ -467,5 +468,5 @@ priv fn is_space_dropped(seg: SegmentBuilder, mut dropped: DroppedSpaces, p: Pag
     let .Some(b) = ch.baseline else { return false }
     if gap <= 0.0 || seg.last_object == ch.object || seg.last_object == 0 || ch.object == 0 { return false }
     if seg.rotation.abs() >= 1.0 || seg.dir_is_rtl(ch.c) { return false }
-    dropped.between(p.page, p.geometry.view, b, 0.2 * em, seg.last_loose.left, ch.loose.left.min(ch.strict.left), seg.last_object, ch.object)
+    dropped.between(p.from, p.geometry.view, b, 0.2 * em, seg.last_loose.left, ch.loose.left.min(ch.strict.left), seg.last_object, ch.object)
 }

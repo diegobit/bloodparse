@@ -1,0 +1,64 @@
+/// A page's links to web addresses, as our own reader finds them. Ported from PDFium's fpdf_doc.cpp and cpdf_action.cpp, as
+/// `page_links` calls them.
+namespace bloodparse;
+
+/// The same as `page_links` gives: a rectangle for each line that a link covers.
+pub fn PdfFile.page_links(mut f: PdfFile, page: FilePage, view: PageView) -> Vec<PdfLink> fails { Refusal } {
+    let out: Vec<PdfLink> = []
+    let all = f.list_for(page.dict, b"Annots")?
+    if list_len(all) > MOST_ANNOTATIONS { fail .TooLarge }
+    let bytes: u64 = 0
+    for i in 0..list_len(all) {
+        let a = f.listed(all, i)?
+        if !a.is_dict() || !f.says(a, b"Subtype", b"Link")? { continue }
+        let action = f.dict_for(a, b"A")?
+        if !f.is_action(action, ["URI"])? { continue }
+        let .Some(uri) = f.web_address(action)? else { continue }
+        let quads = f.list_for(a, b"QuadPoints")?
+        let count = list_len(quads) / 8
+        // each of its lines gets the whole address
+        bytes += uri.len() * std.num.max(count, 1)
+        if count > MOST_ANNOTATIONS || bytes > MOST_LINK_BYTES { fail .TooLarge }
+        // and many pages can share it
+        f.count_read(uri.len() * std.num.max(count, 1) + count)?
+        for q in 0..count { out.push(PdfLink { rect: view.to_viewport(f.quad_box(quads, q * 8)?), uri: uri.clone() }) }
+        if count == 0 { out.push(PdfLink { rect: view.to_viewport(f.plain_box(a, b"Rect")?), uri }) }
+    }
+    out
+}
+
+/// The box around the four points from place `at` on.
+priv fn PdfFile.quad_box(mut f: PdfFile, quads: PdfValue, at: u64) -> RectF fails { Refusal } {
+    let n: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..8 { n[i] = f.item(quads, at + i)?.as_float() ?? 0.0 }
+    RectF {
+        left: n[0].min(n[2]).min(n[4]).min(n[6])
+        top: n[1].max(n[3]).max(n[5]).max(n[7])
+        right: n[0].max(n[2]).max(n[4]).max(n[6])
+        bottom: n[1].min(n[3]).min(n[5]).min(n[7])
+    }
+}
+
+/// The address an action leads to: `action_uri`.
+priv fn PdfFile.web_address(mut f: PdfFile, action: PdfValue) -> Option<str> fails { Refusal } {
+    let b = f.string_for(action, b"URI")?
+    let catalog = f.catalog()?
+    let base_of = f.dict_for(catalog, b"URI")?
+    if !base_of.is_null() {
+        let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+        if colon == b.len() || colon == 0 {
+            let base = f.get(base_of, b"Base")?
+            if base.is_stream() { fail .Damaged }
+            if base is .Text(_) {
+                let whole = f.copy_of(base)?
+                whole.push_bytes(b)
+                b = move whole
+            }
+        }
+    }
+    let (from, to) = (0u64, b.len())
+    while from < to && b[from] == 0 { from += 1 }
+    while to > from && b[to - 1] == 0 { to -= 1 }
+    if from == to { return .None }
+    .Some(std.text.from_utf8_lossy(b.view_of()[from..to]))
+}

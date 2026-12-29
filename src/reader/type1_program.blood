@@ -1,0 +1,870 @@
+/// Reads Type 1 fonts, with or without the segment headers of PFB files.
+///
+/// Written from Adobe Type 1 Font Format. Such a font is a PostScript program, and nobody runs it: like FreeType
+/// (src/type1 and src/psaux/psobjs.c) this goes through its tokens and picks out the entries it knows, so what counts as a token,
+/// and which entry holds where, is as there. Fonts of several designs, and those whose matrix does more than scale
+/// and lean, aren't read.
+namespace bloodparse;
+
+/// A place in PostScript text.
+priv struct PsText {
+    at: u64 = 0
+    end: u64 = 0
+    /// A token isn't one. FreeType gives the font up, with few exceptions.
+    wrong: bool = false
+}
+
+@derive(Copy)
+priv enum PsKind { None, Name, String, Array, Other }
+
+@derive(Copy)
+priv struct PsToken { kind: PsKind = .None, start: u64 = 0, end: u64 = 0 }
+
+@derive(Copy)
+priv enum Type1Encoding { None, Array, Standard, Expert, Latin1 }
+
+/// What has been found of a font.
+priv struct Type1Parts {
+    /// Charstrings, subroutines and names, without their encryption.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_private: bool = false
+    directory_after_private: bool = false
+    has_matrix: bool = false
+    slant: i32 = 0
+    units: u32 = 1000
+    box: [i64; 4] = [0; 4]
+    random_bytes: i64 = 4
+    encoding: Type1Encoding = .None
+    /// The names of codes: places in the part of the file that isn't encrypted.
+    codes: Vec<(u64, u64)> = []
+    subrs: Vec<(u32, u32)> = []
+    subrs_read: bool = false
+    /// The number of each subroutine, if there are too few of them for a list.
+    numbered: bool = false
+    subr_numbers: Vec<u32> = []
+    names: Vec<NameSource> = []
+    glyphs: Vec<(u32, u32)> = []
+}
+
+@inline
+priv fn is_ps_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 || b == 0 }
+
+@inline
+priv fn is_ps_delimiter(b: u8) -> bool {
+    is_ps_space(b) || b == '/' || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '%'
+}
+
+@inline
+priv fn is_ps_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The value of a digit in any base up to 36, or 99.
+priv fn digit_value(b: u8) -> i64 {
+    if is_ps_digit(b) { return (b - '0').to_i64() }
+    let lower = b | 32
+    if lower >= 'a' && lower <= 'z' && b < 128 { (lower - 'a').to_i64() + 10 } else { 99 }
+}
+
+/// Skips white space and comments.
+priv fn PsText.skip_spaces(mut t: PsText, b: [u8]) {
+    while t.at < t.end {
+        let c = b[t.at]
+        if !is_ps_space(c) {
+            if c != '%' { return }
+            while t.at < t.end && b[t.at] != '\n' && b[t.at] != '\r' { t.at += 1 }
+            if t.at >= t.end { return }
+        }
+        t.at += 1
+    }
+}
+
+/// Skips `(...)`.
+priv fn PsText.skip_string(mut t: PsText, b: [u8]) -> bool {
+    let depth: u64 = 0
+    while t.at < t.end {
+        let c = b[t.at]
+        t.at += 1
+        if c == '\\' {
+            if t.at == t.end { return false }
+            let d = b[t.at]
+            if d == 'n' || d == 'r' || d == 't' || d == 'b' || d == 'f' || d == '\\' || d == '(' || d == ')' {
+                t.at += 1
+            } else {
+                for _ in 0..3 {
+                    if t.at < t.end && b[t.at] >= '0' && b[t.at] <= '7' { t.at += 1 } else { break }
+                }
+            }
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return true }
+        }
+    }
+    false
+}
+
+/// Skips `<...>`.
+priv fn PsText.skip_hex(mut t: PsText, b: [u8]) -> bool {
+    loop {
+        t.at += 1
+        if t.at >= t.end { break }
+        t.skip_spaces(b)
+        if t.at >= t.end || digit_value(b[t.at]) > 15 { break }
+    }
+    let good = t.at >= t.end || b[t.at] == '>'
+    if good { t.at += 1 }
+    good
+}
+
+/// Skips `{...}`.
+priv fn PsText.skip_procedure(mut t: PsText, b: [u8]) -> bool {
+    let depth: u64 = 0
+    while t.at < t.end {
+        let good = true
+        match b[t.at] {
+            '{' => { depth += 1 }
+            '}' => {
+                depth -= 1
+                if depth == 0 {
+                    t.at += 1
+                    return true
+                }
+            }
+            '(' => { good = t.skip_string(b) }
+            '<' => { good = t.skip_hex(b) }
+            '%' => { while t.at < t.end && b[t.at] != '\n' && b[t.at] != '\r' { t.at += 1 } }
+            _ => {}
+        }
+        if !good { return false }
+        // Also after a string, where FreeType skips one more too.
+        t.at += 1
+    }
+    false
+}
+
+priv fn PsText.skip_token(mut t: PsText, b: [u8]) {
+    let from = t.at
+    let good = true
+    t.skip_spaces(b)
+    if t.at < t.end {
+        let c = b[t.at]
+        let next: u8 = if t.at + 1 < t.end { b[t.at + 1] } else { 0 }
+        if c == '[' || c == ']' {
+            t.at += 1
+        } else if c == '{' {
+            good = t.skip_procedure(b)
+        } else if c == '(' {
+            good = t.skip_string(b)
+        } else if c == '<' && next == '<' {
+            t.at += 2
+        } else if c == '<' {
+            good = t.skip_hex(b)
+        } else if c == '>' {
+            good = next == '>'
+            t.at += if good { 2 } else { 1 }
+        } else {
+            if c == '/' { t.at += 1 }
+            while t.at < t.end && !is_ps_delimiter(b[t.at]) { t.at += 1 }
+        }
+    }
+    if t.at < t.end && t.at == from { good = false }
+    if t.at > t.end { t.at = t.end }
+    t.wrong = !good
+}
+
+/// The next token, with all of an array.
+priv fn PsText.token(mut t: PsText, b: [u8]) -> PsToken {
+    t.skip_spaces(b)
+    if t.at >= t.end { return PsToken {} }
+    let start = t.at
+    let good = false
+    let kind: PsKind = .Other
+    match b[t.at] {
+        '(' => {
+            kind = .String
+            good = t.skip_string(b)
+        }
+        '{' => {
+            kind = .Array
+            good = t.skip_procedure(b)
+        }
+        '[' => {
+            kind = .Array
+            let depth: u64 = 1
+            t.at += 1
+            t.skip_spaces(b)
+            while t.at < t.end && !t.wrong {
+                if b[t.at] == '[' {
+                    depth += 1
+                } else if b[t.at] == ']' {
+                    depth -= 1
+                    if depth == 0 {
+                        t.at += 1
+                        good = true
+                        break
+                    }
+                }
+                t.skip_token(b)
+                t.skip_spaces(b)
+            }
+        }
+        _ => {
+            if b[t.at] == '/' { kind = .Name }
+            t.skip_token(b)
+            good = !t.wrong
+        }
+    }
+    if !good {
+        t.wrong = true
+        return PsToken {}
+    }
+    PsToken { kind, start, end: std.num.min(t.at, t.end) }
+}
+
+/// The digits of a whole number in some base. It stays where it is if there are none.
+priv fn PsText.digits(mut t: PsText, b: [u8], base: i64) -> i64 {
+    if t.at >= t.end || base < 2 || base > 36 { return 0 }
+    let at = t.at
+    let negative = b[at] == '-'
+    if negative || b[at] == '+' {
+        at += 1
+        if at == t.end || b[at] == '-' || b[at] == '+' { return 0 }
+    }
+    let value: i64 = 0
+    let too_large = false
+    while at < t.end {
+        let digit = digit_value(b[at])
+        if digit >= base { break }
+        if value * base + digit > 0x7FFFFFFF { too_large = true } else if !too_large { value = value * base + digit }
+        at += 1
+    }
+    t.at = at
+    if too_large { value = 0x7FFFFFFF }
+    if negative { -value } else { value }
+}
+
+/// A whole number, also as in `16#FF`. 0 and no step if there is none.
+priv fn PsText.whole(mut t: PsText, b: [u8]) -> i64 {
+    let from = t.at
+    let value = t.digits(b, 10)
+    if t.at == from { return 0 }
+    if t.at < t.end && b[t.at] == '#' {
+        t.at += 1
+        let after = t.at
+        value = t.digits(b, value)
+        if t.at == after {
+            t.at = from
+            return 0
+        }
+    }
+    value
+}
+
+/// A number times a power of ten as 16.16, with FreeType's rounding. It stays where it is if there is none.
+priv fn PsText.fixed(mut t: PsText, b: [u8], times: i64) -> i64 {
+    let power = times
+    if t.at >= t.end { return 0 }
+    let at = PsText { at: t.at, end: t.end }
+    let negative = b[at.at] == '-'
+    if negative || b[at.at] == '+' {
+        at.at += 1
+        if at.at == t.end || b[at.at] == '-' || b[at.at] == '+' { return 0 }
+    }
+    let whole: i64 = 0
+    let decimal: i64 = 0
+    let divider: i64 = 1
+    let too_large = false
+    let too_small = false
+    if b[at.at] != '.' {
+        let before = at.at
+        whole = at.whole(b)
+        if at.at == before { return 0 }
+        if whole > 0x7FFF { too_large = true } else { whole = (whole.to_u32() << 16).to_i64() }
+    }
+    if at.at < t.end && b[at.at] == '.' {
+        at.at += 1
+        while at.at < t.end && is_ps_digit(b[at.at]) {
+            if divider < 0xCCCCCCC && decimal < 0xCCCCCCC {
+                decimal = decimal * 10 + digit_value(b[at.at])
+                if whole == 0 && power > 0 { power -= 1 } else { divider *= 10 }
+            }
+            at.at += 1
+        }
+    }
+    if at.at + 1 < t.end && (b[at.at] == 'e' || b[at.at] == 'E') {
+        at.at += 1
+        let before = at.at
+        let exponent = at.whole(b)
+        if at.at == before { return 0 }
+        if exponent > 1000 { too_large = true } else if exponent < -1000 { too_small = true } else { power += exponent }
+    }
+    t.at = at.at
+    if whole == 0 && decimal == 0 { return 0 }
+    if !too_large && too_small { return 0 }
+    while power > 0 && !too_large {
+        if whole >= 0xCCCCCCC {
+            too_large = true
+        } else {
+            whole *= 10
+            if decimal < 0xCCCCCCC {
+                decimal *= 10
+            } else if divider == 1 {
+                too_large = true
+            } else {
+                divider /= 10
+            }
+            power -= 1
+        }
+    }
+    while power < 0 && !too_large {
+        whole /= 10
+        if divider < 0xCCCCCCC { divider *= 10 } else { decimal /= 10 }
+        if whole == 0 && decimal == 0 { return 0 }
+        power += 1
+    }
+    if too_large { whole = 0x7FFFFFFF } else if decimal != 0 { whole += fixed_quotient(decimal, divider) }
+    if negative { -whole } else { whole }
+}
+
+/// Up to six numbers in brackets. The answer is how many there are, or `.None` for something else.
+priv fn PsText.fixed_array(mut t: PsText, b: [u8], most: u64, power: i64, mut values: [i64; 6]) -> Option<u64> {
+    if t.at >= t.end { return .Some(0) }
+    let count: u64 = 0
+    let ender: u8 = if b[t.at] == '[' { ']' } else if b[t.at] == '{' { '}' } else { 0 }
+    if ender != 0 { t.at += 1 }
+    while t.at < t.end {
+        t.skip_spaces(b)
+        if t.at >= t.end { break }
+        if b[t.at] == ender {
+            t.at += 1
+            break
+        }
+        if count >= most { break }
+        let before = t.at
+        values[count] = t.fixed(b, power)
+        if t.at == before { return .None }
+        count += 1
+        if ender == 0 { break }
+    }
+    .Some(count)
+}
+
+/// Whether the text here is a keyword on its own.
+priv fn PsText.is_word(t: PsText, b: [u8], word: [u8]) -> bool {
+    let after = t.at + word.len()
+    (after + 1 == t.end || (after + 1 < t.end && is_ps_delimiter(b[after]))) && b[t.at..after] == word
+}
+
+/// The bytes after a size and `RD` or `-|`.
+priv fn PsText.binary(mut t: PsText, b: [u8]) -> Option<(u64, u64)> {
+    t.skip_spaces(b)
+    if t.at >= t.end || !is_ps_digit(b[t.at]) { return .None }
+    let size = t.whole(b)
+    t.skip_token(b)
+    if t.wrong || size < 0 || t.at + 1 >= t.end || size.to_u64() >= t.end - t.at - 1 { return .None }
+    let start = t.at + 1
+    t.at = start + size.to_u64()
+    .Some((start, t.at))
+}
+
+@overflow(wrap)
+priv fn decrypt_into(b: [u8], start: u64, end: u64, key: u16, drop: u64, mut out: std.bytes.Bytes) {
+    let r = key
+    for i in start..end {
+        let c = b[i]
+        if i - start >= drop { out.push_byte(c ^ (r >> 8).to_u8()) }
+        r = (c.to_u16() + r) * 52845 + 22719
+    }
+}
+
+priv fn read_type1_program(data: [u8]) -> Option<FontProgram> {
+    let clear = PsText { end: data.len() }
+    let segmented = be16(data, 0)? == 0x8001
+    if segmented {
+        let size = be32(data, 2)?.swap_bytes().to_u64()
+        if size > data.len() - 6 { return .None }
+        clear = PsText { at: 6, end: 6 + size }
+    }
+    let start = clear.at
+    let head = data[start..std.num.min(start + 14, data.len())]
+    if !head.starts_with(b"%!PS-AdobeFont") && !head.starts_with(b"%!FontType") { return .None }
+
+    let parts = Type1Parts {}
+    read_type1_dict(data, mut clear, mut parts)?
+    let secret = if segmented {
+        type1_segments(data, clear.end)?
+    } else {
+        find_type1_secret(data, start)?
+    }
+    if secret.len() < 4 { return .None }
+    let plain = std.bytes.Bytes.with_capacity(secret.len())
+    decrypt_into(secret, 0, secret.len(), 55665, 0, mut plain)
+    let plain = std.bytes.Bytes.into_vec(move plain)
+    for i in 0u64..4 { plain[i] = ' ' }
+    let text = PsText { end: plain.len() }
+    read_type1_dict(plain, mut text, mut parts)?
+    if parts.glyphs.is_empty() || parts.glyphs.len() > 0xFFFF { return .None }
+    make_type1_program(data, move parts)
+}
+
+/// The encrypted segments of a PFB file, put together.
+priv fn type1_segments(data: [u8], from: u64) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let at = from
+    while at + 6 <= data.len() {
+        if be16(data, at)? != 0x8002 { break }
+        let size = be32(data, at + 2)?.swap_bytes().to_u64()
+        at += 6
+        if size > data.len() - at { break }
+        out.push_bytes(data[at..at + size])
+        at += size
+    }
+    .Some(out)
+}
+
+/// What follows `eexec` in a file without segments: bytes, or hexadecimal digits.
+priv fn find_type1_secret(data: [u8], start: u64) -> Option<std.bytes.Bytes> {
+    let t = PsText { at: start, end: data.len() }
+    loop {
+        if t.at >= t.end { return .None }
+        if t.at + 9 < t.end && data[t.at..t.at + 5] == b"eexec" { break }
+        t.skip_token(data)
+        if t.wrong { return .None }
+        t.skip_spaces(data)
+    }
+    t.skip_token(data)
+    // A carriage return belongs to the bytes if lines end otherwise.
+    let line_feed = data.len()
+    let carriage_return = data.len()
+    for i in t.at..data.len() {
+        if data[i] == '\n' && line_feed == data.len() { line_feed = i }
+        if data[i] == '\r' && carriage_return == data.len() { carriage_return = i }
+        if line_feed < data.len() && carriage_return < data.len() { break }
+    }
+    let skip_return = line_feed == data.len() || carriage_return == data.len() || line_feed > carriage_return
+    while t.at < t.end {
+        let c = data[t.at]
+        if c == ' ' || c == '\t' || c == '\n' || (skip_return && c == '\r') { t.at += 1 } else { break }
+    }
+    if t.at >= t.end { return .None }
+    let out = std.bytes.Bytes.with_capacity(t.end - t.at)
+    let is_hex = t.at + 3 < t.end
+    if is_hex {
+        for i in 0u64..4 {
+            if digit_value(data[t.at + i]) > 15 { is_hex = false }
+        }
+    }
+    if !is_hex {
+        out.push_bytes(data[t.at..t.end])
+        return .Some(out)
+    }
+    let half: Option<u8> = .None
+    for i in t.at..t.end {
+        if is_ps_space(data[i]) { continue }
+        let digit = digit_value(data[i])
+        if digit > 15 { break }
+        if half is .Some(high) {
+            out.push_byte((high << 4) | digit.to_u8())
+            half = .None
+        } else {
+            half = .Some(digit.to_u8())
+        }
+    }
+    if half is .Some(high) { out.push_byte(high << 4) }
+    .Some(out)
+}
+
+/// Goes through one of the two parts of a font.
+priv fn read_type1_dict(b: [u8], mut t: PsText, mut parts: Type1Parts) -> Option<()> {
+    // Where a number starts that was just before.
+    let number: Option<u64> = .None
+    t.skip_spaces(b)
+    while t.at < t.end {
+        let c = b[t.at]
+        let next: u8 = if t.at + 6 < t.end { b[t.at + 1] } else { 0 }
+        if t.is_word(b, b"eexec") || t.is_word(b, b"closefile") { break }
+        if t.is_word(b, b"FontDirectory") {
+            if parts.in_private { parts.directory_after_private = true }
+            t.at += 13
+        } else if is_ps_digit(c) {
+            number = .Some(t.at)
+            t.skip_token(b)
+            if t.wrong { return .None }
+        } else if number is .Some(start) && ((c == 'R' && next == 'D') || (c == '-' && next == '|')) {
+            t.at = start
+            t.binary(b)?
+            number = .None
+        } else if c == '/' && t.at + 2 < t.end {
+            t.at += 1
+            let from = t.at
+            t.skip_token(b)
+            if t.wrong { return .None }
+            let name = b[from..t.at]
+            if !name.is_empty() && name.len() < 22 && t.at < t.end {
+                if !parts.directory_after_private || name == b"CharStrings" { read_type1_entry(b, name, mut t, mut parts)? }
+            }
+            number = .None
+        } else {
+            t.skip_token(b)
+            if t.wrong { return .None }
+            number = .None
+        }
+        t.skip_spaces(b)
+    }
+    .Some(())
+}
+
+priv fn is_name_in(name: [u8], names: [str]) -> bool {
+    for n in names {
+        if same_bytes(name, n) { return true }
+    }
+    false
+}
+
+/// Reads the value of an entry, if it is one that counts where it is.
+priv fn read_type1_entry(b: [u8], name: [u8], mut t: PsText, mut parts: Type1Parts) -> Option<()> {
+    if parts.in_private {
+        if name == b"CharStrings" { return read_type1_glyphs(b, mut t, mut parts) }
+        if name == b"Subrs" { return read_type1_subrs(b, mut t, mut parts) }
+        if name == b"BuildCharArray" { return .None }
+        if name == b"lenIV" {
+            let token = type1_value(b, mut t)?
+            let inside = PsText { at: token.start, end: token.end }
+            parts.random_bytes = inside.whole(b).to_i32().to_i64()
+        } else if is_name_in(name, ["UniqueID", "LanguageGroup", "password", "BlueScale", "BlueShift", "BlueFuzz", "ExpansionFactor"
+            "ForceBold", "NDV", "CDV"]) {
+            type1_value(b, mut t)?
+        } else if is_name_in(name, ["BlueValues", "OtherBlues", "FamilyBlues", "FamilyOtherBlues", "StdHW", "StdVW", "MinFeature"
+            "StemSnapH", "StemSnapV"]) {
+            let token = t.token(b)
+            if t.wrong { return .None }
+            if token.kind is .Array {
+                // Arrays in arrays, and what isn't closed, end the font.
+                let inside = PsText { at: token.start + 1, end: token.end - 1 }
+                while inside.at < inside.end {
+                    let element = inside.token(b)
+                    if inside.wrong || element.kind is .Array { return .None }
+                    if element.kind is .None { break }
+                }
+            }
+        }
+        return .Some(())
+    }
+    if name == b"Private" {
+        parts.in_private = true
+    } else if name == b"FontMatrix" {
+        let values: [i64; 6] = [0; 6]
+        t.skip_spaces(b)
+        if t.fixed_array(b, 6, 3, mut values)? < 6 { return .None }
+        let scale = values[3]
+        if scale <= 0 || values[0] != scale || values[1] != 0 || values[4] != 0 || values[5] != 0 {
+            return .None
+        }
+        let slant = if scale == 0x10000 { values[2] } else { fixed_quotient(values[2], scale) }
+        if slant > 0x10000 || slant < -0x10000 { return .None }
+        parts.slant = slant.to_i32()
+        parts.has_matrix = true
+        if scale != 0x10000 {
+            parts.units = fixed_quotient(1000, scale).to_u16().to_u32()
+            if parts.units == 0 { return .None }
+        }
+    } else if name == b"Encoding" {
+        read_type1_encoding(b, mut t, mut parts)?
+    } else if name == b"FontBBox" {
+        let token = t.token(b)
+        if token.kind is .None { return .None }
+        let values: [i64; 6] = [0; 6]
+        let inside = PsText { at: token.start, end: token.end }
+        if inside.fixed_array(b, 4, 0, mut values)? < 4 { return .None }
+        for i in 0u64..4 { parts.box[i] = fixed_rounded(values[i]) }
+    } else if is_name_in(name, ["version", "Notice", "FullName", "FamilyName", "Weight", "FontName"]) {
+        let token = t.token(b)
+        if !(token.kind is .Name) && !(token.kind is .String) { return .None }
+    } else if is_name_in(name, ["ItalicAngle", "isFixedPitch", "UnderlinePosition", "UnderlineThickness", "FSType", "UniqueID"
+        "PaintType", "FontType", "StrokeWidth"]) {
+        type1_value(b, mut t)?
+    } else if is_name_in(name, ["BlendDesignPositions", "BlendDesignMap", "BlendAxisTypes", "WeightVector", "DesignVector"]) {
+        // Several designs in one font.
+        return .None
+    }
+    .Some(())
+}
+
+/// The value of an entry that has one, not an array.
+priv fn type1_value(b: [u8], mut t: PsText) -> Option<PsToken> {
+    let token = t.token(b)
+    if t.wrong || token.kind is .None || token.kind is .Array { .None } else { .Some(token) }
+}
+
+priv fn read_type1_encoding(b: [u8], mut t: PsText, mut parts: Type1Parts) -> Option<()> {
+    t.skip_spaces(b)
+    if t.at >= t.end { return .None }
+    let only_names = b[t.at] == '['
+    if !only_names && !is_ps_digit(b[t.at]) {
+        let room = t.end - t.at
+        let rest = b[t.at..t.end]
+        if room > 17 && rest.starts_with(b"StandardEncoding") {
+            parts.encoding = .Standard
+        } else if room > 15 && rest.starts_with(b"ExpertEncoding") {
+            parts.encoding = .Expert
+        } else if room > 18 && rest.starts_with(b"ISOLatin1Encoding") {
+            parts.encoding = .Latin1
+        }
+        return .Some(())
+    }
+    let count: i64 = 256
+    if only_names { t.at += 1 } else { count = t.whole(b).to_i32().to_i64() }
+    if count < 0 { return .None }
+    t.skip_spaces(b)
+    // Whether FreeType keeps what an unfinished list has: too odd.
+    if t.at >= t.end { return .None }
+    parts.codes = Vec.filled<(u64, u64)>(std.num.min(count, 256).to_u64(), (0, 0))
+    let n: i64 = 0
+    loop {
+        if t.at >= t.end { return .None }
+        let c = b[t.at]
+        if c == 'd' && t.at + 3 < t.end && b[t.at + 1] == 'e' && b[t.at + 2] == 'f' && is_ps_delimiter(b[t.at + 3]) {
+            t.at += 3
+            break
+        }
+        if c == ']' {
+            t.at += 1
+            break
+        }
+        if is_ps_digit(c) || only_names {
+            let code = n
+            if !only_names {
+                let before = t.at
+                code = t.whole(b).to_i32().to_i64()
+                t.skip_spaces(b)
+                // `8#8` isn't a number, though it starts with a digit
+                if t.at == before { return .None }
+            }
+            if t.at + 2 < t.end && b[t.at] == '/' && n < count {
+                t.at += 1
+                let from = t.at
+                t.skip_token(b)
+                if t.at >= t.end || t.wrong { return .None }
+                if n < parts.codes.len().to_i64() {
+                    if code < 0 || code >= parts.codes.len().to_i64() { return .None }
+                    parts.codes[code.to_u64()] = (from, t.at)
+                }
+                n += 1
+            } else if only_names {
+                return .None
+            }
+        } else {
+            t.skip_token(b)
+            if t.wrong { return .None }
+        }
+        t.skip_spaces(b)
+    }
+    parts.encoding = .Array
+    .Some(())
+}
+
+/// Adds a charstring to the output, without its encryption.
+priv fn Type1Parts.take(mut parts: Type1Parts, b: [u8], start: u64, end: u64) -> (u32, u32) {
+    let from = parts.out.len().to_u32()
+    if parts.random_bytes >= 0 {
+        decrypt_into(b, start, end, 4330, parts.random_bytes.to_u64(), mut parts.out)
+    } else {
+        parts.out.push_bytes(b[start..end])
+    }
+    (from, parts.out.len().to_u32())
+}
+
+priv fn read_type1_subrs(b: [u8], mut t: PsText, mut parts: Type1Parts) -> Option<()> {
+    t.skip_spaces(b)
+    if t.at < t.end && b[t.at] == '[' {
+        t.skip_token(b)
+        t.skip_spaces(b)
+        if t.at >= t.end || b[t.at] != ']' { return .None }
+        return .Some(())
+    }
+    let count = t.whole(b).to_i32().to_i64()
+    if count < 0 { return .None }
+    let most = ((t.end - t.at) >> 3).to_i64()
+    let numbered = count > most
+    if numbered { count = most }
+    // The numbers of a second list would change those of the first.
+    if parts.subrs_read && (numbered || parts.numbered) { return .None }
+    t.skip_token(b)
+    if t.wrong { return .None }
+    t.skip_spaces(b)
+    // A second list isn't kept, and there may be any number of them.
+    let list = Vec.filled<(u32, u32)>(if numbered || parts.subrs_read { 0 } else { count.to_u64() }, (0, 0))
+    let numbers: Vec<u64> = []
+    while t.at + 4 < t.end && b[t.at..t.at + 3] == b"dup" {
+        t.skip_token(b)
+        t.skip_spaces(b)
+        let i = t.whole(b)
+        let (start, end) = t.binary(b)?
+        t.skip_token(b)
+        if t.wrong { return .None }
+        t.skip_spaces(b)
+        if t.at + 4 < t.end && b[t.at..t.at + 3] == b"put" {
+            t.skip_token(b)
+            t.skip_spaces(b)
+        }
+        if parts.subrs_read { continue }
+        if (end - start).to_i64() < parts.random_bytes { return .None }
+        if numbered {
+            numbers.push((i.to_u32().to_u64() << 32) | list.len())
+            if list.len().to_i64() >= count { return .None }
+            list.push(parts.take(b, start, end))
+        } else {
+            if i < 0 || i >= count { return .None }
+            list[i.to_u64()] = parts.take(b, start, end)
+        }
+    }
+    if parts.subrs_read { return .Some(()) }
+    if numbered && !numbers.is_empty() {
+        // Of several with one number, the last one counts.
+        numbers.sort()
+        let kept: Vec<(u32, u32)> = []
+        for i in 0..numbers.len() {
+            if i + 1 < numbers.len() && numbers[i + 1] >> 32 == numbers[i] >> 32 { continue }
+            parts.subr_numbers.push((numbers[i] >> 32).to_u32())
+            kept.push(list[numbers[i] & 0xFFFFFFFF])
+        }
+        list = kept
+    }
+    parts.numbered = numbered
+    parts.subrs = list
+    parts.subrs_read = count > 0
+    .Some(())
+}
+
+priv fn read_type1_glyphs(b: [u8], mut t: PsText, mut parts: Type1Parts) -> Option<()> {
+    let room = t.end - t.at
+    t.skip_spaces(b)
+    let count = t.whole(b).to_i32().to_i64()
+    if count < 0 { return .None }
+    count = std.num.min(count, (room >> 3).to_i64())
+    if count == 0 { return .Some(()) }
+    let again = !parts.glyphs.is_empty()
+    let notdef: Option<u64> = .None
+    let n: u64 = 0
+    loop {
+        t.skip_spaces(b)
+        if t.at >= t.end { break }
+        if t.at + 3 < t.end && is_ps_delimiter(b[t.at + 3]) {
+            let word = b[t.at..t.at + 3]
+            if (word == b"def" && n > 0) || word == b"end" { break }
+        }
+        let from = t.at + 1
+        let is_name = b[t.at] == '/'
+        t.skip_token(b)
+        if t.at >= t.end || t.wrong { return .None }
+        if !is_name { continue }
+        let name_end = t.at
+        let (start, end) = t.binary(b)?
+        if again { continue }
+        // One more than FreeType has room for.
+        if n.to_i64() >= count + 5 || (end - start).to_i64() <= parts.random_bytes { return .None }
+        let name = b[from..name_end]
+        if name == b".notdef" { notdef = .Some(n) }
+        let at = parts.out.len()
+        parts.out.push_bytes(name)
+        parts.names.push(.Bytes(at.to_u32(), name.len().to_u32()))
+        parts.glyphs.push(parts.take(b, start, end))
+        n += 1
+    }
+    // A second list has to have something in it, but isn't used.
+    if again { return .Some(()) }
+    if n == 0 { return .None }
+    // Glyph 0 has to be ".notdef".
+    let first_name = parts.names[0]
+    let first_glyph = parts.glyphs[0]
+    if notdef is .Some(i) {
+        let is_first = if first_name is .Bytes(at, length) {
+            same_bytes(parts.out.view_of()[at.to_u64()..at.to_u64() + length.to_u64()], b".notdef")
+        } else {
+            false
+        }
+        if !is_first {
+            parts.names[0] = parts.names[i]
+            parts.glyphs[0] = parts.glyphs[i]
+            parts.names[i] = first_name
+            parts.glyphs[i] = first_glyph
+        }
+    } else {
+        // `0 333 hsbw endchar`, as from FreeType.
+        let at = parts.out.len().to_u32()
+        parts.out.push_bytes(b"\x8B\xF7\xE1\x0D\x0E")
+        parts.names[0] = .Mac(0)
+        parts.glyphs[0] = (at, at + 5)
+        parts.names.push(first_name)
+        parts.glyphs.push(first_glyph)
+    }
+    .Some(())
+}
+
+/// `data` is the file, where the names of codes are.
+priv fn make_type1_program(data: [u8], move parts: Type1Parts) -> Option<FontProgram> {
+    // FreeType makes every glyph empty then.
+    if !parts.has_matrix { return .None }
+    let box = parts.box
+    let p = FontProgram {
+        units_per_em: parts.units
+        ascender: ((box[3] + 0xFFFF) >> 16).to_i16().to_i32()
+        descender: (box[1] >> 16).to_i16().to_i32()
+        left: (box[0] >> 16).to_i32()
+        bottom: (box[1] >> 16).to_i32()
+        right: ((box[2] + 0xFFFF) >> 16).to_i32()
+        top: ((box[3] + 0xFFFF) >> 16).to_i32()
+        glyph_count: parts.glyphs.len().to_u32()
+        has_glyph_names: true
+        data: std.bytes.Bytes.into_vec(move parts.out)
+        names: parts.names
+        shapes: .Charstrings(CharstringFont {
+            type1: true
+            slant: parts.slant
+            glyphs: .List(parts.glyphs)
+            parts: [CharstringPart { subrs: .List(parts.subrs), subr_numbers: parts.subr_numbers, gaps: parts.numbered }]
+        })
+    }
+    index_names(mut p)
+    if letters_of_names(p, p.names.len()) is .Some(letters) {
+        if parts.encoding is .Latin1 {
+            p.maps.push(CharMap { platform: 3, encoding_id: 1, encoding: .Unicode, codes: .Letters(letters.clone()) })
+            p.maps.push(CharMap { platform: 7, encoding_id: 3, encoding: .AdobeLatin1, codes: .Letters(letters) })
+        } else {
+            p.maps.push(CharMap { platform: 3, encoding_id: 1, encoding: .Unicode, codes: .Letters(letters) })
+        }
+    } else if parts.encoding is .Latin1 {
+        // FreeType refuses a font whose only map would be empty.
+        return .None
+    }
+    let codes: Vec<u32> = []
+    match parts.encoding {
+        .None | .Latin1 => return .Some(p)
+        .Standard | .Expert => {
+            for code in 0u64..256 {
+                let sid = if parts.encoding is .Standard { STANDARD_ENCODING_SIDS[code] } else { EXPERT_ENCODING_SIDS[code] }
+                // The one place where the encoding is another than that of CFF fonts.
+                if parts.encoding is .Expert && code == 175 { sid = 313 }
+                codes.push(named_glyph(p, CFF_NAMES[sid.to_u64()]).unwrap_or(0))
+            }
+        }
+        .Array => {
+            let used: u64 = 0
+            for (start, end) in parts.codes {
+                let glyph: u32 = 0
+                if start != 0 { glyph = glyph_with_bytes(p, data[start..end]).unwrap_or(0) }
+                codes.push(glyph)
+                if glyph != 0 { used = codes.len() }
+            }
+            codes.truncate(used)
+        }
+    }
+    let (id, encoding): (u32, MapEncoding) = match parts.encoding {
+        .Standard => (0, .AdobeStandard)
+        .Expert => (1, .AdobeExpert)
+        _ => (2, .AdobeCustom)
+    }
+    p.maps.push(CharMap { platform: 7, encoding_id: id, encoding, codes: .Codes(codes) })
+    .Some(p)
+}

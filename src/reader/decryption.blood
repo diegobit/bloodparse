@@ -1,0 +1,582 @@
+/// Reads encrypted files: the standard security handler with RC4 and AES, as PDFium's `cpdf_security_handler.cpp` and
+/// `cpdf_crypto_handler.cpp` have it.
+///
+/// Whatever PDFium doesn't open, such as a file whose password is another one, is a `Refusal`, so that PDFium says what is wrong.
+/// The hashes are those of `std.crypto`, which has neither RC4 nor AES without a seal.
+namespace bloodparse;
+
+/// What the `Encrypt` dictionary says, its strings copied out.
+pub struct EncryptionFacts {
+    version: i32
+    revision: i32
+    /// Whether it is AES; RC4 otherwise.
+    is_aes: bool = false
+    /// The strings and streams are as they are, and no password is asked for.
+    is_plain: bool = false
+    /// How many bytes the key has.
+    key_len: u64 = 0
+    permissions: u32
+    owner: Vec<u8> = []
+    user: Vec<u8> = []
+    owner_key: Vec<u8> = []
+    user_key: Vec<u8> = []
+    sealed_permissions: Vec<u8> = []
+    seals_metadata: bool = true
+    /// The first of the file's two names.
+    file_id: Vec<u8> = []
+}
+
+/// What it takes to read the objects of an encrypted file.
+pub struct Decryption {
+    is_aes: bool
+    key: Vec<u8>
+    tables: AesTables
+    /// The key for all objects, if there is one.
+    priv shared: Option<AesKey> = .None
+}
+
+/// What fills up a password of less than 32 bytes.
+priv const PASSWORD_FILL: [u8; 32] = [
+    0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08
+    0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a
+]
+
+/// A longer password is left to PDFium: the newest kind of file hashes it many thousand times.
+priv const LONGEST_PASSWORD: u64 = 1024
+
+/// The key of a file that opens with `password`, `None` if it doesn't. PDFium tries it as the owner's password first.
+fn open_decryption(e: EncryptionFacts, password: [u8]) -> Option<Decryption> {
+    if password.len() > LONGEST_PASSWORD { return .None }
+    let tables = AesTables.new()
+    let key: Option<Vec<u8>> = .None
+    if password.len() > 0 { key = e.key_in_any_spelling(tables, password, true) }
+    if key.is_none() { key = e.key_in_any_spelling(tables, password, false) }
+    let .Some(k) = move key else { return .None }
+    // PDFium makes a key for each object of a file unless it is AES with 32 bytes
+    let shared: Option<AesKey> = if e.is_aes && k.len() == 32 { .Some(tables.key(k)) } else { .None }
+    .Some(Decryption { is_aes: e.is_aes, key: move k, tables: move tables, shared: move shared })
+}
+
+/// Tries a password that isn't plain ASCII also in the other spelling, as it isn't known which one the file was made with.
+priv fn EncryptionFacts.key_in_any_spelling(e: EncryptionFacts, tables: AesTables, password: [u8], is_owner: bool) -> Option<Vec<u8>> {
+    if e.key_for(tables, password, is_owner) is .Some(k) { return .Some(k.clone()) }
+    let is_ascii = true
+    for c in password { if c >= 0x80 { is_ascii = false } }
+    if is_ascii { return .None }
+    let other: Vec<u8> = []
+    if e.revision >= 5 {
+        for c in password {
+            if c < 0x80 {
+                other.push(c)
+            } else {
+                other.push(0xC0 | c >> 6)
+                other.push(0x80 | c & 0x3F)
+            }
+        }
+    } else {
+        // the password comes as a `str`, so it is right UTF-8
+        let .Ok(text) = try std.text.from_utf8(password.to_vec()) else { return .None }
+        for c in text.chars() { other.push(c.to_u8()) }
+    }
+    e.key_for(tables, other, is_owner)
+}
+
+priv fn EncryptionFacts.key_for(e: EncryptionFacts, tables: AesTables, password: [u8], is_owner: bool) -> Option<Vec<u8>> {
+    if e.revision >= 5 { return e.key_of_new_kind(tables, password, is_owner) }
+    if is_owner {
+        let user = e.user_password(password)
+        return e.key_of_old_kind(user)
+    }
+    e.key_of_old_kind(password)
+}
+
+// Revisions 2 to 4: MD5 and RC4
+
+/// The first 32 bytes of a password, filled up.
+priv fn filled_password(password: [u8]) -> Vec<u8> {
+    let out = password[0..std.num.min(password.len(), 32)].to_vec()
+    out.append_copy(PASSWORD_FILL[0..32 - out.len()].to_vec())
+    out
+}
+
+/// The key that the user's password makes, if the file's `U` agrees.
+priv fn EncryptionFacts.key_of_old_kind(e: EncryptionFacts, password: [u8]) -> Option<Vec<u8>> {
+    if e.user.len() < 16 { return .None }
+    for ignores_metadata in [false, true] {
+        let key = e.old_key(password, ignores_metadata)
+        if e.is_right_key(key) { return .Some(move key) }
+        // without the mark both would be the same
+        if e.seals_metadata || e.revision < 3 { break }
+    }
+    .None
+}
+
+priv fn EncryptionFacts.old_key(e: EncryptionFacts, password: [u8], ignores_metadata: bool) -> Vec<u8> {
+    let all = filled_password(password)
+    all.append_copy(e.owner)
+    push_low_bytes(mut all, e.permissions, 4)
+    all.append_copy(e.file_id)
+    if !ignores_metadata && e.revision >= 3 && !e.seals_metadata { all.append_copy(b"\xff\xff\xff\xff") }
+    let key = stretched_md5(all, e.key_len, e.revision)
+    // a longer key ends in zeros
+    if key.len() < e.key_len { key.resize_u8(e.key_len, 0) }
+    key
+}
+
+/// The first bytes of the MD5 of `d`, at most `len`, hashed 50 times more from revision 3 on.
+priv fn stretched_md5(d: [u8], len: u64, revision: i32) -> Vec<u8> {
+    let n = std.num.min(len, 16)
+    let digest = std.crypto.md5(d)
+    if revision >= 3 {
+        for _ in 0..50 {
+            let next = std.crypto.md5(digest[0..n])
+            digest = next
+        }
+    }
+    digest[0..n].to_vec()
+}
+
+priv fn EncryptionFacts.is_right_key(e: EncryptionFacts, key: [u8]) -> bool {
+    if e.revision == 2 {
+        let start = PASSWORD_FILL[0..16].to_vec()
+        rc4(key, mut start)
+        return std.bytes.eq(start, e.user.view_of()[0..16])
+    }
+    let start = e.user.view_of()[0..16].to_vec()
+    rc4_20_times(key, mut start)
+    let all = PASSWORD_FILL[0..32].to_vec()
+    all.append_copy(e.file_id)
+    let wanted = std.crypto.md5(all)
+    std.bytes.eq(start, wanted[0..16])
+}
+
+/// The user's password, which the owner's opens.
+priv fn EncryptionFacts.user_password(e: EncryptionFacts, owner: [u8]) -> Vec<u8> {
+    if e.owner.len() < 32 { return [] }
+    // unlike for the file's own key, all 16 bytes are hashed again
+    let key = stretched_md5(filled_password(owner), 16, e.revision)
+    key.truncate(std.num.min(e.key_len, 16))
+    if key.len() < e.key_len { key.resize_u8(e.key_len, 0) }
+    let out = e.owner.view_of()[0..32].to_vec()
+    if e.revision == 2 { rc4(key, mut out) } else { rc4_20_times(key, mut out) }
+    while out.len() > 0 && out[out.len() - 1] == PASSWORD_FILL[out.len() - 1] { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn rc4_20_times(key: [u8], mut d: Vec<u8>) {
+    for i in 0..20 {
+        let turn = (19 - i).to_u8()
+        let k: Vec<u8> = []
+        for b in key { k.push(b ^ turn) }
+        rc4(k, mut d)
+    }
+}
+
+/// RC4, which is the same both ways. `key` isn't empty.
+priv fn rc4(key: [u8], mut d: Vec<u8>) {
+    let s: [u8; 256] = [0; 256]
+    for i in 0..256 { s[i] = i.to_u8() }
+    let j: u32 = 0
+    for i in 0..256 {
+        let x = s[i]
+        j = (j + x.to_u32() + key[i % key.len()].to_u32()) & 255
+        s[i] = s[j]
+        s[j] = x
+    }
+    let i: u32 = 0
+    j = 0
+    for k in 0..d.len() {
+        i = (i + 1) & 255
+        let x = s[i]
+        j = (j + x.to_u32()) & 255
+        let y = s[j]
+        s[i] = y
+        s[j] = x
+        d[k] = d[k] ^ s[(x.to_u32() + y.to_u32()) & 255]
+    }
+}
+
+// Revisions 5 and 6: SHA-2 and AES
+
+priv fn EncryptionFacts.key_of_new_kind(e: EncryptionFacts, tables: AesTables, password: [u8], is_owner: bool) -> Option<Vec<u8>> {
+    if e.owner.len() < 48 || e.user.len() < 48 { return .None }
+    let own: [u8] = if is_owner { e.owner } else { e.user }
+    let more: [u8] = if is_owner { e.user.view_of()[0..48] } else { e.user.view_of()[0..0] }
+    let sealed: [u8] = if is_owner { e.owner_key } else { e.user_key }
+    if !std.bytes.eq(e.new_hash(tables, password, own[32..40], more), own[0..32]) { return .None }
+    if sealed.len() < 32 || e.sealed_permissions.is_empty() { return .None }
+    let opener = tables.key(e.new_hash(tables, password, own[40..48], more))
+    let key = tables.open_blocks(opener, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", sealed[0..32])
+    let block = e.sealed_permissions.view_of()[0..std.num.min(e.sealed_permissions.len(), 16)].to_vec()
+    if block.len() < 16 { block.resize_u8(16, 0) }
+    let p = tables.open_blocks(tables.key(key), b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", block)
+    if !std.bytes.eq(p.view_of()[9..12], b"adb") || p[0].to_u32() | p[1].to_u32() << 8 | p[2].to_u32() << 16 | p[3].to_u32() << 24 != e.permissions { return .None }
+    if p[8] != 'F' && !e.seals_metadata { return .None }
+    key.truncate(e.key_len)
+    .Some(move key)
+}
+
+/// The hash of a password, of 32 bytes. `more` is the start of `U` for the owner's.
+priv fn EncryptionFacts.new_hash(e: EncryptionFacts, tables: AesTables, password: [u8], salt: [u8], more: [u8]) -> Vec<u8> {
+    let first = password.to_vec()
+    first.append_copy(salt.to_vec())
+    first.append_copy(more.to_vec())
+    let input = std.crypto.sha256(first)[0..32].to_vec()
+    if e.revision < 6 { return input }
+    let round: u32 = 0
+    loop {
+        let d: Vec<u8> = []
+        for _ in 0..64 {
+            d.append_copy(password.to_vec())
+            d.append_copy(input)
+            d.append_copy(more.to_vec())
+        }
+        tables.seal_blocks(tables.key(input.view_of()[0..16]), input.view_of()[16..32], mut d)
+        // the first 16 bytes as a number; 256 leaves 1 over when divided by 3, so its bytes can be added up
+        let sum: u32 = 0
+        for b in d.view_of()[0..16] { sum += b.to_u32() }
+        input = match sum % 3 {
+            0 => std.crypto.sha256(d)[0..32].to_vec()
+            1 => std.crypto.sha384(d)[0..48].to_vec()
+            _ => std.crypto.sha512(d)[0..64].to_vec()
+        }
+        round += 1
+        // so there are never more than 288 rounds
+        if round >= 64 && round - 32 >= d[d.len() - 1].to_u32() { break }
+    }
+    input.truncate(32)
+    input
+}
+
+// The objects
+
+/// Reads the `Encrypt` dictionary.
+priv fn PdfFile.encryption_facts(mut f: PdfFile, dict: ValueRange, move file_id: Vec<u8>) -> EncryptionFacts fails { Refusal } {
+    let d = PdfValue.Dict(dict)
+    if !f.store.is_name(f.raw(d, b"Filter"), b"Standard") { fail .Encrypted }
+    let version = f.encryption_number(d, b"V", 0)?
+    let e = EncryptionFacts { version, revision: f.encryption_number(d, b"R", 0)?, permissions: f.encryption_number(d, b"P", 0)?.to_u32(), file_id }
+    if e.revision < 2 || e.revision > 6 || version < 1 || version > 5 || !f.store.has(dict, b"P") { fail .Encrypted }
+    match f.get(d, b"EncryptMetadata")? {
+        .Flag(says) => e.seals_metadata = says
+        .Null => {}
+        _ => fail .Encrypted
+    }
+    let bits: i32 = 40
+    if version >= 4 {
+        let name = f.encryption_bytes(d, b"StmF")?
+        if name.is_empty() || !std.bytes.eq(name, f.encryption_bytes(d, b"StrF")?) { fail .Encrypted }
+        let filters = f.get(d, b"CF")?
+        if !filters.is_dict() { fail .Encrypted }
+        if std.bytes.eq(name, b"Identity") {
+            e.is_plain = true
+            return e
+        }
+        let filter = f.get(filters, name)?
+        if !filter.is_dict() { fail .Encrypted }
+        if version == 4 {
+            bits = f.encryption_number(filter, b"Length", 0)?
+            if bits == 0 { bits = f.encryption_number(d, b"Length", 128)? }
+        } else {
+            bits = f.encryption_number(d, b"Length", 256)?
+        }
+        // some write how many bytes it is
+        if bits >= 0 && bits < 40 { bits = bits * 8 }
+        let method = f.encryption_bytes(filter, b"CFM")?
+        e.is_aes = std.bytes.eq(method, b"AESV2") || std.bytes.eq(method, b"AESV3")
+        // PDFium takes any other word for RC4
+        if !e.is_aes && !std.bytes.eq(method, b"V2") { fail .Encrypted }
+    } else if version > 1 {
+        bits = f.encryption_number(d, b"Length", 40)?
+    }
+    if bits < 0 { fail .Encrypted }
+    e.key_len = (bits / 8).to_u64()
+    let is_right = if e.is_aes { e.key_len == 16 || e.key_len == 32 } else { e.key_len >= 5 && e.key_len <= 16 }
+    if !is_right { fail .Encrypted }
+    e.owner = f.encryption_bytes(d, b"O")?
+    e.user = f.encryption_bytes(d, b"U")?
+    e.owner_key = f.encryption_bytes(d, b"OE")?
+    e.user_key = f.encryption_bytes(d, b"UE")?
+    e.sealed_permissions = f.encryption_bytes(d, b"Perms")?
+    e
+}
+
+priv fn PdfFile.encryption_number(mut f: PdfFile, d: PdfValue, key: [u8], default: i32) -> i32 fails { Refusal } {
+    let v = f.get(d, key)?
+    match v {
+        .Whole(_) => whole_of(v)
+        .Null => default
+        _ => fail .Encrypted
+    }
+}
+
+/// A string or a name, empty if there is none.
+priv fn PdfFile.encryption_bytes(mut f: PdfFile, d: PdfValue, key: [u8]) -> Vec<u8> fails { Refusal } {
+    let v = f.get(d, key)?
+    f.store.bytes_of(v).to_vec()
+}
+
+/// Makes ready to read the objects of a file, if it is encrypted. Nothing but its tables may have been read.
+fn PdfFile.start_decryption(mut f: PdfFile, password: [u8]) fails { Refusal } {
+    let entry = f.store.entry(f.trailer, b"Encrypt")
+    f.check_other_trailers(entry)?
+    if entry is .Null { return }
+    let .Dict(dict) = f.resolve(entry)? else { fail .Encrypted }
+    let names = f.get(.Dict(f.trailer), b"ID")?
+    let first = f.item(names, 0)?
+    let facts = f.encryption_facts(dict, move f.store.bytes_of(first).to_vec())?
+    if facts.is_plain { return }
+    let .Some(c) = open_decryption(facts, password) else { fail .Encrypted }
+    f.decryption = .Some(move c)
+    if facts.seals_metadata { return }
+    let catalog = f.catalog()?
+    if f.raw(catalog, b"Metadata") is .Ref(n) { f.plain_object = n }
+}
+
+/// Decrypts the strings of `v`, which is or is in the object with a number, and gives it back.
+fn PdfFile.open_texts(mut f: PdfFile, v: PdfValue, number: u32, generation: u32) -> PdfValue fails { Refusal } {
+    match v {
+        .Text(p) if p.len > 0 => {
+            let .Some(c) = f.decryption else { return v }
+            let out = c.open(number, generation, f.store.bytes_of(v))
+            // it is never longer than it was
+            for i in 0..out.len() { f.store.bytes[p.from.to_u64() + i] = out[i] }
+            .Text(ByteRange { from: p.from, len: out.len().to_u32() })
+        }
+        .List(r) => {
+            for i in 0..r.count.to_u64() {
+                let at = r.from.to_u64() + i
+                f.store.values[at] = f.open_texts(f.store.values[at], number, generation)?
+            }
+            v
+        }
+        .Dict(r) => {
+            let signature = f.signature_contents(r)?
+            for i in 0..r.count.to_u64() / 2 {
+                let at = r.from.to_u64() + 2 * i + 1
+                if signature is .Some(s) && s == at { continue }
+                f.store.values[at] = f.open_texts(f.store.values[at], number, generation)?
+            }
+            v
+        }
+        _ => v
+    }
+}
+
+/// The place of the signature itself in the dictionary of one, which isn't encrypted.
+priv fn PdfFile.signature_contents(f: PdfFile, dict: ValueRange) -> Option<u64> fails { Refusal } {
+    let kind = f.store.entry(dict, b"Type")
+    if kind.is_null() { kind = f.store.entry(dict, b"FT") }
+    if kind.is_null() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..dict.count.to_u64() / 2 {
+        let at = dict.from.to_u64() + 2 * i
+        if !f.store.is_name(f.store.values[at], b"Contents") { continue }
+        if !(f.store.values[at + 1] is .Text(_) | .List(_) | .Dict(_)) { continue }
+        if !kind.is_name() || found.is_some() { fail .Encrypted }
+        found = .Some(at + 1)
+    }
+    if f.store.is_name(kind, b"Sig") { found } else { .None }
+}
+
+/// What the string or stream `d` of an object says.
+fn Decryption.open(c: Decryption, number: u32, generation: u32, d: [u8]) -> Vec<u8> {
+    if c.is_aes {
+        if d.len() < 32 { return [] }
+        if c.shared is .Some(k) { return c.tables.open_filled(k, d) }
+        return c.tables.open_filled(c.tables.key(c.object_key(number, generation)), d)
+    }
+    let out = d.to_vec()
+    rc4(c.object_key(number, generation), mut out)
+    out
+}
+
+/// Adds the lowest `count` bytes of a number, the lowest first.
+priv fn push_low_bytes(mut out: Vec<u8>, n: u32, count: u32) {
+    for i in 0..count { out.push((n >> 8 * i).to_u8()) }
+}
+
+priv fn Decryption.object_key(c: Decryption, number: u32, generation: u32) -> Vec<u8> {
+    let all = c.key.clone()
+    push_low_bytes(mut all, number, 3)
+    push_low_bytes(mut all, generation, 2)
+    if c.is_aes { all.append_copy(b"sAlT") }
+    let digest = std.crypto.md5(all)
+    digest[0..if c.is_aes { 16 } else { std.num.min(c.key.len() + 5, 16) }].to_vec()
+}
+
+/// Opens AES blocks behind their first one, which only starts the chain. The last byte says how many are filling. As in
+/// PDFium, bytes that make no whole block are left out, and so is a last block that says 16 or more.
+fn AesTables.open_filled(t: AesTables, key: AesKey, d: [u8]) -> Vec<u8> {
+    let whole = d.len() / 16 * 16
+    let out = t.open_blocks(key, d[0..16], d[16..whole])
+    if whole == d.len() {
+        let fill = out[out.len() - 1].to_u64()
+        out.truncate(out.len() - if fill < 16 { fill } else { 16 })
+    }
+    out
+}
+
+// AES
+
+/// The tables that AES works with, made when they are needed.
+pub struct AesTables {
+    /// The substitution of a byte, and the way back.
+    forth: [u8; 256] = [0; 256]
+    back: [u8; 256] = [0; 256]
+    /// What a byte adds to a column in a round, forth and back. For the other rows it is turned.
+    mix: [u32; 256] = [0; 256]
+    unmix: [u32; 256] = [0; 256]
+}
+
+/// The keys of the rounds, for both ways.
+pub struct AesKey {
+    rounds: u64
+    forth: [u32; 60] = [0; 60]
+    back: [u32; 60] = [0; 60]
+}
+
+/// Twice a number of the field that AES counts in.
+priv fn aes_double(x: u8) -> u8 {
+    let n = x.to_u32() << 1
+    (if n > 255 { n ^ 0x11B } else { n }).to_u8()
+}
+
+priv fn aes_times(x: u8, n: u32) -> u32 {
+    let (out, power): (u8, u8) = (0, x)
+    for i in 0..4 {
+        if n >> i.to_u32() & 1 == 1 { out = out ^ power }
+        power = aes_double(power)
+    }
+    out.to_u32()
+}
+
+fn AesTables.new() -> AesTables {
+    let t = AesTables {}
+    // 3 makes all numbers but 0, and going through its powers backwards gives 1 divided by each
+    let powers: [u8; 256] = [0; 256]
+    let places: [u32; 256] = [0; 256]
+    let x: u8 = 1
+    for i in 0..255 {
+        powers[i] = x
+        places[x] = i.to_u32()
+        x = x ^ aes_double(x)
+    }
+    for i in 0..256 {
+        let b: u32 = if i == 0 { 0 } else { powers[(255 - places[i]) % 255].to_u32() }
+        let wide = b | b << 8
+        let s = (b ^ wide >> 7 ^ wide >> 6 ^ wide >> 5 ^ wide >> 4 ^ 0x63).to_u8()
+        t.forth[i] = s
+        t.back[s] = i.to_u8()
+        t.mix[i] = aes_times(s, 2) << 24 | s.to_u32() << 16 | s.to_u32() << 8 | aes_times(s, 3)
+    }
+    for i in 0..256 {
+        let s = t.back[i]
+        t.unmix[i] = aes_times(s, 14) << 24 | aes_times(s, 9) << 16 | aes_times(s, 13) << 8 | aes_times(s, 11)
+    }
+    t
+}
+
+/// The number that 4 bytes are, the highest first.
+@inline
+priv fn word_of(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32()
+}
+
+@inline
+priv fn turned_right(x: u32, bits: u32) -> u32 { x >> bits | x << (32 - bits) }
+
+priv fn AesTables.replaced(t: AesTables, w: u32) -> u32 {
+    t.forth[w >> 24].to_u32() << 24 | t.forth[w >> 16 & 255].to_u32() << 16 | t.forth[w >> 8 & 255].to_u32() << 8 | t.forth[w & 255].to_u32()
+}
+
+/// The keys of the rounds. `key` has 16 or 32 bytes.
+fn AesTables.key(t: AesTables, key: [u8]) -> AesKey {
+    let n = key.len() / 4
+    let k = AesKey { rounds: n + 6 }
+    let count = 4 * (n + 7)
+    let constant: u8 = 1
+    for i in 0..count {
+        if i < n {
+            k.forth[i] = word_of(key, 4 * i)
+            continue
+        }
+        let w = k.forth[i - 1]
+        if i % n == 0 {
+            w = t.replaced(turned_right(w, 24)) ^ constant.to_u32() << 24
+            constant = aes_double(constant)
+        } else if n > 6 && i % n == 4 {
+            w = t.replaced(w)
+        }
+        k.forth[i] = k.forth[i - n] ^ w
+    }
+    for i in 0..count {
+        let w = k.forth[count - 4 - i / 4 * 4 + i % 4]
+        if i >= 4 && i < count - 4 {
+            let s = t.replaced(w)
+            w = t.unmix[s >> 24] ^ turned_right(t.unmix[s >> 16 & 255], 8) ^ turned_right(t.unmix[s >> 8 & 255], 16) ^ turned_right(t.unmix[s & 255], 24)
+        }
+        k.back[i] = w
+    }
+    k
+}
+
+/// Opens the whole blocks `d`, each mixed with the one before; `before` is the first one's.
+fn AesTables.open_blocks(t: AesTables, key: AesKey, before: [u8], d: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(d.len())
+    let last: [u32; 4] = [word_of(before, 0), word_of(before, 4), word_of(before, 8), word_of(before, 12)]
+    let i: u64 = 0
+    while i + 16 <= d.len() {
+        let sealed: [u32; 4] = [word_of(d, i), word_of(d, i + 4), word_of(d, i + 8), word_of(d, i + 12)]
+        let s: [u32; 4] = [sealed[0] ^ key.back[0], sealed[1] ^ key.back[1], sealed[2] ^ key.back[2], sealed[3] ^ key.back[3]]
+        for r in 1..key.rounds {
+            let n: [u32; 4] = [0; 4]
+            for c in 0..4 {
+                n[c] = t.unmix[s[c] >> 24] ^ turned_right(t.unmix[s[(c + 3) & 3] >> 16 & 255], 8)
+                    ^ turned_right(t.unmix[s[(c + 2) & 3] >> 8 & 255], 16) ^ turned_right(t.unmix[s[(c + 1) & 3] & 255], 24) ^ key.back[4 * r + c]
+            }
+            s = n
+        }
+        for c in 0..4 {
+            let w = t.back[s[c] >> 24].to_u32() << 24 | t.back[s[(c + 3) & 3] >> 16 & 255].to_u32() << 16
+                | t.back[s[(c + 2) & 3] >> 8 & 255].to_u32() << 8 | t.back[s[(c + 1) & 3] & 255].to_u32()
+            push_word(mut out, w ^ key.back[4 * key.rounds + c] ^ last[c])
+        }
+        last = sealed
+        i += 16
+    }
+    out
+}
+
+priv fn push_word(mut out: Vec<u8>, w: u32) {
+    out.push((w >> 24).to_u8())
+    out.push((w >> 16).to_u8())
+    out.push((w >> 8).to_u8())
+    out.push(w.to_u8())
+}
+
+/// The other way: seals the whole blocks that `d` is.
+fn AesTables.seal_blocks(t: AesTables, key: AesKey, before: [u8], mut d: Vec<u8>) {
+    let s: [u32; 4] = [word_of(before, 0), word_of(before, 4), word_of(before, 8), word_of(before, 12)]
+    let i: u64 = 0
+    while i + 16 <= d.len() {
+        for c in 0..4 { s[c] = s[c] ^ word_of(d, i + 4 * c) ^ key.forth[c] }
+        for r in 1..key.rounds {
+            let n: [u32; 4] = [0; 4]
+            for c in 0..4 {
+                n[c] = t.mix[s[c] >> 24] ^ turned_right(t.mix[s[(c + 1) & 3] >> 16 & 255], 8)
+                    ^ turned_right(t.mix[s[(c + 2) & 3] >> 8 & 255], 16) ^ turned_right(t.mix[s[(c + 3) & 3] & 255], 24) ^ key.forth[4 * r + c]
+            }
+            s = n
+        }
+        let n: [u32; 4] = [0; 4]
+        for c in 0..4 {
+            let w = t.forth[s[c] >> 24].to_u32() << 24 | t.forth[s[(c + 1) & 3] >> 16 & 255].to_u32() << 16
+                | t.forth[s[(c + 2) & 3] >> 8 & 255].to_u32() << 8 | t.forth[s[(c + 3) & 3] & 255].to_u32()
+            n[c] = w ^ key.forth[4 * key.rounds + c]
+            for b in 0..4 { d[i + 4 * c + b] = (n[c] >> (24 - 8 * b.to_u32())).to_u8() }
+        }
+        s = n
+        i += 16
+    }
+}

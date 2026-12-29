@@ -36,6 +36,33 @@ With a [LiteParse build](#build-liteparse) some also take PDFs or other files of
 `--with LITEPARSE DUMP FILE...` for `compare_screenshots.py`, `compare_table_model.py`, `compare_ocria.py` and
 `compare_pictures.py`, where `DUMP` is the example of LiteParse that the script names.
 
+## Our own PDF reader against PDFium
+Run the first and the third of these on many real PDFs after every change to `src/reader`: our reader gives the same as PDFium, to
+the last bit, or leaves the page to it.
+
+`compare_readers.py [FILE or FOLDER...]` reads every page with both (`bp dump --letters FILE`) and compares all that PDFium says of
+each character, bit for bit. It takes the PDFs in `fixtures` if none are given. Pages that our reader leaves to PDFium are
+counted by reason and are no failure; a page that differs is. It also compares what the layout and the repair of wrong text ask of the
+page's fonts: names, flags, weight, ascent and descent, encoding, the name, number and character of each glyph used, widths, and the
+text items that come of it. `-v` shows more differences, `--left REASON` which files were left for a
+reason, `--layer` the pages whose size or commands our reader doesn't get, and `--rounds 5 --jobs 1` measures the time.
+
+`compare_fonts.py [FILE or FOLDER...]` does the same for each font with one byte per code and all its 256 codes, whether a page
+shows them or not: characters, widths, boxes, glyphs and their names (`bp dump --fonts FILE`).
+
+`fuzz_reader.py [FILE or FOLDER...]` changes real PDFs at random and reads them with both. A finding is a file that stops our reader,
+takes more than 10 seconds or 2 GB, or far longer than PDFium, or gives a page that differs. It changes bytes, tables of contents,
+objects, commands of pages, and fonts, unpacked first and packed again, and makes each file with a finding smaller. `--only values`
+puts null, missing objects and values of another kind into the dictionaries of fonts, graphics states, resources and notes, and
+`--only lookups` repeats commands that look up a name. A seed gives the same file again (`--make 123`).
+`--minutes 30` sets the time, `--only commands` what is changed, `--facts` compares also what isn't text, `--check FOLDER` runs
+files as they are, and `--hostile --times` runs files made by hand to do harm, such as ones that unpack to 300 MB.
+`bp dump --letters --alone FILE` reads with our reader only. That tells which of the two a file stops.
+
+`bp dump --page-facts FILE` compares what isn't text: the pages' size, labels, links, tags, lines, pictures and whether they need OCR, and
+the document's bookmarks. It writes a line for each part of a page that is refused or `differs`, and how many microseconds our
+reader and PDFium took for each part.
+
 ## Of other things
 | Script | What it does |
 |:---|:---|
@@ -96,7 +123,11 @@ Edit the script, not the file.
 | `tables.blood` | `gen_tables.py`, which needs `rustc` |
 | `file_signatures.blood` | `gen_signatures.py` |
 | `bidi_tables.blood` | `gen_bidi_tables.py` |
+| `cmyk_colors.blood` | `gen_cmyk_colors.py`, from a checkout of PDFium |
+| `encoding_tables.blood` | `gen_encoding_tables.py`, from a checkout of PDFium |
+| `letter_tables.blood` | `gen_letter_tables.py`, which asks the PDFium in `vendor/lib` |
 | `tessdata_files.blood` | `gen_tessdata_files.py` |
+| `standard_fonts.blood` | `gen_standard_fonts.py`, which needs PDFium's source and freetype-py |
 
 `setup.sh` runs `build_tesseract.sh` and `build_resvg.sh`. The settings of the first are those of the crate tesseract-rs.
 `tesseract_lines.patch` makes Tesseract read several lines at once, with the same results, and bloodparse doesn't link against one

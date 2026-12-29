@@ -1,0 +1,116 @@
+namespace bloodparse;
+
+/// PDFium's characters of the first page of a file, with text objects numbered as our reader numbers them.
+priv fn first_page_letters(path: str) -> PageLetters needs { Pdfium, std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    defer keep(data)
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(data, .None) else { return PageLetters {} }
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { return PageLetters {} }
+    defer Pdfium.close_page(page)
+    let .Some(text) = Pdfium.load_text(page) else { return PageLetters {} }
+    defer Pdfium.close_text(text)
+    pdfium_letters(text)
+}
+
+priv fn renumbered(p: PageLetters) -> PageLetters {
+    let numbers: Map<u64, u64> = Map.new()
+    let out = PageLetters { chars: p.chars.clone(), origins: p.origins.clone() }
+    for c in mut out.chars {
+        if c.object == 0 { continue }
+        if !numbers.contains(c.object) { numbers.insert(c.object, numbers.len() + 1) }
+        c.object = numbers.lookup(c.object) ?? 0
+    }
+    out
+}
+
+/// The one field that is said to differ after a change of character 20.
+priv fn field_after(theirs: PageLetters, change: (mut RawChar) -> ()) -> str {
+    let ours = renumbered(theirs)
+    change(mut ours.chars[20])
+    let d = letter_differences(ours, theirs)
+    if d.len() == 1 && d[0].index == 20 { d[0].field.clone() } else { "${d.len()} differences" }
+}
+
+test "every field of a character that isn't PDFium's is found" {
+    provide { std.sys.Host, Pdfium } {
+        let theirs = first_page_letters("fixtures/pdf/sample.pdf")?
+        assert theirs.chars.len() > 100 && theirs.origins.len() == theirs.chars.len() && theirs.chars[20].kind == 0
+        assert letter_differences(renumbered(theirs), theirs).is_empty()
+        // the smallest change there is, and larger ones
+        assert field_after(theirs, { c => c.left = std.f64.from_bits(c.left.to_bits() + 1) }) == "left"
+        assert field_after(theirs, { c => c.right = std.f64.from_bits(c.right.to_bits() + 1) }) == "right"
+        assert field_after(theirs, { c => c.bottom = std.f64.from_bits(c.bottom.to_bits() + 1) }) == "bottom"
+        assert field_after(theirs, { c => c.top = std.f64.from_bits(c.top.to_bits() + 1) }) == "top"
+        assert field_after(theirs, { c => c.loose.left = std.f32.from_bits(c.loose.left.to_bits() + 1) }) == "loose.left"
+        assert field_after(theirs, { c => c.loose.top = std.f32.from_bits(c.loose.top.to_bits() + 1) }) == "loose.top"
+        assert field_after(theirs, { c => c.loose.right = std.f32.from_bits(c.loose.right.to_bits() + 1) }) == "loose.right"
+        assert field_after(theirs, { c => c.loose.bottom = std.f32.from_bits(c.loose.bottom.to_bits() + 1) }) == "loose.bottom"
+        assert field_after(theirs, { c => c.font_size = std.f32.from_bits(c.font_size.to_bits() + 1) }) == "font_size"
+        assert field_after(theirs, { c => c.unicode += 1 }) == "unicode"
+        assert field_after(theirs, { c => c.code += 1 }) == "code"
+        assert field_after(theirs, { c => c.kind = 2 }) == "kind"
+        assert field_after(theirs, { c => c.render_mode = 3 }) == "render_mode"
+        assert field_after(theirs, { c => c.object = 0 }) == "object"
+        assert field_after(theirs, { c => c.object = 9999 }) == "object"
+    }
+}
+
+test "characters that are missing, too many, elsewhere or in another text object are found" {
+    provide { std.sys.Host, Pdfium } {
+        let theirs = first_page_letters("fixtures/pdf/sample.pdf")?
+        let short = renumbered(theirs)
+        short.chars.truncate(50)
+        let d = letter_differences(short, theirs)
+        assert d.len() == 1 && d[0].field == "count" && d[0].index == 50
+        let long = renumbered(theirs)
+        long.chars.push(RawChar {})
+        assert letter_differences(long, theirs)[0].field == "count"
+
+        let moved = renumbered(theirs)
+        let (x, y) = moved.origins[20]
+        moved.origins[20] = (x, std.f32.from_bits(y.to_bits() + 1))
+        let d = letter_differences(moved, theirs)
+        assert d.len() == 1 && d[0].field == "origin"
+        moved.origins.clear()
+        assert letter_differences(moved, theirs).len() == 5
+
+        // two objects taken for one
+        let joined = renumbered(theirs)
+        for c in mut joined.chars { if c.object == 2 { c.object = 1 } }
+        assert letter_differences(joined, theirs)[0].field == "object"
+    }
+}
+
+/// The fields that differ on the first page of a file, after `change` of what our reader found out about its fonts.
+priv fn answers_after(path: str, change: (mut DocumentFonts) -> ()) -> Vec<str> needs { Pdfium, GlyphShapes, std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { return ["unread"] }
+    defer keep(data)
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(data, .None) else { return ["unread"] }
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { return ["unread"] }
+    defer Pdfium.close_page(page)
+    let .Some(text) = Pdfium.load_text(page) else { return ["unread"] }
+    defer Pdfium.close_text(text)
+    let .Ok(r) = try OwnReader.open(data.clone(), .None) else { return ["refused"] }
+    let .Ok(found) = try r.drawn_letters(0) else { return ["refused"] }
+    let (drawn, letters) = move found
+    change(mut r.fonts)
+    let programs = ProgramTables {}
+    let .Ok(d) = try answer_differences(mut r, 0, drawn, letters, page, text, mut programs) else { return ["refused"] }
+    d.map { x => x.field.clone() }
+}
+
+test "what a parse asks of fonts is compared, also what shows in no character" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let path = "fixtures/markdown/made_up_pages.pdf"
+        assert answers_after(path, { _f => {} }) == []
+        assert answers_after(path, { f => f.facts[0].encoding = "Custom" }).contains("encoding")
+        assert answers_after(path, { f => f.facts[0].weight += 1 }).contains("font_weight")
+        assert answers_after(path, { f => f.facts[0].type_ascent += 1 }).contains("font_ascent")
+        assert answers_after(path, { f => f.facts[0].base_name = "Other" }).contains("base_font")
+        assert answers_after(path, { f => f.facts[0].has_to_unicode = !f.facts[0].has_to_unicode }).contains("has_unicode")
+    }
+}

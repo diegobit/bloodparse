@@ -1,0 +1,483 @@
+/// Fonts with two bytes per code, which PDF calls Type0: what they say of a code is looked up when a page first shows it.
+///
+/// Everything is as in PDFium (cpdf_cidfont.cpp, cpdf_cmap.cpp and cpdf_cmapparser.cpp), also where that differs from the
+/// PDF standard. Left to PDFium are vertical writing, the ready-made maps for Chinese, Japanese and Korean, codes of
+/// different lengths in one font, and fonts without a program in the file that an installed font could stand in for, or that are
+/// for Chinese, Japanese or Korean.
+namespace bloodparse;
+
+/// What is needed to look up a code of such a font. The rest is in its `ReaderFont`.
+pub struct TwoByteFont {
+    priv widths: GlyphWidths = GlyphWidths {}
+    /// The glyph number that each code stands for, if that isn't the code itself.
+    priv numbers: Vec<u16> = []
+    /// The place in the font program of each glyph number, two bytes each, if there is such a list.
+    priv places: Option<Vec<u8>> = .None
+    priv script: AsianScript = .None
+    priv characters: ToUnicode
+    priv program: FontProgram
+    /// Set if the program isn't the file's own: the map in it that gives the glyph of a character.
+    priv letters: Option<u64> = .None
+}
+
+/// The Asian scripts for which PDFium has lists of the characters that glyph numbers stand for.
+@derive(Copy, Eq, Show)
+priv enum AsianScript { None, Japanese, Other }
+
+/// The widths of glyph numbers from `first` to `last`.
+@derive(Copy)
+struct WidthSpan { first: i32, last: i32, width: i32 }
+
+/// The widths that a font gives. Of several for one glyph the first counts.
+struct GlyphWidths {
+    otherwise: i32 = 1000
+    spans: Vec<WidthSpan> = []
+    /// The spans lie one behind the other.
+    in_order: bool = true
+    /// The width of every glyph, if they don't.
+    all: Vec<i32> = []
+}
+
+/// How many codes and glyph numbers there can be.
+priv const TWO_BYTE_CODES: u64 = 65536
+
+/// Opens the Type0 font that `dict` is.
+fn load_two_byte_font(mut f: PdfFile, dict: PdfValue) -> (ReaderFont, TwoByteFont, FontFacts) fails { Refusal } {
+    let inner_list = f.get(dict, b"DescendantFonts")?
+    if list_len(inner_list) != 1 { fail .FontKind }
+    let inner = f.item(inner_list, 0)?
+    if !inner.is_dict() { fail .FontKind }
+    let encoding = f.get(dict, b"Encoding")?
+    let map = CodeMap {}
+    let script = AsianScript.None
+    if encoding.is_stream() {
+        let d = f.unpack(encoding)?
+        f.count_font_reading(TWO_BYTE_CODES * 2)?
+        map = read_code_map(d)?
+    } else if f.store.is_name(encoding, b"Identity-H") {
+        script = f.script_of(inner)?
+    } else {
+        fail .FontKind
+    }
+    let descriptor = f.get(inner, b"FontDescriptor")?
+    // PDFium keeps the mark of a font with only some of its glyphs here
+    let about = FontDescription { name: f.font_text(inner, b"BaseFont")?, descriptor }
+    let file: Option<PdfValue> = .None
+    if descriptor.is_dict() {
+        f.read_font_descriptor(mut about)?
+        file = f.embedded_font_file(descriptor)?
+    }
+    let is_type0 = f.has_name(inner, b"Subtype", b"CIDFontType0")?
+    let list = f.get(inner, b"CIDToGIDMap")?
+    let (program, letters) = if file is .Some(stream) {
+        let data = f.unpack(stream)?
+        // if FreeType can't read it either, PDFium takes another font
+        let .Some(own) = read_font_program(data) else { fail .FontProgram }
+        (move own, Option<u64>.None)
+    } else {
+        if encoding.is_stream() || list.is_stream() || f.has_asian_ordering(inner)? { fail .FontNotEmbedded }
+        // PDFium has a way of its own for these
+        if std.bytes.starts_with(about.name, b"CourierStd") { fail .FontNotEmbedded }
+        let other = load_standard_font(about.name, !is_type0, about.flags, mut f.installed)?
+        let .Some(map) = other.default_map() else { fail .FontNotEmbedded }
+        (move other, Option.Some(map))
+    }
+    let widths = f.read_glyph_widths(inner)?
+    let places: Option<Vec<u8>> = .None
+    if list.is_stream() { places = .Some(f.unpack(list)?) }
+    let characters = f.read_to_unicode(dict)?
+    let t = TwoByteFont {
+        widths: move widths
+        numbers: std.mem.take(mut map.numbers)
+        places: move places
+        script
+        characters: move characters
+        program: move program
+        letters
+    }
+    let r = ReaderFont { two_bytes: !map.one_byte }
+    f.count_font_reading(if map.one_byte { 256 * 32 } else { 1024 })?
+    if map.one_byte {
+        r.codes = Vec.filled(256, CodeFacts {})
+    } else {
+        r.codes.push(CodeFacts {})
+        r.blocks = Vec.filled(256, 0)
+    }
+    t.set_heights(mut about, mut r)?
+    // if none stands for a space, PDFium uses the width of code 0
+    let space = t.characters.space
+    if space == 0 && !(t.script is .None) { space = 1 }
+    see_two_byte_code(mut t, mut r, space)?
+    r.space = .Some(space)
+    let facts = FontFacts {
+        base_name: std.text.from_utf8_lossy(about.name)
+        kind: if is_type0 { .CidType0 } else { .CidType2 }
+        flags: about.flags.to_i32()
+        weight: font_weight(about) ?? -1
+        embedded: letters.is_none()
+        type_ascent: about.ascent
+        type_descent: about.descent
+        encoding: f.encoding_label(dict)?
+        has_to_unicode: !f.raw(dict, b"ToUnicode").is_null()
+    }
+    (move r, move t, move facts)
+}
+
+/// How far letters go up and down: PDFium's `CheckFontMetrics`.
+priv fn TwoByteFont.set_heights(mut t: TwoByteFont, mut about: FontDescription, mut r: ReaderFont) fails { Refusal } {
+    let b = about.bounds
+    if b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 {
+        let p = t.program
+        about.bounds = [p.normalized(p.left), p.normalized(p.bottom), p.normalized(p.right), p.normalized(p.top)]
+        about.ascent = p.normalized(p.ascender)
+        about.descent = p.normalized(p.descender)
+    }
+    if about.ascent == 0 && about.descent == 0 {
+        let high = t.box_of_code('A', mut r.glyph_work)?
+        about.ascent = if high.bottom == high.top { about.bounds[3] } else { high.top }
+        let low = t.box_of_code('g', mut r.glyph_work)?
+        about.descent = if low.bottom == low.top { about.bounds[1] } else { low.bottom }
+    }
+    r.set_line_box(about.ascent, about.descent, about.bounds[1], about.bounds[3])
+}
+
+/// Whether PDFium looks for a font for one of the Asian scripts, or, for `UCS`, treats the font like one of those.
+priv fn PdfFile.has_asian_ordering(mut f: PdfFile, inner: PdfValue) -> bool fails { Refusal } {
+    let info = f.get(inner, b"CIDSystemInfo")?
+    let name = f.font_text(info, b"Ordering")?
+    std.bytes.eq(name, b"UCS") || !(f.script_of(inner)? is .None)
+}
+
+/// Which list of characters PDFium has for the glyph numbers of `inner`.
+priv fn PdfFile.script_of(mut f: PdfFile, inner: PdfValue) -> AsianScript fails { Refusal } {
+    let info = f.get(inner, b"CIDSystemInfo")?
+    let ordering = f.get(info, b"Ordering")?
+    let name = f.store.bytes_of(ordering)
+    if std.bytes.eq(name, b"Japan1") { return .Japanese }
+    if std.bytes.eq(name, b"GB1") || std.bytes.eq(name, b"CNS1") || std.bytes.eq(name, b"Korea1") { return .Other }
+    .None
+}
+
+/// Looks up what a font says of `code`, unless that has been done. A font whose codes have one byte has only 256.
+fn see_two_byte_code(mut t: TwoByteFont, mut r: ReaderFont, code: u32) fails { Refusal } {
+    if code >= 65536 || (!r.two_bytes && code >= 256) { fail .FontProgram }
+    if r.facts(code).is_known { return }
+    let facts = t.look_up(mut r.longer, code, mut r.glyph_work)?
+    if r.two_bytes { r.add_code(code, facts) } else { r.codes[code.to_u64()] = facts }
+}
+
+/// Keeps the facts of a code that hasn't been seen.
+priv fn ReaderFont.add_code(mut r: ReaderFont, code: u32, facts: CodeFacts) {
+    let high = (code >> 8).to_u64()
+    if r.blocks[high] == 0 {
+        for _ in 0..256 { r.places.push(0) }
+        r.blocks[high] = (r.places.len() / 256).to_u32()
+    }
+    r.places[(r.blocks[high].to_u64() - 1) * 256 + (code & 0xFF).to_u64()] = r.codes.len().to_u32()
+    r.codes.push(facts)
+}
+
+/// The glyph number that `code` stands for: PDFium's `CIDFromCharCode`.
+priv fn TwoByteFont.number_of(t: TwoByteFont, code: u32) -> u32 {
+    if t.numbers.len() == 0 { code & 0xFFFF } else { t.numbers[code.to_u64()].to_u32() }
+}
+
+/// The number of the glyph that `code` shows: PDFium's `GlyphFromCharCode`, but for -1.
+fn TwoByteFont.glyph_of_code(t: TwoByteFont, code: u32) -> Option<u32> {
+    if t.numbers.len() > 0 && code >= 65536 { return .None }
+    if t.letters is .Some(map) {
+        // a font that stands in for another is asked by character, and by number only if there is none
+        let letter: u32 = match t.characters.look_up(code) {
+            .One(c) => c
+            .Several { from, count } if count > 0 => t.characters.texts[from.to_u64()]
+            _ => 0
+        }
+        let glyph = if letter == 0 { code } else { t.program.char_index(map, letter) }
+        return if glyph == 0 { .None } else { .Some(glyph) }
+    }
+    let glyph = t.number_of(code)
+    let .Some(p) = t.places else { return .Some(glyph) }
+    let at = glyph.to_u64() * 2
+    if at + 2 > p.len() { .None } else { .Some(p[at].to_u32() * 256 + p[at + 1].to_u32()) }
+}
+
+/// The name that the font program has for the glyph of `code`: FPDFFont_GetCharGlyphName, which has none for glyph 0.
+fn TwoByteFont.glyph_name_of(t: TwoByteFont, code: u32) -> Option<str> {
+    let glyph = t.glyph_of_code(code)?
+    if glyph == 0 { return .None }
+    let name = t.program.glyph_name(glyph)
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// The program's character table turned around, if it is a TrueType or OpenType file.
+fn TwoByteFont.characters_of_glyphs(t: TwoByteFont) -> Option<Map<u32, u32>> {
+    if t.program.is_truetype { reverse_cmap(t.program.data) } else { .None }
+}
+
+/// PDFium's `GetCharBBox`. A code without a glyph has an empty box.
+priv fn TwoByteFont.box_of_code(mut t: TwoByteFont, code: u32, mut work: u64) -> GlyphFacts fails { Refusal } {
+    let .Some(glyph) = t.glyph_of_code(code) else { return GlyphFacts {} }
+    match t.program.measure_glyph(glyph, mut work) {
+        // PDFium makes it a little higher
+        .Found(m) => GlyphFacts { top: std.num.min(m.top.to_i64() + (m.top / 64).to_i64(), std.i32.MAX.to_i64()).to_i32(), ..m }
+        .Missing => GlyphFacts {}
+        .Unsure => fail .FontProgram
+    }
+}
+
+priv fn TwoByteFont.look_up(mut t: TwoByteFont, mut longer: Vec<Vec<u32>>, code: u32, mut work: u64) -> CodeFacts fails { Refusal } {
+    let b = t.box_of_code(code, mut work)?
+    let facts = CodeFacts {
+        width: t.widths.of(t.number_of(code)), left: b.left, bottom: b.bottom, right: b.right, top: b.top, is_known: true
+    }
+    match t.characters.look_up(code) {
+        .One(c) => {
+            facts.unicode = c
+            return facts
+        }
+        .Several { from, count } if count > 0 => {
+            let text = t.characters.texts.view_of()[from.to_u64()..from.to_u64() + count.to_u64()]
+            facts.unicode = text[0]
+            longer.push(text.to_vec())
+            facts.longer = longer.len().to_u32()
+            return facts
+        }
+        .Several { .. } => {}
+        // the map asks for one of PDFium's lists
+        .Missing => { if !(t.characters.base is .None) { fail .FontProgram } }
+    }
+    facts.unicode = t.script.character(code)?
+    facts
+}
+
+/// The character of a code that the font's own map doesn't have.
+priv fn AsianScript.character(s: AsianScript, code: u32) -> u32 fails { Refusal } {
+    if s is .None { return NO_UNICODE }
+    if code == 0 { return 0xFFFD }
+    // the first glyphs of all four lists are those of ASCII; the rest would need PDFium's lists
+    if code > 95 || (s is .Japanese && (code == 61 || code == 93 || code == 95)) { fail .FontProgram }
+    code + 31
+}
+
+// Widths
+
+/// Reads the widths of `inner`: PDFium's `LoadMetricsArray`.
+priv fn PdfFile.read_glyph_widths(mut f: PdfFile, inner: PdfValue) -> GlyphWidths fails { Refusal } {
+    let w = GlyphWidths {}
+    let otherwise = f.get(inner, b"DW")?
+    // PDFium keeps it in 16 bits
+    if !otherwise.is_null() { w.otherwise = font_int(otherwise).to_i16().to_i32() }
+    let list = f.get(inner, b"W")?
+    let n = list_len(list)
+    f.count_font_reading(n)?
+    // how many numbers of `first last width` have been read
+    let state: u64 = 0
+    let first: i32 = 0
+    let last: i32 = 0
+    for i in 0..n {
+        let v = f.item(list, i)?
+        // PDFium passes over a missing object, but not over a null
+        if v.is_null() { fail .Damaged }
+        if v.is_list() {
+            // the rest doesn't count then
+            if state != 1 { break }
+            state = 0
+            let count = list_len(v)
+            f.count_font_reading(count * 12)?
+            if first.to_i64() > std.i32.MAX.to_i64() - count.to_i64() { continue }
+            for k in 0..count {
+                w.add(first, first, font_int(f.item(v, k)?))
+                first += 1
+            }
+        } else {
+            let x = font_int(v)
+            if state == 0 {
+                first = x
+                state = 1
+            } else if state == 1 {
+                last = x
+                state = 2
+            } else {
+                f.count_font_reading(12)?
+                w.add(first, last, x)
+                state = 0
+            }
+        }
+    }
+    if !w.in_order {
+        f.count_font_reading(TWO_BYTE_CODES * 8)?
+        w.spread()
+    }
+    w
+}
+
+fn GlyphWidths.add(mut w: GlyphWidths, first: i32, last: i32, width: i32) {
+    if last < 0 || first > 65535 || first > last { return }
+    if w.spans.len() > 0 && w.spans[w.spans.len() - 1].last >= first { w.in_order = false }
+    w.spans.push(WidthSpan { first: std.num.max(first, 0), last: std.num.min(last, 65535), width })
+}
+
+/// Notes the width of each glyph. Spans may cover each other many times, so each glyph that has a width is passed over at once.
+fn GlyphWidths.spread(mut w: GlyphWidths) {
+    w.all = Vec.filled(TWO_BYTE_CODES, w.otherwise)
+    // for each glyph, one at or behind it that may have none yet
+    let next: Vec<u32> = Vec.with_capacity(TWO_BYTE_CODES + 1)
+    for i in 0..TWO_BYTE_CODES + 1 { next.push(i.to_u32()) }
+    for s in w.spans {
+        let i = first_free(mut next, s.first.to_u32())
+        while i <= s.last.to_u32() {
+            w.all[i.to_u64()] = s.width
+            next[i.to_u64()] = i + 1
+            i = first_free(mut next, i + 1)
+        }
+    }
+    w.spans = []
+}
+
+priv fn first_free(mut next: Vec<u32>, from: u32) -> u32 {
+    let i = from
+    while next[i.to_u64()] != i {
+        // shortens the way for the next time
+        next[i.to_u64()] = next[next[i.to_u64()].to_u64()]
+        i = next[i.to_u64()]
+    }
+    i
+}
+
+/// The width of glyph `number`, below 65536.
+fn GlyphWidths.of(w: GlyphWidths, number: u32) -> i32 {
+    if w.all.len() > 0 { return w.all[number.to_u64()] }
+    let n = number.to_i32()
+    let low: u64 = 0
+    let high = w.spans.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if w.spans[mid].last < n { low = mid + 1 } else { high = mid }
+    }
+    if low < w.spans.len() && w.spans[low].first <= n { w.spans[low].width } else { w.otherwise }
+}
+
+// Maps from codes to glyph numbers
+
+/// What a map in the file says, which PDF calls a CMap.
+priv struct CodeMap {
+    /// The glyph number of each code; none if that is the code itself.
+    numbers: Vec<u16> = []
+    one_byte: bool = false
+}
+
+/// The parts of a map that count here.
+@derive(Copy)
+priv enum MapPart { Other, OneCode, CodeSpan, Direction, CodeLengths, Skipped }
+
+/// Reads a map as PDFium does, which doesn't look at the maps that it builds on.
+priv fn read_code_map(d: [u8]) -> CodeMap fails { Refusal } {
+    let m = CodeMap { numbers: Vec.filled(TWO_BYTE_CODES, 0) }
+    let part = MapPart.Other
+    let numbers: [u32; 3] = [0, 0, 0]
+    // how many words of the part have been read
+    let count: u64 = 0
+    // the lengths of codes that the map names, and that of the first
+    let lengths: u64 = 0
+    let first_length: u64 = 0
+    let is_vertical = false
+    let work: u64 = 0
+    let at: u64 = 0
+    let before = ByteRange {}
+    while next_map_word(d, mut at) is .Some(word) {
+        let w = map_word(d, word)
+        if std.bytes.eq(w, b"begincidchar") {
+            part = .OneCode
+            count = 0
+        } else if std.bytes.eq(w, b"begincidrange") {
+            part = .CodeSpan
+            count = 0
+        } else if std.bytes.eq(w, b"endcidrange") || std.bytes.eq(w, b"endcidchar") {
+            part = .Other
+        } else if std.bytes.eq(w, b"/WMode") {
+            part = .Direction
+        } else if std.bytes.eq(w, b"/Registry") || std.bytes.eq(w, b"/Ordering") || std.bytes.eq(w, b"/Supplement") {
+            part = .Skipped
+        } else if std.bytes.eq(w, b"begincodespacerange") {
+            part = .CodeLengths
+            count = 0
+        } else if !std.bytes.eq(w, b"usecmap") {
+            match part {
+                .Other => {}
+                .Skipped => part = .Other
+                .Direction => {
+                    is_vertical = map_number(w) != 0
+                    part = .Other
+                }
+                .OneCode | .CodeSpan => {
+                    numbers[count] = map_number(w)
+                    count += 1
+                    let is_span = part is .CodeSpan
+                    if count == (if is_span { 3 } else { 2 }) {
+                        count = 0
+                        let last = if is_span { numbers[1] } else { numbers[0] }
+                        let number = if is_span { numbers[2] } else { numbers[1] }
+                        // PDFium uses larger codes only where they have different lengths
+                        if last < 65536 && numbers[0] <= last {
+                            work += (last - numbers[0]).to_u64() + 1
+                            if work > MOST_MAP_WORK { fail .TooLarge }
+                            for c in numbers[0]..last + 1 { m.numbers[c.to_u64()] = ((number & 0xFFFF) + (c - numbers[0])).to_u16() }
+                        }
+                    }
+                }
+                .CodeLengths => {
+                    if std.bytes.eq(w, b"endcodespacerange") {
+                        if lengths > 1 { fail .FontKind }
+                        if lengths == 1 { m.one_byte = first_length != 2 }
+                        part = .Other
+                    } else if w[0] == '<' {
+                        if count % 2 == 1 {
+                            if code_length(map_word(d, before)) is .Some(n) {
+                                if lengths == 0 { first_length = n }
+                                lengths += 1
+                            }
+                        }
+                        count += 1
+                    }
+                }
+            }
+        }
+        before = word
+    }
+    if is_vertical { fail .FontKind }
+    m
+}
+
+/// How many codes the spans of one map may set. A map that sets each code once needs 65,536.
+priv const MOST_MAP_WORK: u64 = 1 << 24
+
+/// How many bytes a code such as `<0041>` has, if it is one.
+priv fn code_length(w: [u8]) -> Option<u64> {
+    if w.len() == 0 || w[0] != '<' { return .None }
+    let i: u64 = 1
+    while i < w.len() && w[i] != '>' { i += 1 }
+    if (i - 1) / 2 > 4 { .None } else { .Some((i - 1) / 2) }
+}
+
+/// A number of a map: `<0041>` or `65`. One that is too large is 0.
+priv fn map_number(w: [u8]) -> u32 {
+    let is_hex = w.len() > 0 && w[0] == '<'
+    let i: u64 = if is_hex { 1 } else { 0 }
+    let base: u64 = if is_hex { 16 } else { 10 }
+    let n: u64 = 0
+    while i < w.len() {
+        let c = w[i]
+        let digit: u8 = 0
+        if c >= '0' && c <= '9' {
+            digit = c - '0'
+        } else if is_hex && (c | 32) >= 'a' && (c | 32) <= 'f' {
+            digit = (c | 32) - 'a' + 10
+        } else {
+            break
+        }
+        n = n * base + digit.to_u64()
+        if n > 0xFFFFFFFF { return 0 }
+        i += 1
+    }
+    n.to_u32()
+}

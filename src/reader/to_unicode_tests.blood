@@ -1,0 +1,31 @@
+/// Tests of ToUnicode maps, by PDFium's rules, also where those are odd.
+namespace bloodparse;
+
+priv fn letters_by(m: ToUnicode, code: u32) -> Vec<u32> {
+    match m.look_up(code) {
+        .Missing => []
+        .One(c) => [c]
+        .Several { from, count } => m.texts.view_of()[from.to_u64()..from.to_u64() + count.to_u64()].to_vec()
+    }
+}
+
+test "single codes, ranges and lists of texts" {
+    let m = read_to_unicode_map(b"2 beginbfchar <01> <0041> <02> <00660069> endbfchar 2 beginbfrange <10> <12> <0061> <20> <21> [<0058> <0059005A>] endbfrange")?
+    assert letters_by(m, 1) == [0x41u32]
+    assert letters_by(m, 2) == [0x66u32, 0x69]
+    assert letters_by(m, 0x12) == [0x63u32]
+    assert letters_by(m, 0x20) == [0x58u32]
+    assert letters_by(m, 0x21) == [0x59u32, 0x5A]
+    assert letters_by(m, 0x13).is_empty()
+}
+
+test "the space is the code that was given it" {
+    assert read_to_unicode_map(b"2 beginbfchar <41> <0020> <42> <0042> endbfchar")?.space == 0x41
+    assert read_to_unicode_map(b"1 beginbfchar <42> <0042> endbfchar")?.space == 0
+}
+
+test "characters count only if there are as many as the map says" {
+    assert letters_by(read_to_unicode_map(b"1 beginbfchar <01> <0041> endbfchar")?, 1) == [0x41u32]
+    assert letters_by(read_to_unicode_map(b"2 beginbfchar <01> <0041> endbfchar")?, 1).is_empty()
+    assert letters_by(read_to_unicode_map(b"1 beginbfchar <01> <00")?, 1).is_empty()
+}

@@ -64,6 +64,8 @@ const OBLIQUE_MIN_DEG: f32 = 20.0
 /// Forms inside forms that are searched for shapes.
 const FILLED_PATH_FORM_DEPTH: u64 = 4
 const FILLED_PATH_MIN_SIZE: f32 = 3.0
+/// Smaller images aren't looked at.
+const SMALL_IMAGE_MIN_SIZE: f32 = 6.0
 const RENDER_INVISIBLE: i32 = 3
 const ANNOT_POPUP: i32 = 16
 
@@ -77,57 +79,100 @@ pub fn page_complexity(doc: Doc, page: Page) -> PageComplexity needs { Pdfium } 
 
 /// `page_complexity` for a page that is loaded.
 pub fn complexity_of(handle: PageH, page: Page) -> PageComplexity needs { Pdfium } {
-    let (width, height) = (page.page_width, page.page_height)
     // sizes are compared with the page's as it was extracted
-    let g = PageGeometry { width, height, ..read_geometry(handle) }
-    let (text_length, text_coverage) = usable_text(page)
+    let g = PageGeometry { width: page.page_width, height: page.page_height, ..read_geometry(handle) }
+    let listed = ListedPage.of(handle)
+    let small = if page.text_items.is_empty() { [] } else { page_images(listed, g, ObjectClips {}, SMALL_IMAGE_MIN_SIZE) }
+    let d = ComplexityDraft.of(page, page_images(listed, g, ObjectClips {}, IMAGE_MIN_SIZE), small)
+    if !d.is_scan { d.full_page_image = forms_cover_page(handle, g) }
+    if d.has_no_text() { d.has_annotation_text = has_annotation_text(handle) }
+    if d.may_hide_text() { d.has_hidden_layer = has_hidden_text_layer(handle, g) }
+    d.find_reasons(page)
+    if d.reasons.is_empty() { d.add_shapes(filled_path_boxes(handle, g), page.text_items) }
+    d.finish(page)
+}
 
-    let all_images = page_images(ListedPage.of(handle), g, ObjectClips {}, IMAGE_MIN_SIZE).map { i => i.1.to_rect() }
-    let is_scan = all_images.any { r => covers_size(r.width, r.height, width, height) }
-    let full_page_image = is_scan || forms_cover_page(handle, g)
-    let images = all_images
+/// What is known of a page on the way to its `PageComplexity`, wherever it was read. The caller fills in the
+/// fields after `largest`, in order, each only if the functions here say that it counts.
+struct ComplexityDraft {
+    text_length: u64
+    text_coverage: f32
+    /// An image that lies directly on the page covers it.
+    is_scan: bool
+    images: u64
+    /// The areas of the images, added up, and of the largest.
+    sum: f32
+    largest: f32
+    /// Also one inside a form.
+    full_page_image: bool
+    has_annotation_text: bool = false
+    has_hidden_layer: bool = false
+    is_garbled: bool = false
+    reasons: Vec<ComplexityReason> = []
+    uncovered: Option<f32> = .None
+}
+
+/// `all` are the images from `IMAGE_MIN_SIZE` on that lie directly on the page, `small` those from
+/// `SMALL_IMAGE_MIN_SIZE` on.
+fn ComplexityDraft.of(page: Page, all: [(u64, RectF)], small: [(u64, RectF)]) -> ComplexityDraft {
+    let (width, height) = (page.page_width, page.page_height)
+    let (text_length, text_coverage) = usable_text(page)
+    let images: Vec<Rect> = []
+    for i in all { images.push(i.1.to_rect()) }
+    let is_scan = images.any { r => covers_size(r.width, r.height, width, height) }
     images.retain { r => !covers_size(r.width, r.height, width, height) }
-    images.append_move(small_text_images(handle, g, page))
-    let area = width * height
+    images.append_move(small_text_images(small, page))
     let (sum, largest) = (0f32, 0f32)
     for r in images {
         let a = r.width.max(0.0) * r.height.max(0.0)
         sum += a
         largest = largest.max(a)
     }
+    ComplexityDraft { text_length, text_coverage, is_scan, images: images.len(), sum, largest, full_page_image: is_scan }
+}
 
-    let is_garbled = page_is_garbled(page)
-    let reasons: Vec<ComplexityReason> = []
-    if text_length < MIN_NATIVE_TEXT_LEN {
-        reasons.push(if full_page_image { .Scanned } else { .NoText })
-        if has_annotation_text(handle) { reasons.push(.AnnotationText) }
-    } else if text_length < SPARSE_TEXT_MAX_LEN && text_coverage < SPARSE_TEXT_COVERAGE && (is_scan || text_length < SPARSE_TEXT_TRUSTED_LEN) {
-        reasons.push(.SparseText)
+fn ComplexityDraft.has_no_text(d: ComplexityDraft) -> bool { d.text_length < MIN_NATIVE_TEXT_LEN }
+
+/// Whether it counts that the text is hidden. A scan inside a form doesn't count here: pages made on a computer often
+/// have a background there.
+fn ComplexityDraft.may_hide_text(d: ComplexityDraft) -> bool { d.is_scan && !d.has_no_text() }
+
+fn ComplexityDraft.find_reasons(mut d: ComplexityDraft, page: Page) {
+    d.is_garbled = page_is_garbled(page)
+    if d.has_no_text() {
+        d.reasons.push(if d.full_page_image { .Scanned } else { .NoText })
+        if d.has_annotation_text { d.reasons.push(.AnnotationText) }
+    } else if d.text_length < SPARSE_TEXT_MAX_LEN && d.text_coverage < SPARSE_TEXT_COVERAGE && (d.is_scan || d.text_length < SPARSE_TEXT_TRUSTED_LEN) {
+        d.reasons.push(.SparseText)
     }
-    if !images.is_empty() { reasons.push(.EmbeddedImages) }
-    if is_garbled { reasons.push(.Garbled) }
-    // A scan inside a form doesn't count here: pages made on a computer often have a background there.
-    if is_scan && text_length >= MIN_NATIVE_TEXT_LEN && has_hidden_text_layer(handle, g) { reasons.push(.InvisibleTextLayer) }
-    let uncovered: Option<f32> = .None
-    if reasons.is_empty() {
-        let a = uncovered_path_area(filled_path_boxes(handle, g), page.text_items)
-        if a >= UNCOVERED_VECTOR_AREA { reasons.push(.VectorText) }
-        uncovered = .Some(a)
-    }
+    if d.images > 0 { d.reasons.push(.EmbeddedImages) }
+    if d.is_garbled { d.reasons.push(.Garbled) }
+    if d.has_hidden_layer { d.reasons.push(.InvisibleTextLayer) }
+}
+
+/// Looks at the filled shapes, for a page without another reason.
+fn ComplexityDraft.add_shapes(mut d: ComplexityDraft, shapes: Vec<Rect>, items: Vec<TextItem>) {
+    let a = uncovered_path_area(shapes, items)
+    if a >= UNCOVERED_VECTOR_AREA { d.reasons.push(.VectorText) }
+    d.uncovered = .Some(a)
+}
+
+fn ComplexityDraft.finish(d: ComplexityDraft, page: Page) -> PageComplexity {
+    let area = page.page_width * page.page_height
     PageComplexity {
         page_number: page.page_number
-        text_length
-        text_coverage
-        has_substantial_images: !images.is_empty()
-        image_block_count: images.len()
-        image_coverage: if area > 0.0 { (sum / area).min(1.0) } else { 0.0 }
-        largest_image_coverage: if area > 0.0 { (largest / area).min(1.0) } else { 0.0 }
-        full_page_image
-        uncovered_vector_area: uncovered
-        is_garbled
+        text_length: d.text_length
+        text_coverage: d.text_coverage
+        has_substantial_images: d.images > 0
+        image_block_count: d.images
+        image_coverage: if area > 0.0 { (d.sum / area).min(1.0) } else { 0.0 }
+        largest_image_coverage: if area > 0.0 { (d.largest / area).min(1.0) } else { 0.0 }
+        full_page_image: d.full_page_image
+        uncovered_vector_area: d.uncovered
+        is_garbled: d.is_garbled
         page_area: area
-        needs_ocr: !reasons.is_empty()
-        reasons
+        needs_ocr: !d.reasons.is_empty()
+        reasons: d.reasons.clone()
     }
 }
 
@@ -172,10 +217,10 @@ priv fn uncovered_path_area(paths: Vec<Rect>, items: Vec<TextItem>) -> f32 {
 
 /// Images as high as a line of text, beside text and not on it, such as section numbers. One alone may be a
 /// logo, so there have to be two.
-priv fn small_text_images(page: PageH, g: PageGeometry, content: Page) -> Vec<Rect> needs { Pdfium } {
+priv fn small_text_images(images: [(u64, RectF)], content: Page) -> Vec<Rect> {
     if content.text_items.is_empty() { return [] }
     let out: Vec<Rect> = []
-    for i in page_images(ListedPage.of(page), g, ObjectClips {}, 6.0) {
+    for i in images {
         let r = i.1.to_rect()
         if r.width >= 12.0 && r.height >= 6.0 && r.height < IMAGE_MIN_SIZE && r.width > r.height * 1.2 && sits_beside_text(r, content.text_items) { out.push(r) }
     }
@@ -264,12 +309,19 @@ priv fn collect_filled_paths(mut out: Vec<Rect>, obj: ObjH, parent: Option<Matri
     if Pdfium.path_mode(obj, mut fill, mut stroke) == 0 || fill == 0 { return }
     let (red, green, blue, alpha) = (0u32, 0u32, 0u32, 0u32)
     // a pattern has no colour to read, and counts
-    if Pdfium.object_fill(obj, mut red, mut green, mut blue, mut alpha) != 0 {
-        if alpha < 128 || 0.299 * red.to_f32() + 0.587 * green.to_f32() + 0.114 * blue.to_f32() > 140.0 { return }
-    }
+    if Pdfium.object_fill(obj, mut red, mut green, mut blue, mut alpha) != 0 && is_pale(red, green, blue, alpha) { return }
     let .Some(b) = object_bounds(obj) else { return }
     if parent is .Some(m) { b = page_box(m, b) }
     let r = g.place(b)
-    if r.width < FILLED_PATH_MIN_SIZE || r.height < FILLED_PATH_MIN_SIZE || covers_size(r.width, r.height, g.width, g.height) { return }
-    out.push(r)
+    if may_be_letter(r, g) { out.push(r) }
+}
+
+/// Whether a shape's colour is that of shading.
+priv fn is_pale(red: u32, green: u32, blue: u32, alpha: u32) -> bool {
+    alpha < 128 || 0.299 * red.to_f32() + 0.587 * green.to_f32() + 0.114 * blue.to_f32() > 140.0
+}
+
+/// Whether a filled shape with this box is neither tiny nor the page's background.
+priv fn may_be_letter(r: Rect, g: PageGeometry) -> bool {
+    !(r.width < FILLED_PATH_MIN_SIZE || r.height < FILLED_PATH_MIN_SIZE || covers_size(r.width, r.height, g.width, g.height))
 }

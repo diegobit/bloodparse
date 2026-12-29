@@ -1,0 +1,152 @@
+/// Where a page's letters come from, and what is known of them besides `RawChar`: from PDFium, asked letter by letter,
+/// or from our own reader, which has it ready for each run.
+namespace bloodparse;
+
+/// What the letters of one run share: those that one command shows. `RawChar.object` tells which run a letter is of.
+pub struct RunFacts {
+    meta: ObjTextMeta = ObjTextMeta {}
+    /// From the text's space to the page's.
+    matrix: Matrix = Matrix {}
+    /// The direction it is written in, in radians, as PDFium has it.
+    angle: f32 = 0.0
+    /// From the space of the form it is in to the page's. The spaces that PDFium makes up within a run have only this one.
+    form: Matrix = Matrix {}
+}
+
+/// A page's letters as our own reader has them. No PDFium page is needed for what is in here.
+pub struct OwnLetters {
+    letters: PageLetters
+    /// The place of each letter's code in `widths`.
+    places: Vec<u32> = []
+    widths: CodeWidths = CodeWidths {}
+    /// `RawChar.object` is 1 more than a run's place.
+    runs: Vec<RunFacts> = []
+    /// The fonts that `RunFacts.meta.font` has the places of.
+    fonts: Vec<PdfFont> = []
+    clips: ObjectClips = ObjectClips {}
+    spaces: DroppedSpaces = DroppedSpaces { read: true }
+    /// Images so thin that they are lines of a formula.
+    image_rules: Vec<TexRule> = []
+}
+
+pub enum LetterSource {
+    /// A loaded page and its text page.
+    Pdfium(ListedPage, TextH)
+    Own(OwnLetters)
+}
+
+/// The facts of a letter's run. A letter that belongs to none, or that PDFium would have made up, has none.
+priv fn OwnLetters.run_of(o: OwnLetters, i: u64) -> Option<u64> {
+    let c = o.letters.chars[i]
+    if c.object == 0 || c.is_generated() { .None } else { .Some(c.object - 1) }
+}
+
+/// Where letter `i` stands on its baseline, in the page's units.
+pub fn LetterSource.origin(s: LetterSource, i: u64) -> Option<(f32, f32)> needs { Pdfium } {
+    match s {
+        .Pdfium(_, text) => {
+            let (x, y) = (0f64, 0f64)
+            if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) != 0 { .Some((x.to_f32(), y.to_f32())) } else { .None }
+        }
+        .Own(o) => .Some(o.letters.origins[i])
+    }
+}
+
+/// The direction letter `i` is written in, in radians.
+pub fn LetterSource.angle(s: LetterSource, i: u64) -> f32 needs { Pdfium } {
+    match s {
+        .Pdfium(_, text) => Pdfium.char_angle(text, i.to_i32())
+        .Own(o) => if o.run_of(i) is .Some(r) { o.runs[r].angle } else { 0.0 }
+    }
+}
+
+pub fn LetterSource.matrix(s: LetterSource, i: u64) -> Option<Matrix> needs { Pdfium } {
+    match s {
+        .Pdfium(_, text) => {
+            let m = Matrix {}
+            if Pdfium.char_matrix(text, i.to_i32(), mut m) != 0 { .Some(m) } else { .None }
+        }
+        .Own(o) => {
+            let c = o.letters.chars[i]
+            if c.object == 0 { return .Some(Matrix {}) }
+            let run: view RunFacts = o.runs[c.object - 1]
+            .Some(if c.is_generated() { run.form } else { run.matrix })
+        }
+    }
+}
+
+pub fn LetterSource.font_size(s: LetterSource, i: u64) -> f32 needs { Pdfium } {
+    match s {
+        .Pdfium(_, text) => Pdfium.char_font_size(text, i.to_i32()).to_f32()
+        .Own(o) => o.letters.chars[i].font_size
+    }
+}
+
+/// The font's name as the text page gives it, for a font that has no name in the PDF.
+pub fn LetterSource.shown_font_name(s: LetterSource, i: u64) -> Option<str> needs { Pdfium } {
+    match s {
+        .Pdfium(_, text) => read_font_info(text, i.to_i32()).name
+        .Own(o) => if o.run_of(i) is .Some(r) { o.runs[r].meta.font_name.clone() } else { .None }
+    }
+}
+
+/// An empty font table. Our own reader's has the page's fonts already, none of their glyphs looked at.
+pub fn LetterSource.font_table(s: LetterSource) -> FontTable {
+    if s is .Own(o) { FontTable { fonts: o.fonts.clone(), code_widths: o.widths.clone() } } else { FontTable {} }
+}
+
+/// The place in the table of the font that draws letter `i`, whose text object is `object`.
+pub fn LetterSource.font_of(s: LetterSource, mut t: FontTable, i: u64, object: u64) -> Option<u64> needs { Pdfium } {
+    match s {
+        .Pdfium(_, text) => t.of_char(text, i.to_i32(), object)
+        .Own(o) => if object == 0 { .None } else { o.runs[object - 1].meta.font }
+    }
+}
+
+/// The place of letter `i`'s code in the font table's `CodeWidths`, `.None` where PDFium has to be asked for widths.
+pub fn LetterSource.code_place(s: LetterSource, i: u64) -> Option<u32> { if s is .Own(o) { .Some(o.places[i]) } else { .None } }
+
+/// The clips of the page's text.
+pub fn LetterSource.clips(s: LetterSource) -> ObjectClips needs { Pdfium } {
+    match s {
+        .Pdfium(page, _) => text_clips(page)
+        .Own(o) => o.clips.clone()
+    }
+}
+
+/// The spaces that PDFium leaves out of the page's text; its page is read once they are asked for.
+pub fn LetterSource.dropped_spaces(s: LetterSource) -> DroppedSpaces { if s is .Own(o) { o.spaces.clone() } else { DroppedSpaces {} } }
+
+/// What the run last asked for shares.
+@derive(Default)
+pub struct MetaCache {
+    object: u64 = 0
+    meta: ObjTextMeta = ObjTextMeta {}
+    skip: SkippedMeta = SkippedMeta {}
+    /// The run that `angle` is of.
+    angle_object: u64 = 0
+    angle: f32 = 0.0
+}
+
+/// Makes `cache.meta` that of letter `i`.
+pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, s: LetterSource, i: u64, object: u64) needs { Pdfium } {
+    if object != 0 && object == cache.object { return }
+    match s {
+        .Pdfium(_, text) => { cache.meta = read_meta(mut fonts, text, i.to_i32(), object, cache.skip) }
+        .Own(o) => {
+            cache.meta = if object == 0 { ObjTextMeta {} } else { o.runs[object - 1].meta.clone() }
+            // asked for a made-up space first, PDFium gives the run that one's size
+            if object != 0 && o.letters.chars[i].is_generated() { cache.meta.scale_y = .Some(decompose_scale(o.runs[object - 1].form).1) }
+        }
+    }
+    cache.object = object
+}
+
+/// The direction letter `i` is written in. It isn't one that PDFium made up, so it has its run's.
+pub fn MetaCache.angle_of(mut cache: MetaCache, s: LetterSource, i: u64, object: u64) -> f32 needs { Pdfium } {
+    if object == 0 || object != cache.angle_object {
+        cache.angle = s.angle(i)
+        cache.angle_object = object
+    }
+    cache.angle
+}

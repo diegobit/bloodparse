@@ -1,0 +1,121 @@
+/// Small files that are made to need much time or memory, or to overflow a number. `scripts/fuzz_reader.py --hostile` has more,
+/// and larger ones.
+namespace bloodparse;
+
+/// What becomes of a page with these commands and resources, and other objects from number 5 on: how many things it draws, and in
+/// how many forms, or why it is refused.
+priv fn drawn_from(commands: str, resources: str, more: [str]) -> str {
+    let objects: Vec<str> = [
+        "<</Type/Catalog/Pages 2 0 R>>"
+        "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>"
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<<$resources>>>>"
+        stream_of(commands)
+    ]
+    for o in more { objects.push(o.clone()) }
+    try {
+        let r = OwnReader.open(pdf_of(objects), .None)?
+        let p = draw_page(mut r.file, mut r.fonts, r.pages[0])?
+        "${p.paths.paths.len()} paths, ${p.forms.len() - 1} forms"
+    } catch { e => "$e" }
+}
+
+priv fn form_object(commands: str, resources: str) -> str {
+    "<</Subtype/Form/BBox[0 0 9 9]/Resources<<$resources>>/Length ${commands.len()}>>\nstream\n$commands\nendstream"
+}
+
+test "forms that draw themselves or each other are refused" {
+    assert drawn_from("/A Do", "/XObject<</A 5 0 R>>", [form_object("/A Do", "/XObject<</A 5 0 R>>")]) == "Refusal.Command"
+    assert drawn_from("/A Do", "/XObject<</A 5 0 R>>", [
+        form_object("/A Do", "/XObject<</A 6 0 R>>")
+        form_object("/A Do", "/XObject<</A 5 0 R>>")
+    ]) == "Refusal.Command"
+    // one without resources of its own finds itself in those of the page
+    assert drawn_from("/A Do", "/XObject<</A 5 0 R>>", ["<</Subtype/Form/Length 5>>\nstream\n/A Do\nendstream"]) == "Refusal.Command"
+}
+
+test "forms that multiply come to an end" {
+    // each draws the next ten times: 111 forms, then 10,000,000,000
+    let tenfold: fn(u64) -> str = { n =>
+        let more: Vec<str> = []
+        for i in 0..n { more.push(form_object(std.text.repeat("/A Do ", 10), "/XObject<</A ${i + 6} 0 R>>")) }
+        more.push(form_object("0 0 5 5 re f", ""))
+        drawn_from("/A Do", "/XObject<</A 5 0 R>>", more)
+    }
+    assert tenfold(2) == "100 paths, 111 forms"
+    assert tenfold(10) == "Refusal.TooLarge"
+}
+
+test "forms a hundred deep are refused" {
+    let more: Vec<str> = []
+    for i in 0..100 { more.push(form_object("/A Do", "/XObject<</A ${i + 6} 0 R>>")) }
+    more.push(form_object("0 0 5 5 re f", ""))
+    assert drawn_from("/A Do", "/XObject<</A 5 0 R>>", more) == "Refusal.TooLarge"
+}
+
+test "numbers that overflow don't stop the program" {
+    let nines = std.text.repeat("9", 38)
+    for n in [nines, "-$nines", "2147483648", "-2147483648", "99999999999999999999", ".${std.text.repeat("0", 60)}1", "-.0", "."] {
+        // a matrix twice, so that it becomes infinite and then no number at all
+        let m = "$n 0 0 $n 0 $n cm "
+        let all = "$m$m$n w $n Tc $n Tw $n TL $n Ts 0 0 m $n $n l $n $n $n $n $n $n c S $n $n $n $n re W* f $n $n $n rg $n $n $n $n k 1 1 5 5 re B"
+        let got = drawn_from(all, "", [])
+        assert got.ends_with(" forms") || got == "Refusal.Command"
+        for command in ["J", "Tr", "Tz", "M", "i", "g", "sc"] { assert !drawn_from("$n $command 0 0 5 5 re f", "", []).is_empty() }
+        assert !drawn_from("$n 0 0 $n 5 5 cm /A Do", "/XObject<</A 5 0 R>>", ["<</Subtype/Form/Matrix[$n $n $n $n $n $n]/BBox[-$n -5 $n $n]/Length 12>>\nstream\n0 0 5 5 re f\nendstream"]).is_empty()
+    }
+}
+
+test "commands without an end, or nested too deep, are refused" {
+    for commands in ["(", "<", "[", "[(", "<<", "<</A", "/P <</A (", "[<", "[1 2 (a) <</A 1>>]"] { assert drawn_from(commands, "", []).starts_with("Refusal") }
+    assert drawn_from("/P ${std.text.repeat("<</A", 10_000)} BDC", "", []) == "Refusal.Damaged"
+    assert drawn_from(std.text.repeat("[", 10_000), "", []).starts_with("Refusal")
+    assert drawn_from(std.text.repeat("q ", 20_000), "", []) == "Refusal.TooLarge"
+    assert drawn_from(std.text.repeat("/P BMC ", 20_000), "", []) == "Refusal.TooLarge"
+    // what closes more than was opened is nothing
+    assert drawn_from("Q Q EMC EMC ET 0 0 5 5 re f", "", []) == "1 paths, 0 forms"
+}
+
+/// The same when nearly all that may be read of a file has been.
+priv fn drawn_late(commands: str, resources: str, more: [str]) -> str {
+    let objects: Vec<str> = [
+        "<</Type/Catalog/Pages 2 0 R>>"
+        "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>"
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<<$resources>>>>"
+        stream_of(commands)
+    ]
+    for o in more { objects.push(o.clone()) }
+    let d = pdf_of(objects)
+    let len = d.len()
+    try {
+        let r = OwnReader.open(d, .None)?
+        r.file.count_read((1 << 29) + len * 12)?
+        "${draw_page(mut r.file, mut r.fonts, r.pages[0])?.paths.paths.len()} paths"
+    } catch { e => "$e" }
+}
+
+test "a wide dictionary that is searched again and again is refused" {
+    let wide = ""
+    for i in 0..20_000 { wide.push("/K$i 0") }
+    let more = [
+        "<<$wide/ShadingType 2/ColorSpace/DeviceGray/Function<</FunctionType 2/N 1/Domain[0 1]>>>>"
+        "<<$wide/N 3/Length 1>>\nstream\nx\nendstream"
+    ]
+    let cases: [(str, str); 4] = [
+        ("/A /P BDC EMC ", "/Properties<</P 5 0 R>>")
+        ("/P scn ", "/Pattern<</P 5 0 R>>")
+        ("BI /W 1 /H 1 /CS /C ID x EI ", "/ColorSpace 5 0 R")
+        ("BI /W 1 /H 1 /CS /C ID x EI ", "/ColorSpace<</C[/ICCBased 6 0 R]>>")
+    ]
+    for c in cases { assert drawn_late(c.0, c.1, more) == "0 paths" }
+    for c in cases { assert "${c.0} ${drawn_late(std.text.repeat(c.0, 2_000), c.1, more)}" == "${c.0} Refusal.TooLarge" }
+    // more names than are kept
+    let rest: [(str, str, str); 3] = [("ExtGState", " gs ", "5 0 R"), ("ColorSpace", " cs ", "[/ICCBased 6 0 R]"), ("Shading", " sh ", "5 0 R")]
+    for c in rest {
+        let (names, commands) = ("", "")
+        for i in 0..500 {
+            names.push("/N$i ${c.2}")
+            commands.push("/N$i${c.1}")
+        }
+        assert "${c.0} ${drawn_late(std.text.repeat(commands, 4), "/${c.0}<<$names>>", more)}" == "${c.0} Refusal.TooLarge"
+    }
+}

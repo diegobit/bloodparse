@@ -1,0 +1,464 @@
+/// Colours that a file gives as amounts of inks of its own (Separation, DeviceN), and the functions that make plain ones of them.
+/// Ported from PDFium's cpdf_colorspace.cpp, cpdf_function.cpp, cpdf_sampledfunc.cpp, cpdf_expintfunc.cpp, cpdf_stitchfunc.cpp
+/// and cpdf_psengine.cpp.
+///
+/// What isn't understood, or might round otherwise here than there, gives no colour, and the page is read all the same.
+namespace bloodparse;
+
+/// The most inks, results, functions in one another and functions of one space.
+priv const MOST_INKS: u64 = 16
+priv const MOST_RESULTS: u64 = 32
+priv const DEEPEST_FUNCTION: u64 = 4
+priv const MOST_FUNCTIONS: u64 = 64
+/// The most samples or steps of a function, in bytes.
+priv const LONGEST_FUNCTION: u64 = 1 << 22
+priv const MOST_STEPS: u64 = 4096
+/// PDFium's stack holds no more, and drops what is pushed on top.
+priv const MOST_STACKED: u64 = 100
+
+/// A colour space of inks: how many it has, the plain space below it and the function between them, the last of `functions`.
+struct InkSpace {
+    inks: u64 = 0
+    base: ColorSpaceKind = .Gray
+    functions: Vec<InkFunction> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum InkFunctionKind { Sampled, Straight, Stitched, Steps }
+
+struct InkFunction {
+    priv kind: InkFunctionKind = .Straight
+    priv inputs: u64 = 0
+    priv outputs: u64 = 0
+    priv domains: Vec<f32> = []
+    priv ranges: Vec<f32> = []
+    /// The result for 0 and that for 1, or the range of each result.
+    priv low: Vec<f32> = []
+    priv high: Vec<f32> = []
+    /// Two numbers for each input or function.
+    priv encode: Vec<f32> = []
+    priv sizes: Vec<u32> = []
+    priv bits: u32 = 0
+    priv samples: Vec<u8> = []
+    /// The functions that this one is made of, by their places, and where each ends.
+    priv parts: Vec<u64> = []
+    priv bounds: Vec<f32> = []
+    priv steps: Vec<InkStep> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum InkStep {
+    Push(f32)
+    /// Goes on at a step, or does so if the number on top is 0.
+    Go(u32)
+    GoIfZero(u32)
+    Add, Sub, Mul, Div, Neg, Abs, Dup, Exch, Pop, Copy, Index, Roll, Eq, Ne, Gt, Ge, Lt, Le
+}
+
+/// The numbers of a list.
+priv fn PdfFile.floats(mut f: PdfFile, v: PdfValue) -> Vec<f32> fails { Refusal } {
+    let out: Vec<f32> = []
+    if list_len(v) > 256 { fail .TooLarge }
+    for i in 0..list_len(v) { out.push(f.item(v, i)?.as_float() ?? 0.0) }
+    out
+}
+
+/// Reads a Separation or DeviceN space whose plain space is `base`. `None` if something about it isn't understood.
+fn PdfFile.ink_space(mut f: PdfFile, v: PdfValue, base: ColorSpaceKind) -> Option<InkSpace> fails { Refusal } {
+    let names = f.item(v, 1)?
+    let is_one = f.store.is_name(f.item(v, 0)?, b"Separation")
+    if is_one && (!names.is_name() || f.store.is_name(names, b"None")) { return .None }
+    if !is_one && !names.is_list() { return .None }
+    let s = InkSpace { base, inks: if is_one { 1 } else { list_len(names) } }
+    if s.inks == 0 || s.inks > MOST_INKS || base.parts() == 0 { return .None }
+    match try f.add_ink_function(mut s.functions, f.item(v, 3)?, 0) {
+        .Ok(is_known) => {
+            if !is_known { return .None }
+        }
+        // a stream that can't be unpacked is no reason to leave the page
+        .Err(_) => return .None
+    }
+    let last = s.functions.len() - 1
+    if s.functions[last].inputs != s.inks || s.functions[last].outputs < base.parts() { return .None }
+    .Some(s)
+}
+
+/// Reads a function and puts it at the end of `all`, behind those it is made of. False if it isn't understood.
+priv fn PdfFile.add_ink_function(mut f: PdfFile, mut all: Vec<InkFunction>, v: PdfValue, depth: u64) -> bool fails { Refusal } {
+    if depth > DEEPEST_FUNCTION || (!v.is_dict() && !v.is_stream()) { return false }
+    let g = InkFunction {}
+    g.domains = f.floats(f.get(v, b"Domain")?)?
+    g.ranges = f.floats(f.get(v, b"Range")?)?
+    g.inputs = g.domains.len() / 2
+    g.outputs = g.ranges.len() / 2
+    if g.inputs == 0 || g.inputs > MOST_INKS || g.outputs > MOST_RESULTS { return false }
+    let is_known = match f.int(v, b"FunctionType")? {
+        0 => f.read_sampled(mut g, v)?
+        2 => f.read_straight(mut g, v)?
+        3 => f.read_stitched(mut g, mut all, v, depth)?
+        4 => v.is_stream() && g.outputs > 0 && f.read_steps(mut g, v)?
+        _ => false
+    }
+    if !is_known || all.len() >= MOST_FUNCTIONS { return false }
+    all.push(move g)
+    true
+}
+
+priv fn PdfFile.read_straight(mut f: PdfFile, mut g: InkFunction, v: PdfValue) -> bool fails { Refusal } {
+    g.kind = .Straight
+    // another exponent is a power, whose last bit depends on the C library
+    // PDFium takes none behind a reference
+    if f.look(v, b"N")?.as_float() != .Some(1.0) || g.inputs != 1 { return false }
+    let low = f.get(v, b"C0")?
+    let high = f.get(v, b"C1")?
+    g.low = f.floats(low)?
+    g.high = f.floats(high)?
+    if g.outputs == 0 { g.outputs = std.num.max(g.low.len(), 1) }
+    if g.outputs > MOST_RESULTS { return false }
+    while g.low.len() < g.outputs { g.low.push(0.0) }
+    let rest: f32 = if high.is_list() { 0.0 } else { 1.0 }
+    while g.high.len() < g.outputs { g.high.push(rest) }
+    true
+}
+
+priv fn PdfFile.read_stitched(mut f: PdfFile, mut g: InkFunction, mut all: Vec<InkFunction>, v: PdfValue, depth: u64) -> bool fails { Refusal } {
+    g.kind = .Stitched
+    let parts = f.get(v, b"Functions")?
+    let n = list_len(parts)
+    let bounds = f.floats(f.get(v, b"Bounds")?)?
+    g.encode = f.floats(f.get(v, b"Encode")?)?
+    if g.inputs != 1 || n == 0 || n > MOST_FUNCTIONS || bounds.len() + 1 < n || g.encode.len() < n * 2 { return false }
+    // PDFium has a list for these even if it is empty
+    if !f.get(v, b"Bounds")?.is_list() { return false }
+    let outputs: u64 = 0
+    for i in 0..n {
+        if !f.add_ink_function(mut all, f.item(parts, i)?, depth + 1)? { return false }
+        let k = all.len() - 1
+        if all[k].inputs != 1 || (i > 0 && all[k].outputs != outputs) { return false }
+        outputs = all[k].outputs
+        g.parts.push(k)
+    }
+    if g.ranges.len() > 0 && g.outputs != outputs { return false }
+    g.outputs = outputs
+    g.bounds.push(g.domains[0])
+    for i in 0..n - 1 { g.bounds.push(bounds[i]) }
+    g.bounds.push(g.domains[1])
+    true
+}
+
+priv fn PdfFile.read_sampled(mut f: PdfFile, mut g: InkFunction, v: PdfValue) -> bool fails { Refusal } {
+    g.kind = .Sampled
+    let sizes = f.floats(f.get(v, b"Size")?)?
+    let bits = f.int(v, b"BitsPerSample")?
+    // of 24 and more a float holds not all
+    if !v.is_stream() || g.outputs == 0 || sizes.len() < g.inputs || (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) { return false }
+    g.bits = bits.to_u32()
+    let total: u64 = g.bits.to_u64() * g.outputs
+    for i in 0..g.inputs {
+        if !(sizes[i] >= 1.0 && sizes[i] <= 65536.0) { return false }
+        g.sizes.push(sizes[i].to_u32())
+        total *= g.sizes[i].to_u64()
+        if total > LONGEST_FUNCTION * 8 { return false }
+    }
+    let encode = f.get(v, b"Encode")?
+    g.encode = f.floats(encode)?
+    if !encode.is_list() {
+        for n in g.sizes {
+            g.encode.push(0.0)
+            g.encode.push(if n == 1 { 1.0 } else { (n - 1).to_f32() })
+        }
+    }
+    let ends = f.get(v, b"Decode")?
+    let decode = f.floats(ends)?
+    if !ends.is_list() { decode = g.ranges.clone() }
+    if g.encode.len() < g.inputs * 2 || decode.len() < g.outputs * 2 { return false }
+    for i in 0..g.outputs {
+        g.low.push(decode[i * 2])
+        g.high.push(decode[i * 2 + 1])
+    }
+    g.samples = f.unpack(v)?
+    g.samples.len() >= (total + 7) / 8
+}
+
+/// Whether PDFium takes the stream `v` for a program: words in blocks that all end. It takes any word, and may not run it.
+fn PdfFile.is_program(mut f: PdfFile, v: PdfValue) -> bool fails { Refusal } {
+    let d = f.unpack(v)?
+    let i = skip_blank(d, 0)
+    if i >= d.len() || d[i] != '{' { return false }
+    let depth: u64 = 0
+    loop {
+        i = skip_blank(d, i)
+        if i >= d.len() { return false }
+        if d[i] == '{' {
+            depth += 1
+            i += 1
+            if depth > 64 { return false }
+        } else if d[i] == '}' {
+            depth -= 1
+            i += 1
+            if depth == 0 { return true }
+        } else {
+            let end = word_end(d, i)
+            // a name or a text may have such signs in it
+            if end == i { return false }
+            i = end
+        }
+    }
+}
+
+/// Reads the steps of a small program. Its blocks become steps that go on elsewhere, forwards only.
+priv fn PdfFile.read_steps(mut f: PdfFile, mut g: InkFunction, v: PdfValue) -> bool fails { Refusal } {
+    g.kind = .Steps
+    let d = f.unpack(v)?
+    if d.len() > LONGEST_FUNCTION { return false }
+    let i = skip_blank(d, 0)
+    if i >= d.len() || d[i] != '{' { return false }
+    i += 1
+    // where the blocks around start, and the two blocks just before with nothing behind them
+    let open: Vec<u64> = []
+    let before: Vec<(u64, u64)> = []
+    loop {
+        i = skip_blank(d, i)
+        if i >= d.len() || g.steps.len() > MOST_STEPS { return false }
+        if d[i] == '{' {
+            if open.len() >= 16 { return false }
+            open.push(g.steps.len())
+            // whether to go into it is known once it has ended
+            g.steps.push(.Go(0))
+            i += 1
+            continue
+        }
+        if d[i] == '}' {
+            i += 1
+            let Option.Some(from) = open.try_pop() else { return before.is_empty() }
+            g.steps.push(.Go((g.steps.len() + 1).to_u32()))
+            // blocks inside it are done with
+            while before.len() > 0 && before[before.len() - 1].0 > from { let _ = before.try_pop() }
+            before.push((from, g.steps.len()))
+            continue
+        }
+        let end = word_end(d, i)
+        if end == i { return false }
+        let word = d.view_of()[i..end]
+        i = end
+        if std.bytes.eq(word, b"if") {
+            let Option.Some(a) = before.try_pop() else { return false }
+            if a.1 != g.steps.len() { return false }
+            g.steps[a.0] = .GoIfZero(a.1.to_u32())
+            continue
+        }
+        if std.bytes.eq(word, b"ifelse") {
+            let Option.Some(b) = before.try_pop() else { return false }
+            let Option.Some(a) = before.try_pop() else { return false }
+            if b.1 != g.steps.len() || a.1 != b.0 { return false }
+            // the first block goes on behind the second, whose first step only leads into it
+            g.steps[a.0] = .GoIfZero(b.0.to_u32())
+            g.steps[a.1 - 1] = .Go(b.1.to_u32())
+            g.steps[b.0] = .Go((b.0 + 1).to_u32())
+            continue
+        }
+        // a block that nothing follows up on: PDFium passes over it, which is odd enough to leave it
+        if before.len() > 0 && before[before.len() - 1].1 == g.steps.len() { return false }
+        let Option.Some(step) = step_of(word) else { return false }
+        g.steps.push(step)
+    }
+}
+
+priv const STEP_NAMES: [(str, InkStep); 20] = [
+    ("add", .Add), ("sub", .Sub), ("mul", .Mul), ("div", .Div), ("neg", .Neg), ("abs", .Abs), ("dup", .Dup)
+    ("exch", .Exch), ("pop", .Pop), ("copy", .Copy), ("index", .Index), ("roll", .Roll), ("eq", .Eq), ("ne", .Ne)
+    ("gt", .Gt), ("ge", .Ge), ("lt", .Lt), ("le", .Le), ("true", .Push(1.0)), ("false", .Push(0.0))
+]
+
+priv fn step_of(word: [u8]) -> Option<InkStep> {
+    if is_all_numeric(word) {
+        // whole numbers beyond this are read otherwise here than by PDFium's functions
+        let x = number_of(word).as_float() ?? 0.0
+        return if word.len() < 32 && x.abs() < 16_777_216.0 { .Some(.Push(x)) } else { .None }
+    }
+    for i in 0..STEP_NAMES.len() {
+        if std.bytes.eq(word, std.bytes.of_str(STEP_NAMES[i].0)) { return .Some(STEP_NAMES[i].1) }
+    }
+    .None
+}
+
+/// How much work a colour of this space is.
+fn InkSpace.cost(s: InkSpace) -> u64 {
+    let sum: u64 = 16
+    for g in s.functions { sum += g.steps.len() + g.outputs * (g.inputs + 1) }
+    sum
+}
+
+/// The colour that the amounts of inks `v` make.
+fn InkSpace.color(s: InkSpace, v: [f32]) -> u32 {
+    let Option.Some(r) = ink_result(s.functions, s.functions.len() - 1, v) else { return UNKNOWN_COLOR }
+    let parts: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..s.base.parts() { parts[i] = r[i] }
+    s.base.color(parts)
+}
+
+/// `CPDF_Function::Call`.
+priv fn ink_result(all: [InkFunction], k: u64, v: [f32]) -> Option<Vec<f32>> {
+    let x: Vec<f32> = []
+    for i in 0..all[k].inputs {
+        let (from, to) = (all[k].domains[i * 2], all[k].domains[i * 2 + 1])
+        if !(from <= to) || v[i].is_nan() { return .None }
+        x.push(clamped(v[i], from, to))
+    }
+    let out: Vec<f32> = []
+    match all[k].kind {
+        .Straight => {
+            for i in 0..all[k].outputs { out.push(all[k].low[i] + x[0] * (all[k].high[i] - all[k].low[i])) }
+        }
+        .Stitched => {
+            let i: u64 = 0
+            while i + 1 < all[k].parts.len() && !(x[0] < all[k].bounds[i + 1]) { i += 1 }
+            let inner: Vec<f32> = [between(x[0], all[k].bounds[i], all[k].bounds[i + 1], all[k].encode[i * 2], all[k].encode[i * 2 + 1])]
+            let Option.Some(r) = ink_result(all, all[k].parts[i], inner) else { return .None }
+            out = move r
+        }
+        .Sampled => {
+            if !all[k].sample(x, mut out) { return .None }
+        }
+        .Steps => {
+            if !all[k].run_steps(x, mut out) { return .None }
+        }
+    }
+    if all[k].ranges.len() > 0 {
+        for i in 0..all[k].outputs {
+            let (from, to) = (all[k].ranges[i * 2], all[k].ranges[i * 2 + 1])
+            if !(from <= to) || out[i].is_nan() { return .None }
+            out[i] = clamped(out[i], from, to)
+        }
+    }
+    .Some(out)
+}
+
+priv fn clamped(x: f32, from: f32, to: f32) -> f32 { if x < from { from } else if to < x { to } else { x } }
+
+/// `CPDF_Function::Interpolate`.
+priv fn between(x: f32, from: f32, to: f32, low: f32, high: f32) -> f32 {
+    let whole = to - from
+    low + (if whole != 0.0 { (x - from) * (high - low) / whole } else { 0.0 })
+}
+
+/// The number that `bits` bits are, those of the sample `i`.
+priv fn InkFunction.sample_at(g: InkFunction, i: u64) -> f32 {
+    let at = i * g.bits.to_u64()
+    let byte = at / 8
+    if g.bits == 16 { return (g.samples[byte].to_u32() << 8 | g.samples[byte + 1].to_u32()).to_f32() }
+    (g.samples[byte].to_u32() >> (8 - g.bits - (at % 8).to_u32()) & ((1u32 << g.bits) - 1)).to_f32()
+}
+
+/// `CPDF_SampledFunc::v_Call`: between the nearest samples it goes along each input by itself.
+priv fn InkFunction.sample(g: InkFunction, x: [f32], mut out: Vec<f32>) -> bool {
+    let at: Vec<f32> = []
+    let index: Vec<u32> = []
+    let step: Vec<u64> = []
+    let place: u64 = 0
+    let size: u64 = 1
+    for i in 0..g.inputs {
+        let e = between(x[i], g.domains[i * 2], g.domains[i * 2 + 1], g.encode[i * 2], g.encode[i * 2 + 1])
+        // what C++ makes of a negative number isn't said
+        if !(e >= 0.0 && e < 16_777_216.0) { return false }
+        at.push(e)
+        index.push(std.num.min(e.to_u32(), g.sizes[i] - 1))
+        step.push(size)
+        place += index[i].to_u64() * size
+        size *= g.sizes[i].to_u64()
+    }
+    let most = ((1u32 << g.bits) - 1).to_f32()
+    for i in 0..g.outputs {
+        let sample = g.sample_at(place * g.outputs + i)
+        let sum = sample
+        for j in 0..g.inputs {
+            if index[j] == g.sizes[j] - 1 {
+                if index[j] == 0 { sum = at[j] * sample }
+            } else {
+                sum += (at[j] - index[j].to_f32()) * (g.sample_at((place + step[j]) * g.outputs + i) - sample)
+            }
+        }
+        out.push(between(sum, 0.0, most, g.low[i], g.high[i]))
+    }
+    true
+}
+
+/// PDFium's stack: nothing goes onto a full one, and an empty one gives 0.
+priv fn stack_push(mut stack: Vec<f32>, x: f32) { if stack.len() < MOST_STACKED { stack.push(x) } }
+
+priv fn stack_pop(mut stack: Vec<f32>) -> f32 { stack.try_pop() ?? 0.0 }
+
+priv fn InkFunction.run_steps(g: InkFunction, x: [f32], mut out: Vec<f32>) -> bool {
+    let stack: Vec<f32> = []
+    for v in x { stack_push(mut stack, v) }
+    let i: u64 = 0
+    while i < g.steps.len() {
+        let step = g.steps[i]
+        i += 1
+        match step {
+            .Push(v) => stack_push(mut stack, v)
+            .Go(to) => i = to.to_u64()
+            .GoIfZero(to) => {
+                if stack_pop(mut stack).to_i32() == 0 { i = to.to_u64() }
+            }
+            .Neg => {
+                let a = stack_pop(mut stack)
+                stack_push(mut stack, -a)
+            }
+            .Abs => {
+                let a = stack_pop(mut stack)
+                stack_push(mut stack, a.abs())
+            }
+            .Dup => {
+                let a = stack_pop(mut stack)
+                stack_push(mut stack, a)
+                stack_push(mut stack, a)
+            }
+            .Exch => {
+                let b = stack_pop(mut stack)
+                let a = stack_pop(mut stack)
+                stack_push(mut stack, b)
+                stack_push(mut stack, a)
+            }
+            .Pop => { let _ = stack_pop(mut stack) }
+            .Copy => {
+                let n = stack_pop(mut stack).to_i32()
+                let have = stack.len()
+                if n < 0 || n.to_u64() > have || have + n.to_u64() > MOST_STACKED { continue }
+                for k in have - n.to_u64()..have { stack.push(stack[k]) }
+            }
+            .Index => {
+                let n = stack_pop(mut stack).to_i32()
+                if n >= 0 && n.to_u64() < stack.len() { stack_push(mut stack, stack[stack.len() - 1 - n.to_u64()]) }
+            }
+            .Roll => {
+                let by = stack_pop(mut stack).to_i32().to_i64()
+                let n = stack_pop(mut stack).to_i32().to_i64()
+                if by == 0 || n <= 0 || n.to_u64() > stack.len() { continue }
+                let first = stack.len() - n.to_u64()
+                let old = stack.view_of()[first..].to_vec()
+                let shift = ((by % n + n) % n).to_u64()
+                for k in 0..n.to_u64() { stack[first + (k + shift) % n.to_u64()] = old[k] }
+            }
+            .Add | .Sub | .Mul | .Div | .Eq | .Ne | .Gt | .Ge | .Lt | .Le => {
+                let b = stack_pop(mut stack)
+                let a = stack_pop(mut stack)
+                stack_push(mut stack, match step {
+                    .Add => b + a
+                    .Sub => a - b
+                    .Mul => b * a
+                    .Div => if b != 0.0 { a / b } else { 0.0 }
+                    .Eq => if a == b { 1.0 } else { 0.0 }
+                    .Ne => if a != b { 1.0 } else { 0.0 }
+                    .Gt => if a > b { 1.0 } else { 0.0 }
+                    .Ge => if a >= b { 1.0 } else { 0.0 }
+                    .Lt => if a < b { 1.0 } else { 0.0 }
+                    _ => if a <= b { 1.0 } else { 0.0 }
+                })
+            }
+        }
+    }
+    if stack.len() < g.outputs { return false }
+    for v in stack.view_of()[stack.len() - g.outputs..] { out.push(v) }
+    true
+}

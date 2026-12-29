@@ -1,0 +1,112 @@
+namespace bloodparse;
+
+/// What `d` holds, or why it is refused.
+priv fn stream_text(d: [u8], f: StreamFilter, most: u64) -> str {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let out: Vec<u8> = []
+    try { unpack_stream(d, f, most, mut scratch, mut out)? } catch { e => return "$e" }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn unpacked_as(kind: FilterKind, d: [u8]) -> str { stream_text(d, StreamFilter { kind }, 1000) }
+
+/// The rows of a picture, packed, after the PNG filter that each names.
+priv fn unpredicted(rows: [u8], colors: i32, columns: i32) -> Vec<u8> fails { Refusal } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let out: Vec<u8> = []
+    let f = StreamFilter { kind: .Flate, predictor: 12, colors, columns }
+    unpack_stream(std.compress.deflate.deflate_zlib(rows), f, 1000, mut scratch, mut out)?
+    out
+}
+
+test "deflate, whole, cut off and with a wrong checksum" {
+    let plain = "hello hello hello, said the other"
+    let packed = std.compress.deflate.deflate_zlib(std.bytes.of_str(plain))
+    assert unpacked_as(.Flate, packed) == plain
+    assert unpacked_as(.Flate, []) == ""
+    let more = packed.clone()
+    more.push_bytes(b"\r\njunk")
+    assert unpacked_as(.Flate, more) == plain
+    // PDFium minds neither a wrong checksum nor a missing one
+    let wrong = packed.clone()
+    wrong[wrong.len() - 1] ^= 1
+    assert unpacked_as(.Flate, wrong) == plain
+    assert unpacked_as(.Flate, packed.view_of()[..packed.len() - 4]) == plain
+    // nor a header that says that nothing is taken over from more than 256 bytes before
+    let far = "$plain${std.text.repeat("0123456789", 60)}$plain"
+    let small = std.compress.deflate.deflate_zlib(std.bytes.of_str(far))
+    small[0] = 0x08
+    small[1] = 0x1D
+    assert unpacked_as(.Flate, small) == far
+    let half = unpacked_as(.Flate, packed.view_of()[..packed.len() / 2])
+    assert half.len() < plain.len() && plain.starts_with(half)
+}
+
+test "deflate that is something else, or holds too much, is refused" {
+    assert unpacked_as(.Flate, b"no deflate at all") == "Refusal.Damaged"
+    let bomb = std.compress.deflate.deflate_zlib(std.bytes.of_str(std.text.repeat("0", 100_000)))
+    assert bomb.len() < 1000 && unpacked_as(.Flate, bomb) == "Refusal.TooLarge"
+}
+
+test "every PNG filter, and one that there isn't" {
+    // three pixels of one byte: none, left, up, average, nearest and an unknown one
+    let rows = b"\x00\x01\x02\x03\x01\x01\x01\x01\x02\x01\x01\x01\x03\x02\x02\x02\x04\x01\x01\x01\x09\x07\x08\x09"
+    assert unpredicted(rows, 1, 3)?.view_of() == b"\x01\x02\x03\x01\x02\x03\x02\x03\x04\x03\x05\x06\x04\x06\x07\x07\x08\x09"
+    // left is a whole pixel away
+    assert unpredicted(b"\x01\x01\x02\x03\x01\x01\x01", 3, 2)?.view_of() == b"\x01\x02\x03\x02\x03\x04"
+}
+
+test "a last row that is cut off keeps what is there" {
+    assert unpredicted(b"\x00\x01\x02\x03\x02\x01\x01", 1, 3)?.view_of() == b"\x01\x02\x03\x02\x03"
+    assert unpredicted(b"\x00\x01\x02\x03\x02", 1, 3)?.view_of() == b"\x01\x02\x03"
+    assert unpredicted(b"\x02", 1, 3)?.is_empty()
+}
+
+test "the predictor of TIFF, and sizes that make no sense" {
+    let packed = std.compress.deflate.deflate_zlib(b"\x41\x01\x01\x61\x01\x01")
+    assert stream_text(packed, StreamFilter { kind: .Flate, predictor: 2, columns: 3 }, 1000) == "ABCabc"
+    assert stream_text(packed, StreamFilter { kind: .Flate, predictor: 2, columns: 4 }, 1000) == "Refusal.Filter"
+    assert stream_text(packed, StreamFilter { kind: .Flate, predictor: 2, columns: 3, bits: 16 }, 1000) == "Refusal.Filter"
+    let sizes: [(i32, i32, i32); 5] = [(0, 8, 1), (1, 8, 0), (-1, 8, 1), (1, 7, 1), (2147483647, 16, 2147483647)]
+    for (colors, bits, columns) in sizes {
+        assert stream_text(packed, StreamFilter { kind: .Flate, predictor: 15, colors, bits, columns }, 1000) == "Refusal.Filter"
+    }
+    // PDFium knows no predictors from 3 to 9
+    assert stream_text(packed, StreamFilter { kind: .Flate, predictor: 5, columns: 3 }, 1000) == "A\x01\x01a\x01\x01"
+}
+
+test "LZW streams" {
+    // the example of the PDF specification
+    let f = StreamFilter { kind: .Lzw }
+    assert stream_text(b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01", f, 1000) == "-----A---B"
+    assert stream_text(b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01", f, 5) == "Refusal.TooLarge"
+    assert stream_text(b"", f, 1000) == ""
+    // the first code is one that no text has got yet
+    assert stream_text(b"\x81\x00", f, 1000) == "Refusal.Damaged"
+}
+
+test "ASCII85 streams" {
+    assert unpacked_as(.Ascii85, b"87cUR\nD]i,\"Ebo7~>") == "Hello World"
+    assert unpacked_as(.Ascii85, b"87cUR D]i,\"Ebo7") == "Hello World"
+    assert unpacked_as(.Ascii85, b"z~>") == "\0\0\0\0"
+    // nothing counts behind a byte that doesn't belong there
+    assert unpacked_as(.Ascii85, b"87cUR{D]i,\"Ebo7~>") == "Hell"
+    assert unpacked_as(.Ascii85, b"87z~>") == "Refusal.Damaged"
+    assert stream_text(b"zzzz", StreamFilter { kind: .Ascii85 }, 10) == "Refusal.TooLarge"
+}
+
+test "hexadecimal digits" {
+    assert unpacked_as(.Hexadecimal, b"48 65 6C\n6c 6F>junk") == "Hello"
+    assert unpacked_as(.Hexadecimal, b"484>") == "H@"
+    assert stream_text(b"4848484848", StreamFilter { kind: .Hexadecimal }, 3) == "Refusal.TooLarge"
+}
+
+test "run lengths" {
+    assert unpacked_as(.RunLength, b"\x02abc\xFEx\x80junk") == "abcxxx"
+    assert stream_text(b"\x81x\x81x", StreamFilter { kind: .RunLength }, 200) == "Refusal.TooLarge"
+}
+
+test "names of filters" {
+    assert filter_kind(b"FlateDecode") == .Some(.Flate) && filter_kind(b"Fl") == .Some(.Flate) && filter_kind(b"AHx") == .Some(.Hexadecimal)
+    assert filter_kind(b"DCTDecode").is_none() && filter_kind(b"").is_none()
+}

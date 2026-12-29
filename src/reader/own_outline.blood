@@ -1,0 +1,160 @@
+/// The document's bookmarks as our own reader finds them, and the places that they name. Ported from PDFium's
+/// cpdf_bookmark.cpp, cpdf_bookmarktree.cpp, cpdf_dest.cpp and cpdf_action.cpp; the walk is that of outline.blood.
+namespace bloodparse;
+
+/// The places that a document gives a name, read when the first is asked for.
+@derive(Default)
+pub struct NamedPlaces {
+    priv is_read: bool = false
+    /// Those under /Names, by their text.
+    priv tree: NameList = NameList {}
+    /// Those under /Dests, as documents had them before, by their bytes.
+    priv old: NameList = NameList {}
+}
+
+/// The list that a named place stands for, else `Null`.
+priv fn PdfFile.named_place(mut f: PdfFile, mut places: NamedPlaces, name: [u8]) -> PdfValue fails { Refusal } {
+    if !places.is_read {
+        places.is_read = true
+        let catalog = f.catalog()?
+        let names = f.dict_for(catalog, b"Names")?
+        let root = f.dict_for(names, b"Dests")?
+        if !root.is_null() { places.tree = f.name_tree(root)? }
+        let old = f.dict_for(catalog, b"Dests")?
+        if !old.is_null() { places.old = f.name_list(old)? }
+    }
+    let found = f.place_list(places.tree.value(sorted_as_text(name)))?
+    if found.is_list() { return found }
+    f.place_list(places.old.value(name))?
+}
+
+priv fn PdfFile.place_list(mut f: PdfFile, v: PdfValue) -> PdfValue fails { Refusal } {
+    let x = f.resolve(v)?
+    if x.is_dict() { return f.list_for(x, b"D")? }
+    if x.is_list() { x } else { .Null }
+}
+
+/// The list that a destination is, itself or by its name, else `Null`.
+priv fn PdfFile.place_of(mut f: PdfFile, mut places: NamedPlaces, v: PdfValue) -> PdfValue fails { Refusal } {
+    match v {
+        .Text(_) | .Name(_) => {
+            let name = f.copy_of(v)?
+            f.named_place(mut places, name)?
+        }
+        .List(_) => v
+        _ => .Null
+    }
+}
+
+/// Whether `action` is one of the kinds `kinds`.
+fn PdfFile.is_action(mut f: PdfFile, action: PdfValue, kinds: [str]) -> bool fails { Refusal } {
+    if f.has_key(action, b"Type")? && !f.names(action, b"Type", b"Action")? { return false }
+    for k in kinds {
+        if f.names(action, b"S", std.bytes.of_str(k))? { return true }
+    }
+    false
+}
+
+/// A step of the walk, as `BookmarkStep`. `id` tells bookmarks apart.
+@derive(Copy)
+priv enum OutlineStep { Read { bookmark: PdfValue, id: u64, level: u8 }, Done { id: u64 } }
+
+/// What `v` has for `key` if that is a bookmark, and its id.
+priv fn PdfFile.next_mark(mut f: PdfFile, v: PdfValue, key: [u8]) -> Option<(PdfValue, u64)> fails { Refusal } {
+    let raw = f.look(v, key)?
+    let x = f.resolve(raw)?
+    if !x.has_dict() { return .None }
+    match raw {
+        .Ref(n) => .Some((x, n.to_u64()))
+        // one written in the other's place
+        _ => .Some((x, (1u64 << 32) + f.dict_of(x).from.to_u64()))
+    }
+}
+
+/// The bookmarks that go to a page of this document, parents before children: `read_bookmarks`.
+pub fn PdfFile.bookmarks(mut f: PdfFile, pages: PageNumbers) -> Vec<Bookmark> fails { Refusal } {
+    let out: Vec<Bookmark> = []
+    let catalog = f.catalog()?
+    let outlines = f.dict_for(catalog, b"Outlines")?
+    if outlines.is_null() { return out }
+    let places = NamedPlaces {}
+    let title_bytes: u64 = 0
+    // those that led to the one being read, as in outline.blood
+    let above: Set<u64> = Set.new()
+    let count: u64 = 0
+    let todo: Vec<OutlineStep> = []
+    if f.next_mark(outlines, b"First")? is .Some(b) { todo.push(.Read { bookmark: b.0, id: b.1, level: 1 }) }
+    while !todo.is_empty() && count < MAX_BOOKMARKS {
+        let step = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        match step {
+            .Done { id } => { let _ = above.remove(id) }
+            .Read { bookmark, id, level } => {
+                if !above.insert(id) { continue }
+                count += 1
+                f.count_read(f.dict_of(bookmark).count.to_u64())?
+                let place = f.bookmark_place(mut places, bookmark)?
+                if place.is_list() && f.page_of_place(place, pages)? is .Some(page_index) {
+                    let title = f.bookmark_name(bookmark)?
+                    title_bytes += title.len()
+                    if title_bytes > MOST_TITLE_BYTES { fail .TooLarge }
+                    let (x, y) = f.point_of_place(place)?
+                    out.push(Bookmark { target: OutlineTarget { level, title, page_index, y_pdf: y }, x })
+                }
+                todo.push(.Done { id })
+                if f.next_mark(bookmark, b"Next")? is .Some(b) { todo.push(.Read { bookmark: b.0, id: b.1, level }) }
+                if f.next_mark(bookmark, b"First")? is .Some(b) {
+                    todo.push(.Read { bookmark: b.0, id: b.1, level: if level == 255 { 255 } else { level + 1 } })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A bookmark's title, control characters being spaces.
+priv fn PdfFile.bookmark_name(mut f: PdfFile, b: PdfValue) -> str fails { Refusal } {
+    let v = f.get(b, b"Title")?
+    if !(v is .Text(_)) { return "" }
+    f.count_text(v)?
+    let raw = f.store.bytes_of(v)
+    if is_plain_ascii(raw) { return std.text.from_utf8_lossy(raw) }
+    let all = decoded_text(raw)
+    for c in mut all {
+        if c < 0x20 { c = 0x20 }
+    }
+    text_of_wide(all)
+}
+
+/// Where a bookmark goes, by itself or by its action.
+priv fn PdfFile.bookmark_place(mut f: PdfFile, mut places: NamedPlaces, b: PdfValue) -> PdfValue fails { Refusal } {
+    let own = f.place_of(mut places, f.get(b, b"Dest")?)?
+    if own.is_list() { return own }
+    let action = f.dict_for(b, b"A")?
+    if !f.is_action(action, ["GoTo", "GoToR", "GoToE"])? { return .Null }
+    f.place_of(mut places, f.get(action, b"D")?)?
+}
+
+/// The page that a place is on, counted from 0. A place that names it by its number may name one there isn't.
+priv fn PdfFile.page_of_place(mut f: PdfFile, place: PdfValue, pages: PageNumbers) -> Option<i32> fails { Refusal } {
+    let raw = f.raw_item(place, 0)
+    let page = f.resolve(raw)?
+    if page.is_number() {
+        let n = whole_of(page)
+        return if n >= 0 { .Some(n) } else { .None }
+    }
+    if !page.is_dict() { return .None }
+    // for a page written in place, PDFium gives one that it doesn't know yet
+    let .Ref(number) = raw else { fail .Damaged }
+    if pages.find(number) is .Some(i) { return .Some(i.to_i32()) }
+    // and it may take a group of pages for a page
+    // when PDFium looks for the page of a bookmark, one with `Kids` is a group, whatever they are
+    if f.has_key(page, b"Kids")? { fail .Damaged }
+    .None
+}
+
+priv fn PdfFile.point_of_place(mut f: PdfFile, place: PdfValue) -> (Option<f32>, Option<f32>) fails { Refusal } {
+    let kind = f.item(place, 1)?
+    if list_len(place) < 5 || !f.store.is_name(kind, b"XYZ") { return (.None, .None) }
+    (f.item(place, 2)?.as_float(), f.item(place, 3)?.as_float())
+}

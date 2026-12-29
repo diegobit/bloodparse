@@ -1,0 +1,334 @@
+/// Pictures that stand among a page's commands, between BI and EI: only where they end.
+/// Ported from PDFium's cpdf_streamparser.cpp and fpdf_parser_decode.cpp.
+namespace bloodparse;
+
+/// The word that was read last while passing over values.
+@derive(Copy)
+priv struct PassedWord { from: u64 = 0, to: u64 = 0, is_number: bool = false }
+
+/// What was passed over among the commands.
+@derive(Copy, Eq, Show)
+priv enum PassedKind { Nothing, Word, Other }
+
+/// Reads the next word as PDFium does within values. An empty one stands for the end.
+priv fn pass_word(d: [u8], mut at: u64) -> PassedWord {
+    at = skip_blank(d, at)
+    let from = at
+    if at >= d.len() { return PassedWord { from, to: from, is_number: true } }
+    let c = d[at]
+    if PDF_BYTES[c] == 2 {
+        at += 1
+        if c == '/' {
+            at = word_end(d, at)
+        } else if (c == '<' || c == '>') && at < d.len() && d[at] == c {
+            at += 1
+        }
+        return PassedWord { from, to: at }
+    }
+    at = word_end(d, at)
+    PassedWord { from, to: at, is_number: is_all_numeric(d[from..at]) }
+}
+
+/// Whether all bytes may be part of a number.
+fn is_all_numeric(w: [u8]) -> bool {
+    for c in w {
+        if PDF_BYTES[c] != 4 { return false }
+    }
+    true
+}
+
+/// Passes over a value. Whether there was one, and the last word read: PDFium's `ReadNextObject`.
+priv fn pass_value(d: [u8], mut at: u64, allow_nested: bool, in_list: bool, depth: u64) -> (bool, PassedWord) {
+    let w = pass_word(d, mut at)
+    if w.from == w.to || depth > 64 { return (false, w) }
+    if w.is_number { return (true, w) }
+    let c = d[w.from]
+    if c == '<' && w.to - w.from == 2 {
+        loop {
+            w = pass_word(d, mut at)
+            if w.to - w.from == 2 && d[w.from] == '>' { return (true, w) }
+            if w.from == w.to || d[w.from] != '/' { return (false, w) }
+            let (has_value, last) = pass_value(d, mut at, true, in_list, depth + 1)
+            if !has_value { return (false, last) }
+        }
+    }
+    if c == '[' {
+        if !allow_nested && in_list { return (false, w) }
+        loop {
+            let (has_value, last) = pass_value(d, mut at, allow_nested, true, depth + 1)
+            if !has_value && (last.from == last.to || d[last.from] == ']') { return (true, last) }
+        }
+    }
+    if c == '/' { return (true, w) }
+    if c == '(' {
+        pass_text(d, mut at)
+        return (true, w)
+    }
+    if c == '<' {
+        while at < d.len() && d[at] != '>' { at += 1 }
+        if at < d.len() { at += 1 }
+        return (true, w)
+    }
+    let is_known = is_word(d, w.from, b"true") || is_word(d, w.from, b"false") || is_word(d, w.from, b"null")
+    (is_known, w)
+}
+
+/// Passes over a text whose bracket has been read.
+priv fn pass_text(d: [u8], mut at: u64) {
+    let depth: u64 = 0
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '\\' {
+            // what may follow it, digits or a line break, holds no bracket but the escaped one
+            if at < d.len() { at += 1 }
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 { return }
+            depth -= 1
+        }
+    }
+}
+
+/// Passes over whatever is next among the commands. Of a word, its place is in `from..at`.
+priv fn pass_element(d: [u8], mut at: u64, mut from: u64) -> PassedKind {
+    at = skip_blank(d, at)
+    from = at
+    if at >= d.len() { return .Nothing }
+    if PDF_BYTES[d[at]] == 2 && d[at] != '/' {
+        let _ = pass_value(d, mut at, false, false, 0)
+        return .Other
+    }
+    if d[at] == '/' {
+        at = word_end(d, at + 1)
+        return .Other
+    }
+    at = word_end(d, at)
+    let w = d[from..at]
+    if is_all_numeric(w) || is_word(d, from, b"true") || is_word(d, from, b"false") || is_word(d, from, b"null") { .Other } else { .Word }
+}
+
+/// Passes over everything up to and with the next `EI`. False if there is none.
+priv fn pass_to_end_word(d: [u8], mut at: u64) -> bool {
+    let from: u64 = 0
+    loop {
+        match pass_element(d, mut at, mut from) {
+            .Nothing => return false
+            .Word => {
+                if is_word(d, from, b"EI") { return true }
+            }
+            .Other => {}
+        }
+    }
+}
+
+/// With so many pixels of up to `MOST_SURE_PARTS` colours with 32 bits, a picture has less than 2^32 bytes.
+priv const MOST_SURE_PIXELS: i64 = 1 << 17
+priv const MOST_SURE_PARTS: u64 = 4096
+
+/// What a picture among the commands says of itself.
+@derive(Copy)
+priv struct InlineFacts {
+    width: i64 = 0
+    height: i64 = 0
+    bits: i64 = 0
+    /// How many numbers its colours have, 0 if it names no colour space that is found.
+    parts: i64 = 0
+    filter: Option<FilterKind> = .None
+    /// Whether rows are taken from differences, which PDFium can't do where there is nothing.
+    has_png_rows: bool = false
+}
+
+/// How many bytes of `d` its filter takes: PDFium's `DecodeInlineStream`.
+priv fn PdfFile.packed_length(mut f: PdfFile, d: [u8], filter: FilterKind, has_png_rows: bool) -> u64 fails { Refusal } {
+    match filter {
+        .Flate => {
+            let (taken, made) = f.zlib_length(d)?
+            if has_png_rows && made == 0 { fail .Command }
+            taken
+        }
+        .Ascii85 => ascii85_length(d)
+        .Hexadecimal => {
+            let end = std.bytes.find_byte(d, 0, d.len(), '>')
+            std.num.min(end + 1, d.len())
+        }
+        .RunLength => {
+            let i: u64 = 0
+            while i < d.len() && d[i] != 128 { i += if d[i] < 128 { d[i].to_u64() + 2 } else { 2 } }
+            std.num.min(i + 1, d.len())
+        }
+        .Lzw => fail .Filter
+    }
+}
+
+priv fn ascii85_length(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let is_blank = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        if !is_blank && c != 'z' && (c < '!' || c > 'u') { break }
+        i += 1
+    }
+    // the byte that ends it counts, but not alone
+    if i == 0 { return 0 }
+    if i < d.len() { i += 1 }
+    if i < d.len() && d[i] == '>' { i + 1 } else { i }
+}
+
+/// Passes over a picture whose BI ends at `at`, moving `at` behind its EI. Whether PDFium makes a picture of it.
+/// `resources` are those that a colour space's name is looked up in, first to last.
+fn PdfFile.pass_inline_image(mut f: PdfFile, d: [u8], mut at: u64, resources: [PdfValue; 2], mut values: ValueStore) -> bool fails { Refusal } {
+    values.clear()
+    let i = at
+    let keys: Vec<(ByteRange, PdfValue)> = []
+    loop {
+        i = skip_blank(d, i)
+        if i >= d.len() { fail .Command }
+        if d[i] != '/' { break }
+        let from = i + 1
+        i = word_end(d, from)
+        if i - from >= LONGEST_WORD || keys.len() >= 64 { fail .Command }
+        let key = ByteRange { from: from.to_u32(), len: (i - from).to_u32() }
+        let v = read_pdf_value(d, mut i, mut values, false, 0)?
+        // PDFium stops at the end of a list within a list
+        if v is .List(r) {
+            for k in 0..r.count.to_u64() {
+                if values.values[r.from.to_u64() + k].is_list() { fail .Command }
+            }
+        }
+        keys.push((key, v))
+    }
+    if !is_word(d, i, b"ID") {
+        let from: u64 = 0
+        // with any other command PDFium forgets that there was a BI
+        if pass_element(d, mut i, mut from) is .Word { return false }
+        fail .Command
+    }
+    i += 2
+    let facts = f.inline_facts(d, keys, resources, values)?
+    if i < d.len() && PDF_BYTES[d[i]] == 1 { i += 1 }
+    if i >= d.len() { fail .Command }
+    if facts.width < 0 || facts.height < 0 || facts.bits < 0 || facts.bits > 32 { fail .Command }
+    let (bits, parts): (i64, i64) = if facts.parts == 0 { (1, 1) } else { (facts.bits, facts.parts) }
+    // below 2^31, 2^6 and as many as there are values, which are fewer than 2^25
+    let row = (facts.width * bits * parts + 7) / 8
+    if row >= 1 << 29 || row * facts.height >= 1 << 31 { fail .TooLarge }
+    let rest = d[i..]
+    let size = (row * facts.height).to_u64()
+    if facts.filter is .Some(filter) {
+        i += f.packed_length(rest, filter, facts.has_png_rows)?
+        if !pass_to_end_word(d, mut i) { fail .Command }
+        // PDFium has read up to the EI, which it now reads again
+    } else {
+        i += std.num.min(size, rest.len())
+        if !pass_to_end_word(d, mut i) { fail .Command }
+    }
+    at = i
+    true
+}
+
+/// The value for a key, by its long or short name.
+priv fn inline_value(d: [u8], keys: [(ByteRange, PdfValue)], short: [u8], long: [u8]) -> Option<PdfValue> fails { Refusal } {
+    let found: Option<PdfValue> = .None
+    for k in keys {
+        let name = d[k.0.from.to_u64()..k.0.from.to_u64() + k.0.len.to_u64()]
+        if std.bytes.eq(name, short) || std.bytes.eq(name, long) {
+            if found is .Some(_) { fail .Command }
+            found = .Some(k.1)
+        }
+    }
+    found
+}
+
+/// Whether the parameters of a Flate filter are for rows as in PNG files. Those that PDFium might refuse are refused.
+priv fn has_png_rows(values: ValueStore, parms: ValueRange) -> bool fails { Refusal } {
+    let found = false
+    for i in 0..parms.count.to_u64() / 2 {
+        let name = values.bytes_of(values.values[parms.from.to_u64() + 2 * i])
+        let .Whole(n) = values.values[parms.from.to_u64() + 2 * i + 1] else { fail .Command }
+        if std.bytes.eq(name, b"Predictor") {
+            found = found || n >= 10
+        } else if std.bytes.eq(name, b"Colors") || std.bytes.eq(name, b"BitsPerComponent") {
+            if n < 1 || n > 32 { fail .Command }
+        } else if std.bytes.eq(name, b"Columns") {
+            if n < 1 || n > 1_000_000 { fail .Command }
+        } else if !std.bytes.eq(name, b"EarlyChange") {
+            // it might be a short name of one of these
+            fail .Command
+        }
+    }
+    found
+}
+
+priv fn PdfFile.inline_facts(
+    mut f: PdfFile, d: [u8], keys: [(ByteRange, PdfValue)], resources: [PdfValue; 2], values: ValueStore
+) -> InlineFacts fails { Refusal } {
+    let facts = InlineFacts {}
+    facts.width = whole_of(inline_value(d, keys, b"W", b"Width")? ?? .Null).to_i64()
+    facts.height = whole_of(inline_value(d, keys, b"H", b"Height")? ?? .Null).to_i64()
+    facts.bits = whole_of(inline_value(d, keys, b"BPC", b"BitsPerComponent")? ?? .Null).to_i64()
+    let filter = inline_value(d, keys, b"F", b"Filter")? ?? .Null
+    let is_list = filter is .List(_)
+    if filter is .List(r) { filter = if r.count == 0 { .Null } else { values.values[r.from.to_u64()] } }
+    // PDFium has a text for a number and for true, which names no filter, and takes no short name from a text
+    if !(filter is .Null | .Name(_)) { fail .Filter }
+    if !filter.is_null() && values.bytes_of(filter).len() > 0 {
+        facts.filter = filter_kind(values.bytes_of(filter))
+        // pictures packed as JPEG or fax have to be read to know where they end
+        if facts.filter is .None { fail .Filter }
+        if facts.filter is .Some(.Flate) {
+            let parms = inline_value(d, keys, b"DP", b"DecodeParms")? ?? .Null
+            // of a list of filters only the first counts, and only a list says something of it
+            if is_list {
+                parms = if parms is .List(r) && r.count > 0 { values.values[r.from.to_u64()] } else { .Null }
+            }
+            if parms is .Dict(r) { facts.has_png_rows = has_png_rows(values, r)? }
+        }
+        // The size is then of no use, but PDFium takes no picture whose size is too large. Whatever its colours, this one's isn't.
+        if facts.width >= 0 && facts.height >= 0 && facts.bits >= 0 && facts.bits <= 32
+            && facts.width * std.num.max(facts.height, 1) < MOST_SURE_PIXELS {
+            if inline_value(d, keys, b"CS", b"ColorSpace")? is .Some(space) { f.check_parts(values, space, resources)? }
+            facts.width = 0
+            return facts
+        }
+    }
+    let .Some(space) = inline_value(d, keys, b"CS", b"ColorSpace")? else { return facts }
+    match space {
+        .Name(_) => facts.parts = f.named_parts(values.bytes_of(space), resources)?
+        .List(r) if r.count > 0 => {
+            let kind = values.bytes_of(values.values[r.from.to_u64()])
+            if !std.bytes.eq(kind, b"I") && !std.bytes.eq(kind, b"Indexed") { fail .Command }
+            // of one that isn't as it should be PDFium takes three numbers
+            let below = if r.count >= 4 { values.bytes_of(values.values[r.from.to_u64() + 1]) } else { b"" }
+            if device_parts(below) is .None { fail .Command }
+            facts.parts = 1
+        }
+        _ => fail .Command
+    }
+    facts
+}
+
+/// Refuses a named colour space with very many colours.
+priv fn PdfFile.check_parts(mut f: PdfFile, values: ValueStore, space: PdfValue, resources: [PdfValue; 2]) fails { Refusal } {
+    if !space.is_name() || device_parts(values.bytes_of(space)) is .Some(_) { return }
+    for r in resources {
+        let v = f.get(f.dict_for(r, b"ColorSpace")?, values.bytes_of(space))?
+        if v.is_list() && list_len(f.item(v, 1)?) > MOST_SURE_PARTS { fail .TooLarge }
+    }
+}
+
+/// How many numbers the colours of a named colour space have, 0 if there is none of that name.
+priv fn PdfFile.named_parts(mut f: PdfFile, name: [u8], resources: [PdfValue; 2]) -> i64 fails { Refusal } {
+    if device_parts(name) is .Some(n) { return n.to_i64() }
+    // PDFium takes these for the long names of filters
+    for short in ["AHx", "A85", "LZW", "Fl", "RL", "CCF", "DCT"] {
+        if std.bytes.eq(name, std.bytes.of_str(short)) { fail .Command }
+    }
+    let long = if std.bytes.eq(name, b"I") { b"Indexed".to_vec() } else { name.to_vec() }
+    let spaces = f.dict_for(resources[0], b"ColorSpace")?
+    if spaces.is_null() { spaces = f.dict_for(resources[1], b"ColorSpace")? }
+    let .Some(v) = f.direct_for(spaces, long)? else { return 0 }
+    let .Some(space) = f.space_facts(v)? else { fail .Command }
+    space.parts.to_i64()
+}

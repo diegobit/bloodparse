@@ -1,0 +1,312 @@
+/// Looks characters up in the `cmap` table of an sfnt font, as FreeType does (src/sfnt/ttcmap.c), and names in its `post`
+/// table. A map that breaks the rules of its format isn't there; formats that no PDF brings make the whole font
+/// one that isn't understood.
+namespace bloodparse;
+
+/// One map of a `cmap` table.
+@derive(Copy)
+priv struct SfntMap {
+    format: u32 = 0
+    /// Where it starts.
+    at: u64 = 0
+    /// Where the whole `cmap` table ends.
+    limit: u64 = 0
+    order: SegmentOrder = .Sorted
+}
+
+/// How the segments of a map of format 4 follow each other.
+@derive(Copy)
+priv enum SegmentOrder { Sorted, Overlapping, Unsorted }
+
+/// How many segments of a map may be out of order, as each look goes over all of them.
+priv const MOST_UNSORTED: u64 = 1000
+
+/// A font has a few; more would only be there to waste time.
+priv const MOST_MAPS: u32 = 64
+
+/// The maps of the table at `start..end` in FreeType's order. Those that it drops aren't there.
+priv fn read_sfnt_maps(data: [u8], start: u64, end: u64) -> Option<Vec<CharMap>> {
+    let maps: Vec<CharMap> = []
+    // The version is no reason to refuse it.
+    if end - start < 4 { return .Some(maps) }
+    let count = be16(data, start + 2)?
+    if count > MOST_MAPS { return .None }
+    for i in 0..count.to_u64() {
+        let rec = start + 4 + i * 8
+        if rec + 8 > end { break }
+        let platform = be16(data, rec)?
+        let id = be16(data, rec + 2)?
+        let offset = be32(data, rec + 4)?.to_u64()
+        if offset == 0 || offset + 2 > end - start { continue }
+        let map = SfntMap { format: be16(data, start + offset)?, at: start + offset, limit: end }
+        // Format 2 is for old fonts of East Asia, and nothing uses 8.
+        if map.format == 2 || map.format == 8 { return .None }
+        if !check_map(data, mut map)? { continue }
+        maps.push(CharMap {
+            platform
+            encoding_id: id
+            encoding: map_encoding(platform, id)
+            codes: if map.format == 14 { .Nothing } else { .Sfnt(map) }
+        })
+    }
+    .Some(maps)
+}
+
+priv fn map_encoding(platform: u32, id: u32) -> MapEncoding {
+    match (platform, id) {
+        (0, _) => .Unicode
+        (2, _) => .Unicode
+        (1, 0) => .AppleRoman
+        (3, 0) => .MsSymbol
+        (3, 1) => .Unicode
+        (3, 10) => .Unicode
+        (3, 2) => .Sjis
+        (3, 3) => .Prc
+        (3, 4) => .Big5
+        (3, 5) => .Wansung
+        (3, 6) => .Johab
+        _ => .None
+    }
+}
+
+/// Whether FreeType takes a map. `.None` if that isn't known here.
+priv fn check_map(data: [u8], mut m: SfntMap) -> Option<bool> {
+    let room = m.limit - m.at
+    match m.format {
+        0 => {
+            if room < 4 { return .Some(false) }
+            let length = be16(data, m.at + 2)?.to_u64()
+            .Some(length <= room && length >= 262)
+        }
+        4 => {
+            let is_good = check_segments(data, mut m)
+            if m.order is .Unsorted && be16(data, m.at + 6)?.to_u64() / 2 > MOST_UNSORTED { .None } else { .Some(is_good) }
+        }
+        6 => {
+            if room < 10 { return .Some(false) }
+            let length = be16(data, m.at + 2)?.to_u64()
+            .Some(length <= room && length >= 10 + be16(data, m.at + 8)?.to_u64() * 2)
+        }
+        10 => {
+            if room < 20 { return .Some(false) }
+            let length = be32(data, m.at + 4)?.to_u64()
+            .Some(length <= room && length >= 20 + be32(data, m.at + 16)?.to_u64() * 2)
+        }
+        12 | 13 => {
+            if room < 16 { return .Some(false) }
+            let length = be32(data, m.at + 4)?.to_u64()
+            let groups = be32(data, m.at + 12)?.to_u64()
+            if length > room || length < 16 + groups * 12 { return .Some(false) }
+            let last: u32 = 0
+            for i in 0..groups {
+                let first = be32(data, m.at + 16 + i * 12)?
+                let end = be32(data, m.at + 20 + i * 12)?
+                if first > end || (i > 0 && first <= last) { return .Some(false) }
+                last = end
+            }
+            .Some(true)
+        }
+        14 => {
+            // Variants of characters: listed, but it answers nothing. One that isn't in order may not be listed.
+            if room < 10 { return .None }
+            let length = be32(data, m.at + 2)?.to_u64()
+            let records = be32(data, m.at + 6)?.to_u64()
+            if length > room || length < 10 + records * 11 { return .None }
+            .Some(true)
+        }
+        _ => .Some(false)
+    }
+}
+
+/// A segment of a map of format 4.
+@derive(Copy)
+priv struct MapSegment { first: u32, last: u32, delta: u32, offset: u32, offset_at: u64 }
+
+priv fn segment_at(data: [u8], m: SfntMap, segments: u64, i: u64) -> MapSegment {
+    let lasts = m.at + 14
+    let firsts = lasts + segments * 2 + 2
+    let offset_at = firsts + segments * 4 + i * 2
+    MapSegment {
+        last: be16(data, lasts + i * 2).unwrap_or(0)
+        first: be16(data, firsts + i * 2).unwrap_or(0)
+        delta: be16(data, firsts + segments * 2 + i * 2).unwrap_or(0)
+        offset: be16(data, offset_at).unwrap_or(0)
+        offset_at
+    }
+}
+
+priv fn check_segments(data: [u8], mut m: SfntMap) -> bool {
+    let room = m.limit - m.at
+    if room < 16 { return false }
+    let segments = (be16(data, m.at + 6).unwrap_or(0) / 2).to_u64()
+    if room < 16 + segments * 8 { return false }
+    let glyphs = m.at + 16 + segments * 8
+    let before = segment_at(data, m, segments, 0)
+    let unsorted = false
+    let overlapping = false
+    for i in 0..segments {
+        let s = segment_at(data, m, segments, i)
+        if s.first > s.last { return false }
+        if i > 0 && s.first <= before.last {
+            if before.first > s.first || before.last > s.last { unsorted = true } else { overlapping = true }
+        }
+        let closing = i + 1 == segments && s.first == 0xFFFF && s.last == 0xFFFF
+        if s.offset != 0 && !closing {
+            if s.offset == 0xFFFF { return false }
+            let from = s.offset_at + s.offset.to_u64()
+            if from < glyphs || from + (s.last - s.first + 1).to_u64() * 2 > m.limit { return false }
+        }
+        before = s
+    }
+    m.order = if unsorted { .Unsorted } else if overlapping { .Overlapping } else { .Sorted }
+    true
+}
+
+/// The glyph of a code, which may be more than the font has.
+priv fn glyph_in_sfnt_map(data: [u8], m: SfntMap, code: u32, glyph_count: u32) -> u32 {
+    match m.format {
+        0 => if code < 256 { data[m.at + 6 + code.to_u64()].to_u32() } else { 0 }
+        4 => if code < 0x10000 { glyph_in_segments(data, m, code, glyph_count) } else { 0 }
+        6 => {
+            let first = be16(data, m.at + 6).unwrap_or(0)
+            if code < first || code - first >= be16(data, m.at + 8).unwrap_or(0) { return 0 }
+            be16(data, m.at + 10 + (code - first).to_u64() * 2).unwrap_or(0)
+        }
+        10 => {
+            let first = be32(data, m.at + 12).unwrap_or(0)
+            if code < first || code - first >= be32(data, m.at + 16).unwrap_or(0) { return 0 }
+            be16(data, m.at + 20 + (code - first).to_u64() * 2).unwrap_or(0)
+        }
+        12 | 13 => {
+            let low: u64 = 0
+            let high = be32(data, m.at + 12).unwrap_or(0).to_u64()
+            while low < high {
+                let mid = (low + high) / 2
+                let at = m.at + 16 + mid * 12
+                let first = be32(data, at).unwrap_or(0)
+                if code < first {
+                    high = mid
+                } else if code > be32(data, at + 4).unwrap_or(0) {
+                    low = mid + 1
+                } else {
+                    let glyph = be32(data, at + 8).unwrap_or(0)
+                    if m.format == 13 { return glyph }
+                    return if glyph > 0xFFFFFFFF - (code - first) { 0 } else { glyph + (code - first) }
+                }
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+priv fn glyph_in_segments(data: [u8], m: SfntMap, code: u32, glyph_count: u32) -> u32 {
+    let segments = (be16(data, m.at + 6).unwrap_or(0) / 2).to_u64()
+    if segments == 0 { return 0 }
+    if m.order is .Unsorted {
+        for i in 0..segments {
+            let s = segment_at(data, m, segments, i)
+            if code < s.first { return 0 }
+            if code <= s.last {
+                mend_closing(mut s, m, i + 1 == segments)
+                if s.offset != 0xFFFF { return glyph_in_segment(data, s, code, glyph_count) }
+            }
+        }
+        return 0
+    }
+    let (low, high) = (0u64, segments)
+    while low < high {
+        let mid = (low + high) / 2
+        let s = segment_at(data, m, segments, mid)
+        if code < s.first {
+            high = mid
+        } else if code > s.last {
+            low = mid + 1
+        } else {
+            mend_closing(mut s, m, mid + 1 == segments)
+            if m.order is .Overlapping && mid > 0 {
+                // The first of those that have the code. The ends go up, so it needn't look at each.
+                let (from, to) = (0u64, mid)
+                while from < to {
+                    let half = (from + to) / 2
+                    if segment_at(data, m, segments, half).last < code { from = half + 1 } else { to = half }
+                }
+                if from < mid { s = segment_at(data, m, segments, from) }
+            }
+            return if s.offset == 0xFFFF { 0 } else { glyph_in_segment(data, s, code, glyph_count) }
+        }
+    }
+    0
+}
+
+/// Some fonts have a wrong offset in the last segment, which should only say that there is no U+FFFF.
+priv fn mend_closing(mut s: MapSegment, m: SfntMap, is_last: bool) {
+    if is_last && s.first == 0xFFFF && s.last == 0xFFFF && s.offset != 0 && s.offset_at + s.offset.to_u64() + 2 > m.limit {
+        s.delta = 1
+        s.offset = 0
+    }
+}
+
+priv fn glyph_in_segment(data: [u8], s: MapSegment, code: u32, glyph_count: u32) -> u32 {
+    if s.offset == 0 { return (code + s.delta) & 0xFFFF }
+    if code < s.first { return 0 }
+    let glyph = be16(data, s.offset_at + s.offset.to_u64() + (code - s.first).to_u64() * 2).unwrap_or(0)
+    if glyph == 0 { return 0 }
+    let moved = (glyph + s.delta) & 0xFFFF
+    if moved < glyph_count { moved } else { 0 }
+}
+
+/// The names of `count` glyphs from the `post` table at `start..end`. What it doesn't say is ".notdef".
+priv fn read_post_names(data: [u8], start: u64, end: u64, count: u32) -> Vec<NameSource> {
+    let names = Vec.filled<NameSource>(count.to_u64(), .Mac(0))
+    let format = be32(data, start).unwrap_or(0)
+    if format == 0x00010000 {
+        if count == 258 {
+            for i in 0u64..258 { names[i] = .Mac(i.to_u16()) }
+        }
+        return names
+    }
+    if end - start < 34 { return names }
+    let named = be16(data, start + 32).unwrap_or(0)
+    if named > count { return names }
+    let table = start + 34
+    if format == 0x00025000 {
+        if named.to_u64() > end - table || named > 386 { return names }
+        for i in 0..named.to_u64() {
+            let to = i.to_i32() + data[table + i].to_i8().to_i32()
+            names[i] = .Mac(if to < 0 || to > 257 { 0 } else { to.to_u16() })
+        }
+        return names
+    }
+    if format != 0x00020000 || named.to_u64() * 2 > end - table { return names }
+    let most: u32 = 0
+    for i in 0..named.to_u64() { most = std.num.max(most, be16(data, table + i * 2).unwrap_or(0)) }
+    // Where the texts are, as many as are used.
+    let texts: Vec<(u32, u32)> = []
+    if most >= 258 {
+        let used = (most - 257).to_u64()
+        let at = table + named.to_u64() * 2
+        while at < end && texts.len() < used {
+            let from = at + 1
+            let next = from + data[at].to_u64()
+            // The last one that is used goes on until a zero, as FreeType ends the others where the next begins.
+            let to = if texts.len() + 1 == used { end } else { std.num.min(next, end) }
+            let stop = from
+            while stop < to && data[stop] != 0 { stop += 1 }
+            texts.push((from.to_u32(), (stop - from).to_u32()))
+            at = next
+        }
+    }
+    for i in 0..named.to_u64() {
+        let which = be16(data, table + i * 2).unwrap_or(0)
+        names[i] = if which < 258 {
+            .Mac(which.to_u16())
+        } else if (which - 258).to_u64() < texts.len() {
+            .Bytes(texts[(which - 258).to_u64()].0, texts[(which - 258).to_u64()].1)
+        } else {
+            // An empty one.
+            .Bytes(0, 0)
+        }
+    }
+    names
+}

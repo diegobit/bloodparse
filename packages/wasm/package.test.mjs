@@ -33,6 +33,18 @@ test("options", () => {
   assert.throws(() => new LiteParse({ onOcrPage: 3 }), /onOcrPage must be a function/);
 });
 
+test("the reader of PDFs", async () => {
+  assert.equal(new LiteParse().config.pdfReader, "pdfium");
+  assert.throws(() => new LiteParse({ pdfReader: "mupdf" }), /^Error: invalid pdfReader: mupdf \(expected 'pdfium', 'auto', or 'blood'\)$/);
+  const read = (pdfReader, name, options) => new LiteParse({ quiet: true, includeComplexity: true, pdfReader, ...options }).parse(fixture(name));
+  // our own reader reads the first without PDFium, and leaves the page of the second to it
+  for (const name of ["pdf/diagonal_column", "pdf/sample"]) assert.deepEqual(await read("auto", name), await read("pdfium", name), name);
+  assert.deepEqual(await read("blood", "pdf/diagonal_column"), await read("pdfium", "pdf/diagonal_column"));
+  assert.deepEqual(await new LiteParse({ pdfReader: "blood" }).isComplex(scans), await new LiteParse().isComplex(scans));
+  await assert.rejects(read("blood", "pdf/sample"), /own PDF reader can't read page 1: /);
+  await assert.rejects(read("blood", "pdf/diagonal_column", { extractAnnotations: true }), /needs PDFium, so pdf_reader can't be blood$/);
+});
+
 test("options that are infinite or no number", async () => {
   // as in LiteParse, whose results these are
   const words = async (options) => (await new LiteParse({ quiet: true, ...options }).parse(sample)).pages[0].textItems.length > 0;

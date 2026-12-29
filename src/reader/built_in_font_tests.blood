@@ -1,0 +1,54 @@
+/// The numbers are those that FreeType gives for PDFium's font files, rounded as PDFium does.
+namespace bloodparse;
+
+/// For each font: a sum over its map by Unicode of 31 times the character and its glyph, how many characters that has, and
+/// how many codes have a glyph in the other map.
+priv const MAP_SUMS: [(u64, u64, u64); 16] = [
+    (12565259, 249, 149), (12564835, 249, 149), (12565259, 249, 149), (12564835, 249, 149), (10627634, 235, 149),
+    (10627191, 235, 149), (10627191, 235, 149), (10627634, 235, 149), (10627272, 235, 149), (10627272, 235, 149),
+    (10627272, 235, 149), (10627272, 235, 149), (80198724, 195, 37), (62312260, 203, 1), (10627191, 235, 214),
+    (10627191, 235, 214)
+]
+
+test "PDFium's own fonts have the character maps that FreeType makes for them" {
+    for k in 0u64..16 {
+        let p = built_in_font(k)
+        assert p.default_map() == .Some(0)
+        let sum: u64 = 0
+        let count: u64 = 0
+        for c in 0u32..0x10000 {
+            let glyph = p.char_index(0, c)
+            if glyph == 0 { continue }
+            sum += (c * 31 + glyph).to_u64()
+            count += 1
+        }
+        let codes: u64 = 0
+        for c in 0u32..256 {
+            if p.char_index(1, c) != 0 { codes += 1 }
+        }
+        assert (sum, count, codes) == MAP_SUMS[k]
+    }
+}
+
+test "a glyph is found by its name and has its box" {
+    let p = built_in_font(4)
+    assert p.glyph_named("A") == 1
+    assert p.glyph_name(1) == "A"
+    assert p.glyph_measure(1) == .Found(GlyphFacts { advance: 667, left: 14, bottom: 0, right: 654, top: 718 })
+    assert p.glyph_measure(p.glyph_count) == .Missing
+    assert p.glyph_name(p.glyph_count) == ""
+    assert (p.normalized(p.bottom), p.normalized(p.top), p.normalized(p.ascender)) == (-224, 945, 945)
+    let symbol = built_in_font(SYMBOL_FONT)
+    assert symbol.char_index(0, 0x3B1) == 63
+    // This name isn't among those that CFF fonts take for granted
+    assert symbol.glyph_name(63) == "alpha"
+    assert symbol.glyph_named("alpha") == 63
+    assert symbol.glyph_measure(63) == .Found(GlyphFacts { advance: 631, left: 41, bottom: -17, right: 622, top: 500 })
+}
+
+test "a font without a program is one of PDFium's own" {
+    let installed = InstalledFonts.none()
+    let p = load_standard_font("ArialMT", true, 32, mut installed)?
+    assert !p.is_truetype
+    assert p.glyph_named("A") == 1
+}

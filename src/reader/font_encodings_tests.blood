@@ -1,0 +1,34 @@
+/// Tests of the encodings of fonts with one byte per code.
+namespace bloodparse;
+
+test "names and characters of the encodings" {
+    assert BaseEncoding.Windows.glyph_name(0x80) == "Euro"
+    assert BaseEncoding.Windows.name_letter('A') == 'A'
+    assert BaseEncoding.MacRoman.glyph_name(0x80) == "Adieresis"
+    assert BaseEncoding.Standard.glyph_name(0x27) == "quoteright"
+    assert BaseEncoding.Symbol.name_letter(0x61) == 0x3B1
+    assert BaseEncoding.Builtin.glyph_name('A') == ""
+    assert mac_roman_code(0xC4) == 0x80
+    assert mac_roman_code(0x4E00) == 0
+}
+
+test "PDFDocEncoding has more characters than names" {
+    assert BaseEncoding.PdfDoc.name_letter(0x80) == 0 && BaseEncoding.PdfDoc.letter(0x80) == 0x2022
+    let missing: u64 = 0
+    for code in 0u64..256 {
+        let (letter, of_name) = (BaseEncoding.PdfDoc.letter(code.to_u8()), BaseEncoding.PdfDoc.name_letter(code.to_u8()))
+        if letter != of_name {
+            assert of_name == 0
+            missing += 1
+        }
+    }
+    assert missing == 28
+}
+
+test "names of encodings and standard fonts" {
+    assert encoding_named(b"WinAnsiEncoding") is .Some(.Windows)
+    assert encoding_named(b"Identity-H").is_none()
+    assert standard_font_index(b"ArialMT") is .Some(4)
+    assert standard_font_index(b"arial,bold") is .Some(5)
+    assert standard_font_index(b"ABCDEF+Arial").is_none()
+}

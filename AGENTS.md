@@ -9,7 +9,7 @@ Doug (@doug-andrade) maintains it, and decides where this file says so.
 - What each file does, and the steps of a parse: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Every check, what `fixtures` holds, and building LiteParse to compare with: [docs/checks.md](docs/checks.md)
 - What differs from LiteParse on purpose: [DIFFERENCES.md](DIFFERENCES.md). What is done and left: [ROADMAP.md](ROADMAP.md)
-- What users are told: [docs/usage.md](docs/usage.md), [packages/README.md](packages/README.md). For people who help:
+- What users are told: [docs/usage.md](docs/usage.md), [packages/README.md](packages/README.md). For helpers:
   [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Workflow
@@ -20,7 +20,7 @@ Run `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`. `blood
 blood check && blood test              # while you work
 blood build -o ./bp
 scripts/compare.py                     # text, JSON and Markdown against LiteParse's
-blood lint                             # before you finish; exits with 1 on unchanged code too, so look at what is new
+blood lint                             # before you finish; always exits with 1: look at what's new
 scripts/check_docs.py                  # after a change to the docs, or to which files there are
 ```
 
@@ -43,8 +43,8 @@ scripts/check_docs.py                  # after a change to the docs, or to which
   session link: send its description again with `gh api -X PATCH`, which makes that link a general one.
 
 ## Blood
-- Pinned to 0.0.26 in `workspace.blood` and `scripts/setup.sh`. Don't bump it as part of other work.
-- It is newer than most training data, and changes often. Read `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` before writing
+- Pinned to 0.0.26 in `workspace.blood` and `scripts/setup.sh`. Don't bump it in other work.
+- It is newer than your training data. Read `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` before writing
   it, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
 
 ## The library and the program
@@ -68,11 +68,15 @@ scripts/check_docs.py                  # after a change to the docs, or to which
 - Open a file on disk by its path (`PdfInput.File`), and don't read it whole for an ordinary parse.
 - Pair every open with a `defer` close, in order: text page, page, document.
 - PDFium isn't thread-safe. While OCR requests run in tasks, only the task that parses renders pages.
-- Keep PDFium's types out of the layout code, so that another reader could replace it.
-- What PDFium drew before changes later pictures a little. So the pictures for the table model are drawn when LiteParse draws
-  them, which during OCR is between those for OCR.
+- Keep PDFium's types out of the layout code.
+- What PDFium drew before changes later pictures a little. So those for the table model are drawn when LiteParse draws
+  them, during OCR between those for OCR.
 - C calls only `write_file_block` in `pdf_save.blood`. Since it is there, waits in tests are real, also under
   `Tasks.Deterministic`, so tests with retries set them to 0.
+
+## Our own PDF reader
+- `src/reader` equals PDFium bit for bit or gives a `Refusal`, never a guess. Don't rearrange its sums.
+- After a change, run `compare_readers.py` and `fuzz_reader.py`.
 
 ## Files from strangers
 - Any document may be made to do harm. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
@@ -87,12 +91,13 @@ scripts/check_docs.py                  # after a change to the docs, or to which
 ## Porting
 - Port behaviour, odd cases included, with the matching Rust unit tests. The comment at the top of a ported file names its Rust
   source. The reference is https://github.com/run-llama/liteparse at commit 4ba3c654a1177ed95095e466ad752c1296e0540b.
-- `check_ported` in `parser.blood` refuses an option whose part isn't ported. Take it out there when the part lands.
-- `number_tables.blood`, `aligned_tables.blood` and `table_joins.blood` aren't ported: `reads_better` decides whether their tables are
-  used. Score a change there also on pages it wasn't made on, and look at real contracts.
-- Text rules work on `Vec<u32>` characters, where the Rust counts bytes.
-- `tables.blood`, `bidi_tables.blood`, `file_signatures.blood` and `tessdata_files.blood` are written by scripts: edit those.
-- The versions and settings of Tesseract and resvg in `scripts` are LiteParse's. Others can change what is read.
+- `check_ported` in `parser.blood` refuses options that aren't ported. Take one out when its part lands.
+- `number_tables.blood`, `aligned_tables.blood` and `table_joins.blood` aren't ported: `reads_better` picks.
+  Score changes also on other pages and real contracts.
+- Text rules work on `Vec<u32>` characters, the Rust on bytes.
+- The first lines of a table or font in `src` name the script that writes it, if one does: edit that, such as for `tables.blood`,
+  `cmyk_colors.blood` and `letter_tables.blood`.
+- The versions and settings of Tesseract and resvg are LiteParse's.
 - `program/onnx_library.blood` finds ONNX Runtime's functions by their place in its table (API version 8). Check a new one
   against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
 

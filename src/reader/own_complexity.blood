@@ -1,0 +1,65 @@
+/// Whether a page needs OCR, judged by what our own reader found: the counterpart of the calls to PDFium in
+/// page_complexity.blood, where the rules are explained.
+namespace bloodparse;
+
+/// The same as `complexity_of`. `page` is as it was extracted, `view` as it was laid out, and `letters` are its characters.
+/// Refused if an annotation on a page without text may draw some, as only PDFium knows if it does.
+pub fn own_complexity(mut f: PdfFile, from: FilePage, p: DrawnPage, view: PageView, letters: LetterCounts, page: Page) -> PageComplexity fails { Refusal } {
+    let small = if page.text_items.is_empty() { [] } else { own_images(p, view, false, SMALL_IMAGE_MIN_SIZE) }
+    let d = ComplexityDraft.of(page, own_images(p, view, false, IMAGE_MIN_SIZE), small)
+    if !d.is_scan { d.full_page_image = own_forms_cover_page(p, view) }
+    if d.has_no_text() { f.check_annotation_text(from)? }
+    if d.may_hide_text() { d.has_hidden_layer = has_own_hidden_layer(p, view.geometry, letters) }
+    d.find_reasons(page)
+    if d.reasons.is_empty() {
+        let shapes: Vec<Rect> = []
+        if !p.paths.paths.is_empty() { p.add_filled(mut shapes, 0, .None, view.geometry, 0)? }
+        d.add_shapes(shapes, page.text_items)
+    }
+    d.finish(page)
+}
+
+/// Refuses a page with an annotation that `has_annotation_text` may find text in.
+priv fn PdfFile.check_annotation_text(mut f: PdfFile, page: FilePage) fails { Refusal } {
+    let all = f.list_for(page.dict, b"Annots")?
+    if list_len(all) > MOST_ANNOTATIONS { fail .TooLarge }
+    for i in 0..list_len(all) {
+        let a = f.listed(all, i)?
+        if !a.is_dict() || f.int(a, b"F")? & FLAG_HIDDEN != 0 || f.names(a, b"Subtype", b"Popup")? { continue }
+        if f.may_draw_text(a)? { fail .Extras }
+    }
+}
+
+/// `has_hidden_text_layer`.
+priv fn has_own_hidden_layer(p: DrawnPage, g: PageGeometry, letters: LetterCounts) -> bool {
+    if letters.drawn > 0 && letters.invisible.to_f32() / letters.drawn.to_f32() >= INVISIBLE_LAYER_MIN_SHARE { return true }
+    let (before, total) = (0u64, 0u64)
+    let seen = false
+    for part in p.forms[0].parts {
+        if part is .Run(_) {
+            total += 1
+            if !seen { before += 1 }
+        } else if part is .Image(i) && !seen {
+            let r = g.place(p.paths.images[i.to_u64()].bounds)
+            seen = covers_size(r.width, r.height, g.width, g.height)
+        }
+    }
+    seen && total > 0 && before.to_f32() / total.to_f32() >= INVISIBLE_LAYER_MIN_SHARE
+}
+
+/// Adds the boxes of the shapes that form `form` fills, `parent` taking its content to the page: `collect_filled_paths`.
+priv fn DrawnPage.add_filled(p: DrawnPage, mut out: Vec<Rect>, form: u32, parent: Option<Matrix>, g: PageGeometry, depth: u64) fails { Refusal } {
+    for part in p.forms[form.to_u64()].parts {
+        if part is .Form(i) && depth < FILLED_PATH_FORM_DEPTH {
+            let own = p.forms[i.to_u64()].own_matrix
+            p.add_filled(mut out, i, .Some(if parent is .Some(m) { compose(m, own) } else { own }), g, depth + 1)?
+        }
+        let .Path(i) = part else { continue }
+        let path = p.paths.paths[i.to_u64()]
+        if path.fill_mode == 0 { continue }
+        let .Rgba(c) = path.fill else { fail .Color }
+        if is_pale(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255) { continue }
+        let r = g.place(if parent is .Some(m) { page_box(m, path.bounds) } else { path.bounds })
+        if may_be_letter(r, g) { out.push(r) }
+    }
+}

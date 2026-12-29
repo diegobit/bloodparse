@@ -104,6 +104,7 @@ class LiteParse:
         svg_linked_pictures: Optional[bool] = None,
         office_reader: Optional[str] = None,
         include_hidden_cells: Optional[bool] = None,
+        pdf_reader: Optional[str] = None,
         pool_size: Optional[int] = None,
         parse_timeout: Optional[float] = None,
     ):
@@ -225,6 +226,12 @@ class LiteParse:
                 ``"libreoffice"`` always does, as LiteParse. Default ``"auto"``.
             include_hidden_cells: Also read hidden sheets, rows and columns of
                 Excel files, hidden text of Word files, and hidden slides. Default False.
+            pdf_reader: What reads the text of PDFs, an experiment. ``"auto"``
+                uses bloodparse's own reader for the pages that it understands
+                in full, and PDFium for the others and for pictures of pages.
+                ``"blood"`` fails on what needs PDFium, but for the pictures
+                that OCR reads. The result is meant to be the same with each.
+                Default ``"pdfium"``.
             pool_size: Route :meth:`parse` through a pool of this many
                 persistent worker processes instead of starting one each time.
                 Call :meth:`close` (or use ``with``) to shut workers down.

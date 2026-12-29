@@ -1,0 +1,264 @@
+namespace bloodparse;
+
+// Files that qpdf has made. Each has a page, a signature under `S` of its catalog and a program that made it. The user's password
+// is `user`, or `päss` in the last, and the owner's is `own`.
+
+/// RC4 with 5 bytes: V 1, R 2.
+priv const SEALED_R2: str = """
+JVBERi0xLjMKJb/3ov4KMSAwIG9iago8PCAvTWV0YWRhdGEgMyAwIFIgL1BhZ2VzIDQgMCBSIC9TIDUgMCBSIC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagoyIDAgb2Jq
+Cjw8IC9DcmVhdG9yIDw0NzZiMGQ2Yjc4OWRlNj4gPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1N1YnR5cGUgL1hNTCAvVHlwZSAvTWV0YWRhdGEgL0xlbmd0aCA0ID4+CnN0
+cmVhbQqqaOt0CmVuZHN0cmVhbQplbmRvYmoKNCAwIG9iago8PCAvQ291bnQgMSAvS2lkcyBbIDYgMCBSIF0gL1R5cGUgL1BhZ2VzID4+CmVuZG9iago1IDAgb2JqCjw8
+IC9CeXRlUmFuZ2UgWyAwIDAgMCAwIF0gL0NvbnRlbnRzIDw2MTczMjA2OTc0MjA2OTczPiAvUmVhc29uIDwyNTZjYjI1YmJjMjU+IC9UeXBlIC9TaWcgPj4KZW5kb2Jq
+CjYgMCBvYmoKPDwgL0NvbnRlbnRzIDcgMCBSIC9NZWRpYUJveCBbIDAgMCA5IDkgXSAvUGFyZW50IDQgMCBSIC9UeXBlIC9QYWdlID4+CmVuZG9iago3IDAgb2JqCjw8
+IC9MZW5ndGggMjEgPj4Kc3RyZWFtCumiqhvPqbT6PdBUabvKJAU1Fl4ugwplbmRzdHJlYW0KZW5kb2JqCjggMCBvYmoKPDwgL0ZpbHRlciAvU3RhbmRhcmQgL0xlbmd0
+aCA0MCAvTyA8MDQ2Mjk3Mjc0NDQ3YzZiZWY3NmYzOTZjN2VkMDlkMTc3ZTA4NmU2OWUwYmYxZDdjYjZkYjMyMTBmYzczNDA5ZT4gL1AgLTEyIC9SIDIgL1UgPGNkNzVk
+NTY2MjA3NjM3NWViZGE2YTZmODU2MDE3NDUzNDJmNTMwMDlhY2RjMDQ5MzdjNzYxZDUyMjRlMGZjODU+IC9WIDEgPj4KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAg
+NjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDg5IDAwMDAwIG4gCjAwMDAwMDAxMzYgMDAwMDAgbiAKMDAwMDAwMDIxOSAwMDAwMCBuIAowMDAwMDAw
+Mjc4IDAwMDAwIG4gCjAwMDAwMDAzODUgMDAwMDAgbiAKMDAwMDAwMDQ3MCAwMDAwMCBuIAowMDAwMDAwNTQxIDAwMDAwIG4gCnRyYWlsZXIgPDwgL0luZm8gMiAwIFIg
+L1Jvb3QgMSAwIFIgL1NpemUgOSAvSUQgWzwzMTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT48MzE0MTU5MjY1MzU4OTc5MzIzODQ2MjY0MzM4MzI3OTU+XSAv
+RW5jcnlwdCA4IDAgUiA+PgpzdGFydHhyZWYKNzQ4CiUlRU9GCg==
+"""
+
+/// RC4 with 16: V 2, R 3.
+priv const SEALED_R3: str = """
+JVBERi0xLjQKJb/3ov4KMSAwIG9iago8PCAvTWV0YWRhdGEgMyAwIFIgL1BhZ2VzIDQgMCBSIC9TIDUgMCBSIC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagoyIDAgb2Jq
+Cjw8IC9DcmVhdG9yIDwxNTZiYjY2YTE4YmU2Nz4gPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1N1YnR5cGUgL1hNTCAvVHlwZSAvTWV0YWRhdGEgL0xlbmd0aCA0ID4+CnN0
+cmVhbQo0cGjDCmVuZHN0cmVhbQplbmRvYmoKNCAwIG9iago8PCAvQ291bnQgMSAvS2lkcyBbIDYgMCBSIF0gL1R5cGUgL1BhZ2VzID4+CmVuZG9iago1IDAgb2JqCjw8
+IC9CeXRlUmFuZ2UgWyAwIDAgMCAwIF0gL0NvbnRlbnRzIDw2MTczMjA2OTc0MjA2OTczPiAvUmVhc29uIDwzZTJjYTM3MmJjYzk+IC9UeXBlIC9TaWcgPj4KZW5kb2Jq
+CjYgMCBvYmoKPDwgL0NvbnRlbnRzIDcgMCBSIC9NZWRpYUJveCBbIDAgMCA5IDkgXSAvUGFyZW50IDQgMCBSIC9UeXBlIC9QYWdlID4+CmVuZG9iago3IDAgb2JqCjw8
+IC9MZW5ndGggMjEgPj4Kc3RyZWFtCqYdOyVGpQKUR+DbPzSs/BvAm10bFwplbmRzdHJlYW0KZW5kb2JqCjggMCBvYmoKPDwgL0ZpbHRlciAvU3RhbmRhcmQgL0xlbmd0
+aCAxMjggL08gPDM4MzdjNTliMDg4YzU1YThmNjNlNmZmMjIyZWI4MWQ5YzhiYjM4NmUzMTljMzEzNjZkNmNhZjRjM2Y0YzY3OTA+IC9QIC0xMDI4IC9SIDMgL1UgPDQ0
+OTRlYzVkZGQzNDBlNzJkODY5MTE4MmFiYjZjODgzMDAyMTQ0Njk5MGI5ZTQxMTQwNzFhNGQ5MTA0OTg0YzE+IC9WIDIgPj4KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAw
+MDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDg5IDAwMDAwIG4gCjAwMDAwMDAxMzYgMDAwMDAgbiAKMDAwMDAwMDIxOSAwMDAwMCBuIAowMDAw
+MDAwMjc4IDAwMDAwIG4gCjAwMDAwMDAzODUgMDAwMDAgbiAKMDAwMDAwMDQ3MCAwMDAwMCBuIAowMDAwMDAwNTQxIDAwMDAwIG4gCnRyYWlsZXIgPDwgL0luZm8gMiAw
+IFIgL1Jvb3QgMSAwIFIgL1NpemUgOSAvSUQgWzwzMTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT48MzE0MTU5MjY1MzU4OTc5MzIzODQ2MjY0MzM4MzI3OTU+
+XSAvRW5jcnlwdCA4IDAgUiA+PgpzdGFydHhyZWYKNzUxCiUlRU9GCg==
+"""
+
+/// V 4, R 4 with RC4, the metadata as they are.
+priv const SEALED_R4_RC4: str = """
+JVBERi0xLjUKJb/3ov4KMSAwIG9iago8PCAvTWV0YWRhdGEgMyAwIFIgL1BhZ2VzIDQgMCBSIC9TIDUgMCBSIC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagoyIDAgb2Jq
+Cjw8IC9DcmVhdG9yIDwyZGFmZTYyMTg0MDBmZT4gPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1N1YnR5cGUgL1hNTCAvVHlwZSAvTWV0YWRhdGEgL0xlbmd0aCA0ID4+CnN0
+cmVhbQo8eC8+CmVuZHN0cmVhbQplbmRvYmoKNCAwIG9iago8PCAvQ291bnQgMSAvS2lkcyBbIDYgMCBSIF0gL1R5cGUgL1BhZ2VzID4+CmVuZG9iago1IDAgb2JqCjw8
+IC9CeXRlUmFuZ2UgWyAwIDAgMCAwIF0gL0NvbnRlbnRzIDw2MTczMjA2OTc0MjA2OTczPiAvUmVhc29uIDxlOTNmZjMzYzZjZWY+IC9UeXBlIC9TaWcgPj4KZW5kb2Jq
+CjYgMCBvYmoKPDwgL0NvbnRlbnRzIDcgMCBSIC9NZWRpYUJveCBbIDAgMCA5IDkgXSAvUGFyZW50IDQgMCBSIC9UeXBlIC9QYWdlID4+CmVuZG9iago3IDAgb2JqCjw8
+IC9MZW5ndGggMjEgPj4Kc3RyZWFtChR6leWvCqUDedeFgqd6qBNC9JBC7AplbmRzdHJlYW0KZW5kb2JqCjggMCBvYmoKPDwgL0NGIDw8IC9TdGRDRiA8PCAvQXV0aEV2
+ZW50IC9Eb2NPcGVuIC9DRk0gL1YyIC9MZW5ndGggMTYgPj4gPj4gL0VuY3J5cHRNZXRhZGF0YSBmYWxzZSAvRmlsdGVyIC9TdGFuZGFyZCAvTGVuZ3RoIDEyOCAvTyA8
+MzgzN2M1OWIwODhjNTVhOGY2M2U2ZmYyMjJlYjgxZDljOGJiMzg2ZTMxOWMzMTM2NmQ2Y2FmNGMzZjRjNjc5MD4gL09FIDw+IC9QIC0xMDI4IC9SIDQgL1N0bUYgL1N0
+ZENGIC9TdHJGIC9TdGRDRiAvVSA8MjE0ODk1ZGNjOGY2MWQ2MTliNTIwY2Q2Yzk4NGFiY2MwMDIxNDQ2OTkwYjllNDExNDA3MWE0ZDkxMDQ5ODRjMT4gL1VFIDw+IC9W
+IDQgPj4KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDg5IDAwMDAwIG4gCjAwMDAwMDAxMzYgMDAw
+MDAgbiAKMDAwMDAwMDIxOSAwMDAwMCBuIAowMDAwMDAwMjc4IDAwMDAwIG4gCjAwMDAwMDAzODUgMDAwMDAgbiAKMDAwMDAwMDQ3MCAwMDAwMCBuIAowMDAwMDAwNTQx
+IDAwMDAwIG4gCnRyYWlsZXIgPDwgL0luZm8gMiAwIFIgL1Jvb3QgMSAwIFIgL1NpemUgOSAvSUQgWzwzMTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT48MzE0
+MTU5MjY1MzU4OTc5MzIzODQ2MjY0MzM4MzI3OTU+XSAvRW5jcnlwdCA4IDAgUiA+PgpzdGFydHhyZWYKODc3CiUlRU9GCg==
+"""
+
+/// V 4, R 4 with AES, the metadata as they are.
+priv const SEALED_R4_AES: str = """
+JVBERi0xLjYKJb/3ov4KMSAwIG9iago8PCAvTWV0YWRhdGEgMyAwIFIgL1BhZ2VzIDQgMCBSIC9TIDUgMCBSIC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagoyIDAgb2Jq
+Cjw8IC9DcmVhdG9yIDxkMWU0YTUxOGU1NzQ5ZWE0OWQzNDg0M2YxYzE1Y2Y0ZjcyMWE1ZGY3NzdhYTc1ODk1NzJlZGUwMzIyYTAxYTFmPiA+PgplbmRvYmoKMyAwIG9i
+ago8PCAvU3VidHlwZSAvWE1MIC9UeXBlIC9NZXRhZGF0YSAvTGVuZ3RoIDQgPj4Kc3RyZWFtCjx4Lz4KZW5kc3RyZWFtCmVuZG9iago0IDAgb2JqCjw8IC9Db3VudCAx
+IC9LaWRzIFsgNiAwIFIgXSAvVHlwZSAvUGFnZXMgPj4KZW5kb2JqCjUgMCBvYmoKPDwgL0J5dGVSYW5nZSBbIDAgMCAwIDAgXSAvQ29udGVudHMgPDYxNzMyMDY5NzQy
+MDY5NzM+IC9SZWFzb24gPDhiNGM4ODJjNTY3NzM4MDJkOGE4ZDkxZjhhZmZmNDAyYzFiNTQ3NDg4ZGJmY2QyMjRlMjllMDM1N2JiYzA3NjY+IC9UeXBlIC9TaWcgPj4K
+ZW5kb2JqCjYgMCBvYmoKPDwgL0NvbnRlbnRzIDcgMCBSIC9NZWRpYUJveCBbIDAgMCA5IDkgXSAvUGFyZW50IDQgMCBSIC9UeXBlIC9QYWdlID4+CmVuZG9iago3IDAg
+b2JqCjw8IC9MZW5ndGggNDggPj4Kc3RyZWFtCvXfs+oQJVUGd2iyfePerlkJjJrAGkBYLRUW7YzECkgGm673XAUHaWpoV2TbB5Q5zQplbmRzdHJlYW0KZW5kb2JqCjgg
+MCBvYmoKPDwgL0NGIDw8IC9TdGRDRiA8PCAvQXV0aEV2ZW50IC9Eb2NPcGVuIC9DRk0gL0FFU1YyIC9MZW5ndGggMTYgPj4gPj4gL0VuY3J5cHRNZXRhZGF0YSBmYWxz
+ZSAvRmlsdGVyIC9TdGFuZGFyZCAvTGVuZ3RoIDEyOCAvTyA8MzgzN2M1OWIwODhjNTVhOGY2M2U2ZmYyMjJlYjgxZDljOGJiMzg2ZTMxOWMzMTM2NmQ2Y2FmNGMzZjRj
+Njc5MD4gL09FIDw+IC9QIC0xMDI4IC9SIDQgL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiAvVSA8MjE0ODk1ZGNjOGY2MWQ2MTliNTIwY2Q2Yzk4NGFiY2MwMDIxNDQ2
+OTkwYjllNDExNDA3MWE0ZDkxMDQ5ODRjMT4gL1VFIDw+IC9WIDQgPj4KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBu
+IAowMDAwMDAwMDg5IDAwMDAwIG4gCjAwMDAwMDAxODYgMDAwMDAgbiAKMDAwMDAwMDI2OSAwMDAwMCBuIAowMDAwMDAwMzI4IDAwMDAwIG4gCjAwMDAwMDA0ODcgMDAw
+MDAgbiAKMDAwMDAwMDU3MiAwMDAwMCBuIAowMDAwMDAwNjcwIDAwMDAwIG4gCnRyYWlsZXIgPDwgL0luZm8gMiAwIFIgL1Jvb3QgMSAwIFIgL1NpemUgOSAvSUQgWzwz
+MTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT48MzE0MTU5MjY1MzU4OTc5MzIzODQ2MjY0MzM4MzI3OTU+XSAvRW5jcnlwdCA4IDAgUiA+PgpzdGFydHhyZWYK
+MTAwOQolJUVPRgo=
+"""
+
+/// V 5, R 5.
+priv const SEALED_R5: str = """
+JVBERi0xLjcKJb/3ov4KMSAwIG9iago8PCAvRXh0ZW5zaW9ucyA8PCAvQURCRSA8PCAvQmFzZVZlcnNpb24gLzEuNyAvRXh0ZW5zaW9uTGV2ZWwgMyA+PiA+PiAvTWV0
+YWRhdGEgMyAwIFIgL1BhZ2VzIDQgMCBSIC9TIDUgMCBSIC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagoyIDAgb2JqCjw8IC9DcmVhdG9yIDxmMmM5ZWI2MDZkNGFjNjU1
+ZTUzOTAyMTk1NmJmNGRlNjkwMjk5ZTUxODZjOWFlMTI4MmUzNDVlODZmOWZhNmI5PiA+PgplbmRvYmoKMyAwIG9iago8PCAvU3VidHlwZSAvWE1MIC9UeXBlIC9NZXRh
+ZGF0YSAvTGVuZ3RoIDMyID4+CnN0cmVhbQqKuDFZUoI6AR3J1tQPky0VFcofkZbViBcw7k1CKDJS/gplbmRzdHJlYW0KZW5kb2JqCjQgMCBvYmoKPDwgL0NvdW50IDEg
+L0tpZHMgWyA2IDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKNSAwIG9iago8PCAvQnl0ZVJhbmdlIFsgMCAwIDAgMCBdIC9Db250ZW50cyA8NjE3MzIwNjk3NDIw
+Njk3Mz4gL1JlYXNvbiA8NGViYTlhYWY4N2Y3ODFkMTFhOGFhNGZmM2Y0M2U5NjllNWM1NTkzYjBhZWExYTk0NjVmNzM1NzE2YzBlZDU1ND4gL1R5cGUgL1NpZyA+Pgpl
+bmRvYmoKNiAwIG9iago8PCAvQ29udGVudHMgNyAwIFIgL01lZGlhQm94IFsgMCAwIDkgOSBdIC9QYXJlbnQgNCAwIFIgL1R5cGUgL1BhZ2UgPj4KZW5kb2JqCjcgMCBv
+YmoKPDwgL0xlbmd0aCA0OCA+PgpzdHJlYW0Kup8lFi6tBh0oW8ew1NpMTILlAj+K62GibYmrF/wtlrzTKF/CPN4ZoBI6ySuZPPAlCmVuZHN0cmVhbQplbmRvYmoKOCAw
+IG9iago8PCAvQ0YgPDwgL1N0ZENGIDw8IC9BdXRoRXZlbnQgL0RvY09wZW4gL0NGTSAvQUVTVjMgL0xlbmd0aCAzMiA+PiA+PiAvRmlsdGVyIC9TdGFuZGFyZCAvTGVu
+Z3RoIDI1NiAvTyA8ZjI1MTA4OTAwNTcxMGEzZTFhNmY2ODM1NDVjYWUyZmM5NTYwZTEzNTc1YzRiYjNkYWY0YjI1YWMxNWE5MzFhYmE5NjE5NjA4YjBlMWEwNDc1OTY0
+NGFiOTE0YjIxY2ZkPiAvT0UgPGM4MWVmM2NhNjg2MWEyMGQ1MWU4ZDZmYjRmNmJkYjRiMzE3NGQ3NDAyOTJhODdmNTU5OWI4MmQ4MDM5YjQwZDg+IC9QIC0xMDI4IC9Q
+ZXJtcyA8ZTY2MTA5ZTI0ODIyMzk3MzAzMzBmM2YwMjQyZDQ5YTI+IC9SIDUgL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiAvVSA8NjY1NzczYjg0MGYxNjU5ZmMyYzQ3
+NmIyNGJmNzk3N2RhZDk0NTJkYjczNjMyNTFiNWM4ZjMyYjk3ZDExNDIwMjJmMTJiOWU3ODZkOTUyM2Y0YjU1MjRjNzJkMWFmY2E3PiAvVUUgPDFjYWU5ODdhZWNjMDU1
+ZTEyY2Y3Mzg0NzRiY2M1NjEzOTQwOGE1Y2I3ODE3OTgxMTlmYzAzOGJkYTIxZDkxYWQ+IC9WIDUgPj4KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAgNjU1MzUgZiAK
+MDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMTU1IDAwMDAwIG4gCjAwMDAwMDAyNTIgMDAwMDAgbiAKMDAwMDAwMDM2NCAwMDAwMCBuIAowMDAwMDAwNDIzIDAwMDAw
+IG4gCjAwMDAwMDA1ODIgMDAwMDAgbiAKMDAwMDAwMDY2NyAwMDAwMCBuIAowMDAwMDAwNzY1IDAwMDAwIG4gCnRyYWlsZXIgPDwgL0luZm8gMiAwIFIgL1Jvb3QgMSAw
+IFIgL1NpemUgOSAvSUQgWzwzMTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT48MzE0MTU5MjY1MzU4OTc5MzIzODQ2MjY0MzM4MzI3OTU+XSAvRW5jcnlwdCA4
+IDAgUiA+PgpzdGFydHhyZWYKMTMxNQolJUVPRgo=
+"""
+
+/// V 5, R 6 with an object stream.
+priv const SEALED_R6: str = """
+JVBERi0xLjcKJb/3ov4KMSAwIG9iago8PCAvRXh0ZW5zaW9ucyA8PCAvQURCRSA8PCAvQmFzZVZlcnNpb24gLzEuNyAvRXh0ZW5zaW9uTGV2ZWwgOCA+PiA+PiAvTWV0
+YWRhdGEgNiAwIFIgL1BhZ2VzIDMgMCBSIC9TIDcgMCBSIC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagoyIDAgb2JqCjw8IC9UeXBlIC9PYmpTdG0gL0xlbmd0aCAxNzYg
+L04gMyAvRmlyc3QgMTUgPj4Kc3RyZWFtCsKWkhBOcW+roOjqfR0UR6bkbPv4EDkH9bdoKbGVoXUxjOlAZPKNhRm5XCb7+fHsXw59Q8kFq8wpd1SleHVcmreY9MwEBWyL
+PYF99z8kQP8bfD6HsFsMLR3azF8AeNV4SoTUjj6AgifRFQr5dCqvrOn0/a/BpFCkvNqDbLv1jMJA2SFQ8oAuscwm8jF+GswrywGQeZogs34abyqUk0wXLHNJR7Ea6S2+
+VL8BV4YgGOXtCmVuZHN0cmVhbQplbmRvYmoKNiAwIG9iago8PCAvU3VidHlwZSAvWE1MIC9UeXBlIC9NZXRhZGF0YSAvTGVuZ3RoIDMyID4+CnN0cmVhbQqDXgKvyygf
+W/AcwzvHDq9J+hv6d9+Sff29YkEf2Inp4AplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwgL0J5dGVSYW5nZSBbIDAgMCAwIDAgXSAvQ29udGVudHMgPDYxNzMyMDY5
+NzQyMDY5NzM+IC9SZWFzb24gPDM0MWNhMmYxYjg4MTQ4Zjg4NTY3OWFiMmUwN2ExMzVmN2ZjYzJkYjIwZDllMWIyN2QwODU3NzdmZGQ4YzE3NGI+IC9UeXBlIC9TaWcg
+Pj4KZW5kb2JqCjggMCBvYmoKPDwgL0xlbmd0aCA0OCA+PgpzdHJlYW0KZro9sBs1scj+Kd9ya/oYVYrxJQFzSEm/9r3CoCo0ud+dMvVKThRUFG3Hh1nKjsddCmVuZHN0
+cmVhbQplbmRvYmoKOSAwIG9iago8PCAvQ0YgPDwgL1N0ZENGIDw8IC9BdXRoRXZlbnQgL0RvY09wZW4gL0NGTSAvQUVTVjMgL0xlbmd0aCAzMiA+PiA+PiAvRmlsdGVy
+IC9TdGFuZGFyZCAvTGVuZ3RoIDI1NiAvTyA8ZDBiNzMzMTk2NDBlNzliOTQzYTI2Y2E1NTQ5ODQ1YTZmMTVkYmIxMTc4NjAwMTM0ZjMyNGMzZmVlZmQ5MzM5ZTg0ZGQ0
+ZDdmYWU3NDkyYjE0ZWJiNDk5NmIwNzlhZmZhPiAvT0UgPDgzOWJjZWJiMDYzNDQzZmNmZmYxZjQ4NmM3ZDg4Mjk5YWE4M2MyYmNhOWI1MGRlNGFkYTVhYzIyMjUyNWEx
+YWI+IC9QIC0xMDI4IC9QZXJtcyA8ODM3ODgxOGM2NGQzNDk4ZWI3YzRhZWY2ODI0ZTcwMTc+IC9SIDYgL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiAvVSA8MmVlMWVi
+OGVmZGEzZmI4NmE0MDlhYzE4MWQxZmU1NWVkOTA1MzIxMDc3NmE2MWIxZmU5MTA1MjE0N2Y2ZWFiZTA3YTc1MTY1ODlhMTQzZDlmZTkxMDZlOTUwOTQ1YWU2PiAvVUUg
+PGZhYmU2ZDU4NjVmNjQyOTc3N2NmNjMzNjI5NDFiNzA2ZTYyMzIyOWMyNTc2MTU2NWFlOTU1MDdlYzcyMWEyOTU+IC9WIDUgPj4KZW5kb2JqCjEwIDAgb2JqCjw8IC9U
+eXBlIC9YUmVmIC9MZW5ndGggNDQgL1cgWyAxIDIgMSBdIC9JbmZvIDUgMCBSIC9Sb290IDEgMCBSIC9TaXplIDExIC9JRCBbPDMxNDE1OTI2NTM1ODk3OTMyMzg0NjI2
+NDMzODMyNzk1PjwzMTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT5dIC9FbmNyeXB0IDkgMCBSID4+CnN0cmVhbQoAAAAAAQAPAAEAmwACAAIAAgACAQIAAgIB
+AZsAAQILAAECqgABAwwAAQUyAAplbmRzdHJlYW0KZW5kb2JqCnN0YXJ0eHJlZgoxMzMwCiUlRU9GCg==
+"""
+
+priv fn sealed_file(coded: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for c in std.bytes.of_str(coded) { if c > ' ' { d.push(c) } }
+    std.enc.base64_decode_vec(d, .Standard) ?? []
+}
+
+/// What the file says when it is opened with `password`: who made it, its page's commands, its signature, and what for.
+priv fn sealed_facts(data: Vec<u8>, password: Option<str>) -> str {
+    try { sealed_facts_of(data, password)? } catch { e => "$e" }
+}
+
+priv fn sealed_facts_of(data: Vec<u8>, password: Option<str>) -> str fails { Refusal } {
+    let f = PdfFile.open_with(data.clone(), password)?
+    let pages = f.pages()?
+    let maker = f.info_text(b"Creator")? ?? "nobody"
+    let commands = std.text.from_utf8_lossy(f.page_commands(pages[0])?)
+    let signature = f.get(f.catalog()?, b"S")?
+    let contents = std.text.from_utf8_lossy(f.store.bytes_of(f.raw(signature, b"Contents")))
+    let reason = std.text.from_utf8_lossy(f.store.bytes_of(f.raw(signature, b"Reason")))
+    "$maker: $commands, $contents, $reason"
+}
+
+priv fn pdfium_opens(data: Vec<u8>, password: str) -> bool needs { Pdfium } {
+    defer keep(data)
+    Pdfium.init()
+    let opens = false
+    provide { std.mem.Arena } {
+        let doc = Pdfium.load(data, try std.ffi.CStr.from_str(password))
+        if doc is .Some(d) {
+            opens = true
+            Pdfium.close(d)
+        }
+    }
+    opens
+}
+
+priv const OPENED: str = "A maker: 1 0 0 rg 0 0 5 5 re f, as it is, sealed"
+
+test "encrypted files open with either password, and with no other" {
+    provide { Pdfium } {
+        for (coded, user) in [
+            (SEALED_R2, "user"), (SEALED_R3, "user"), (SEALED_R4_RC4, "user"), (SEALED_R4_AES, "user"), (SEALED_R5, "user"), (SEALED_R6, "päss")
+        ] {
+            let data = sealed_file(coded)
+            for password in [user.clone(), "own"] {
+                assert sealed_facts(data, .Some(password.clone())) == OPENED
+                assert pdfium_opens(data, password)
+            }
+            assert sealed_facts(data, .Some("other")) == "Refusal.Encrypted"
+            assert sealed_facts(data, .Some("öther")) == "Refusal.Encrypted"
+            assert sealed_facts(data, .None) == "Refusal.Encrypted"
+            assert !pdfium_opens(data, "other") && !pdfium_opens(data, "")
+        }
+    }
+}
+
+test "metadata that aren't encrypted are left as they are" {
+    for coded in [SEALED_R4_RC4, SEALED_R4_AES] {
+        let f = PdfFile.open_with(sealed_file(coded), .Some("user"))?
+        let metadata = f.get(f.catalog()?, b"Metadata")?
+        assert metadata is .Stream(_)
+        if metadata is .Stream(s) {
+            let stream = f.streams[s.to_u64()]
+            assert !stream.is_sealed && std.bytes.eq(f.data.view_of()[stream.from..stream.to], b"<x/>")
+        }
+    }
+}
+
+/// A file with this `Encrypt` dictionary, and strings that aren't encrypted.
+priv fn plain_file(encryption: str) -> Vec<u8> {
+    let text = "%PDF-1.7\n"
+    let places: Vec<u64> = []
+    for body in [
+        "<</Type/Catalog/Pages 2 0 R/S 4 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>"
+        "<</Contents(this)/Reason(that)>>", "<</Creator(Somebody)>>"
+    ] {
+        places.push(text.len())
+        text.push("${places.len()} 0 obj\n$body\nendobj\n")
+    }
+    let table = text.len()
+    text.push("xref\n0 6\n0000000000 65535 f \n")
+    for at in places { text.push("${std.text.repeat("0", 10 - "$at".len())}$at 00000 n \n") }
+    std.bytes.of_str("${text}trailer\n<</Size 6/Root 1 0 R/Info 5 0 R/Encrypt<<$encryption>>>>\nstartxref\n$table\n%%EOF\n")
+}
+
+test "a file whose filter changes nothing needs no password" {
+    let data = plain_file("/Filter/Standard/V 4/R 4/P -4/CF<<>>/StmF/Identity/StrF/Identity")
+    assert sealed_facts(data, .None) == "Somebody: , this, that"
+    assert sealed_facts(data, .Some("any")) == "Somebody: , this, that"
+}
+
+test "what isn't understood of an encrypted file is refused" {
+    let good = "/P -4/O(${std.text.repeat("o", 32)})/U(${std.text.repeat("u", 32)})"
+    for bad in [
+        "/Filter/Other/V 1/R 2$good", "/Filter/Standard/V 1/R 2$good", "/Filter/Standard/V 9/R 2$good", "/Filter/Standard/V 1/R 7$good"
+        "/Filter/Standard/V 1/R 2", "/Filter/Standard/V 1/R 2/P -4", "/Filter/Standard/V 2/R 3/Length -8$good"
+        "/Filter/Standard/V 2/R 3/Length 256$good", "/Filter/Standard/V 2/R 3/Length 9999999999$good", "/Filter/Standard/V 4/R 4$good"
+        "/Filter/Standard/V 4/R 4/CF<</A<</CFM/AESV2>>>>/StmF/A/StrF/Identity$good"
+        "/Filter/Standard/V 4/R 4/CF<</A<</CFM/AESV2/Length 5>>>>/StmF/A/StrF/A$good"
+        "/Filter/Standard/V 4/R 4/CF<</A<</CFM/None>>>>/StmF/A/StrF/A$good"
+        "/Filter/Standard/V 5/R 6/CF<</A<</CFM/AESV3>>>>/StmF/A/StrF/A$good"
+    ] {
+        assert sealed_facts(plain_file(bad), .None) == "Refusal.Encrypted"
+        assert sealed_facts(plain_file(bad), .Some("o")) == "Refusal.Encrypted"
+    }
+}
+
+test "AES opens what the standard's examples seal, and seals the same" {
+    let t = AesTables.new()
+    let plain = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?
+    let start = Vec.filled(16, 0u8)
+    for (key, sealed) in [
+        ("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a")
+        ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089")
+    ] {
+        let k = t.key(std.enc.hex_decode_vec(key)?)
+        let d = plain.clone()
+        t.seal_blocks(k, start, mut d)
+        assert d == std.enc.hex_decode_vec(sealed)?
+        assert t.open_blocks(k, start, d) == plain
+    }
+}
+
+test "bytes that AES can't have made are cut as PDFium cuts them" {
+    let t = AesTables.new()
+    let k = t.key(Vec.filled(16, 7u8))
+    let start = Vec.filled(16, 1u8)
+    // how long 2 blocks are whose last byte says so many are filling
+    for (last, len) in [(0u8, 32u64), (1, 31), (15, 17), (16, 16), (200, 16)] {
+        let d = Vec.filled(32, 9u8)
+        d[31] = last
+        t.seal_blocks(k, start, mut d)
+        let all = start.clone()
+        all.append_copy(d)
+        assert t.open_filled(k, all).len() == len
+        // the last block isn't the end any more
+        all.push(0)
+        assert t.open_filled(k, all).len() == 32
+    }
+    let c = Decryption { is_aes: true, key: Vec.filled(16, 7u8), tables: move t }
+    for len in [0u64, 1, 16, 31] { assert c.open(1, 0, Vec.filled(len, 5u8)).is_empty() }
+}
+
+test "RC4 gives what its well-known examples do" {
+    let d = b"Plaintext".to_vec()
+    rc4(b"Key", mut d)
+    assert d == std.enc.hex_decode_vec("bbf316e8d940af0ad3")?
+}

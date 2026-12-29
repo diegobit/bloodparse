@@ -1,0 +1,169 @@
+/// The fonts of a document for our own reader, each opened once, and what they say of the codes that its pages show.
+namespace bloodparse;
+
+pub struct DocumentFonts {
+    fonts: Vec<ReaderFont> = []
+    /// What else the steps after the reader need of each.
+    facts: Vec<FontFacts> = []
+    /// Where the rest of each is.
+    priv sources: Vec<FontSource> = []
+    priv simple: Vec<SimpleFont> = []
+    priv two_byte: Vec<TwoByteFont> = []
+    priv drawn: Vec<Type3Font> = []
+    /// For each font dictionary that has been opened, by its place in the file's values, its place in `fonts`.
+    priv opened: Map<u32, u32> = Map.new()
+    /// For fonts asked about it, the characters of a font program's glyphs by the program's own table.
+    priv glyph_chars: Map<u32, Option<Map<u32, u32>>> = Map.new()
+    /// Those that aren't read here.
+    refused: Map<u32, Refusal> = Map.new()
+    /// How much work the sizes of glyphs were, for all fonts.
+    priv glyph_work: u64 = 0
+}
+
+/// What a font counts for among the bytes that a file may unpack, for the memory that it takes.
+priv const FONT_WORK: u64 = 50_000
+
+/// How much work the sizes of a document's glyphs may be: 1 or 2 seconds. A glyph usually needs less than 500, and each is measured once.
+priv const MOST_GLYPH_WORK: u64 = 500_000_000
+
+/// What a font counts for in that which isn't read, as it may have measured a few glyphs before.
+priv const REFUSED_WORK: u64 = 100_000
+
+/// A font's place in the list for its kind.
+@derive(Copy)
+priv enum FontSource { Simple(u32), TwoByte(u32), Type3(u32) }
+
+/// What a font says of itself, as PDFium's functions give it.
+pub struct FontFacts {
+    /// FPDFFont_GetBaseFontName, which FPDFText_GetFontInfo gives too.
+    base_name: str = ""
+    kind: FontType = .Unknown
+    /// As FPDFText_GetFontInfo gives them.
+    flags: i32 = 0
+    /// -1 if it is out of bounds.
+    weight: i32 = -1
+    embedded: bool = false
+    /// What FPDFFont_GetAscent and FPDFFont_GetDescent give at size 1000.
+    type_ascent: i32 = 0
+    type_descent: i32 = 0
+    /// FPDFFont_GetEncoding, empty for none.
+    encoding: str = ""
+    has_to_unicode: bool = false
+}
+
+fn DocumentFonts.new() -> DocumentFonts { DocumentFonts {} }
+
+/// Opens the font that `v` is, a reference or a dictionary, unless it has been. Its place in `fonts`.
+fn DocumentFonts.open(mut d: DocumentFonts, mut f: PdfFile, v: PdfValue) -> u32 fails { Refusal } {
+    let dict = f.resolve(v)?
+    // PDFium takes Helvetica then
+    let .Dict(place) = dict else { fail .FontKind }
+    if d.opened.lookup(place.from) is .Some(k) { return k }
+    if d.refused.lookup(place.from) is .Some(e) { fail e }
+    let k = d.fonts.len().to_u32()
+    if d.glyph_work > MOST_GLYPH_WORK { fail .TooLarge }
+    try { d.load(mut f, dict)? } catch {
+        e => {
+            d.refused.insert(place.from, e)
+            d.glyph_work += REFUSED_WORK
+            fail e
+        }
+    }
+    d.opened.insert(place.from, k)
+    d.glyph_work += d.fonts[k.to_u64()].glyph_work
+    k
+}
+
+/// `CPDF_Font::Create`.
+priv fn DocumentFonts.load(mut d: DocumentFonts, mut f: PdfFile, dict: PdfValue) fails { Refusal } {
+    f.count_font_reading(FONT_WORK)?
+    let kind = f.get(dict, b"Subtype")?
+    if !kind.is_name() { fail .FontKind }
+    f.check_font_values(dict)?
+    if f.store.is_name(kind, b"Type3") {
+        let (r, t, facts) = load_type3_font(mut f, dict)?
+        d.sources.push(.Type3(d.drawn.len().to_u32()))
+        d.fonts.push(move r)
+        d.drawn.push(move t)
+        d.facts.push(move facts)
+        return
+    }
+    if f.store.is_name(kind, b"Type0") {
+        let (r, t, facts) = load_two_byte_font(mut f, dict)?
+        d.sources.push(.TwoByte(d.two_byte.len().to_u32()))
+        d.fonts.push(move r)
+        d.two_byte.push(move t)
+        d.facts.push(move facts)
+        return
+    }
+    let is_truetype = f.store.is_name(kind, b"TrueType")
+    if is_truetype && is_chinese_name(f.font_text(dict, b"BaseFont")?) {
+        // PDFium makes a font with two bytes per code of it, whatever other program it has
+        let descriptor = f.get(dict, b"FontDescriptor")?
+        if f.raw(descriptor, b"FontFile2").is_null() { fail .FontKind }
+    }
+    let (r, s, facts) = load_simple_font(mut f, dict, is_truetype)?
+    d.sources.push(.Simple(d.simple.len().to_u32()))
+    d.fonts.push(move r)
+    d.simple.push(move s)
+    d.facts.push(move facts)
+}
+
+/// Looks up what font `font` says of `code`, unless that has been done.
+fn DocumentFonts.see(mut d: DocumentFonts, font: u32, code: u32) fails { Refusal } {
+    let i = font.to_u64()
+    if d.fonts[i].facts(code).is_known { return }
+    if d.glyph_work > MOST_GLYPH_WORK { fail .TooLarge }
+    let before = d.fonts[i].glyph_work
+    match d.sources[i] {
+        .Simple(k) => d.simple[k.to_u64()].see(mut d.fonts[i], code)?
+        .TwoByte(k) => see_two_byte_code(mut d.two_byte[k.to_u64()], mut d.fonts[i], code)?
+        .Type3(k) => d.drawn[k.to_u64()].see(mut d.fonts[i], code)?
+    }
+    d.glyph_work += d.fonts[i].glyph_work - before
+}
+
+/// The name of the glyph that `code` shows: FPDFFont_GetCharGlyphName.
+fn DocumentFonts.glyph_name(d: DocumentFonts, font: u32, code: u32) -> Option<str> {
+    match d.sources[font.to_u64()] {
+        .Simple(k) => d.simple[k.to_u64()].name_of_code(code)
+        .Type3(k) => d.drawn[k.to_u64()].name_of_code(code)
+        .TwoByte(k) => d.two_byte[k.to_u64()].glyph_name_of(code)
+    }
+}
+
+/// The character that the font program's own table gives the glyph of `code`.
+fn DocumentFonts.glyph_char(mut d: DocumentFonts, font: u32, code: u32) -> Option<u32> {
+    let glyph = d.shown_glyph(font, code)?
+    if !d.glyph_chars.contains(font) {
+        let chars: Option<Map<u32, u32>> = match d.sources[font.to_u64()] {
+            .Simple(k) => d.simple[k.to_u64()].characters_of_glyphs()
+            .TwoByte(k) => d.two_byte[k.to_u64()].characters_of_glyphs()
+            .Type3(_) => .None
+        }
+        d.glyph_chars.insert(font, move chars)
+    }
+    let .Some(found) = d.glyph_chars.get_view(font) else { return .None }
+    let .Some(chars) = found else { return .None }
+    chars.lookup(glyph)
+}
+
+/// The number of the glyph that `code` shows.
+priv fn DocumentFonts.shown_glyph(d: DocumentFonts, font: u32, code: u32) -> Option<u32> {
+    match d.sources[font.to_u64()] {
+        .Simple(k) => d.simple[k.to_u64()].glyph_number(code)
+        .TwoByte(k) => d.two_byte[k.to_u64()].glyph_of_code(code)
+        .Type3(_) => .None
+    }
+}
+
+/// FPDFFont_GetCharGlyphIndex.
+fn DocumentFonts.glyph_number(d: DocumentFonts, font: u32, code: u32) -> i32 {
+    if d.shown_glyph(font, code) is .Some(g) { g.to_i32() } else { -1 }
+}
+
+/// The checksum of a TrueType or OpenType program, to compare it with PDFium's.
+fn DocumentFonts.program_checksum(d: DocumentFonts, font: u32) -> Option<u32> {
+    let .Simple(k) = d.sources[font.to_u64()] else { return .None }
+    d.simple[k.to_u64()].program_checksum()
+}

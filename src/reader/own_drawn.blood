@@ -1,0 +1,272 @@
+/// What the layout and the output need of what a page draws besides its text: lines and boxes, pictures, where the content of tags
+/// stands, and whether the page has to be turned. Each function is the counterpart of one of page_objects.blood, where the
+/// rules are explained, and gives the same.
+namespace bloodparse;
+
+/// How many characters a page has that can be seen or read, for `own_image_refs` and `own_complexity`.
+@derive(Copy)
+pub struct LetterCounts {
+    /// Neither space nor control characters, those that PDFium makes up included.
+    all: u64 = 0
+    /// Without those.
+    drawn: u64 = 0
+    /// Those of the drawn that are invisible.
+    invisible: u64 = 0
+}
+
+pub fn PageLetters.counts(l: PageLetters) -> LetterCounts {
+    let n = LetterCounts {}
+    for c in l.chars {
+        if !is_valid_char(c.unicode) || is_whitespace(c.unicode) || is_control(c.unicode) { continue }
+        n.all += 1
+        if c.is_generated() { continue }
+        n.drawn += 1
+        if c.render_mode == RENDER_INVISIBLE { n.invisible += 1 }
+    }
+    n
+}
+
+/// The lines and boxes that the page draws: `page_paths`.
+pub fn own_page_paths(p: DrawnPage, view: PageView) -> PagePaths fails { Refusal } {
+    let out = PagePaths { graphics: [], rules: [] }
+    if !p.paths.paths.is_empty() { p.add_paths(mut out, 0, Matrix {}, view.geometry, 0)? }
+    out
+}
+
+/// Adds those of form `form`, whose content `parent` takes to the page: `collect_paths`.
+priv fn DrawnPage.add_paths(p: DrawnPage, mut out: PagePaths, form: u32, parent: Matrix, g: PageGeometry, depth: u64) fails { Refusal } {
+    for part in p.forms[form.to_u64()].parts {
+        match part {
+            .Path(i) => add_path(mut out, p.paths.paths[i.to_u64()], p.paths.points, parent, g)?
+            .Form(i) => if depth < MAX_FORM_DEPTH { p.add_paths(mut out, i, compose(parent, p.forms[i.to_u64()].own_matrix), g, depth + 1)? }
+            _ => {}
+        }
+    }
+}
+
+priv fn add_path(mut out: PagePaths, path: DrawnPath, points: [Segment], parent: Matrix, g: PageGeometry) fails { Refusal } {
+    let width: f32 = if path.is_stroked { path.line_width } else { 0.0 }
+    let bbox = g.view.bounds(page_box(parent, path.bounds))
+    let pad = width.max(0.0)
+    let (left, top) = (bbox.left + pad, bbox.top + pad)
+    let line = RectF { left, top, right: (bbox.right - pad).max(left), bottom: (bbox.bottom - pad).max(top) }
+    if TexRule.of(line, g.height) is .Some(r) { out.rules.push(r) }
+    let stroke_color: Option<str> = if path.is_stroked { .Some(known_color(path.stroke)?) } else { .None }
+    if path.fill_mode != 0 {
+        out.graphics.push(.Rect { bbox: bbox.to_rect(), fill: .Some(known_color(path.fill)?), stroke: stroke_color.clone() })
+    }
+    if !path.is_stroked { return }
+    let own = compose(parent, path.matrix)
+    let last: Option<(f32, f32)> = .None
+    let start: Option<(f32, f32)> = .None
+    for i in path.first.to_u64()..path.first.to_u64() + path.count.to_u64() {
+        let s = points[i]
+        let on_page = own.apply(s.x, s.y)
+        let q = g.view.apply(on_page.0, on_page.1)
+        if s.kind == SEG_MOVE {
+            start = .Some(q)
+        } else if s.kind == SEG_LINE {
+            if last is .Some(o) { out.graphics.push(.Stroke { x1: o.0, y1: o.1, x2: q.0, y2: q.1, color: stroke_color.clone(), width }) }
+            if s.close && start is .Some(o) && (q.0 - o.0).hypot(q.1 - o.1) > 0.01 {
+                out.graphics.push(.Stroke { x1: q.0, y1: q.1, x2: o.0, y2: o.1, color: stroke_color.clone(), width })
+            }
+        }
+        last = .Some(q)
+    }
+}
+
+/// The colour as `argb_hex` writes it.
+priv fn known_color(c: DrawnColor) -> str fails { Refusal } {
+    let .Some(out) = hex_color(c) else { fail .Color }
+    out
+}
+
+/// The images that lie directly on the page, as `page_images` gives them. `with_clips` cuts them to what rectangular clips leave.
+priv fn own_images(p: DrawnPage, view: PageView, with_clips: bool, least: f32) -> Vec<(u64, RectF)> {
+    let out: Vec<(u64, RectF)> = []
+    if p.paths.images.is_empty() { return out }
+    let index: u64 = 0
+    for part in p.forms[0].parts {
+        let .Image(i) = part else { continue }
+        index += 1
+        let image = p.paths.images[i.to_u64()]
+        let b = image.bounds
+        if with_clips && p.paths.clip_box(image.clip) is .Some(c) {
+            b = RectF { left: b.left.max(c.left), top: b.top.min(c.top), right: b.right.min(c.right), bottom: b.bottom.max(c.bottom) }
+        }
+        if b.right - b.left < least || b.top - b.bottom < least { continue }
+        out.push((index - 1, view.to_viewport(b)))
+    }
+    out
+}
+
+/// What shows under a clip on the page itself, `.None` if that isn't a rectangle or there is no clip.
+priv fn DrawnPaths.clip_box(d: DrawnPaths, clip: u32) -> Option<RectF> {
+    if clip == 0 { return .None }
+    narrowed(.None, d.clip_paths(clip)?, Matrix {})?
+}
+
+/// The page's pictures: `page_image_refs`. `letters` are the page's.
+pub fn own_image_refs(p: DrawnPage, view: PageView, letters: LetterCounts, number: u64) -> Vec<ImageRef> {
+    let g = view.geometry
+    let images = own_images(p, view, true, IMAGE_MIN_SIZE)
+    if letters.all > 0 { images.retain { i => !covers_page(i.1.width(), i.1.tall(), g) } }
+    let out: Vec<ImageRef> = []
+    for i in images {
+        out.push(ImageRef {
+            id: "p${number}_${out.len() + 1}"
+            bbox: i.1.to_rect()
+            obj_index: i.0
+            format: "png"
+            pixel_width: 0
+            pixel_height: 0
+            rotation: 0.0
+            bits_per_pixel: 0
+            colorspace: 0
+        })
+    }
+    out
+}
+
+/// The rules that are drawn as images: `image_rules` of tex_page.blood.
+pub fn own_image_rules(p: DrawnPage, view: PageView) -> Vec<TexRule> {
+    let out: Vec<TexRule> = []
+    if p.paths.images.is_empty() { return out }
+    for part in p.forms[0].parts {
+        let .Image(i) = part else { continue }
+        let b = p.paths.images[i.to_u64()].bounds
+        if b.right < b.left || b.top < b.bottom { continue }
+        let v = view.to_viewport(b)
+        // rounded once more, as there
+        v.right = v.left + (v.right - v.left)
+        v.bottom = v.top + (v.bottom - v.top)
+        if TexRule.of(v, view.geometry.height) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+/// Where what lies directly on the page stands, by the number of its marked content, in viewport points: `content_boxes` of
+/// struct_nodes.blood.
+pub fn own_marked_boxes(p: DrawnPage, view: PageView) -> Map<i32, RectF> {
+    let out: Map<i32, RectF> = Map.new()
+    // most parts have the number of the one before
+    let (last, box) = (-1i32, RectF {})
+    for part in p.forms[0].parts {
+        let (id, bounds) = p.mark_of(part)
+        if id < 0 { continue }
+        let b = view.geometry.view.bounds(bounds)
+        if id != last {
+            if last >= 0 { out.insert(last, box) }
+            last = id
+            box = if out.lookup(id) is .Some(a) { box_of_both(a, b) } else { b }
+        } else { box = box_of_both(box, b) }
+    }
+    if last >= 0 { out.insert(last, box) }
+    out
+}
+
+/// The number of a part's marked content, and its box.
+priv fn DrawnPage.mark_of(p: DrawnPage, part: DrawnPart) -> (i32, RectF) {
+    match part {
+        .Run(i) => (p.runs[i.to_u64()].mcid, p.runs[i.to_u64()].bounds)
+        .Form(i) => (p.forms[i.to_u64()].mcid, p.forms[i.to_u64()].bounds)
+        .Path(i) => (p.paths.paths[i.to_u64()].mcid, p.paths.paths[i.to_u64()].bounds)
+        .Image(i) => (p.paths.images[i.to_u64()].mcid, p.paths.images[i.to_u64()].bounds)
+        .Shading(i) => (p.paths.shadings[i.to_u64()].mcid, p.paths.shadings[i.to_u64()].bounds)
+    }
+}
+
+/// The clockwise quarter turns that set the page upright: `upright_turns`. The letters have to be read again if there are any.
+pub fn own_upright_turns(p: DrawnPage, letters: PageLetters) -> u8 fails { Refusal } {
+    if p.rotation == 0 || letters.chars.len() < 20 { return 0 }
+    let turns = SidewaysCount {}
+    // most letters are of the run of the one before
+    let (object, angle) = (0u64, 0f32)
+    for c in letters.chars {
+        if c.unicode <= 0x20 || is_whitespace(c.unicode) { continue }
+        // PDFium makes no such letters up but for hyphens and what stands for a whole text
+        if c.object == 0 { fail .TextOrder }
+        if c.object != object {
+            object = c.object
+            let run = p.runs[object - 1]
+            angle = writing_angle(matrix_after(run.matrix, p.forms[run.form.to_u64()].matrix))
+        }
+        turns.add(angle, c.font_size, p.rotation)
+        if turns.total >= 400 { break }
+    }
+    let most = turns.quarters()
+    // a unit of the page's own changes sizes, but not what covers the page
+    if most == 0 || is_own_stamped_scan(p, letters, page_view_of(p.view_box, p.rotation, 1.0)) { return 0 }
+    (4 - most).to_u8()
+}
+
+/// `is_stamped_scan`.
+priv fn is_own_stamped_scan(p: DrawnPage, letters: PageLetters, view: PageView) -> bool {
+    for o in letters.origins {
+        if !is_in_margin(view.geometry.view_box, o.0, o.1) { return false }
+    }
+    let g = view.geometry
+    (own_images(p, view, false, IMAGE_MIN_SIZE).any { i => covers_page(i.1.width(), i.1.tall(), g) }) || own_forms_cover_page(p, view)
+}
+
+/// Whether an image inside one of the page's forms covers the page: `forms_cover_page`.
+priv fn own_forms_cover_page(p: DrawnPage, view: PageView) -> bool {
+    if p.forms.len() <= 1 || p.paths.images.is_empty() { return false }
+    for part in p.forms[0].parts {
+        if part is .Form(i) && p.form_covers(view, i, Matrix {}, 0) { return true }
+    }
+    false
+}
+
+priv fn DrawnPage.form_covers(p: DrawnPage, view: PageView, form: u32, parent: Matrix, depth: u64) -> bool {
+    if depth >= 8 { return false }
+    let m = compose(parent, p.forms[form.to_u64()].own_matrix)
+    for part in p.forms[form.to_u64()].parts {
+        match part {
+            .Form(i) => if p.form_covers(view, i, m, depth + 1) { return true }
+            .Image(i) => {
+                let .Some(cut) = shown_of_image(compose(m, p.paths.images[i.to_u64()].matrix), view.geometry.view_box) else { continue }
+                let on_screen = view.to_viewport(cut)
+                if covers_page(on_screen.width(), on_screen.tall(), view.geometry) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The part of an image inside `v`, if it isn't small. `m` takes the unit square, which an image fills, to the page.
+priv fn shown_of_image(m: Matrix, v: RectF) -> Option<RectF> {
+    let b = page_box(m, RectF { left: 0.0, top: 1.0, right: 1.0, bottom: 0.0 })
+    if !b.left.is_finite() || !b.top.is_finite() { return .None }
+    let cut = RectF { left: b.left.max(v.left), top: b.top.min(v.top), right: b.right.min(v.right), bottom: b.bottom.max(v.bottom) }
+    if cut.right - cut.left < IMAGE_MIN_SIZE || cut.top - cut.bottom < IMAGE_MIN_SIZE { return .None }
+    .Some(cut)
+}
+
+/// Whether a point lies in the outer tenth of the page.
+priv fn is_in_margin(v: RectF, x: f32, y: f32) -> bool {
+    let across = (x - v.left) / (v.right - v.left)
+    let up = (y - v.bottom) / (v.top - v.bottom)
+    !(across >= 0.1 && across <= 0.9 && up >= 0.1 && up <= 0.9)
+}
+
+/// How many letters read each way, by quarter turns.
+@derive(Copy)
+priv struct SidewaysCount { counts: [u64; 4] = [0, 0, 0, 0], total: u64 = 0 }
+
+priv fn SidewaysCount.add(mut s: SidewaysCount, angle: f32, font_size: f32, rotation: i32) {
+    let degrees = char_rotation_deg(angle, font_size, rotation)
+    s.counts[(degrees.rem_euclid(360.0) / 90.0).round().to_u64() % 4] += 1
+    s.total += 1
+}
+
+/// How far at least 70% of them are turned, 0 if there are none or too few.
+priv fn SidewaysCount.quarters(s: SidewaysCount) -> u64 {
+    if s.total < 20 { return 0 }
+    let most: u64 = 0
+    for q in 1u64..4 {
+        if s.counts[q] >= s.counts[most] { most = q }
+    }
+    if s.counts[most].to_f32() < s.total.to_f32() * 0.7 { 0 } else { most }
+}

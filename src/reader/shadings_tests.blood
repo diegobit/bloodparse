@@ -1,0 +1,76 @@
+/// Tests of shadings.blood.
+namespace bloodparse;
+
+/// Whether a page draws the shading with these entries: 1 or 0, or why it is refused.
+priv fn shading_drawn(entries: str, more: [str]) -> str {
+    let objects: Vec<str> = [
+        "<</Type/Catalog/Pages 2 0 R>>"
+        "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>"
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Shading<</S<<$entries>>>>>>>>"
+        stream_of("/S sh")
+    ]
+    for o in more { objects.push(o.clone()) }
+    try {
+        let r = OwnReader.open(pdf_of(objects), .None)?
+        "${draw_page(mut r.file, mut r.fonts, r.pages[0])?.paths.shadings.len()}"
+    } catch { e => "$e" }
+}
+
+test "a shading is drawn if its functions fit its colour space" {
+    let one = "<</FunctionType 2/N 1/Domain[0 1]>>"
+    let three = "<</FunctionType 2/N 1/Domain[0 1]/C0[0 0 0]>>"
+    let two_in = "<</FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]/Length 5>>\nstream\n{dup}\nendstream"
+    let good = [
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function$three"
+        "/ShadingType 3/ColorSpace[/DeviceRGB]/Function[$one$one$one]"
+        "/ShadingType 2/ColorSpace/DeviceGray/Function$one"
+        "/ShadingType 2/ColorSpace[/CalRGB<</WhitePoint[1 1 1]>>]/Function$three"
+        "/ShadingType 2/ColorSpace[/Separation/x/DeviceRGB$three]/Function$one"
+        "/ShadingType 2/ColorSpace[/DeviceN[/x/y/z]/DeviceRGB$three]/Function$three"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function<</FunctionType 3/Domain[0 1]/Bounds[.5]/Encode[0 1 0 1]/Functions[$three$three]>>"
+        "/ShadingType 1/ColorSpace/DeviceRGB/Function 5 0 R"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function 6 0 R"
+        // PDFium takes any word
+        "/ShadingType 2/ColorSpace[/DeviceN[/x]/DeviceRGB 9 0 R]/Function$one"
+    ]
+    let bad = [
+        ""
+        "/ShadingType 2/ColorSpace/DeviceRGB"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function null"
+        "/ShadingType 2/ColorSpace null/Function$three"
+        "/ShadingType 2/ColorSpace/Pattern/Function$three"
+        "/ShadingType 2/ColorSpace/Cs1/Function$three"
+        "/ShadingType 2/ColorSpace[/Indexed/DeviceRGB 1<00>]/Function$one"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function$one"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function[$one$one]"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function[$one$one null]"
+        "/ShadingType 1/ColorSpace/DeviceRGB/Function$three"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function 5 0 R"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function<</FunctionType 2/Domain[0 1]/C0[0 0 0]>>"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function<</FunctionType 2/N 7 0 R/Domain[0 1]/C0[0 0 0]>>"
+        "/ShadingType 2/ColorSpace/DeviceRGB/Function 8 0 R"
+        "/ShadingType 2/ColorSpace[/DeviceN[/x]/DeviceRGB 10 0 R]/Function$one"
+        "/ShadingType 4/ColorSpace/DeviceRGB/Function$three"
+        "/ShadingType 4294967298/ColorSpace/DeviceRGB/Function$three"
+    ]
+    let more = [
+        two_in
+        "<</FunctionType 0/Domain[0 1]/Range[0 1 0 1 0 1]/Size[2]/BitsPerSample 8/Length 6>>\nstream\nabcdef\nendstream"
+        "1"
+        // a sample too few
+        "<</FunctionType 0/Domain[0 1]/Range[0 1 0 1 0 1]/Size[3]/BitsPerSample 8/Length 6>>\nstream\nabcdef\nendstream"
+        "<</FunctionType 4/Domain[0 1]/Range[0 1 0 1 0 1]/Length 14>>\nstream\n{{sqrt x}if 1}\nendstream"
+        "<</FunctionType 4/Domain[0 1]/Range[0 1 0 1 0 1]/Length 11>>\nstream\n{{sqrt} dup\nendstream"
+    ]
+    for s in good { assert "$s: ${shading_drawn(s, more)}" == "$s: 1" }
+    for s in bad { assert "$s: ${shading_drawn(s, more)}".starts_with("$s: Refusal") }
+}
+
+test "functions and spaces that lead into themselves are refused" {
+    let loops = "<</FunctionType 3/Domain[0 1]/Bounds[0 0 0]/Encode[0 1 0 1 0 1 0 1]/Functions[5 0 R 5 0 R 5 0 R 5 0 R]>>"
+    assert shading_drawn("/ShadingType 2/ColorSpace/DeviceRGB/Function 5 0 R", [loops]).starts_with("Refusal")
+    for space in ["[/Separation/x 5 0 R 6 0 R]", "[5 0 R]", "[/Indexed 5 0 R 1(x)]", "[/DeviceN[/x][5 0 R]6 0 R]"] {
+        let got = shading_drawn("/ShadingType 2/ColorSpace 5 0 R/Function 6 0 R", [space.clone(), "<</FunctionType 2/N 1/Domain[0 1]>>"])
+        assert "$space $got".starts_with("$space Refusal")
+    }
+}

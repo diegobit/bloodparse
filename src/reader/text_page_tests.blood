@@ -1,0 +1,310 @@
+/// The expected texts and boxes are what PDFium (chromium/8193) gives for PDFs with this font and these pages.
+namespace bloodparse;
+
+/// A font with a few letters. `f` is the ligature fi, `m` stands for "xyz" and `u` for no character.
+priv fn small_font() -> ReaderFont {
+    let f = ReaderFont { codes: Vec.filled(256, CodeFacts {}), space: .Some(' '), ascent: 800, descent: -200 }
+    f.codes['a'] = CodeFacts { unicode: 'a', width: 500, left: 20, bottom: -10, right: 480, top: 700 }
+    f.codes['b'] = CodeFacts { unicode: 'b', width: 500, left: 30, right: 470, top: 650 }
+    f.codes['c'] = CodeFacts { unicode: 'c', width: 400, left: 20, right: 380, top: 500 }
+    f.codes[' '] = CodeFacts { unicode: ' ', width: 250 }
+    f.codes['-'] = CodeFacts { unicode: '-', width: 300, left: 30, bottom: 200, right: 270, top: 300 }
+    f.codes['f'] = CodeFacts { unicode: 0xFB01, width: 550, left: 10, right: 540, top: 720 }
+    f.codes['m'] = CodeFacts { unicode: 'x', longer: 1, width: 900, left: 20, right: 880, top: 500 }
+    f.codes['u'] = CodeFacts { width: 600, left: 50, right: 550, top: 600 }
+    let xyz: Vec<u32> = ['x', 'y', 'z']
+    f.longer.push(move xyz)
+    f
+}
+
+priv fn small_page() -> DrawnPage {
+    DrawnPage { view_box: RectF { left: 0.0, bottom: 0.0, right: 612.0, top: 792.0 }, forms: [DrawnForm {}] }
+}
+
+/// Shows `text` in size 10 with the settings of `like`.
+priv fn show_like(mut p: DrawnPage, text: str, like: TextRun) {
+    let run = like
+    run.first = p.codes.len().to_u32()
+    run.count = text.len().to_u32()
+    run.size = 10.0
+    for c in std.bytes.of_str(text) { p.codes.push(ShownCode { code: c.to_u32() }) }
+    p.forms[run.form.to_u64()].parts.push(.Run(p.runs.len().to_u32()))
+    p.runs.push(run)
+}
+
+priv fn show_at(mut p: DrawnPage, text: str, x: f32, y: f32) {
+    show_like(mut p, text, TextRun { matrix: Matrix { e: x, f: y } })
+}
+
+/// The text of a page. A made-up space is `_`, a line break `|`, a hyphen inside a word `~`, and a letter of a ligature
+/// has `'` after it.
+priv fn text_seen(got: PageLetters) -> str {
+    let out = ""
+    for c in got.chars {
+        if c.is_generated() {
+            if c.unicode == ' ' { out.push("_") } else if c.unicode == '\n' { out.push("|") }
+        } else if c.kind == CHAR_HYPHEN {
+            assert c.unicode == 2
+            out.push("~")
+        } else {
+            out.push_char(as_char(c.unicode))
+            if c.kind == CHAR_PIECE { out.push("'") }
+        }
+    }
+    out
+}
+
+/// The box of a character, that with the height of its line, and where it stands.
+priv fn boxes_seen(got: PageLetters, i: u64) -> str {
+    let (c, o) = (got.chars[i], got.origins[i])
+    let (l, b, r, t) = (c.left.to_f32(), c.bottom.to_f32(), c.right.to_f32(), c.top.to_f32())
+    "$l $b $r $t, ${c.loose.left} ${c.loose.bottom} ${c.loose.right} ${c.loose.top}, ${o.0} ${o.1}"
+}
+
+priv fn small_letters(mut p: DrawnPage) -> PageLetters fails { Refusal } { page_letters(mut p, [small_font()])? }
+
+/// The text of a page with these texts, each at its place.
+priv fn placed_text(parts: [(str, f32, f32)]) -> str fails { Refusal } {
+    let p = small_page()
+    for part in parts { show_at(mut p, part.0, part.1, part.2) }
+    text_seen(small_letters(mut p)?)
+}
+
+test "lines, words and hyphens are told from where the runs are" {
+    assert placed_text([("ab", 10.0, 100.0), ("ca", 10.0, 80.0)])? == "ab|ca"
+    assert placed_text([("ab", 10.0, 100.0), ("ca", 30.0, 100.0)])? == "ab_ca"
+    assert placed_text([("ab", 10.0, 100.0), ("ca", 20.5, 100.0)])? == "abca"
+    assert placed_text([("ca", 30.0, 100.0), ("ab", 10.0, 100.0)])? == "ab_ca"
+    assert placed_text([("ab-", 10.0, 100.0), ("ca", 10.0, 80.0)])? == "ab~ca"
+    assert placed_text([("a -", 10.0, 100.0), ("ca", 10.0, 80.0)])? == "a -|ca"
+    assert placed_text([("a  b", 10.0, 100.0), ("  c", 30.0, 100.0)])? == "a b c"
+    assert placed_text([("afmu", 10.0, 100.0)])? == "af'i'xyzu"
+}
+
+test "each character has the boxes and the place that PDFium gives it" {
+    let p = small_page()
+    show_at(mut p, "ab", 10.0, 100.0)
+    show_at(mut p, "ca", 10.0, 80.0)
+    let got = small_letters(mut p)?
+    assert boxes_seen(got, 0) == "10.2 99.9 14.799999 107.0, 10.0 98.0 15.0 108.0, 10.0 100.0"
+    assert boxes_seen(got, 1) == "15.3 100.0 19.7 106.5, 15.0 98.0 20.0 108.0, 15.0 100.0"
+    assert boxes_seen(got, 2) == "20.0 100.0 20.0 100.0, 20.0 100.0 20.0 100.0, 20.0 100.0"
+    assert boxes_seen(got, 5) == "14.2 79.9 18.8 87.0, 14.0 78.0 19.0 88.0, 14.0 80.0"
+    assert got.chars.map { c => c.object } == [1, 1, 0, 0, 2, 2]
+    assert got.chars[1].code == 'b' && got.chars[1].font_size == 10.0 && got.chars[3].render_mode == -1
+
+    // the glyph of a space has no height: PDFium gives it a hundredth
+    let p = small_page()
+    show_at(mut p, "a  bu", 10.0, 100.0)
+    let got = small_letters(mut p)?
+    assert boxes_seen(got, 1) == "15.0 100.0 17.5 100.01, 15.0 98.0 17.5 108.0, 15.0 100.0"
+    assert got.chars[3].kind == CHAR_UNMAPPED
+}
+
+test "text drawn twice is read once" {
+    assert placed_text([("abca", 10.0, 100.0), ("abca", 10.2, 100.0)])? == "abca"
+    let p = small_page()
+    show_at(mut p, "aab", 10.0, 100.0)
+    p.codes[0].kerning = 480.0
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "ab"
+    assert boxes_seen(got, 1) == "15.5 100.0 19.9 106.5, 15.2 98.0 20.2 108.0, 15.2 100.0"
+}
+
+test "a code of several characters drawn twice is read once, however long its text" {
+    let font = small_font()
+    font.longer[0] = Vec.filled(30, 'x')
+    let p = small_page()
+    show_at(mut p, "mm", 10.0, 100.0)
+    p.codes[0].kerning = 900.0
+    assert page_letters(mut p, [font])?.chars.len() == 30
+}
+
+test "space inside a run counts where it isn't the same everywhere" {
+    let p = small_page()
+    show_at(mut p, "abc", 10.0, 100.0)
+    p.codes[0].kerning = -400.0
+    p.codes[1].kerning = -20.0
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "a_bc"
+    assert boxes_seen(got, 1) == "19.0 100.0 19.0 100.0, 19.0 100.0 19.0 100.0, 19.0 100.0"
+    assert boxes_seen(got, 3) == "24.4 100.0 28.0 105.0, 24.2 98.0 28.2 108.0, 24.2 100.0"
+
+    let p = small_page()
+    show_like(mut p, "abca", TextRun { char_space: 4.0, matrix: Matrix { e: 10.0, f: 100.0 } })
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "abca"
+    assert boxes_seen(got, 3) == "36.2 99.9 40.8 107.0, 36.0 98.0 41.0 108.0, 36.0 100.0"
+}
+
+test "turned pages, turned text and forms" {
+    let up = Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 100.0, f: 10.0 }
+    let next = Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 120.0, f: 10.0 }
+    let p = small_page()
+    p.rotation = 1
+    show_like(mut p, "ab", TextRun { matrix: up })
+    show_like(mut p, "ca", TextRun { matrix: next })
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "ab|ca"
+    assert boxes_seen(got, 0) == "93.0 10.2 100.1 14.799999, 92.0 10.0 102.0 15.0, 100.0 10.0"
+    assert boxes_seen(got, 5) == "113.0 14.2 120.1 18.8, 112.0 14.0 122.0 19.0, 120.0 14.0"
+
+    let p = small_page()
+    show_like(mut p, "abab", TextRun { matrix: up })
+    show_like(mut p, "caca", TextRun { matrix: next })
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "abab|caca"
+    assert boxes_seen(got, 4) == "105.0 25.0 105.0 25.0, 105.0 25.0 105.0 25.0, 105.0 25.0"
+    assert boxes_seen(got, 9) == "113.0 23.2 120.1 27.8, 112.0 23.0 122.0 28.0, 120.0 23.0"
+
+    let p = small_page()
+    p.forms.push(DrawnForm { matrix: Matrix { a: 2.0, d: 2.0, e: 5.0, f: 6.0 } })
+    p.forms[0].parts.push(.Form(1))
+    show_like(mut p, "ab", TextRun { form: 1, matrix: Matrix { e: 10.0, f: 100.0 } })
+    show_like(mut p, "ca", TextRun { form: 1, matrix: Matrix { e: 30.0, f: 100.0 } })
+    show_at(mut p, "b", 10.0, 10.0)
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "ab_ca|b"
+    assert boxes_seen(got, 2) == "40.0 206.0 40.0 206.0, 40.0 206.0 40.0 206.0, 40.0 206.0"
+    assert boxes_seen(got, 4) == "73.4 205.8 82.6 220.0, 73.0 202.0 83.0 222.0, 73.0 206.0"
+
+    let p = small_page()
+    show_like(mut p, "ab", TextRun { matrix: Matrix { a: 1.0, b: 0.1, c: 0.3, d: -1.5, e: 10.0, f: 100.0 } })
+    let got = small_letters(mut p)?
+    assert boxes_seen(got, 0) == "10.17 89.520004 16.9 100.63, 9.4 88.0 17.4 103.5, 10.0 100.0"
+    assert boxes_seen(got, 1) == "15.3 90.78 21.65 100.97, 14.4 88.5 22.4 104.0, 15.0 100.5"
+}
+
+test "a run is as long as its advances and spaces, and its box holds its strokes" {
+    let p = small_page()
+    show_like(mut p, "a b", TextRun { char_space: 1.0, word_space: 2.0, matrix: Matrix { e: 10.0, f: 100.0 } })
+    p.codes[1].kerning = 100.0
+    assert measure_run(mut p, 0, small_font()) == 16.5
+    assert p.codes.map { c => c.x } == [0.0, 6.0, 10.5]
+    let b = p.runs[0].bounds
+    assert (b.left, b.bottom, b.right, b.top) == (10.2, 99.9, 25.2, 107.0)
+
+    p.runs[0].mode = 1
+    p.runs[0].line_width = 4.0
+    let _ = measure_run(mut p, 0, small_font())
+    let b = p.runs[0].bounds
+    assert (b.left, b.bottom, b.right, b.top) == (8.2, 97.9, 27.2, 109.0)
+}
+
+priv fn refusal_of(mut p: DrawnPage, fonts: [ReaderFont]) -> Option<Refusal> {
+    match try page_letters(mut p, fonts) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "what isn't put in order here is refused" {
+    let p = small_page()
+    show_at(mut p, "abmu", 10.0, 100.0)
+    assert refusal_of(mut p, [small_font()]) == .None
+
+    let font = small_font()
+    font.codes['b'].unicode = 0x5D0
+    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
+    // a mark that PDFium turns around with the Arabic letters beside it
+    let font = small_font()
+    font.codes['b'].unicode = 0x65F
+    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
+    let font = small_font()
+    font.longer[0].push(0x627)
+    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
+    let font = small_font()
+    font.vertical = true
+    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
+    p.right_to_left = true
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.TextOrder)
+}
+
+test "a page that doesn't fit together is refused" {
+    let p = small_page()
+    show_at(mut p, "ab", 10.0, 100.0)
+    p.runs[0].font = 1
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.Command)
+    p.runs[0].font = 0
+    p.runs[0].form = 7
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.Command)
+    p.runs[0].form = 0
+    p.runs[0].first = 0xFFFFFFFF
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.Command)
+    p.runs[0].first = 0
+    // a form inside itself, and one run used twice as if it were two
+    p.forms[0].parts.push(.Form(0))
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.Command)
+    p.forms[0].parts.clear()
+    p.runs.push(p.runs[0])
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.Command)
+    assert text_seen(small_letters(mut small_page())?) == ""
+}
+
+test "a text that grows out of bounds is refused" {
+    let font = small_font()
+    font.longer[0] = Vec.filled(200_000, 'x')
+    let p = small_page()
+    for i in 0..6u64 { show_at(mut p, "m", 10.0 + i.to_f32() * 9.0, 100.0) }
+    assert refusal_of(mut p, [font]) == .Some(Refusal.TooLarge)
+
+    // each run left of all before it
+    let p = small_page()
+    for i in 0..12_000u64 { show_at(mut p, "a", 100000.0 - i.to_f32() * 5.0, 100.0) }
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.TooLarge)
+}
+
+const ODD_NUMBERS: [f32; 12] = [
+    0.0, -0.0, 1.0, -7.5, 1.0e-40, 1.0e-6, 3.0e9, -3.0e9, 3.4e38, std.f32.INFINITY, - std.f32.INFINITY, std.f32.NAN
+]
+
+test "odd numbers in a page do no harm" {
+    let at: u64 = 1
+    for _ in 0..3000u64 {
+        let p = small_page()
+        let font = small_font()
+        for n in 0..6u64 {
+            let v: Vec<f32> = []
+            for _ in 0..12u64 {
+                at = (at * 1103515245 + 12345) % 2147483648
+                let k = at >> 8
+                v.push(if k % 5 < 3 { (k % 97).to_f32() } else { ODD_NUMBERS[k % 12] })
+            }
+            show_at(mut p, "a-fb mu", v[0], v[1])
+            p.runs[n].size = v[2]
+            p.runs[n].char_space = v[3]
+            p.runs[n].line_width = v[4]
+            p.runs[n].mode = v[5].to_i32()
+            p.runs[n].matrix = Matrix { a: v[6], b: v[7], c: v[8], d: v[9], e: v[0], f: v[1] }
+            p.codes[n * 7 + 2].kerning = v[10]
+            font.codes['b'].width = v[11].to_i32()
+            font.codes['a'].left = v[10].to_i32()
+            p.view_box.right = v[9]
+        }
+        p.rotation = std.i32.MIN + at.to_i32() % 7
+        match try page_letters(mut p, [font]) {
+            .Ok(got) => assert got.chars.len() == got.origins.len()
+            .Err(e) => assert e == .TooLarge
+        }
+    }
+}
+
+test "letters and digits are those of PDFium's ICU" {
+    // also some that Unicode has only had since 17.0, and beyond 0xFFFF
+    let letters: Vec<u32> = ['a', 0xAA, 0x559, 0x88F, 0xC5C, 0xA7DC, 0x4E00, 0x1D400, 0x323B0, 0x33479]
+    for c in letters { assert is_letter(c) }
+    // unassigned, marks, numbers, letters in circles, private ones and halves of pairs
+    let others: Vec<u32> = [
+        0, '1', '-', 0x558, 0xA7DD, 0x345, 0x660, 0x2160, 0x24B6, 0x3007, 0x1F130, 0xD800, 0xE000, 0xFFFF, 0x3347A, 0x10FFFF, NO_CODE
+    ]
+    for c in others { assert !is_letter(c) }
+    let digits: Vec<u32> = ['0', '9', 0x660, 0xFF19, 0x104A0, 0x1D7FF, 0x1FBF9]
+    for c in digits { assert is_decimal_digit(c) }
+    let near: Vec<u32> = ['a', 0xB2, 0x66A, 0xFF1A, 0x1D7CD, 0x1D800]
+    for c in near { assert !is_decimal_digit(c) }
+    for i in 0..LETTER_ROWS.len() {
+        assert LETTER_ROWS[i].0 <= LETTER_ROWS[i].1 && (i == 0 || LETTER_ROWS[i - 1].1 + 1 < LETTER_ROWS[i].0)
+    }
+}
+
+test "a size beyond every number is still one" {
+    // twice the height of a line may be infinite, which C++'s `saturated_cast` makes the largest whole number
+    assert (std.f32.INFINITY.to_i32(), (3.0e9f32).to_i32(), std.f32.NAN.to_i32()) == (std.i32.MAX, std.i32.MAX, 0)
+}

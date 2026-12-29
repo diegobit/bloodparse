@@ -248,3 +248,40 @@ test "Arabic digits inside words and words back to front are odd" {
     assert digits.arabic_odd == 2 && digits.arabic_words == 2
     assert EncodingSlips.of(to_chars("ةسردم ﺓسردم ﺔسردم مدرسة")).arabic_reversed == 3
 }
+
+/// The counts of `text` as a whole, without the shortcut for plain words.
+priv fn counts_at_once(text: str, origin: TextOrigin) -> GarbleCounts {
+    let c = GarbleCounts {}
+    c.add_item(to_chars(text), origin)
+    c
+}
+
+test "text counted word by word gives the counts of the whole" {
+    let texts = [
+        "", " ", "The quick brown fox, (jumps) over 12 lazy dogs.", "iPhone maGor hZeY kter*ch Sch!eife 50% a%b", "www.example.org wwxample xwww.y ww w",
+        "NYSE FTSE DAX a_b a[1] x/y me@home A@B 1<2 A;B a;b a=b =a= x=1", "tab\there\nand\rthere\u{b}form\u{c}feed \u{b}", "\u{1}ab\u{2}cd\u{1f} \u{7f}x\u{85}y"
+        "trường “quoted” naïve—dash Über\u{a0}no\u{2003}break", "мир мiр hello\u{fffd}world \u{e000}\u{fffd} x\u{fffd}", "می\u{200c}خواهم ة(ب ةابج سلام/عليكم ٣/٤", "¢a¢b a£b $$a$$b \\alpha x$$y", "aB aBc abC abCd aBcdE ABc ...ab... .a. a.b -- ' '' 1a 1ab"
+    ]
+    for t in texts {
+        for symbol_font in [false, true] {
+            for unmapped in [false, true] {
+                let c = GarbleCounts {}
+                let base = BaseFontCounts {}
+                let origin = TextOrigin { symbol_font, unmapped }
+                c.add_text(t, origin, mut base)
+                assert "$t: $c" == "$t: ${counts_at_once(t, origin)}"
+                let whole = BaseFontCounts {}
+                if !symbol_font {
+                    whole.replacements = count_of(to_chars(t), 0xFFFD)
+                    for m in misread_glyphs(to_chars(t)) { whole.add_misread(m) }
+                }
+                assert base.replacements == whole.replacements && base.misread.len() == whole.misread.len()
+                for i in 0..whole.misread.len() {
+                    assert base.misread[i].ch == whole.misread[i].ch && base.misread[i].words.len() == whole.misread[i].words.len() && base.misread[i].tails.len() == whole.misread[i].tails.len()
+                }
+            }
+        }
+        let (letters, vowels) = count_letters_and_vowels(to_chars(t))
+        assert is_likely_garbled(t) == (letters >= 10 && vowels * 10 < letters)
+    }
+}

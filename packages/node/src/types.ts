@@ -169,6 +169,13 @@ export interface LiteParseConfig {
   officeReader: "auto" | "direct" | "libreoffice";
   /** Also read hidden sheets, rows and columns of Excel files, hidden text of Word files, and hidden slides. Default false. */
   includeHiddenCells: boolean;
+  /**
+   * What reads the text of PDFs, an experiment. `auto` uses bloodparse's own reader for the pages that it understands in
+   * full, and PDFium for the others and for pictures of pages. `blood` fails on what needs PDFium, but for the pictures that
+   * OCR reads. The result is meant to be the same with each.
+   * Default `pdfium`.
+   */
+  pdfReader: "pdfium" | "auto" | "blood";
 }
 
 /**

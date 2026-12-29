@@ -1,0 +1,183 @@
+/// What a parse asks of a page besides its text, answered by our own reader. Everything here gives the same Blood values as the
+/// function that asks PDFium, or a `Refusal`.
+///
+/// An ordinary parse to text, JSON or Markdown makes these calls, page by page if not said otherwise:
+///
+/// | PDFium's side | what for | here |
+/// |---|---|---|
+/// | `open_document`, `page_count` | the document, once | `PdfFile.open`, `PdfFile.pages` |
+/// | `info_text` | Creator and Producer, once | `PdfFile.info_text` |
+/// | `document_bookmarks` | headings in Markdown and blocks, once | `PdfFile.bookmarks` |
+/// | `reads_right_to_left` | the order of words, once | `PdfFile.reads_right_to_left` |
+/// | `upright_turns` | pages with /Rotate whose text reads sideways | `own_upright_turns` |
+/// | `read_geometry`, `to_viewport` | every box | `PdfFile.page_view`, `PageView.to_viewport` |
+/// | `page_links` | Markdown with links | `PdfFile.page_links` |
+/// | `page_paths` | rules, underlines, tables | `own_page_paths` |
+/// | `page_struct_nodes` | Markdown and blocks of tagged files | `TagTree.page_nodes` |
+/// | `page_image_refs` | pictures in Markdown and JSON | `own_image_refs` |
+/// | `widget_text_rects` | form fields that show text | `PdfFile.check_fields`, which refuses the page |
+/// | `read_page_label` | the page's label | `PageLabels.label` |
+/// | `read_page_extras` | only for options of its own | `own_reader_lacks` names it |
+/// | `page_text_items` | the text | text_page.blood |
+namespace bloodparse;
+
+/// What a parse with `config` asks for that only PDFium has, as a message calls it. Then PDFium reads the document. OCR isn't
+/// looked at here: a page that needs it has to be drawn, which PDFium does.
+pub fn own_reader_lacks(options: PageOptions, config: LiteParseConfig) -> Option<str> {
+    let e = options.extras
+    if config.effective_table_model().is_some() { return .Some("a table model") }
+    if config.extract_screenshots { return .Some("extract_screenshots") }
+    if e.annotations { return .Some("extract_annotations") }
+    if e.form_fields { return .Some("extract_form_fields") }
+    if e.structure_tree { return .Some("extract_structure_tree") }
+    if e.vector_graphics { return .Some("extract_vector_graphics") }
+    if e.content_bounds { return .Some("extract_content_bounds") }
+    if e.images { return .Some("reading image files") }
+    if config.extract_document_metadata { return .Some("extract_document_metadata") }
+    if config.extract_xfa_packets { return .Some("extract_xfa_packets") }
+    if !config.page_orientation_corrections.is_empty() { return .Some("page_orientation_corrections") }
+    // PDFium refuses such a password for any file
+    if (config.password ?? "").contains("\0") { return .Some("a password with a zero in it") }
+    .None
+}
+
+/// How a page lies on screen.
+pub struct PageView {
+    geometry: PageGeometry
+    /// From the page's units to the pixels that `geometry` was measured in.
+    priv device: Matrix
+}
+
+/// `child` applied first, as PDFium multiplies matrices.
+fn matrix_after(child: Matrix, parent: Matrix) -> Matrix {
+    Matrix {
+        a: child.a * parent.a + child.b * parent.c
+        b: child.a * parent.b + child.b * parent.d
+        c: child.c * parent.a + child.d * parent.c
+        d: child.c * parent.b + child.d * parent.d
+        e: child.e * parent.a + child.f * parent.c + parent.e
+        f: child.e * parent.b + child.f * parent.d + parent.f
+    }
+}
+
+/// From the page's units to a page of `size_x` by `size_y` pixels: PDFium's `GetDisplayMatrixForRect`.
+priv fn display_matrix(box: RectF, rotation: i32, size_x: i32, size_y: i32) -> Matrix {
+    let (width, height) = (box.right - box.left, box.top - box.bottom)
+    let turned = match rotation {
+        1 => Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: -box.bottom, f: box.right }
+        2 => Matrix { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: box.right, f: box.top }
+        3 => Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: box.top, f: -box.left }
+        _ => Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: -box.left, f: -box.bottom }
+    }
+    if rotation == 1 || rotation == 3 { std.mem.swap(mut width, mut height) }
+    if width == 0.0 || height == 0.0 { return Matrix {} }
+    let (x, y) = (size_x.to_f32(), size_y.to_f32())
+    matrix_after(turned, Matrix { a: x / width, b: 0.0 / width, c: 0.0 / height, d: (0.0 - y) / height, e: 0.0, f: y })
+}
+
+/// The page as it is shown, turned clockwise by `turns` quarters more than it says: `read_geometry`.
+pub fn PdfFile.page_view(mut f: PdfFile, page: FilePage, turns: u8) -> PageView fails { Refusal } {
+    let box = f.view_box(page)?
+    let rotation = (quarter_turns(page) + turns.to_i32()) % 4
+    let unit = f.get(page.dict, b"UserUnit")?.as_float() ?? 1.0
+    if !(unit >= 1.0) || !unit.is_finite() { unit = 1.0 }
+    page_view_of(box, rotation, unit)
+}
+
+fn page_view_of(box: RectF, rotation: i32, unit: f32) -> PageView {
+    let width = box.width().abs() * unit
+    let height = box.tall() * unit
+    if rotation == 1 || rotation == 3 { std.mem.swap(mut width, mut height) }
+    // as in `read_geometry`
+    let scale = std.f32.min(1000.0, (0x7FFFFFFFi32 / 4).to_f32() / width.max(height).max(1.0))
+    let size_x = (width * scale).round().to_i32()
+    let size_y = (height * scale).round().to_i32()
+    let device = display_matrix(box, rotation, size_x, size_y)
+    let (ox, oy) = whole_pixel(device, scale, 0.0, 0.0)
+    let (xx, xy) = whole_pixel(device, scale, 1.0, 0.0)
+    let (yx, yy) = whole_pixel(device, scale, 0.0, 1.0)
+    let view = Matrix { a: xx - ox, b: xy - oy, c: yx - ox, d: yy - oy, e: ox, f: oy }
+    PageView { geometry: PageGeometry { view_box: box, rotation, width, height, unit, view, size_x, size_y, scale }, device }
+}
+
+/// Where a point lies on screen, rounded to PDFium's pixels: `device_point`.
+priv fn whole_pixel(m: Matrix, scale: f32, x: f32, y: f32) -> (f32, f32) {
+    let (px, py) = m.apply(x, y)
+    (px.round().to_i32().to_f32() / scale, py.round().to_i32().to_f32() / scale)
+}
+
+/// A box on the page in viewport points: `to_viewport`.
+pub fn PageView.to_viewport(v: PageView, r: RectF) -> RectF {
+    let (ax, ay) = whole_pixel(v.device, v.geometry.scale, r.left, r.bottom)
+    let (bx, by) = whole_pixel(v.device, v.geometry.scale, r.right, r.top)
+    RectF { left: ax.min(bx), top: ay.min(by), right: ax.max(bx), bottom: ay.max(by) }
+}
+
+/// The box that a list of four numbers is, as they stand: PDFium's `GetRectFor`.
+fn PdfFile.plain_box(mut f: PdfFile, v: PdfValue, key: [u8]) -> RectF fails { Refusal } {
+    let list = f.list_for(v, key)?
+    if list_len(list) != 4 { return RectF {} }
+    RectF {
+        left: f.item(list, 0)?.as_float() ?? 0.0
+        bottom: f.item(list, 1)?.as_float() ?? 0.0
+        right: f.item(list, 2)?.as_float() ?? 0.0
+        top: f.item(list, 3)?.as_float() ?? 0.0
+    }
+}
+
+/// How many annotations a page may have.
+const MOST_ANNOTATIONS: u64 = 200_000
+
+/// Refuses a page with a form field that shows text: PDFium gives that only once the field is made part of the page.
+pub fn PdfFile.check_fields(mut f: PdfFile, page: FilePage) fails { Refusal } {
+    let all = f.list_for(page.dict, b"Annots")?
+    if list_len(all) > MOST_ANNOTATIONS { fail .TooLarge }
+    for i in 0..list_len(all) {
+        let a = f.listed(all, i)?
+        if !a.is_dict() || !f.names(a, b"Subtype", b"Widget")? { continue }
+        if f.int(a, b"F")? & (FLAG_INVISIBLE | FLAG_HIDDEN | FLAG_NO_VIEW) != 0 { continue }
+        if f.may_draw_text(a)? { fail .Extras }
+    }
+}
+
+/// An item of a list that is gone through on every page. Many pages can share the list, and many items a large dictionary, so
+/// looking through that counts.
+fn PdfFile.listed(mut f: PdfFile, list: PdfValue, i: u64) -> PdfValue fails { Refusal } {
+    let x = f.item(list, i)?
+    f.count_read(1 + f.dict_of(x).count.to_u64())?
+    x
+}
+
+/// Whether what an annotation looks like may have text in it.
+fn PdfFile.may_draw_text(mut f: PdfFile, a: PdfValue) -> bool fails { Refusal } {
+    let look = f.field_look(a)?
+    look.is_stream() && may_show_text(f.unpack(look)?)
+}
+
+/// The stream that draws a field, else `Null`: PDFium's `GetAnnotAP`.
+priv fn PdfFile.field_look(mut f: PdfFile, a: PdfValue) -> PdfValue fails { Refusal } {
+    let looks = f.dict_for(a, b"AP")?
+    if looks.is_null() { return .Null }
+    let normal = f.get(looks, b"N")?
+    if !normal.is_dict() { return normal }
+    let state = f.string_for(a, b"AS")?
+    if state.is_empty() {
+        let value = f.string_for(a, b"V")?
+        if value.is_empty() {
+            let parent = f.dict_for(a, b"Parent")?
+            value = f.string_for(parent, b"V")?
+        }
+        state = if !value.is_empty() && f.has_key(normal, value)? { value } else { b"Off" }
+    }
+    f.get(normal, state)?
+}
+
+/// Whether the commands `d` may draw text. A form that they draw may have some.
+priv fn may_show_text(d: [u8]) -> bool {
+    for i in 1..d.len() {
+        let c = d[i]
+        if ((c == 'j' || c == 'J') && d[i - 1] == 'T') || (c == 'o' && d[i - 1] == 'D') { return true }
+        if c == '\'' || c == '"' { return true }
+    }
+    false
+}

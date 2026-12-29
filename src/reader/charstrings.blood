@@ -1,0 +1,1063 @@
+/// Runs the charstrings of Type 1 and CFF fonts: the little programs that draw a glyph. Only its box and its advance are
+/// wanted here, not hints or pixels.
+///
+/// Written from Adobe's specifications (Type 1 Font Format, Technical Notes 5176 and 5177). Where a glyph breaks their
+/// rules, or they leave something open, it does what the engine in FreeType does (src/psaux/psintrp.c and pshints.c),
+/// as PDFium's sizes come from there. Numbers are 16.16, and wrap around as they do there.
+namespace bloodparse;
+
+/// What a glyph measures, in thousandths of the font's size. `Unsure` is not an answer: a limit was reached, or the glyph
+/// asks for a random number.
+@derive(Copy, Eq, Show)
+pub enum GlyphMeasure {
+    Found(GlyphFacts)
+    /// FreeType can't load it either, and PDFium does without.
+    Missing
+    Unsure
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlyphFacts {
+    left: i32 = 0
+    bottom: i32 = 0
+    right: i32 = 0
+    top: i32 = 0
+    advance: i32 = 0
+}
+
+/// Subroutines or glyphs: pieces of the font's data by number.
+priv enum FontPieces {
+    None
+    /// An INDEX of a CFF font.
+    Index(CffIndex)
+    List(Vec<(u32, u32)>)
+}
+
+/// What charstrings need of their font.
+priv struct CharstringFont {
+    type1: bool = false
+    glyphs: FontPieces = .None
+    globals: FontPieces = .None
+    global_bias: i32 = 0
+    /// One for each part of a CID font, else one.
+    parts: Vec<CharstringPart> = []
+    /// The part of each glyph, if there are several.
+    part_of: Vec<u8> = []
+    /// The advances of an OpenType file, which count more than those of the charstrings.
+    advances: Option<SfntMetrics> = .None
+    /// How far the font's matrix moves a point to the right for each unit up, as 16.16. For letters that lean.
+    slant: i32 = 0
+}
+
+priv struct CharstringPart {
+    subrs: FontPieces = .None
+    bias: i32 = 0
+    /// The numbers of `subrs`, in order, if they have `gaps`. Any that isn't there is an error then.
+    subr_numbers: Vec<u32> = []
+    gaps: bool = false
+    default_width: i32 = 0
+    nominal_width: i32 = 0
+}
+
+priv const LEAST: i32 = -0x80000000
+priv const STACK_SIZE: u64 = 48
+priv const MOST_HINTS: u64 = 96
+priv const MOST_GLYPH_POINTS: u64 = 65535
+/// How deep subroutines may call each other. The specifications say 10, but FreeType allows more.
+priv const MOST_CALLS: u64 = 16
+/// Far more than real glyphs need (FreeType allows 20 million).
+priv const MOST_GLYPH_STEPS: u64 = 200_000
+
+@derive(Copy)
+priv struct GlyphPoint { x: i32, y: i32, on: bool }
+
+@derive(Copy)
+priv enum RunState { Fine, Failed, Unsure }
+
+/// A glyph being drawn.
+priv struct GlyphPen {
+    points: Vec<GlyphPoint> = []
+    /// The last point of each contour.
+    contours: Vec<u64> = []
+    begun: bool = false
+    state: RunState = .Fine
+    steps: u64 = 0
+    // Of Type 1, for all parts of a glyph.
+    advance: i32 = 0
+    bearing_x: i32 = 0
+    bearing_y: i32 = 0
+    flex: bool = false
+    flex_points: i32 = 0
+}
+
+/// The numbers of one charstring, each a whole number or 16.16.
+priv struct Operands {
+    values: [i32; 48] = [0; 48]
+    whole: [bool; 48] = [false; 48]
+    count: u64 = 0
+    wrong: bool = false
+}
+
+@inline
+priv fn Operands.push(mut s: Operands, value: i32, whole: bool) {
+    if s.count >= STACK_SIZE {
+        s.wrong = true
+        return
+    }
+    s.values[s.count] = value
+    s.whole[s.count] = whole
+    s.count += 1
+}
+
+@inline
+priv fn Operands.pop_whole(mut s: Operands) -> i32 {
+    if s.count == 0 || !s.whole[s.count - 1] {
+        s.wrong = true
+        return 0
+    }
+    s.count -= 1
+    s.values[s.count]
+}
+
+@inline
+priv fn Operands.pop(mut s: Operands) -> i32 {
+    if s.count == 0 {
+        s.wrong = true
+        return 0
+    }
+    s.count -= 1
+    if s.whole[s.count] { s.values[s.count] << 16 } else { s.values[s.count] }
+}
+
+@inline
+priv fn Operands.at(mut s: Operands, i: u64) -> i32 {
+    if i >= s.count {
+        s.wrong = true
+        return 0
+    }
+    if s.whole[i] { s.values[i] << 16 } else { s.values[i] }
+}
+
+priv fn Operands.set(mut s: Operands, i: u64, value: i32) {
+    if i >= s.count {
+        s.wrong = true
+        return
+    }
+    s.values[i] = value
+    s.whole[i] = false
+}
+
+/// Turns the last `count` numbers, `shift` places up.
+priv fn Operands.roll(mut s: Operands, count: i32, shift: i32) {
+    if count < 2 { return }
+    let n = count.to_u64()
+    if n > s.count {
+        s.wrong = true
+        return
+    }
+    let by = ((shift.to_i64() % count.to_i64() + count.to_i64()) % count.to_i64()).to_u64()
+    if by == 0 { return }
+    let base = s.count - n
+    let values = s.values
+    let whole = s.whole
+    for i in 0..n {
+        let to = base + (i + by) % n
+        s.values[to] = values[base + i]
+        s.whole[to] = whole[base + i]
+    }
+}
+
+/// FreeType's product of two 16.16 numbers.
+@inline
+priv fn fixed_times(a: i32, b: i32) -> i32 {
+    let product = a.to_i64() * b.to_i64()
+    ((product + 0x8000 + (product >> 63)) >> 16).to_i32()
+}
+
+/// A 16.16 number without what is behind its point: FreeType's `FT_RoundFix`, where halves go away from 0.
+priv fn fixed_rounded(a: i64) -> i64 { (a + (if a < 0 { 0x7FFF } else { 0x8000 })) & ~0xFFFFi64 }
+
+/// FreeType's quotient, as 16.16. Something divided by 0 is the largest number.
+priv fn fixed_quotient(a: i64, b: i64) -> i64 {
+    let (over, under) = (a.abs(), b.abs())
+    let q: i64 = if under == 0 { 0x7FFFFFFF } else { ((over << 16) + (under >> 1)) / under }
+    if (a < 0) != (b < 0) { -q } else { q }
+}
+
+/// The square root of a positive 16.16 number, as FreeType rounds it.
+priv fn fixed_root(value: i32) -> i32 {
+    let r: u64 = (value.to_u64() << 16) - 1
+    let q: u64 = 1u64 << ((17 + 31 - value.to_u32().leading_zeros().to_u64()) >> 1)
+    loop {
+        let before = q
+        q = (before + r / before + 1) >> 1
+        if q == before { return q.to_i32() }
+    }
+}
+
+priv fn GlyphPen.close_contour(mut p: GlyphPen) {
+    let contours = p.contours.len()
+    let first: u64 = if contours <= 1 { 0 } else { p.contours[contours - 2] + 1 }
+    let n = p.points.len()
+    if contours > 0 && first == n {
+        p.contours.truncate(contours - 1)
+        return
+    }
+    if n > 1 && first < n {
+        let (a, b) = (p.points[first], p.points[n - 1])
+        if a.x == b.x && a.y == b.y && b.on { n -= 1 }
+    }
+    if contours > 0 {
+        if first + 1 == n {
+            p.contours.truncate(contours - 1)
+            n -= 1
+        } else if n > 0 {
+            p.contours[contours - 1] = n - 1
+        }
+    }
+    p.points.truncate(n)
+}
+
+@inline
+priv fn GlyphPen.add(mut p: GlyphPen, x: i32, y: i32, on: bool) {
+    if p.points.len() >= MOST_GLYPH_POINTS {
+        p.state = .Unsure
+        return
+    }
+    p.points.push(GlyphPoint { x: x >> 10, y: y >> 10, on })
+}
+
+/// Makes sure that a contour is open, at a place in 1024ths of a unit.
+priv fn GlyphPen.begin(mut p: GlyphPen, x: i32, y: i32) {
+    if p.begun { return }
+    p.begun = true
+    let contours = p.contours.len()
+    if contours > 0 { p.contours[contours - 1] = p.points.len().wrapping_sub(1) }
+    p.contours.push(0)
+    p.add(x, y, true)
+}
+
+/// The path of one charstring: where it is, and which hints hold. Hints matter only because a wrong number of them, or a
+/// late one, changes how the rest is read.
+priv struct GlyphPath {
+    x: i32 = 0
+    y: i32 = 0
+    start_x: i32 = 0
+    start_y: i32 = 0
+    move_pending: bool = true
+    open: bool = false
+    closing: bool = false
+    // The last place drawn to, in 1024ths.
+    drawn_x: i32 = 0
+    drawn_y: i32 = 0
+    hints_h: u64 = 0
+    hints_v: u64 = 0
+    mask_valid: bool = false
+    mask_new: bool = false
+    map_valid: bool = false
+    type1: bool = false
+    /// The present command found more hints than there is room for, in Type 1. FreeType forgets then what went wrong before.
+    too_many_hints: bool = false
+}
+
+priv fn GlyphPath.build_map(mut t: GlyphPath, mut p: GlyphPen) {
+    if !t.mask_valid {
+        if t.hints_h + t.hints_v > MOST_HINTS {
+            if t.type1 { t.too_many_hints = true } else { p.state = .Failed }
+            return
+        }
+        t.mask_valid = true
+    }
+    t.map_valid = true
+    t.mask_new = false
+}
+
+priv fn GlyphPath.move_to(mut t: GlyphPath, mut p: GlyphPen, x: i32, y: i32) {
+    t.close(mut p)
+    t.x = x
+    t.y = y
+    t.start_x = x
+    t.start_y = y
+    t.move_pending = true
+    if !t.map_valid || t.mask_new { t.build_map(mut p) }
+}
+
+/// Starts a contour where the path is, if none is open.
+@inline
+priv fn GlyphPath.leave(mut t: GlyphPath, mut p: GlyphPen) {
+    if t.move_pending {
+        let (x, y) = (t.x, t.y)
+        if !t.map_valid { t.move_to(mut p, t.start_x, t.start_y) }
+        p.close_contour()
+        p.begun = false
+        t.drawn_x = fixed_times(x, 0x400)
+        t.drawn_y = fixed_times(y, 0x400)
+        t.move_pending = false
+        t.open = true
+    }
+}
+
+priv fn GlyphPath.line_to(mut t: GlyphPath, mut p: GlyphPen, x: i32, y: i32) {
+    let new_map = t.mask_new && !t.closing
+    if t.x == x && t.y == y && !new_map { return }
+    t.leave(mut p)
+    let (to_x, to_y) = (fixed_times(x, 0x400), fixed_times(y, 0x400))
+    if to_x != t.drawn_x || to_y != t.drawn_y {
+        p.begin(t.drawn_x, t.drawn_y)
+        p.add(to_x, to_y, true)
+        t.drawn_x = to_x
+        t.drawn_y = to_y
+    }
+    if new_map { t.build_map(mut p) }
+    t.x = x
+    t.y = y
+}
+
+priv fn GlyphPath.curve_to(mut t: GlyphPath, mut p: GlyphPen, x1: i32, y1: i32, x2: i32, y2: i32, x: i32, y: i32) {
+    t.leave(mut p)
+    p.begin(t.drawn_x, t.drawn_y)
+    p.add(fixed_times(x1, 0x400), fixed_times(y1, 0x400), false)
+    p.add(fixed_times(x2, 0x400), fixed_times(y2, 0x400), false)
+    t.drawn_x = fixed_times(x, 0x400)
+    t.drawn_y = fixed_times(y, 0x400)
+    p.add(t.drawn_x, t.drawn_y, true)
+    if t.mask_new { t.build_map(mut p) }
+    t.x = x
+    t.y = y
+}
+
+priv fn GlyphPath.close(mut t: GlyphPath, mut p: GlyphPen) {
+    if !t.open { return }
+    t.closing = true
+    t.line_to(mut p, t.start_x, t.start_y)
+    t.closing = false
+    t.move_pending = true
+    t.open = false
+}
+
+/// A charstring that is being read.
+@derive(Copy)
+priv struct CharstringFrame { at: u64, end: u64 }
+
+/// What is cut off reads as 0.
+@inline
+priv fn byte_at(data: [u8], at: u64, end: u64) -> i32 { if at < end { data[at].to_i32() } else { 0 } }
+
+/// Runs a glyph's charstring. The answer is the width that a CFF charstring gives.
+@overflow(wrap)
+priv fn run_charstring(
+    mut p: GlyphPen
+    program: FontProgram
+    font: CharstringFont
+    part: CharstringPart
+    first: (u64, u64)
+    is_accent_part: bool
+    from_x: i32
+    from_y: i32
+) -> i32 {
+    let data: [u8] = program.data
+    let type1 = font.type1
+    let s = Operands {}
+    // It starts at 0, also in an accent, which has its place only from its first move on.
+    let t = GlyphPath { type1 }
+    let x = from_x
+    let y = from_y
+    let width = part.default_width
+    let have_width = false
+    let stored: [i32; 32] = [0; 32]
+    let callers: [CharstringFrame; 17] = [CharstringFrame { at: 0, end: 0 }; 17]
+    let depth: u64 = 0
+    let at = first.0
+    let end = first.1
+    // Of Type 1: the first time round it only finds hints, up to `endchar`.
+    let ready = false
+    let known_results: i32 = 0
+    let results: [i32; 3] = [0; 3]
+    let result_count: u64 = 0
+    let large_whole = false
+    let flex_store: [i32; 6] = [0; 6]
+
+    loop {
+        let op: u8 = if at < end {
+            at += 1
+            data[at - 1]
+        } else if depth > 0 { 11 } else { 14 }
+        if type1 {
+            let kept = op == 10 || op == 11 || op == 12 || op >= 32
+            if !ready && !(kept || op == 1 || op == 3 || op == 13 || op == 14) {
+                s.count = 0
+                p.steps += 1
+                if p.steps > MOST_GLYPH_STEPS {
+                    p.state = .Unsure
+                    return width
+                }
+                continue
+            }
+            if result_count > 0 && !kept { result_count = 0 }
+            if large_whole && !(op >= 32 || op == 12) { large_whole = false }
+        }
+        if s.wrong && p.state is .Fine { p.state = if t.too_many_hints { .Unsure } else { .Failed } }
+        t.too_many_hints = false
+        p.steps += 1
+        if p.steps > MOST_GLYPH_STEPS { p.state = .Unsure }
+        if !(p.state is .Fine) { return width }
+
+        if op >= 32 || op == 28 {
+            if op == 255 {
+                let v = (byte_at(data, at, end) << 24) | (byte_at(data, at + 1, end) << 16)
+                    | (byte_at(data, at + 2, end) << 8) | byte_at(data, at + 3, end)
+                at = std.num.min(at + 4, end)
+                if type1 && (v > 32000 || v < -32000) { large_whole = true }
+                s.push(v, type1)
+            } else if op <= 246 && op != 28 {
+                s.push(op.to_i32() - 139, true)
+            } else if op == 28 {
+                s.push(((byte_at(data, at, end) << 8) | byte_at(data, at + 1, end)).to_i16().to_i32(), true)
+                at = std.num.min(at + 2, end)
+            } else {
+                let low = byte_at(data, at, end)
+                at = std.num.min(at + 1, end)
+                s.push(if op <= 250 {
+                    (op.to_i32() - 247) * 256 + low + 108
+                } else {
+                    -((op.to_i32() - 251) * 256) - low - 108
+                }, true)
+            }
+            continue
+        }
+
+        match op {
+            1 | 18 | 3 | 23 => if type1 || !t.mask_valid {
+                let hints = s.count / 2
+                if !type1 && s.count % 2 == 1 && !have_width { width = s.at(0) + part.nominal_width }
+                if op == 1 || op == 18 { t.hints_h += hints } else { t.hints_v += hints }
+                have_width = true
+            }
+            4 | 22 => {
+                if s.count > 1 && !have_width { width = s.at(0) + part.nominal_width }
+                have_width = true
+                if op == 4 { y += s.pop() } else { x += s.pop() }
+                if !p.flex { t.move_to(mut p, x, y) }
+            }
+            21 => {
+                if s.count > 2 && !have_width { width = s.at(0) + part.nominal_width }
+                have_width = true
+                y += s.pop()
+                x += s.pop()
+                if !p.flex { t.move_to(mut p, x, y) }
+            }
+            5 => {
+                let i: u64 = 0
+                while i < s.count {
+                    x += s.at(i)
+                    y += s.at(i + 1)
+                    t.line_to(mut p, x, y)
+                    i += 2
+                }
+            }
+            6 | 7 => {
+                let along_x = op == 6
+                for i in 0..s.count {
+                    if along_x { x += s.at(i) } else { y += s.at(i) }
+                    along_x = !along_x
+                    t.line_to(mut p, x, y)
+                }
+            }
+            8 | 24 => {
+                let i: u64 = 0
+                while i + 6 <= s.count {
+                    draw_curve(mut s, mut t, mut p, mut x, mut y, i)
+                    i += 6
+                }
+                if op == 24 {
+                    x += s.at(i)
+                    y += s.at(i + 1)
+                    t.line_to(mut p, x, y)
+                }
+            }
+            25 => {
+                let i: u64 = 0
+                while i + 6 < s.count {
+                    x += s.at(i)
+                    y += s.at(i + 1)
+                    t.line_to(mut p, x, y)
+                    i += 2
+                }
+                while i < s.count {
+                    draw_curve(mut s, mut t, mut p, mut x, mut y, i)
+                    i += 6
+                }
+            }
+            26 | 27 => {
+                // Two numbers too many are skipped at the start.
+                let count = s.count & ~2u64
+                let i = s.count - count
+                while i < count {
+                    let extra: i32 = 0
+                    if (count - i) % 2 == 1 {
+                        extra = s.at(i)
+                        i += 1
+                    }
+                    let (x1, y1) = if op == 26 { (x + extra, y + s.at(i)) } else { (x + s.at(i), y + extra) }
+                    let x2 = x1 + s.at(i + 1)
+                    let y2 = y1 + s.at(i + 2)
+                    if op == 26 {
+                        x = x2
+                        y = y2 + s.at(i + 3)
+                    } else {
+                        x = x2 + s.at(i + 3)
+                        y = y2
+                    }
+                    t.curve_to(mut p, x1, y1, x2, y2, x, y)
+                    i += 4
+                }
+            }
+            30 | 31 => {
+                let count = s.count & ~2u64
+                let i = s.count - count
+                let along_x = op == 31
+                while i < count {
+                    let (x1, y1) = if along_x { (x + s.at(i), y) } else { (x, y + s.at(i)) }
+                    let x2 = x1 + s.at(i + 1)
+                    let y2 = y1 + s.at(i + 2)
+                    let last: i32 = if count - i == 5 { s.at(i + 4) } else { 0 }
+                    if along_x {
+                        x = x2 + last
+                        y = y2 + s.at(i + 3)
+                    } else {
+                        y = y2 + last
+                        x = x2 + s.at(i + 3)
+                    }
+                    if count - i == 5 { i += 1 }
+                    along_x = !along_x
+                    t.curve_to(mut p, x1, y1, x2, y2, x, y)
+                    i += 4
+                }
+            }
+            9 => if type1 {
+                t.close(mut p)
+                have_width = true
+            }
+            10 | 29 => {
+                if depth >= MOST_CALLS {
+                    p.state = .Failed
+                    return width
+                }
+                let n = s.pop_whole()
+                let found: Option<(u64, u64)> = if op == 29 {
+                    charstring_place(data, font.globals, (n + font.global_bias).to_u32())
+                } else {
+                    subr_at(data, part, n)
+                }
+                let .Some(place) = found else {
+                    p.state = .Failed
+                    return width
+                }
+                callers[depth] = CharstringFrame { at, end }
+                depth += 1
+                at = place.0
+                end = place.1
+                continue
+            }
+            11 => {
+                if depth == 0 {
+                    p.state = .Failed
+                    return width
+                }
+                depth -= 1
+                at = callers[depth].at
+                end = callers[depth].end
+                continue
+            }
+            13 => if type1 {
+                p.advance = s.pop()
+                let bearing = s.pop()
+                p.bearing_x += bearing
+                have_width = true
+                if ready { x += bearing }
+            }
+            14 => {
+                if type1 && !ready {
+                    t.move_to(mut p, x, y)
+                    ready = true
+                    t.hints_h = 0
+                    t.hints_v = 0
+                    t.mask_valid = false
+                    t.mask_new = true
+                    depth = 0
+                    at = first.0
+                    end = first.1
+                    s.count = 0
+                    continue
+                }
+                if (s.count == 1 || s.count == 5) && !have_width { width = s.at(0) + part.nominal_width }
+                have_width = true
+                t.close(mut p)
+                if !type1 && s.count > 1 {
+                    if is_accent_part {
+                        p.state = .Failed
+                        return width
+                    }
+                    let accent = s.pop_whole()
+                    let base = s.pop_whole()
+                    let accent_y = s.pop()
+                    let accent_x = s.pop()
+                    if !s.wrong && run_part(mut p, program, font, part, accent, accent_x, accent_y) {
+                        run_part(mut p, program, font, part, base, 0, 0)
+                    }
+                }
+                if s.wrong && p.state is .Fine { p.state = if t.too_many_hints { .Unsure } else { .Failed } }
+                return width
+            }
+            19 | 20 => if !(s.count > 1 && t.mask_valid) {
+                if s.count % 2 == 1 && !have_width { width = s.at(0) + part.nominal_width }
+                t.hints_v += s.count / 2
+                have_width = true
+                let hints = t.hints_h + t.hints_v
+                if hints > MOST_HINTS {
+                    p.state = .Failed
+                    return width
+                }
+                at = std.num.min(at + (hints + 7) / 8, end)
+                if op == 19 {
+                    t.mask_valid = true
+                    t.mask_new = true
+                }
+            }
+            12 => {
+                let esc = byte_at(data, at, end).to_u8()
+                at = std.num.min(at + 1, end)
+                if esc >= 34 && esc <= 37 {
+                    draw_flex(mut s, mut t, mut p, mut x, mut y, esc)
+                } else if type1 && result_count > 0 && esc != 17 && esc < 38 && !is_reserved_escape(esc) {
+                    result_count = 0
+                } else if type1 && (esc <= 2 || esc == 6 || esc == 7 || esc == 16 || esc == 17 || esc == 33) {
+                    match esc {
+                        1 | 2 => {
+                            let (v0, v1, v2) = (s.at(0), s.at(2), s.at(4))
+                            s.set(2, v1 - v0 - s.at(1))
+                            s.set(4, v2 - v1 - s.at(3))
+                            if esc == 1 { t.hints_v += s.count / 2 } else { t.hints_h += s.count / 2 }
+                            have_width = true
+                        }
+                        6 => {
+                            let accent = s.pop_whole()
+                            let base = s.pop_whole()
+                            let accent_y = s.pop()
+                            let accent_x = s.pop()
+                            let accent_bearing = s.pop()
+                            if is_accent_part {
+                                p.state = .Failed
+                                return width
+                            }
+                            accent_x += p.bearing_x
+                            let .Some(base_place) = standard_glyph(program, font, base) else {
+                                p.state = .Failed
+                                return width
+                            }
+                            let .Some(accent_place) = standard_glyph(program, font, accent) else {
+                                p.state = .Failed
+                                return width
+                            }
+                            if s.wrong {
+                                p.state = .Failed
+                                return width
+                            }
+                            // what this glyph drew itself is forgotten
+                            p.points.clear()
+                            p.contours.clear()
+                            let (bearing_x, bearing_y, advance) = (p.bearing_x, p.bearing_y, p.advance)
+                            run_charstring(mut p, program, font, part, base_place, true, 0, 0)
+                            if !(p.state is .Fine) { return width }
+                            if have_width {
+                                p.bearing_x = bearing_x
+                                p.bearing_y = bearing_y
+                                p.advance = advance
+                            }
+                            let (kept_x, kept_y, kept_advance) = (p.bearing_x, p.bearing_y, p.advance)
+                            p.bearing_x = 0
+                            p.bearing_y = 0
+                            run_charstring(mut p, program, font, part, accent_place, true, accent_x - accent_bearing, accent_y)
+                            p.bearing_x = kept_x
+                            p.bearing_y = kept_y
+                            p.advance = kept_advance
+                            return width
+                        }
+                        7 => {
+                            s.pop()
+                            p.advance = s.pop()
+                            let bearing_y = s.pop()
+                            let bearing_x = s.pop()
+                            p.bearing_x += bearing_x
+                            p.bearing_y += bearing_y
+                            have_width = true
+                            if ready {
+                                x += bearing_x
+                                y += bearing_y
+                            }
+                        }
+                        16 => {
+                            let other = s.pop_whole()
+                            let count = s.pop_whole()
+                            if count.to_u32().to_u64() > s.count {
+                                p.state = .Failed
+                                return width
+                            }
+                            known_results = 0
+                            result_count = 0
+                            let wrong = false
+                            match other {
+                                0 => {
+                                    wrong = count != 3 || (ready && (!p.flex || p.flex_points != 7))
+                                    s.push(x, false)
+                                    s.push(y, false)
+                                    known_results = 2
+                                }
+                                1 => {
+                                    wrong = count != 0
+                                    if ready {
+                                        p.flex = true
+                                        p.flex_points = 0
+                                    }
+                                }
+                                2 => {
+                                    wrong = count != 0 || (ready && !p.flex)
+                                    if ready {
+                                        let i = p.flex_points
+                                        p.flex_points += 1
+                                        if i > 0 && i < 7 {
+                                            let to = ((if i > 3 { i - 3 } else { i }) * 2).to_u64()
+                                            flex_store[to - 2] = x
+                                            flex_store[to - 1] = y
+                                            if !wrong && (i == 3 || i == 6) {
+                                                t.curve_to(mut p, flex_store[0], flex_store[1], flex_store[2]
+                                                    flex_store[3], flex_store[4], flex_store[5])
+                                            }
+                                        }
+                                    }
+                                }
+                                3 => {
+                                    wrong = count != 1
+                                    if ready {
+                                        t.hints_h = 0
+                                        t.hints_v = 0
+                                        t.mask_valid = false
+                                        t.mask_new = true
+                                    }
+                                    known_results = 1
+                                }
+                                12 | 13 => { s.count = 0 }
+                                // Of fonts with several designs, which aren't read here.
+                                14 | 15 | 16 | 17 | 18 | 19 | 24 | 25 => { wrong = true }
+                                20 | 21 | 22 | 23 => {
+                                    wrong = count != 2
+                                    let b = s.pop()
+                                    let a = s.pop()
+                                    if other == 23 && b == 0 { wrong = true }
+                                    s.push(match other {
+                                        20 => a + b
+                                        21 => a - b
+                                        22 => fixed_times(a, b)
+                                        _ => fixed_quotient(a.to_i64(), b.to_i64()).to_i32()
+                                    }, false)
+                                    known_results = 1
+                                }
+                                27 => {
+                                    wrong = count != 4
+                                    choose(mut s)
+                                    known_results = 1
+                                }
+                                28 => {
+                                    p.state = if count == 0 { .Unsure } else { .Failed }
+                                    return width
+                                }
+                                _ => {
+                                    wrong = other < 0
+                                    // More than 3 are left on the stack.
+                                    result_count = std.num.min(s.count, std.num.min(count, 3).to_u64())
+                                    for i in 0..result_count { results[result_count - 1 - i] = s.pop() }
+                                }
+                            }
+                            if wrong {
+                                p.state = .Failed
+                                return width
+                            }
+                            continue
+                        }
+                        17 => {
+                            if known_results > 0 {
+                                known_results -= 1
+                            } else if result_count == 0 {
+                                p.state = .Failed
+                                return width
+                            } else {
+                                result_count -= 1
+                                s.push(results[result_count], false)
+                            }
+                            continue
+                        }
+                        33 => if ready {
+                            y = s.pop()
+                            x = s.pop()
+                            p.flex = false
+                        }
+                        _ => {}
+                    }
+                } else if run_arithmetic(mut s, mut stored, mut p, esc, type1, mut large_whole) {
+                    continue
+                }
+            }
+            _ => {}
+        }
+        s.count = 0
+    }
+}
+
+/// Those that FreeType drops before it looks at anything else.
+priv fn is_reserved_escape(esc: u8) -> bool {
+    esc == 8 || esc == 13 || esc == 19 || esc == 25 || esc == 31 || esc == 32
+}
+
+/// One curve of six numbers from `i` on.
+@overflow(wrap)
+priv fn draw_curve(mut s: Operands, mut t: GlyphPath, mut p: GlyphPen, mut x: i32, mut y: i32, i: u64) {
+    let x1 = x + s.at(i)
+    let y1 = y + s.at(i + 1)
+    let x2 = x1 + s.at(i + 2)
+    let y2 = y1 + s.at(i + 3)
+    x = x2 + s.at(i + 4)
+    y = y2 + s.at(i + 5)
+    t.curve_to(mut p, x1, y1, x2, y2, x, y)
+}
+
+/// The four commands of two curves each: hflex, flex, hflex1 and flex1.
+@overflow(wrap)
+priv fn draw_flex(mut s: Operands, mut t: GlyphPath, mut p: GlyphPen, mut x: i32, mut y: i32, esc: u8) {
+    let v: [i32; 12] = [0; 12]
+    let next: u64 = 0
+    let before = (x, y)
+    for i in 0u64..10 {
+        let from: i32 = if i >= 2 { v[i - 2] } else if i == 0 { before.0 } else { before.1 }
+        let given = match esc {
+            34 => i != 1 && i != 5 && i != 7 && i != 9
+            36 => i != 5 && i != 7
+            _ => true
+        }
+        if given {
+            v[i] = from + s.at(next)
+            next += 1
+        } else {
+            v[i] = from
+        }
+    }
+    if esc == 34 { v[9] = before.1 }
+    if esc == 37 {
+        let (dx, dy) = (v[8] - before.0, v[9] - before.1)
+        let wide = (if dx < 0 { -dx } else { dx }) > (if dy < 0 { -dy } else { dy })
+        let last = s.at(next)
+        v[10] = if wide { v[8] + last } else { before.0 }
+        v[11] = if wide { before.1 } else { v[9] + last }
+    } else {
+        v[10] = v[8] + s.at(next)
+        v[11] = if esc == 35 { v[9] + s.at(next + 1) } else { before.1 }
+    }
+    t.curve_to(mut p, v[0], v[1], v[2], v[3], v[4], v[5])
+    t.curve_to(mut p, v[6], v[7], v[8], v[9], v[10], v[11])
+    x = v[10]
+    y = v[11]
+}
+
+/// `ifelse` of four numbers.
+priv fn choose(mut s: Operands) {
+    let (second, first, b, a) = (s.pop(), s.pop(), s.pop(), s.pop())
+    s.push(if first <= second { a } else { b }, false)
+}
+
+/// The commands that only count. `false` for one that isn't, which then clears the stack.
+@overflow(wrap)
+priv fn run_arithmetic(
+    mut s: Operands, mut stored: [i32; 32], mut p: GlyphPen, esc: u8, type1: bool, mut large_whole: bool
+) -> bool {
+    match esc {
+        3 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(if a != 0 && b != 0 { 1 } else { 0 }, true)
+        }
+        4 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(if a != 0 || b != 0 { 1 } else { 0 }, true)
+        }
+        5 => {
+            let a = s.pop()
+            s.push(if a == 0 { 1 } else { 0 }, true)
+        }
+        9 => {
+            let a = s.pop()
+            s.push(if a == LEAST { 0x7FFFFFFF } else if a < 0 { -a } else { a }, false)
+        }
+        10 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(a + b, false)
+        }
+        11 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(a - b, false)
+        }
+        12 => {
+            let (b, a) = if type1 && large_whole { (s.pop_whole(), s.pop_whole()) } else { (s.pop(), s.pop()) }
+            large_whole = false
+            s.push(fixed_quotient(a.to_i64(), b.to_i64()).to_i32(), false)
+        }
+        14 => {
+            let a = s.pop()
+            s.push(if a == LEAST { 0x7FFFFFFF } else { -a }, false)
+        }
+        15 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(if a == b { 1 } else { 0 }, true)
+        }
+        // Only Type 1 has these. FreeType passes over them elsewhere, and keeps the numbers.
+        16 | 17 => {}
+        18 => { s.pop() }
+        20 => {
+            let i = s.pop_whole().to_u32().to_u64()
+            let value = s.pop()
+            if i < 32 { stored[i] = value }
+        }
+        21 => {
+            let i = s.pop_whole().to_u32().to_u64()
+            if i < 32 { s.push(stored[i], false) }
+        }
+        22 => choose(mut s)
+        23 => { p.state = .Unsure }
+        24 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(fixed_times(a, b), false)
+        }
+        26 => {
+            let a = s.pop()
+            s.push(if a > 0 { fixed_root(a) } else { 0 }, false)
+        }
+        27 => {
+            let a = s.pop()
+            s.push(a, false)
+            s.push(a, false)
+        }
+        28 => {
+            let (b, a) = (s.pop(), s.pop())
+            s.push(b, false)
+            s.push(a, false)
+        }
+        29 => {
+            let i = s.pop_whole()
+            let n = s.count
+            if n > 0 {
+                let from: u64 = if i < 0 { n - 1 } else if i.to_u64() >= n { 0 } else { n - 1 - i.to_u64() }
+                s.push(s.at(from), false)
+            }
+        }
+        30 => {
+            let shift = s.pop_whole()
+            let count = s.pop_whole()
+            s.roll(count, shift)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Draws one of the two glyphs of an accented one, by its code in StandardEncoding. `false` if there is no such glyph.
+priv fn run_part(
+    mut p: GlyphPen, program: FontProgram, font: CharstringFont, part: CharstringPart, code: i32, x: i32, y: i32
+) -> bool {
+    let .Some(place) = standard_glyph(program, font, code) else {
+        p.state = .Failed
+        return false
+    }
+    run_charstring(mut p, program, font, part, place, true, x, y)
+    p.state is .Fine
+}
+
+/// The charstring of a character of StandardEncoding.
+priv fn standard_glyph(program: FontProgram, font: CharstringFont, code: i32) -> Option<(u64, u64)> {
+    if code < 0 || code > 255 { return .None }
+    let sid = STANDARD_ENCODING_SIDS[code.to_u64()]
+    let glyph = if font.type1 {
+        named_glyph(program, CFF_NAMES[sid.to_u64()])?
+    } else {
+        first_with_sid(program.sids, sid)?
+    }
+    charstring_place(program.data, font.glyphs, glyph)
+}
+
+priv fn charstring_place(data: [u8], pieces: FontPieces, i: u32) -> Option<(u64, u64)> {
+    match pieces {
+        .None => .None
+        .Index(index) => index_piece(index, data, i)
+        .List(list) => {
+            if i.to_u64() >= list.len() { return .None }
+            let (start, end) = list[i.to_u64()]
+            .Some((start.to_u64(), end.to_u64()))
+        }
+    }
+}
+
+priv fn subr_at(data: [u8], part: CharstringPart, n: i32) -> Option<(u64, u64)> {
+    if !part.gaps { return charstring_place(data, part.subrs, n.wrapping_add(part.bias).to_u32()) }
+    let (low, high) = (0u64, part.subr_numbers.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if part.subr_numbers[mid] < n.to_u32() { low = mid + 1 } else { high = mid }
+    }
+    if low < part.subr_numbers.len() && part.subr_numbers[low] == n.to_u32() {
+        charstring_place(data, part.subrs, low.to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Draws a glyph and gives its box, in the font's own units, and its advance as 16.16.
+priv fn draw_glyph(program: FontProgram, font: CharstringFont, glyph: u32, mut work: u64) -> GlyphMeasure {
+    let .Some(place) = charstring_place(program.data, font.glyphs, glyph) else { return .Missing }
+    let which: u64 = if glyph.to_u64() < font.part_of.len() { font.part_of[glyph.to_u64()].to_u64() } else { 0 }
+    if which >= font.parts.len() { return .Missing }
+    let p = GlyphPen {}
+    let width = run_charstring(mut p, program, font, font.parts[which], place, false, 0, 0)
+    work += p.steps + p.points.len()
+    match p.state {
+        .Failed => return .Missing
+        .Unsure => return .Unsure
+        .Fine => {}
+    }
+    p.close_contour()
+    if font.slant != 0 {
+        for i in 0..p.points.len() {
+            let y = p.points[i].y
+            p.points[i].x = p.points[i].x.wrapping_add(fixed_times(y, font.slant))
+        }
+    }
+    let facts = box_of(p.points)
+    facts.advance = if font.type1 {
+        (fixed_rounded(p.advance.to_i64()) >> 16).to_i32()
+    } else if font.advances is .Some(metrics) {
+        glyph_metrics(metrics, program.data, glyph).1
+    } else {
+        (width.wrapping_add(0x8000) >> 16).to_i16().to_i32()
+    }
+    .Found(facts)
+}
+
+/// The box around points, those off the curve too. All 0 for none.
+priv fn box_of(points: Vec<GlyphPoint>) -> GlyphFacts {
+    if points.is_empty() { return GlyphFacts {} }
+    let p = points[0]
+    let (left, bottom, right, top) = (p.x, p.y, p.x, p.y)
+    for i in 1..points.len() {
+        let q = points[i]
+        if q.x < left { left = q.x }
+        if q.x > right { right = q.x }
+        if q.y < bottom { bottom = q.y }
+        if q.y > top { top = q.y }
+    }
+    GlyphFacts { left, bottom, right, top }
+}

@@ -335,3 +335,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
   - [x] PowerPoint (`.pptx`, `.pptm`): titles, lists with their bullets and numbers, tables, links, charts with their numbers,
         the words of diagrams, speaker notes and comments. Tried on 99 files from Apache POI's tests: 87 are read, and the
         12 others are damaged or made to do harm
+- [ ] Our own PDF reader, in place of PDFium for the text (`--pdf-reader auto`, [ARCHITECTURE.md](ARCHITECTURE.md#our-own-pdf-reader)). An
+      experiment, and off by default. Of 34,668 pages from the tests of PDF programs, contracts and other collections, it read 33,944,
+      with the same characters as PDFium on every one, and left the others to PDFium (`scripts/compare_readers.py`)
+  - [x] Text, with the fonts in the file and those that PDFium has itself, links, bookmarks, tags, lines, places of pictures,
+        encrypted files, and whether a page needs OCR
+  - [ ] Right-to-left and vertical text, ready-made maps for Chinese, Japanese and Korean, colours with a profile
+  - [ ] Form fields, annotations and the other extras, image files
+  - [ ] Pictures of pages, for OCR and screenshots

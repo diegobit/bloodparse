@@ -159,7 +159,8 @@ fn parse_with_engine(input: PdfInput, config: LiteParseConfig, net: Option<Table
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
-    Pdfium.init()
+    // before the task that looks for damage starts, as the two would hold each other up
+    if config.pdf_reader == .Pdfium { Pdfium.init() }
     // the whole parse reads the repaired file, but for the facts about the file itself
     let repaired: Option<Vec<u8>> = .None
     if config.extract_form_fields { repaired = repaired_input(input, config.password) }
@@ -193,6 +194,7 @@ priv struct ReadDocument {
 
 /// Reads the pages `range` names, or those that the configuration chooses, but for those in `lost`.
 priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, range: Option<PageRange>, lost: Set<u32>, mut open: OpenDocument) -> ReadDocument needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let start = std.sys.Clock.now()
     let targets = target_pages(config)?
     let max_pages = config.max_pages
     if range is .Some(r) {
@@ -200,6 +202,23 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
         for n in r.first..r.last + 1 { let _ = set.insert(n) }
         targets = .Some(move set)
         max_pages = std.u64.MAX
+    }
+    let own_pages: Vec<ExtractedPage> = []
+    let own_complexity: Vec<PageComplexity> = []
+    if own_parts(input, repaired, config, for_model, targets, max_pages)? is .Some(o) {
+        if o.left.is_empty() {
+            let read = ReadPages {}
+            read.add_own_pages(move o.pages, move o.complexity, config.include_complexity)
+            read.extract_time = std.sys.Clock.now() - start
+            // nothing was read from it, so it is as it was
+            read.left_open = open.doc.take()
+            return ReadDocument {
+                form_type: .None, creator: o.creator, producer: o.producer, doc_meta: .None, xfa_packets: .None
+                total_pages: o.total_pages, bookmarks: if range is .Some(r) { r.bookmarks.clone() } else { o.bookmarks }, read
+            }
+        }
+        own_pages = o.pages
+        own_complexity = o.complexity
     }
     let doc = if open.doc is .Some(d) { d } else { open_document(input, config)? }
     open.doc = .None
@@ -216,8 +235,10 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
         for g in mut groups { g.retain { n => !lost.contains(n) } }
         groups.retain { g => !g.is_empty() }
     }
+    leave_out_own_pages(mut groups, own_pages)
     // this closes the document unless it is to be kept, and nothing between opening it and here can fail
     let read = read_page_groups(doc, input, groups, config, for_model, config.ocr_enabled, open.keep)?
+    read.add_own_pages(move own_pages, move own_complexity, config.include_complexity)
     ReadDocument { form_type, creator, producer, doc_meta, xfa_packets, total_pages, bookmarks, read }
 }
 
@@ -277,13 +298,13 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let start_ocr = std.sys.Clock.now()
     if read.left_open is .Some(d) {
         // OCR draws pages in documents of its own, with no other open
-        if config.ocr_enabled && any_needs_ocr(d, pages) { Pdfium.close(d) } else { open.doc = .Some(d) }
+        if config.ocr_enabled && any_needs_ocr(d, pages, read.known) { Pdfium.close(d) } else { open.doc = .Some(d) }
     }
     if config.ocr_enabled {
         if !config.quiet && ocr_server(config) is .Some(s) && uses_tls(s.url) {
             std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
         }
-        let outcomes = if open.doc.is_some() { [] } else if outside is .Some(_) { outside_outcomes(input, pages, read.flattened, config, mut outside)? } else { ocr_document(input, pages, read.flattened, config, mut inputs)? }
+        let outcomes = if open.doc.is_some() { [] } else if outside is .Some(_) { outside_outcomes(input, pages, read.flattened, read.known, config, mut outside)? } else { ocr_document(input, pages, read.flattened, read.known, config, mut inputs)? }
         merge_ocr_results(mut pages, outcomes, config.ocr_failure_fatal, config.effective_emit_word_boxes())?
     }
     log_time(config, "ocr", std.sys.Clock.now() - start_ocr, "")
@@ -348,21 +369,22 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
 /// The signals that say which pages need OCR, and which have a difficult layout. Of the configuration, only what
 /// chooses pages, opens the document and filters its content counts.
 pub fn document_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
-    let first = try read_complexity(input, config)
+    let first = try read_complexity(input, false, config)
     if first is .Err(e) && rescued_input(input, e, config.password) is .Some(r) {
-        let all = read_complexity(.Bytes(r.data), config)?
+        let all = read_complexity(.Bytes(r.data), true, config)?
         all.retain { p => !r.lost.contains(p.page_number.to_u32()) }
         return all
     }
     first?
 }
 
-priv fn read_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+/// `repaired` is whether `input` was made from a damaged file.
+priv fn read_complexity(input: PdfInput, repaired: bool, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
-    Pdfium.init()
     let c = LiteParseConfig {
         include_complexity: true
+        pdf_reader: config.pdf_reader
         max_pages: config.max_pages
         target_pages: config.target_pages.clone()
         password: config.password.clone()
@@ -375,9 +397,19 @@ priv fn read_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageCom
         skip_diagonal_text: config.skip_diagonal_text
     }
     let targets = target_pages(c)?
-    let doc = open_document(input, c)?
-    let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
-    let read = read_page_groups(doc, input, page_groups(input.len(), total_pages, targets, c.max_pages, false), c, false, false, false)?
+    let begin = std.sys.Clock.now()
+    let own = own_parts(input, repaired, c, false, targets, c.max_pages)?
+    let took = std.sys.Clock.now() - begin
+    let read = ReadPages {}
+    if !(own is .Some(o) && o.left.is_empty()) {
+        let doc = open_document(input, c)?
+        let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
+        let groups = page_groups(input.len(), total_pages, targets, c.max_pages, false)
+        if own is .Some(o) { leave_out_own_pages(mut groups, o.pages) }
+        read = read_page_groups(doc, input, groups, c, false, false, false)?
+    }
+    if move own is .Some(o) { read.add_own_pages(move o.pages, move o.complexity, true) }
+    read.extract_time += took
     log_time(c, "extract", read.extract_time, " (${read.pages.len()} pages)")
     log_time(c, "complexity", read.complexity_time, "")
     let start = std.sys.Clock.now()
@@ -445,6 +477,8 @@ priv struct ReadPages {
     /// Of `pages`, when the configuration asks for them.
     screenshots: Vec<Screenshot> = []
     image_error_count: u32 = 0
+    /// The signals that are the same for OCR, by the numbers of the pages.
+    known: Map<u64, PageComplexity> = Map.new()
     /// In nanoseconds.
     extract_time: u64 = 0
     complexity_time: u64 = 0
@@ -453,6 +487,71 @@ priv struct ReadPages {
     table_input_time: u64 = 0
     /// The document, if it was to be kept and is as it was when it was opened.
     left_open: Option<Doc> = .None
+}
+
+/// Takes the pages that our own reader read out of `groups`.
+priv fn leave_out_own_pages(mut groups: Vec<Vec<u32>>, own: [ExtractedPage]) {
+    if own.is_empty() { return }
+    let done: Set<u32> = Set.new()
+    for p in own { let _ = done.insert(p.page.page_number.to_u32()) }
+    for g in mut groups { g.retain { n => !done.contains(n) } }
+    groups.retain { g => !g.is_empty() }
+}
+
+/// Adds pages that our own reader read, each in its place, and their signals. `for_output` is whether the result has those.
+priv fn ReadPages.add_own_pages(mut r: ReadPages, move pages: Vec<ExtractedPage>, move complexity: Vec<PageComplexity>, for_output: bool) {
+    if pages.is_empty() { return }
+    for p in move pages {
+        r.geometries.insert(p.page.page_number, p.geometry)
+        r.pages.push(p.page)
+    }
+    r.pages.sort_by { a, b => a.page_number.cmp(b.page_number) }
+    for c in complexity { r.known.insert(c.page_number, c.clone()) }
+    if !for_output { return }
+    r.complexity.append_move(move complexity)
+    r.complexity.sort_by { a, b => a.page_number.cmp(b.page_number) }
+}
+
+/// What our own reader finds, `.None` if the file is damaged or something is asked for that needs PDFium. That is an error if
+/// the configuration wants no other reader.
+priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, targets: Option<Set<u32>>, max_pages: u64) -> Option<OwnParts> needs { Pdfium, GlyphShapes, std.sys.Fs } fails { ParseError } {
+    if config.pdf_reader == .Pdfium { return .None }
+    let is_only = config.pdf_reader == .Blood
+    let lacks = own_reader_lacks(PageOptions.from_config(config), config)
+    // the command line and the packages find an installed one without being asked
+    if lacks.is_none() && for_model { lacks = .Some("the installed table model") }
+    // unknown glyphs are looked up by their outline, which only PDFium gives
+    if lacks.is_none() && GlyphShapes.has_any() { lacks = .Some("the database of glyph shapes in LITEPARSE_FONT_DB_DIR") }
+    if lacks is .Some(what) {
+        if is_only { fail .Config("$what needs PDFium, so pdf_reader can't be blood") }
+        return .None
+    }
+    if input.len() > MOST_OWN_BYTES {
+        if is_only { fail .Other("bloodparse's own PDF reader can't read this file: it is larger than 1 GB") }
+        return .None
+    }
+    if repaired {
+        if is_only { fail .Other("bloodparse's own PDF reader can't read this file: ${Refusal.Damaged.message()}") }
+        return .None
+    }
+    let .Some(data) = input.read() else {
+        // as PDFium says it of a file that isn't there
+        if is_only { fail .Pdf(.FileNotFound) }
+        return .None
+    }
+    match move (try read_own_parts(move data, config, targets, max_pages, is_only)) {
+        .Ok(parts) => {
+            if is_only && !parts.left.is_empty() {
+                let (number, why) = parts.left[0]
+                fail .Other("bloodparse's own PDF reader can't read page $number: ${why.message()}")
+            }
+            .Some(move parts)
+        }
+        .Err(why) => {
+            if is_only { fail .Other("bloodparse's own PDF reader can't read this file: ${why.message()}") }
+            .None
+        }
+    }
 }
 
 /// Reads the pages in `groups` and closes `doc`, which was opened from `input`. `for_model` is whether a table model
@@ -485,6 +584,9 @@ priv fn read_page_groups(doc: Doc, input: PdfInput, groups: Vec<Vec<u32>>, confi
         let pages: Vec<Page> = []
         // the numbers of `pages`
         let read_numbers: Vec<u32> = []
+        // of `pages`
+        let judged: Vec<Option<PageComplexity>> = []
+        let judge_time: u64 = 0
         {
             let form: Option<FormEnvironment> = .None
             if config.extract_form_fields { form = FormEnvironment.open(doc) }
@@ -498,16 +600,23 @@ priv fn read_page_groups(doc: Doc, input: PdfInput, groups: Vec<Vec<u32>>, confi
                     if p.page.auto_upright_turns != 0 { turned = true }
                     out.image_error_count += p.image_errors
                     out.images.append_move(move p.images)
+                    judge_time += p.complexity_time
+                    judged.push(p.complexity)
                     pages.push(p.page)
                     read_numbers.push(number)
                 } else { cache.remove_page(number.to_u64()) }
             }
         }
         let extracted = std.sys.Clock.now()
-        out.extract_time += extracted - start
+        out.extract_time += extracted - start - judge_time
         let first_page = out.pages.len()
         for page in move pages {
-            if config.include_complexity {
+            let found = judged[out.pages.len() - first_page].take()
+            if found is .Some(stats) {
+                // OCR may see the fields of a form otherwise than they were read here
+                if !config.render_form_fields && !out.flattened.contains(page.page_number.to_u32()) { out.known.insert(page.page_number, stats.clone()) }
+                if config.include_complexity { out.complexity.push(stats.clone()) }
+            } else if config.include_complexity {
                 match (try page_complexity(doc, page)) {
                     .Ok(stats) => out.complexity.push(move stats)
                     .Err(e) => {
@@ -518,7 +627,7 @@ priv fn read_page_groups(doc: Doc, input: PdfInput, groups: Vec<Vec<u32>>, confi
             }
             out.pages.push(move page)
         }
-        out.complexity_time += std.sys.Clock.now() - extracted
+        out.complexity_time += std.sys.Clock.now() - extracted + judge_time
         if config.extract_screenshots {
             // A page turned upright is shown as it was, and a form would draw fields over those
             // that are part of their page by now.
@@ -608,6 +717,8 @@ fn pages_per_document(file_len: u64, total_pages: u32) -> u64 {
 
 /// Opens the document as it is. Bytes have to outlive it.
 priv fn load_document(input: PdfInput, password: Option<str>) -> Option<Doc> needs { Pdfium } {
+    // after the first time this does nothing. A parse by our own reader alone never comes here
+    Pdfium.init()
     let loaded: Option<Doc> = .None
     provide { std.mem.Arena } {
         // PDFium reads the path and the password while it loads and doesn't keep them. A password with a zero in it

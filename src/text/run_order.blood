@@ -37,7 +37,7 @@ priv enum RunStep { Glyph(RunGlyph), Space, End }
 /// The steps that read each scrambled left-to-right run in the order it is drawn, as an item of
 /// its own. `.None` when the page has no such run. `steps` is the order so far, `.None` for
 /// PDFium's own.
-pub fn drawn_order(text: TextH, chars: [RawChar], steps: Option<Vec<Step>>) -> Option<Vec<Step>> needs { Pdfium } {
+pub fn drawn_order(from: LetterSource, chars: [RawChar], steps: Option<Vec<Step>>) -> Option<Vec<Step>> needs { Pdfium } {
     let units: Vec<u32> = []
     for c in chars {
         if is_valid_char(c.unicode) { units.push(c.unicode) }
@@ -58,7 +58,7 @@ pub fn drawn_order(text: TextH, chars: [RawChar], steps: Option<Vec<Step>>) -> O
     let (start, end) = (0u64, 0u64)
     for k in 0..=len {
         let step: Step = if k < len { step_at(steps, k) } else { .Break }
-        match read_run_step(text, chars, step, rtl_objects) {
+        match read_run_step(from, chars, step, rtl_objects) {
             .Space => continue
             .Glyph(g) => {
                 if glyphs.is_empty() { start = k }
@@ -69,7 +69,7 @@ pub fn drawn_order(text: TextH, chars: [RawChar], steps: Option<Vec<Step>>) -> O
             // right-to-left text, a line break or the end of the page ends the stretch
             .End => {}
         }
-        let rtl_follows = rtl_to_the_right(text, chars, step, glyphs, rtl_objects)
+        let rtl_follows = rtl_to_the_right(from, chars, step, glyphs, rtl_objects)
         let turned = reordered(glyphs)
         glyphs.clear()
         if turned is .Some(runs) {
@@ -94,30 +94,28 @@ priv fn step_at(steps: Option<Vec<Step>>, k: u64) -> Step { if steps is .Some(s)
 /// Whether `step` is a right-to-left letter that carries on the line to the right of `before`.
 /// PDFium may hand such a word over back to front ("HP" then "طابعة"); a word in an item of its
 /// own is turned back when the item is done, one at the end of a Latin item is not.
-priv fn rtl_to_the_right(text: TextH, chars: [RawChar], step: Step, before: [RunGlyph], rtl_objects: Set<u64>) -> bool needs { Pdfium } {
+priv fn rtl_to_the_right(from: LetterSource, chars: [RawChar], step: Step, before: [RunGlyph], rtl_objects: Set<u64>) -> bool needs { Pdfium } {
     let .Char(i) = step else { return false }
     if before.is_empty() || !rtl_objects.contains(chars[i].object) { return false }
     let last = before[before.len() - 1]
-    let (x, y) = (0f64, 0f64)
-    if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) == 0 { return false }
-    x.to_f32() >= last.x && (y.to_f32() - last.baseline).abs() <= 0.5 * last.size
+    let .Some((x, y)) = from.origin(i) else { return false }
+    x >= last.x && (y - last.baseline).abs() <= 0.5 * last.size
 }
 
-priv fn read_run_step(text: TextH, chars: [RawChar], step: Step, rtl_objects: Set<u64>) -> RunStep needs { Pdfium } {
+priv fn read_run_step(from: LetterSource, chars: [RawChar], step: Step, rtl_objects: Set<u64>) -> RunStep needs { Pdfium } {
     if step is .Space { return .Space }
     let .Char(i) = step else { return .End }
     let c = chars[i]
     if c.unicode == ' ' || c.unicode == 0xA0 { return .Space }
-    if c.is_generated() || is_rtl_char(c.unicode) || Pdfium.char_angle(text, i.to_i32()).abs() > 0.01 { return .End }
+    if c.is_generated() || is_rtl_char(c.unicode) || from.angle(i).abs() > 0.01 { return .End }
     if c.object == 0 || rtl_objects.contains(c.object) { return .End }
-    let (x, y) = (0f64, 0f64)
-    if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) == 0 { return .End }
+    let .Some((x, y)) = from.origin(i) else { return .End }
     .Glyph(RunGlyph {
         index: i
         object: c.object
-        x: x.to_f32()
+        x
         right: c.loose.right
-        baseline: y.to_f32()
+        baseline: y
         size: (c.loose.top - c.loose.bottom).abs()
         letter: is_alphabetic(c.unicode)
         word: is_alphanumeric(c.unicode)

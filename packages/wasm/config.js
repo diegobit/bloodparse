@@ -52,6 +52,12 @@ function imageMode(v) {
   return name === "embed" ? "embed" : "placeholder";
 }
 
+function pdfReader(v) {
+  const name = string(v);
+  if (name === "pdfium" || name === "auto" || name === "blood") return name;
+  throw new Error(`invalid pdfReader: ${name} (expected 'pdfium', 'auto', or 'blood')`);
+}
+
 function headers(v) {
   if (typeof v !== "object" || v === null) refuse(v, "a map");
   const entries = v instanceof Map ? [...v] : Object.entries(v);
@@ -100,6 +106,7 @@ const OPTIONS = {
   extractTextMetadata: [bool, false],
   renderFormFields: [bool, false],
   extractBlocks: [bool, false],
+  pdfReader: [pdfReader, "pdfium"],
 };
 
 const snake = (name) => name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);

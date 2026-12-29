@@ -1,0 +1,122 @@
+namespace bloodparse;
+
+// The fonts of these tests are made up here, a few glyphs each.
+
+priv const GLYPH_CODES: [(str, u32); 19] = [
+    ("hstem", 1), ("vmoveto", 4), ("rlineto", 5), ("hlineto", 6), ("vlineto", 7), ("rrcurveto", 8), ("close", 9), ("callsubr", 10)
+    ("return", 11), ("hsbw", 13), ("endchar", 14), ("rmoveto", 21), ("hmoveto", 22), ("random", 0xC17), ("div", 0xC0C)
+    ("seac", 0xC06), ("callother", 0xC10), ("pop", 0xC11), ("setcurrentpoint", 0xC21)
+]
+
+/// Puts a charstring together from its numbers and operators.
+priv fn glyph_code(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in text.split(" ") {
+        let op: Option<u32> = .None
+        for (name, code) in GLYPH_CODES {
+            if word == name { op = .Some(code) }
+        }
+        if op is .Some(code) {
+            if code > 255 { out.push(12) }
+            out.push((code & 255).to_u8())
+            continue
+        }
+        let n: i32 = 0
+        for c in word.chars() {
+            if c != '-' { n = n * 10 + c.to_i32() - 48 }
+        }
+        if word.starts_with("-") { n = -n }
+        if n >= -107 && n <= 107 {
+            out.push((n + 139).to_u8())
+        } else if n > 0 {
+            out.push((247 + (n - 108) / 256).to_u8())
+            out.push(((n - 108) % 256).to_u8())
+        } else {
+            out.push((251 + (-n - 108) / 256).to_u8())
+            out.push(((-n - 108) % 256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn push_all(mut to: Vec<u8>, bytes: [u8]) {
+    for b in bytes { to.push(b) }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_all(mut out, text)
+    out
+}
+
+/// Numbers of two bytes each.
+priv fn shorts(values: Vec<i32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values {
+        out.push(((v >> 8) & 255).to_u8())
+        out.push((v & 255).to_u8())
+    }
+    out
+}
+
+priv fn box_text(p: FontProgram, glyph: u32) -> str {
+    match p.glyph_measure(glyph) {
+        .Missing => "missing"
+        .Unsure => "unsure"
+        .Found(f) => "${f.left} ${f.bottom} ${f.right} ${f.top} ${f.advance}"
+    }
+}
+
+test "characters of glyph names" {
+    assert letter_of_name(b"A") == 65 && letter_of_name(b"eacute") == 0xE9 && letter_of_name(b"zukatakana") == 0x30BA
+    assert letter_of_name(b"uni20AC") == 0x20AC && letter_of_name(b"u1F600") == 0x1F600
+    assert letter_of_name(b"a.small") == 97 | VARIANT && letter_of_name(b"uni0041.alt") == 65 | VARIANT
+    for name in [".notdef", "g12", "uni20ac", "uni20", "", "zz", "~", "A=0041", "zukatakana=30BA\n", "A=0041\nAE=00C6"] {
+        assert letter_of_name(name) == 0
+    }
+}
+
+test "a glyph is found by the character of its name" {
+    let letters: Vec<(u32, u32)> = [(65, 3), (66, 4), (97 | VARIANT, 5), (98, 6), (98 | VARIANT, 7), (0x20AC, 8)]
+    for (code, glyph) in [(65u32, 3u32), (66, 4), (97, 5), (98, 6), (0x20AC, 8), (64, 0), (67, 0), (0xFFFF, 0)] {
+        assert glyph_of_letter(letters, code) == glyph
+    }
+}
+
+test "what isn't a font" {
+    for data in ["", "%!", "%!PS-AdobeFont-1.0: x\n", "abcdefgh", "OTTO", "OTTO\x00\x01", "true\x00\x01"] {
+        assert read_font_program(data).is_none()
+    }
+    assert read_font_program([0x80u8, 1, 255, 255, 255, 255]).is_none() && read_font_program([1u8, 0, 4, 1]).is_none()
+}
+
+/// Reads every shortened copy of a font, and some with one byte changed, and measures what is there. Only that it comes to an
+/// end counts.
+priv fn check_survives(font: [u8]) {
+    let shown: u64 = 0
+    for size in 0..font.len() {
+        if read_font_program(font[0..size]) is .Some(p) { shown += measure_all(p) }
+    }
+    for at in 0..font.len() {
+        for value in [0u8, 1, 127, 128, 255] {
+            let copy = font.to_vec()
+            copy[at] = value
+            if read_font_program(copy) is .Some(p) { shown += measure_all(p) }
+        }
+    }
+    assert shown > 0
+}
+
+priv fn measure_all(p: FontProgram) -> u64 {
+    let found: u64 = 0
+    for g in 0..std.num.min(p.glyph_count, 300) {
+        if p.glyph_measure(g) is .Found { found += 1 }
+        if p.glyph_named(p.glyph_name(g)) != 0 { found += 1 }
+    }
+    for m in 0..p.maps.len() {
+        for code in [0u32, 65, 66, 255, 0xF041, 0xFFFF, 0x10FFFF, 0xFFFFFFFF] {
+            if p.char_index(m, code) != 0 { found += 1 }
+        }
+    }
+    found
+}

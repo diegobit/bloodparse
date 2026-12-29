@@ -19,6 +19,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
   words of diagrams, speaker notes and comments
 - Excel files as Markdown and text without LibreOffice, in milliseconds: each sheet with its name, tables, links and comments, and
   numbers as Excel shows them. `--office-reader libreoffice` goes back to LibreOffice, and `--include-hidden` reads hidden cells
+- `--pdf-reader auto`, an experiment: bloodparse's own reader takes the place of PDFium for the pages that it understands in full, with the
+  same output. PDFium stays the default
 - Extras: annotations, form fields, the structure tree, vector graphics, XFA packets and image files
 - `--extract-blocks`: the headings, paragraphs, lists, tables and figures of each page, with their boxes
 - `--table-model`: tables found by a neural network in LiteParse's format. No weights come with it

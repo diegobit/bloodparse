@@ -1,0 +1,211 @@
+/// Type 3 fonts, whose glyphs are drawn by commands as those of a page: PDFium's `CPDF_Type3Font` and `CPDF_Type3Char`.
+///
+/// Only the first command of a glyph is read. `d1` tells its width and box. Where PDFium measures what the glyph draws
+/// instead, as after `d0`, the code is refused when a page shows it.
+namespace bloodparse;
+
+pub struct Type3Font {
+    /// What each code stands for, or `.None` if that isn't known here.
+    priv known: Vec<Option<CodeFacts>> = []
+    priv encoding: SimpleEncoding
+    priv to_unicode: ToUnicode
+}
+
+/// The size of a glyph by its own command.
+@derive(Copy)
+priv enum Type3Size { Known(CodeFacts), Missing, Unsure }
+
+fn load_type3_font(mut f: PdfFile, dict: PdfValue) -> (ReaderFont, Type3Font, FontFacts) fails { Refusal } {
+    let name = f.font_text(dict, b"BaseFont")?
+    let matrix = f.matrix_of(f.get(dict, b"FontMatrix")?)?
+    let bounds: [i32; 4] = [0; 4]
+    let box = f.get(dict, b"FontBBox")?
+    if box.is_list() {
+        for i in 0..4 {
+            let x = f.item(box, i)?.as_float() ?? 0.0
+            bounds[i] = (x * (if i % 2 == 0 { matrix.a } else { matrix.d }) * 1000.0).to_i32()
+        }
+    }
+    let widths = f.read_type3_widths(dict, matrix.a)?
+    let encoding = SimpleEncoding {}
+    if !f.get(dict, b"Encoding")?.is_null() { encoding = f.read_simple_encoding(dict, .Builtin, name, 0, false, false)? }
+    let glyphs = f.get(dict, b"CharProcs")?
+    // PDFium takes the dictionary of a stream too
+    if glyphs.is_stream() { fail .FontKind }
+    let t = Type3Font { encoding: move encoding, to_unicode: f.read_to_unicode(dict)? }
+    if !(t.to_unicode.base is .None) { fail .FontProgram }
+    for code in 0u32..256 {
+        let size = f.type3_size(glyphs, t.encoding.name_of(code), matrix)?
+        let facts = CodeFacts {}
+        match size {
+            .Known(k) => facts = k
+            .Missing => {}
+            .Unsure => {
+                t.known.push(.None)
+                continue
+            }
+        }
+        if widths[code.to_u64()] != 0 { facts.width = widths[code.to_u64()] }
+        t.known.push(.Some(facts))
+    }
+    let r = ReaderFont { codes: Vec.filled(256, CodeFacts {}) }
+    let (ascent, descent) = t.set_heights(bounds, mut r)?
+    if t.to_unicode.space != 0 {
+        let space = if t.to_unicode.space > 255 { 0 } else { t.to_unicode.space }
+        t.see(mut r, space)?
+        r.space = .Some(space)
+    }
+    let facts = FontFacts {
+        base_name: std.text.from_utf8_lossy(name)
+        kind: .Type3
+        weight: 0
+        embedded: true
+        type_ascent: ascent
+        type_descent: descent
+        encoding: f.encoding_label(dict)?
+        has_to_unicode: !f.raw(dict, b"ToUnicode").is_null()
+    }
+    (move r, move t, move facts)
+}
+
+priv fn PdfFile.read_type3_widths(mut f: PdfFile, dict: PdfValue, scale: f32) -> Vec<i32> fails { Refusal } {
+    let widths = Vec.filled(256, 0i32)
+    let list = f.get(dict, b"Widths")?
+    let first = font_int(f.get(dict, b"FirstChar")?)
+    if !list.is_list() || first < 0 || first > 255 { return widths }
+    for i in 0..std.num.min(list_len(list), 256 - first.to_u64()) {
+        widths[first.to_u64() + i] = ((f.item(list, i)?.as_float() ?? 0.0) * scale * 1000.0).round().to_i32()
+    }
+    widths
+}
+
+/// The width and box by the first command of the glyph `name`.
+priv fn PdfFile.type3_size(mut f: PdfFile, glyphs: PdfValue, name: str, matrix: Matrix) -> Type3Size fails { Refusal } {
+    if name.is_empty() || !glyphs.is_dict() { return .Missing }
+    let glyph = f.get(glyphs, name)?
+    if !glyph.is_stream() { return .Missing }
+    // many fonts may use the same small streams
+    f.count_font_reading(500)?
+    let d = f.unpack(glyph)?
+    let numbers: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let count: u64 = 0
+    let at = skip_blank(d, 0)
+    while at < d.len() && (d[at] == '-' || d[at] == '.' || (d[at] >= '0' && d[at] <= '9')) {
+        if count == 6 || !is_plain_size(d, at) { return .Unsure }
+        numbers[count] = read_pdf_value(d, mut at, mut f.store, false, 0)?.as_float() ?? 0.0
+        count += 1
+        at = skip_blank(d, at)
+    }
+    if d.len() - at < 2 || d[at] != 'd' || (d.len() - at > 2 && PDF_BYTES[d[at + 2]] != 1) { return .Unsure }
+    let has_box = d[at + 1] == '1' && count == 6
+    if !has_box && !(d[at + 1] == '0' && count == 2) { return .Unsure }
+    at += 2
+    // the last such command counts
+    if sets_size_again(d, at) { return .Unsure }
+    let box: [i32; 4] = [0; 4]
+    if has_box {
+        for i in 0..4 { box[i] = (numbers[i + 2] * 1000.0).round().to_i32() }
+    }
+    let corners = RectF {}
+    if box[2] <= box[0] || box[1] >= box[3] {
+        // PDFium takes the box of what is drawn, which is all 0 for nothing
+        if skip_blank(d, at) < d.len() { return .Unsure }
+    } else {
+        corners = RectF { left: box[0].to_f32(), bottom: box[1].to_f32(), right: box[2].to_f32(), top: box[3].to_f32() }
+    }
+    let width = (numbers[0] * 1000.0).round().to_i32().to_f32() * x_unit(matrix) + 0.5
+    if !(width > -1.0e9 && width < 1.0e9) { return .Unsure }
+    let (x, y) = matrix.apply(corners.left, corners.top)
+    let (left, right, bottom, top) = (x, x, y, y)
+    for (px, py) in [(corners.left, corners.bottom), (corners.right, corners.top), (corners.right, corners.bottom)] {
+        let (x, y) = matrix.apply(px, py)
+        left = std.num.min(left, x)
+        right = std.num.max(right, x)
+        bottom = std.num.min(bottom, y)
+        top = std.num.max(top, y)
+    }
+    .Known(CodeFacts {
+        width: width.to_i32(), left: left.round().to_i32(), bottom: bottom.round().to_i32()
+        right: right.round().to_i32(), top: top.round().to_i32()
+    })
+}
+
+/// Whether every reader takes the number at `from` for the same: digits with at most one point, and a minus before them.
+priv fn is_plain_size(d: [u8], from: u64) -> bool {
+    let i = if d[from] == '-' { from + 1 } else { from }
+    let digits: u64 = 0
+    let points: u64 = 0
+    while i < d.len() && PDF_BYTES[d[i]] != 1 {
+        if d[i] == '.' {
+            points += 1
+        } else if d[i] >= '0' && d[i] <= '9' {
+            digits += 1
+        } else {
+            return false
+        }
+        i += 1
+    }
+    digits > 0 && digits < 10 && points <= 1
+}
+
+/// Whether there may be another `d0` or `d1` from `from` on.
+priv fn sets_size_again(d: [u8], from: u64) -> bool {
+    for i in from + 1..d.len() {
+        if (d[i] == '0' || d[i] == '1') && d[i - 1] == 'd' && !is_letter_or_digit_byte(d[i - 2]) && (i + 1 == d.len() || !is_word_byte(d[i + 1])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_letter_or_digit_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// How long one unit to the right becomes: PDFium's `GetXUnit`.
+priv fn x_unit(m: Matrix) -> f32 {
+    if m.b == 0.0 { return m.a.abs() }
+    if m.a == 0.0 { return m.b.abs() }
+    m.a.hypot(m.b)
+}
+
+/// The box of a code in PDFium's `CheckFontMetrics`.
+priv fn Type3Font.size_of(t: Type3Font, code: u64) -> CodeFacts fails { Refusal } {
+    let .Some(facts) = t.known[code] else { fail .FontKind }
+    facts
+}
+
+/// `CheckFontMetrics` for a font without a program. `bounds` are left, bottom, right and top of its box. The ascent
+/// and descent.
+priv fn Type3Font.set_heights(t: Type3Font, bounds: [i32; 4], mut r: ReaderFont) -> (i32, i32) fails { Refusal } {
+    let (bottom, top) = (bounds[1], bounds[3])
+    if bounds[0] == 0 && bottom == 0 && bounds[2] == 0 && top == 0 {
+        let is_first = true
+        for code in 0..256 {
+            let facts = t.size_of(code)?
+            if facts.left == facts.right { continue }
+            top = if is_first { facts.top } else { std.num.max(top, facts.top) }
+            bottom = if is_first { facts.bottom } else { std.num.min(bottom, facts.bottom) }
+            is_first = false
+        }
+    }
+    let a = t.size_of(65)?
+    let ascent = if a.bottom == a.top { top } else { a.top }
+    let g = t.size_of(103)?
+    let descent = if g.bottom == g.top { bottom } else { g.bottom }
+    r.set_line_box(ascent, descent, bottom, top)
+    (ascent, descent)
+}
+
+/// Looks up `code`, below 256, unless that has been done.
+fn Type3Font.see(t: Type3Font, mut r: ReaderFont, code: u32) fails { Refusal } {
+    if code >= 256 { fail .FontProgram }
+    if r.codes[code.to_u64()].is_known { return }
+    let facts = t.size_of(code.to_u64())?
+    t.to_unicode.apply(code, mut facts, mut r.longer)
+    facts.is_known = true
+    r.codes[code.to_u64()] = facts
+}
+
+/// The name of a code's glyph: FPDFFont_GetCharGlyphName.
+fn Type3Font.name_of_code(t: Type3Font, code: u32) -> Option<str> { t.encoding.own_name(code) }

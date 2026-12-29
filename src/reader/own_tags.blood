@@ -1,0 +1,315 @@
+/// The structure that a tagged PDF gives its pages, as our own reader finds it. Ported from PDFium's cpdf_structtree.cpp and
+/// cpdf_structelement.cpp, and from `page_struct_nodes`.
+///
+/// PDFium builds the tree of a page anew each time, with all that its elements hold on other pages. Here each element is read
+/// once for the document. For a page, the file lists the element of each piece of its content (`/ParentTree`). From those the
+/// way goes up to the root, and only what is met on the way is part of the page's tree.
+namespace bloodparse;
+
+/// PDFium goes this many steps up from an element.
+priv const HIGHEST_CLIMB: u64 = 32
+/// How much all pages may take together: pieces of content looked at, and bytes written.
+priv const MOST_TAG_WORK: u64 = 100_000_000
+/// How many pieces of content all elements may have.
+priv const MOST_CONTENTS: u64 = 20_000_000
+/// How many pieces of content an element may have in a document with one page, where each is compared with all others.
+priv const MOST_OWN_CONTENT: u64 = 4096
+/// Marks an object that its parent names twice, which would then be on the page twice.
+priv const TWICE: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+priv enum TagParent { Root, Object(u32) }
+
+priv struct TagElement {
+    number: u32
+    parent: TagParent
+    role: str
+    alt_text: Option<str>
+    /// Its pieces of content in `TagTree.contents`.
+    first: u64
+    count: u64
+    /// Those it names itself, only in a document with one page.
+    own: Vec<i32>
+    /// The last page it was met on, counted from 1, and whether the way up from it reaches the root there.
+    met_on: u64 = 0
+    is_reached: bool = false
+    /// Where the elements in it begin in the page's list.
+    kids_from: u64 = 0
+}
+
+/// The structure of a whole document, read as pages ask for it.
+pub struct TagTree {
+    /// Empty in a document without tags.
+    priv parents: NumberTree = NumberTree {}
+    priv roles: NameList = NameList {}
+    priv is_single_page: bool = false
+    priv elements: Vec<TagElement> = []
+    /// By the number of an object: 1 more than its place in `elements`, 0 if it hasn't been read.
+    priv places: Vec<u32> = []
+    /// By the number of an object: 1 more than its place in its parent, or `TWICE`.
+    priv slots: Vec<u32> = []
+    /// The same for the root.
+    priv tops: Vec<u32> = []
+    /// Pieces of content: the object of the page, and the number there. Sorted by page for each element.
+    priv contents: Vec<(u32, i32)> = []
+    priv page_count: u64 = 0
+    priv work: u64 = 0
+}
+
+/// That of a document without tags.
+pub fn TagTree.empty() -> TagTree { TagTree {} }
+
+pub fn PdfFile.tag_tree(mut f: PdfFile, page_count: u64) -> TagTree fails { Refusal } {
+    let t = TagTree { is_single_page: page_count == 1 }
+    let catalog = f.catalog()?
+    let mark = f.dict_for(catalog, b"MarkInfo")?
+    if whole_of(f.get(mark, b"Marked")?) == 0 { return t }
+    let root = f.dict_for(catalog, b"StructTreeRoot")?
+    let raw_kids = f.look(root, b"K")?
+    let kids = f.resolve(raw_kids)?
+    if !kids.is_dict() && !kids.is_list() { return t }
+    let parents = f.dict_for(root, b"ParentTree")?
+    if parents.is_null() { return t }
+    t.parents = f.number_tree(parents)?
+    let roles = f.dict_for(root, b"RoleMap")?
+    if !roles.is_null() { t.roles = f.name_list(roles)? }
+    t.places = Vec.filled(f.places.len(), 0u32)
+    t.slots = Vec.filled(f.places.len(), 0u32)
+    t.tops = Vec.filled(f.places.len(), 0u32)
+    if kids.is_dict() { set_slot(mut t.tops, raw_kids, 0) } else {
+        for i in 0..list_len(kids) { set_slot(mut t.tops, f.raw_item(kids, i), i) }
+    }
+    t
+}
+
+priv fn set_slot(mut slots: Vec<u32>, kid: PdfValue, place: u64) {
+    let .Ref(n) = kid else { return }
+    if n.to_u64() >= slots.len() { return }
+    let slot = slots[n.to_u64()]
+    slots[n.to_u64()] = if slot == 0 { place.to_u32() + 1 } else { TWICE }
+}
+
+/// The place in `elements` of object `number`, read if it hasn't been.
+priv fn TagTree.element(mut t: TagTree, mut f: PdfFile, number: u32) -> u64 fails { Refusal } {
+    let n = number.to_u64()
+    if n >= t.places.len() { fail .Damaged }
+    if t.places[n] != 0 { return (t.places[n] - 1).to_u64() }
+    let v = f.object(number)?
+    if !v.is_dict() { fail .Damaged }
+    let parent = f.tag_parent(v)?
+    let page: u32 = if f.look(v, b"Pg")? is .Ref(p) { p } else { 0 }
+    let said = f.look(v, b"S")?
+    let role: Vec<u8> = if said.is_name() { f.store.bytes_of(said).to_vec() } else { [] }
+    let mapped = t.roles.value(role)
+    f.count_text(mapped)?
+    if mapped is .Name(_) && !f.store.bytes_of(mapped).is_empty() { role = f.store.bytes_of(mapped).to_vec() }
+    // all are kept
+    f.check_length(v, b"Alt", most_text_on_each(f.page_count, LONG_ALT_TEXTS))?
+    let alt = f.text_for(v, b"Alt")?
+    t.spend_tag_work(alt.len())?
+    let first = t.contents.len()
+    let in_order = true
+    let raw_kids = f.look(v, b"K")?
+    let kids = f.resolve(raw_kids)?
+    let is_list = kids.is_list()
+    let count: u64 = if is_list { list_len(kids) } else if kids.is_null() { 0 } else { 1 }
+    t.spend_tag_work(count + 1)?
+    for i in 0..count {
+        let raw = if is_list { f.raw_item(kids, i) } else { raw_kids }
+        let kid = f.resolve(raw)?
+        let piece: Option<(u32, i32)> = .None
+        if kid.is_number() {
+            piece = .Some((page, whole_of(kid)))
+        } else if kid.is_dict() {
+            if f.names(kid, b"Type", b"MCR")? {
+                let on: u32 = if f.look(kid, b"Pg")? is .Ref(p) { p } else { page }
+                piece = .Some((on, whole_of(f.get(kid, b"MCID")?)))
+            } else if !f.names(kid, b"Type", b"OBJR")? && f.look(kid, b"P")? is .Ref(p) && p == number {
+                // one that names another parent is never found here
+                set_slot(mut t.slots, raw, i)
+            }
+        }
+        if piece is .Some(c) && c.1 >= 0 {
+            if t.contents.len() > first && t.contents[t.contents.len() - 1].0 > c.0 { in_order = false }
+            if t.contents.len() >= MOST_CONTENTS { fail .TooLarge }
+            t.contents.push(c)
+        }
+    }
+    if !in_order {
+        let own: Vec<(u32, i32, u64)> = []
+        for i in first..t.contents.len() { own.push((t.contents[i].0, t.contents[i].1, i)) }
+        own.sort_by { a, b => match a.0.cmp(b.0) { .Equal => a.2.cmp(b.2), other => other } }
+        for i in 0..own.len() { t.contents[first + i] = (own[i].0, own[i].1) }
+    }
+    let own: Vec<i32> = if t.is_single_page { own_content(mut f, raw_kids)? } else { [] }
+    t.elements.push(TagElement {
+        number
+        parent
+        role: if is_plain_ascii(role) { std.text.from_utf8_lossy(role) } else { text_of_wide(decoded_utf8(role)) }
+        alt_text: if alt.is_empty() { .None } else { .Some(alt) }
+        first
+        count: t.contents.len() - first
+        own
+    })
+    t.places[n] = t.elements.len().to_u32()
+    t.elements.len() - 1
+}
+
+priv fn PdfFile.tag_parent(mut f: PdfFile, v: PdfValue) -> TagParent fails { Refusal } {
+    let raw = f.look(v, b"P")?
+    let parent = f.resolve(raw)?
+    if parent.is_stream() { fail .Damaged }
+    if !parent.is_dict() || f.names(parent, b"Type", b"StructTreeRoot")? { return .Root }
+    let .Ref(p) = raw else { fail .Damaged }
+    .Object(p)
+}
+
+/// The content that an element names by number without a look behind references: `FPDF_StructElement_GetMarkedContentIdAtIndex`
+/// and `FPDF_StructElement_GetMarkedContentID`.
+priv fn own_content(mut f: PdfFile, kids: PdfValue) -> Vec<i32> fails { Refusal } {
+    let out: Vec<i32> = []
+    let count = if kids.is_list() { list_len(kids) } else { 1 }
+    if count > MOST_OWN_CONTENT { fail .TooLarge }
+    for i in 0..count {
+        let kid = if kids.is_list() { f.raw_item(kids, i) } else { kids }
+        let id = if kid.is_dict() && f.names(kid, b"Type", b"MCR")? { f.look(kid, b"MCID")? } else { kid }
+        if id.is_number() && whole_of(id) >= 0 { out.push(whole_of(id)) }
+    }
+    out
+}
+
+priv fn TagTree.spend_tag_work(mut t: TagTree, work: u64) fails { Refusal } {
+    if work > MOST_TAG_WORK - t.work { fail .TooLarge }
+    t.work += work
+}
+
+/// The elements of a page's structure, each before what it holds: `page_struct_nodes`. `boxes` has where the objects of each
+/// piece of marked content stand, by its number, in viewport points.
+pub fn TagTree.page_nodes(mut t: TagTree, mut f: PdfFile, page: FilePage, boxes: Map<i32, RectF>) -> Vec<StructNode> fails { Refusal } {
+    let out: Vec<StructNode> = []
+    if t.parents.keys.is_empty() { return out }
+    let id = f.whole_or(page.dict, b"StructParents", -1)?
+    if id < 0 { return out }
+    let list = f.resolve(t.parents.value(id))?
+    if !list.is_list() { return out }
+    t.page_count += 1
+    t.spend_tag_work(list_len(list))?
+
+    // what the page has: the place of the parent in `elements` and 1, or 0 for the root, the place in it, and the element
+    let found: Vec<(u64, u32, u64)> = []
+    let last: u32 = 0
+    for i in 0..list_len(list) {
+        let raw = f.raw_item(list, i)
+        // neighbours often are in the same element
+        if raw is .Ref(n) && n == last { continue }
+        let v = f.resolve(raw)?
+        if v.is_null() { continue }
+        if !v.has_dict() { continue }
+        let .Ref(number) = raw else { fail .Damaged }
+        last = number
+        t.climb(mut f, number, mut found)?
+    }
+    found.sort_by { a, b => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), other => other } }
+    for i in 0..found.len() {
+        let parent = found[i].0
+        if parent > 0 && (i == 0 || found[i - 1].0 != parent) { t.elements[parent - 1].kids_from = i }
+    }
+    // places in `found`, the next to write last
+    let todo: Vec<u64> = []
+    let (alt_bytes, most_alt) = (0u64, most_text_on_each(f.page_count, LONG_ALT_TEXTS))
+    push_siblings(mut todo, found, 0, 0)
+    while !todo.is_empty() {
+        let e = found[todo[todo.len() - 1]].2
+        todo.truncate(todo.len() - 1)
+        let node = t.node(e, page.number, boxes)?
+        alt_bytes += 2 * (node.alt_text ?? "").len() + 2
+        if alt_bytes > most_alt { fail .TooLarge }
+        out.push(move node)
+        push_siblings(mut todo, found, e + 1, t.elements[e].kids_from)
+    }
+    out
+}
+
+/// Adds all that `parent` holds, which begin at place `from` if there are any, the first last.
+priv fn push_siblings(mut todo: Vec<u64>, found: [(u64, u32, u64)], parent: u64, from: u64) {
+    let end = from
+    while end < found.len() && found[end].0 == parent { end += 1 }
+    while end > from {
+        end -= 1
+        todo.push(end)
+    }
+}
+
+/// Goes up from object `number` to the root or to an element that the page has already: `CPDF_StructTree::AddPageNode`.
+priv fn TagTree.climb(mut t: TagTree, mut f: PdfFile, number: u32, mut found: Vec<(u64, u32, u64)>) fails { Refusal } {
+    let way: Vec<u64> = []
+    let (at, above, is_reached) = (number, 0u64, false)
+    while way.len() <= HIGHEST_CLIMB {
+        let e = t.element(mut f, at)?
+        if t.elements[e].met_on == t.page_count {
+            above = e + 1
+            is_reached = t.elements[e].is_reached
+            break
+        }
+        t.elements[e].met_on = t.page_count
+        t.elements[e].is_reached = false
+        t.elements[e].kids_from = 0
+        way.push(e)
+        match t.elements[e].parent {
+            .Root => {
+                is_reached = true
+                break
+            }
+            .Object(p) => { at = p }
+        }
+    }
+    t.spend_tag_work(way.len() + 1)?
+    if !is_reached { return }
+    for i in 0..way.len() {
+        let e = way[way.len() - 1 - i]
+        let n = t.elements[e].number.to_u64()
+        let slot = if t.elements[e].parent is .Root { t.tops[n] } else { t.slots[n] }
+        // its parent doesn't know it
+        if slot == 0 { return }
+        if slot == TWICE { fail .Damaged }
+        t.elements[e].is_reached = true
+        found.push((above, slot, e))
+        above = e + 1
+    }
+}
+
+priv fn TagTree.node(mut t: TagTree, e: u64, page: u32, boxes: Map<i32, RectF>) -> StructNode fails { Refusal } {
+    let (from, end) = (t.elements[e].first, t.elements[e].first + t.elements[e].count)
+    let (low, high) = (from, end)
+    while low < high {
+        let mid = low + (high - low) / 2
+        if t.contents[mid].0 < page { low = mid + 1 } else { high = mid }
+    }
+    let mcids = t.elements[e].own.clone()
+    while low < end && t.contents[low].0 == page {
+        let id = t.contents[low].1
+        low += 1
+        if t.is_single_page {
+            if mcids.len() > MOST_OWN_CONTENT { fail .TooLarge }
+            if mcids.contains(id) { continue }
+        }
+        mcids.push(id)
+    }
+    let bbox: Option<RectF> = .None
+    for id in mcids {
+        if boxes.lookup(id) is .Some(b) { bbox = .Some(if bbox is .Some(a) { box_of_both(a, b) } else { b }) }
+    }
+    let alt_text = t.elements[e].alt_text.clone()
+    t.spend_tag_work(1 + mcids.len() + t.elements[e].role.len() + (alt_text ?? "").len())?
+    StructNode {
+        role: t.elements[e].role.clone()
+        mcids
+        bbox: if bbox is .Some(b) { .Some(b.to_rect()) } else { .None }
+        alt_text
+    }
+}
+
+/// The box around two boxes on screen (y down): `around` of struct_nodes.blood.
+fn box_of_both(a: RectF, b: RectF) -> RectF {
+    RectF { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}

@@ -1,0 +1,399 @@
+namespace bloodparse;
+
+/// A PDF file that is being written piece by piece, with the places of its objects.
+priv struct RawFile {
+    text: str = "%PDF-1.7\n"
+    places: Map<u64, u64> = Map.new()
+}
+
+priv fn RawFile.object(mut r: RawFile, number: u64, body: str) {
+    r.places.insert(number, r.text.len())
+    r.text.push("$number 0 obj\n$body\nendobj\n")
+}
+
+/// A page of a width, so that both readers can be asked which of several versions of an object counts.
+priv fn RawFile.page(mut r: RawFile, number: u64, width: u64) {
+    r.object(number, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 $width 100]>>")
+}
+
+priv fn place_digits(n: u64) -> str { "${std.text.repeat("0", 10 - "$n".len())}$n" }
+
+/// Writes a table for these objects, and for object 0. The table's place.
+priv fn RawFile.table(mut r: RawFile, numbers: [u64], trailer: str) -> u64 {
+    let at = r.text.len()
+    r.text.push("xref\n0 1\n0000000000 65535 f \n")
+    for n in numbers { r.text.push("$n 1\n${place_digits(r.places.lookup(n) ?? 0)} 00000 n \n") }
+    r.text.push("trailer\n<<$trailer>>\n")
+    at
+}
+
+/// Ends the file. The bytes.
+priv fn RawFile.done(r: RawFile, table: u64) -> Vec<u8> { std.bytes.of_str("${r.text}startxref\n$table\n%%EOF\n") }
+
+/// A file with a catalog, a group of pages and the first page, object 3, with a width of 100.
+priv fn started_file() -> RawFile {
+    let r = RawFile {}
+    r.object(1, "<</Type/Catalog/Pages 2 0 R>>")
+    r.object(2, "<</Type/Pages/Kids[3 0 R]/Count 1>>")
+    r.page(3, 100)
+    r
+}
+
+/// Where a page starts, if that isn't 0, 0.
+priv fn corner_text(b: RectF) -> str { if b.left.to_bits() == 0 && b.bottom.to_bits() == 0 { "" } else { "+${b.left}+${b.bottom}" } }
+
+/// The size, rotation and commands of each page that our reader finds, or why it refuses the file.
+priv fn own_pages(data: Vec<u8>) -> str {
+    try { own_pages_of(data)? } catch { e => "$e" }
+}
+
+priv fn own_pages_of(data: Vec<u8>) -> str fails { Refusal } {
+    let f = PdfFile.open(data.clone())?
+    let out = ""
+    for p in f.pages()? {
+        let b = f.view_box(p)?
+        if !out.is_empty() { out.push(" ") }
+        out.push("${b.right - b.left}x${b.top - b.bottom}${corner_text(b)}")
+        if quarter_turns(p) != 0 { out.push("@${quarter_turns(p)}") }
+        let commands = f.page_commands(p)?
+        if !commands.is_empty() { out.push("{${std.text.from_utf8_lossy(commands)}}") }
+    }
+    out
+}
+
+/// The sizes and rotations that PDFium finds.
+priv fn pdfium_pages(data: Vec<u8>) -> str needs { Pdfium } {
+    defer keep(data)
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(data, .None) else { return "nothing" }
+    defer Pdfium.close(doc)
+    let out = ""
+    for i in 0..Pdfium.page_count(doc) {
+        if !out.is_empty() { out.push(" ") }
+        let .Some(page) = Pdfium.load_page(doc, i) else {
+            out.push("none")
+            continue
+        }
+        defer Pdfium.close_page(page)
+        let b = RectF {}
+        let _ = Pdfium.bounding_box(page, mut b)
+        out.push("${b.right - b.left}x${b.top - b.bottom}${corner_text(b)}")
+        if Pdfium.rotation(page) != 0 { out.push("@${Pdfium.rotation(page)}") }
+    }
+    out
+}
+
+/// What both readers find, if they agree.
+priv fn both(data: Vec<u8>) -> str needs { Pdfium } {
+    let (ours, its) = (own_pages(data), pdfium_pages(data))
+    if ours == its { ours } else { "ours $ours, PDFium's $its" }
+}
+
+test "a plain file" {
+    provide { Pdfium } {
+        let r = started_file()
+        let at = r.table([1, 2, 3], "/Size 4/Root 1 0 R")
+        assert both(r.done(at)) == "100.0x100.0"
+        // places count from the header, whatever stands in front of it
+        let junk = std.bytes.of_str("some junk\n")
+        junk.append_move(r.done(at))
+        assert both(junk) == "100.0x100.0"
+    }
+}
+
+test "of two tables the newer counts, also if it only names what is new" {
+    provide { Pdfium } {
+        let r = started_file()
+        let old = r.table([1, 2, 3], "/Size 4/Root 1 0 R")
+        r.page(3, 200)
+        let new = r.table([3], "/Size 4/Root 1 0 R/Prev $old")
+        assert both(r.done(new)) == "200.0x100.0"
+        assert both(r.done(old)) == "100.0x100.0"
+        // what the newest trailer doesn't say counts from the one before
+        let newest = r.table([], "/Size 4/Prev $new")
+        assert both(r.done(newest)) == "200.0x100.0"
+    }
+}
+
+test "as in PDFium, an entry of a table that frees an object is passed over" {
+    provide { Pdfium } {
+        let r = started_file()
+        let old = r.table([1, 2, 3], "/Size 4/Root 1 0 R")
+        let new = r.text.len()
+        r.text.push("xref\n3 1\n0000000000 00001 f \ntrailer\n<</Size 4/Root 1 0 R/Prev $old>>\n")
+        assert both(r.done(new)) == "100.0x100.0"
+    }
+}
+
+/// Adds an object stream as object `holder` with a page of a width as object `number`.
+priv fn RawFile.packed_page(mut r: RawFile, holder: u64, number: u64, width: u64) {
+    let body = "$number 0 <</Type/Page/Parent 2 0 R/MediaBox[0 0 $width 100]>>"
+    r.object(holder, "<</Type/ObjStm/N 1/First ${"$number 0 ".len()}/Length ${body.len()}>>\nstream\n$body\nendstream")
+}
+
+/// Adds a table that is a stream, as object `number`. Each row: the object's number, 1 or 2, and two values. Its place.
+priv fn RawFile.table_stream(mut r: RawFile, number: u64, rows: [(u64, u64, u64, u64)], more: str) -> u64 {
+    let (index, data) = ("", "")
+    for (n, kind, a, b) in rows {
+        index.push("$n 1 ")
+        for i in 0..8 { data.push_char(std.text.Char(std.enc.hex_digit_lower((kind << 24 | a << 8 | b) >> (28 - 4 * i) & 15).to_u32())) }
+    }
+    data.push(">")
+    let at = r.text.len()
+    r.object(number, "<</Type/XRef/W[1 2 1]/Index[$index]/Filter/ASCIIHexDecode/Length ${data.len()}$more>>\nstream\n$data\nendstream")
+    at
+}
+
+priv fn RawFile.at(r: RawFile, number: u64) -> u64 { r.places.lookup(number) ?? 0 }
+
+test "tables and objects in streams" {
+    provide { Pdfium } {
+        let r = started_file()
+        r.packed_page(5, 3, 300)
+        let at = r.table_stream(6, [(1, 1, r.at(1), 0), (2, 1, r.at(2), 0), (3, 2, 5, 0), (5, 1, r.at(5), 0)], "/Size 7/Root 1 0 R")
+        assert both(r.done(at)) == "300.0x100.0"
+        // the entry says which of the objects in the stream it is, and there is no second one. PDFium has a page without a box then
+        let at = r.table_stream(6, [(1, 1, r.at(1), 0), (2, 1, r.at(2), 0), (3, 2, 5, 1), (5, 1, r.at(5), 0)], "/Size 7/Root 1 0 R")
+        assert own_pages(r.done(at)) == "Refusal.Damaged"
+    }
+}
+
+test "a table with a stream beside it" {
+    provide { Pdfium } {
+        let r = started_file()
+        let old = r.table([1, 2, 3], "/Size 4/Root 1 0 R")
+        r.packed_page(5, 3, 300)
+        let beside = r.table_stream(6, [(3, 2, 5, 0), (5, 1, r.at(5), 0)], "/Size 7/Root 1 0 R")
+        let new = r.table([], "/Size 7/Root 1 0 R/Prev $old/XRefStm $beside")
+        assert both(r.done(new)) == "300.0x100.0"
+        // PDFium passes over the one beside the oldest table
+        let only = r.table([1, 2, 3], "/Size 7/Root 1 0 R/XRefStm $beside")
+        assert both(r.done(only)) == "100.0x100.0"
+    }
+}
+
+test "tables that lead to each other or nowhere are refused" {
+    let r = started_file()
+    let at = r.text.len()
+    let _ = r.table([1, 2, 3], "/Size 4/Root 1 0 R/Prev $at")
+    assert own_pages(r.done(at)) == "Refusal.Damaged"
+    let r = started_file()
+    let at = r.table([1, 2, 3], "/Size 4/Root 1 0 R/Prev 999999")
+    assert own_pages(r.done(at)) == "Refusal.Damaged"
+    let r = started_file()
+    let at = r.table([1, 2, 3], "/Size 4/Root 1 0 R")
+    assert own_pages(r.done(at + 1)) == "Refusal.Damaged"
+    assert own_pages(r.done(99_999_999)) == "Refusal.Damaged"
+    assert own_pages(std.bytes.of_str(r.text)) == "Refusal.Damaged"
+    assert own_pages([]) == "Refusal.Damaged"
+}
+
+test "counts and numbers that are made up take no memory" {
+    let r = started_file()
+    let at = r.text.len()
+    r.text.push("xref\n0 999999999\n0000000000 65535 f \ntrailer\n<</Size 4/Root 1 0 R>>\n")
+    assert own_pages(r.done(at)) == "Refusal.Damaged"
+    let r = started_file()
+    let at = r.table_stream(6, [(4_194_300, 1, 9, 0)], "/Size 7/Root 1 0 R/Prev 99")
+    assert own_pages(r.done(at)) != ""
+    let r = started_file()
+    r.object(6, "<</Type/XRef/W[1 2 1]/Index[0 2147483647]/Size 2147483647/Length 4>>\nstream\n\x01\x00\x09\x00\nendstream")
+    assert own_pages(r.done(r.at(6))) == "Refusal.Damaged"
+    let r = started_file()
+    r.object(6, "<</Type/XRef/W[1 9999999999 1]/Size 7/Length 4>>\nstream\n\x01\x00\x09\x00\nendstream")
+    assert own_pages(r.done(r.at(6))) == "Refusal.Damaged"
+}
+
+test "files that say they are encrypted but not how are left to PDFium" {
+    let r = started_file()
+    let old = r.table([1, 2, 3], "/Size 4/Root 1 0 R/Encrypt<</Filter/Standard>>")
+    assert own_pages(r.done(old)) == "Refusal.Encrypted"
+    // also if only an older trailer says so
+    let new = r.table([], "/Size 4/Root 1 0 R/Prev $old")
+    assert own_pages(r.done(new)) == "Refusal.Encrypted"
+}
+
+/// What both find in a file with these objects behind the catalog.
+priv fn both_in(objects: [str]) -> str needs { Pdfium } { both(small_file(objects)) }
+
+priv fn small_file(objects: [str]) -> Vec<u8> {
+    let all: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>"]
+    for o in objects { all.push(o.clone()) }
+    pdf_of(all)
+}
+
+test "pages take over what the groups around them say" {
+    provide { Pdfium } {
+        assert both_in([
+            "<</Type/Pages/Kids[3 0 R 6 0 R]/Count 3/MediaBox[0 0 200 300]/Rotate 90>>"
+            "<</Type/Pages/Parent 2 0 R/Kids[4 0 R 5 0 R]/Count 2/CropBox[300 250 50 20]>>"
+            "<</Type/Page/Parent 3 0 R>>"
+            "<</Type/Page/Parent 3 0 R/MediaBox[0 0 80 80]/Rotate -90>>"
+            "<</Type/Page/Parent 2 0 R/Rotate 0/CropBox 99 0 R>>"
+        ]) == "150.0x230.0+50.0+20.0@1 30.0x60.0+50.0+20.0@3 200.0x300.0"
+        // 0 and -0 aren't the same, as the characters' places are compared bit for bit
+        assert both_in(["<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/CropBox[-.0 0 9 9]>>"]) == "9.0x9.0+-0.0+0.0"
+        // without a box, with an empty one, and with one that has nothing in common with the page
+        assert both_in(["<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R>>"]) == "612.0x792.0"
+        assert both_in(["<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[5 5 5 9]>>"]) == "612.0x792.0"
+        assert both_in(["<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/CropBox[20 20 30 30]>>"]) == "0.0x0.0"
+    }
+}
+
+test "what is unpacked over and over is counted, also where it is refused" {
+    // 40 MB for each of 100 pages, packed to 40 KB
+    let spaces = std.compress.deflate.deflate_zlib(std.bytes.of_str(std.text.repeat(" ", 40_000_000)))
+    let r = started_file()
+    let kids = ""
+    let numbers: Vec<u64> = [1, 2, 9]
+    for n in 10..110 { kids.push("$n 0 R ") }
+    r.object(2, "<</Type/Pages/Kids[$kids]/Count 100/MediaBox[0 0 9 9]>>")
+    for n in 10..110 {
+        r.object(n, "<</Type/Page/Parent 2 0 R/Contents 9 0 R>>")
+        numbers.push(n)
+    }
+    let hex = std.enc.hex_str(spaces)
+    r.object(9, "<</Filter[/AHx/Fl]/Length ${hex.len() + 1}>>\nstream\n$hex>\nendstream")
+    let at = r.table(numbers, "/Size 110/Root 1 0 R")
+    let f = PdfFile.open(r.done(at))?
+    let (unpacked, refused) = (0u64, 0u64)
+    for p in f.pages()? {
+        if (try f.page_commands(p)) is .Ok(_) { unpacked += 1 } else { refused += 1 }
+    }
+    assert unpacked >= 5 && unpacked < 20 && refused == 100 - unpacked && f.unpack_left == 0
+}
+
+test "groups of pages that PDFium might go through in another way are refused" {
+    let page = "<</Type/Page/Parent 2 0 R>>"
+    // a wrong count, a page twice, a page of another group, and groups inside themselves
+    assert own_pages(small_file(["<</Type/Pages/Kids[3 0 R]/Count 2>>", page.clone()])) == "Refusal.Damaged"
+    assert own_pages(small_file(["<</Type/Pages/Kids[3 0 R 3 0 R]/Count 2>>", page.clone()])) == "Refusal.Damaged"
+    assert own_pages(small_file(["<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 1 0 R>>"])) == "Refusal.Damaged"
+    assert own_pages(small_file(["<</Type/Pages/Kids[2 0 R]/Count 1/Parent 2 0 R>>"])) == "Refusal.Damaged"
+    assert own_pages(small_file(["<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>"])) == "Refusal.Damaged"
+    assert own_pages(small_file(["<</Type/Pages/Kids[]/Count 0>>"])) == "Refusal.Damaged"
+    assert own_pages(small_file(["<</Type/Pages/Kids[<</Type/Page>>]/Count 1>>"])) == "Refusal.Damaged"
+    // 100 groups in each other
+    let deep: Vec<str> = []
+    for i in 2..102 { deep.push("<</Type/Pages${if i == 2 { "" } else { "/Parent ${i - 1} 0 R" }}/Kids[${i + 1} 0 R]/Count 1>>") }
+    deep.push("<</Type/Page/Parent 101 0 R>>")
+    assert own_pages(small_file(deep)) == "Refusal.TooLarge"
+}
+
+/// The commands of a page whose `Contents` are these, with the other objects from number 4 on.
+priv fn commands_of(contents: str, objects: [str]) -> str {
+    let all: Vec<str> = ["<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 9 9]>>", "<</Type/Page/Parent 2 0 R/Contents $contents>>"]
+    for o in objects { all.push(o.clone()) }
+    let s = own_pages(small_file(all))
+    if s.starts_with("9.0x9.0") { s[7..].clone() } else { s }
+}
+
+test "the commands of a page" {
+    assert commands_of("4 0 R", [stream_of("q Q")]) == "{q Q}"
+    // PDFium puts a space behind each of several
+    assert commands_of("[4 0 R 99 0 R 5 0 R]", [stream_of("q"), stream_of("Q")]) == "{q  Q }"
+    assert commands_of("[]", []) == "" && commands_of("99 0 R", []) == "" && commands_of("7", []) == ""
+    // several filters, one after the other
+    assert commands_of("4 0 R", ["<</Filter[/AHx/A85]/Length 21>>\nstream\n38 37 63 55 52 7E 3E>\nendstream"]) == "{Hell}"
+    // nothing comes out, so PDFium takes the bytes as they are
+    assert commands_of("4 0 R", ["<</Filter/AHx/Length 3>>\nstream\nqQ>\nendstream"]) == "{qQ>}"
+    assert commands_of("4 0 R", ["<</Filter/DCTDecode/Length 3>>\nstream\nqQ>\nendstream"]) == "Refusal.Filter"
+    assert commands_of("4 0 R", ["<</F(other.bin)/Length 3>>\nstream\nqQ>\nendstream"]) == "Refusal.Filter"
+}
+
+test "a stream with a wrong length ends at the next endstream" {
+    for length in ["/Length 4", "/Length 99999", "/Length -5", "/Length 2147483647", "", "/Length/X", "/Length 99 0 R"] {
+        assert commands_of("4 0 R", ["<<$length>>\nstream\nq endstreams Q\r\nendstream"]) == "{q endstreams Q}"
+    }
+    assert commands_of("4 0 R", ["<</Length 5 0 R>>\nstream\nq Q\nendstream", "3"]) == "{q Q}"
+    // PDFium looks at nine letters only, so this length is right
+    assert commands_of("4 0 R", ["<</Length 1>>\nstream\nq endstreams Q\nendstream"]) == "{q}"
+}
+
+test "objects that lead to themselves come to an end" {
+    // the length of a stream is the stream, two are each other's, and a reference leads to a reference
+    assert commands_of("4 0 R", ["<</Length 4 0 R>>\nstream\nq\nendstream"]) == "Refusal.TooLarge"
+    assert commands_of("4 0 R", ["<</Length 5 0 R>>\nstream\nq\nendstream", "<</Length 4 0 R>>\nstream\nq\nendstream"]) == "Refusal.TooLarge"
+    assert commands_of("4 0 R", ["4 0 R"]) == "Refusal.Damaged"
+}
+
+test "object streams that are in each other are refused" {
+    let r = started_file()
+    r.packed_page(5, 3, 300)
+    let at = r.table_stream(6, [(1, 1, r.at(1), 0), (2, 1, r.at(2), 0), (3, 2, 5, 0), (5, 2, 7, 0), (7, 2, 5, 0)], "/Size 8/Root 1 0 R")
+    assert own_pages(r.done(at)) == "Refusal.Damaged"
+}
+
+test "an object that isn't where the table says is nothing" {
+    provide { Pdfium } {
+        let r = started_file()
+        r.object(4, "[0 0 50 50]")
+        r.places.insert(5, r.at(4))
+        let at = r.text.len()
+        r.text.push("5 0 obj\n<</Type/Page/Parent 2 0 R/CropBox 5 0 R/MediaBox[0 0 80 80]>>\nendobj\n")
+        r.places.insert(3, at)
+        // page 3 is looked for where object 5 is
+        let end = r.table([1, 2, 3, 4], "/Size 6/Root 1 0 R")
+        assert own_pages(r.done(end)) == "Refusal.Damaged"
+        let r = started_file()
+        r.object(4, "[0 0 50 50]")
+        r.object(3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 80 80]/CropBox 5 0 R>>")
+        r.places.insert(5, r.at(4))
+        let end = r.table([1, 2, 3, 4, 5], "/Size 6/Root 1 0 R")
+        assert both(r.done(end)) == "80.0x80.0"
+    }
+}
+
+test "a file that is cut off anywhere, or has a changed byte, doesn't stop the program" {
+    let r = started_file()
+    r.packed_page(5, 3, 300)
+    let at = r.table_stream(6, [(1, 1, r.at(1), 0), (2, 1, r.at(2), 0), (3, 2, 5, 0), (5, 1, r.at(5), 0)], "/Size 7/Root 1 0 R")
+    let data = r.done(at)
+    let read: u64 = 0
+    for i in 0..data.len() {
+        let _ = own_pages(data.view_of()[..i].to_vec())
+        for c in b"09 <" {
+            let changed = data.clone()
+            changed[i] = c
+            if !own_pages(changed).starts_with("Refusal") { read += 1 }
+        }
+    }
+    assert read > 100
+}
+
+test "what is null is there, and what leads nowhere isn't" {
+    let f = PdfFile.open(small_file(["<</A null/B 99 0 R/C 3 0 R/D 4 0 R/N 5>>", "null", "/x"]))?
+    let v = f.object(2)?
+    assert f.direct_for(v, b"A")? is .Some(.Null) && f.direct_for(v, b"B")? is .None && f.direct_for(v, b"X")? is .None
+    assert f.direct_for(v, b"D")? is .Some(.Name(_)) && (try f.direct_for(v, b"C")) is .Err(.Damaged)
+    assert f.has_key(v, b"A")? && f.has_key(v, b"B")? && !f.has_key(v, b"X")?
+    for t in [("A", 0i32), ("B", 0), ("D", 0), ("N", 5), ("X", 9)] { assert f.whole_or(v, std.bytes.of_str(t.0), 9)? == t.1 }
+}
+
+test "a filter that is no name leaves the bytes as they are" {
+    let packed: fn(str) -> str = { more => "<</Length 3$more>>\nstream\nabc\nendstream" }
+    let f = PdfFile.open(small_file([packed(""), packed("/Filter null"), packed("/Filter 99 0 R"), packed("/Filter[/A85(x)]"), packed("/Filter 5")]))?
+    for (n, want) in [(2u32, "abc"), (3, "abc"), (4, "abc"), (5, "Refusal.Filter"), (6, "abc")] {
+        let v = f.object(n)?
+        let got = match try f.unpack(v) {
+            .Ok(d) => std.text.from_utf8_lossy(d)
+            .Err(e) => "$e"
+        }
+        assert "$n $got" == "$n $want"
+    }
+}
+
+test "a stream whose rows would be too long is refused, also where nothing is taken from them" {
+    let packed = std.enc.hex_str(std.compress.deflate.deflate_zlib(b"0 0 m"))
+    for c in [("/Colors 32/Columns 2", true), ("/Columns 268435455", true), ("/Columns 268435456", false), ("/Columns 2000000000/Colors 2000000000", false)] {
+        let f = PdfFile.open(pdf_of([
+            "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R>>"
+            "<</Filter[/AHx/Fl]/DecodeParms[null<<${c.0}>>]/Length ${packed.len() + 1}>>\nstream\n$packed>\nendstream"
+        ]))?
+        let page = f.pages()?[0]
+        match try f.page_commands(page) {
+            .Ok(_) => { assert c.1 }
+            .Err(e) => { assert !c.1 && e == .Filter }
+        }
+    }
+}

@@ -1,0 +1,114 @@
+/// Whether the values that describe a font are of the kinds that they should be.
+///
+/// PDFium takes many others for something too, but not everywhere in the same way: it has `null`, or an object that isn't there,
+/// for a value in some places and for none in others, takes a text for a name here and not there, and the dictionary of a stream
+/// for one. So a font with such a value is refused. What the other files of the reader do with odd values doesn't matter then.
+namespace bloodparse;
+
+/// The kinds that a value may be of.
+@derive(Copy, Eq, Show)
+priv enum FontValueKind { Number, Name, Text, Dict, Stream, NameOrStream, NameOrDict, List, Numbers }
+
+/// Numbers beyond this are refused. Sums and products of those within it are far from the ends of 32 bits.
+priv const LARGEST_FONT_NUMBER: f32 = 16_777_216.0
+
+priv const FONT_KEYS: [(str, FontValueKind); 3] = [("Subtype", .Name), ("BaseFont", .Name), ("ToUnicode", .NameOrStream)]
+priv const ONE_BYTE_KEYS: [(str, FontValueKind); 4] = [
+    ("Encoding", .NameOrDict), ("FirstChar", .Number), ("LastChar", .Number), ("Widths", .Numbers)
+]
+priv const TYPE3_KEYS: [(str, FontValueKind); 4] = [
+    ("FontMatrix", .Numbers), ("FontBBox", .Numbers), ("CharProcs", .Dict), ("Resources", .Dict)
+]
+priv const TWO_BYTE_KEYS: [(str, FontValueKind); 2] = [("Encoding", .NameOrStream), ("DescendantFonts", .List)]
+priv const INNER_KEYS: [(str, FontValueKind); 7] = [
+    ("Subtype", .Name), ("BaseFont", .Name), ("FontDescriptor", .Dict), ("CIDSystemInfo", .Dict), ("CIDToGIDMap", .NameOrStream)
+    ("DW", .Number), ("W", .List)
+]
+priv const DESCRIPTOR_KEYS: [(str, FontValueKind); 12] = [
+    ("Flags", .Number), ("ItalicAngle", .Number), ("StemV", .Number), ("FontWeight", .Number), ("Ascent", .Number)
+    ("Descent", .Number), ("CapHeight", .Number), ("MissingWidth", .Number), ("FontBBox", .Numbers), ("FontFile", .Stream)
+    ("FontFile2", .Stream), ("FontFile3", .Stream)
+]
+
+/// Refuses the font that `dict` is if anything that is read of it isn't as it should be.
+fn PdfFile.check_font_values(mut f: PdfFile, dict: PdfValue) fails { Refusal } {
+    f.check_font_entries(dict, FONT_KEYS)?
+    if f.has_name(dict, b"Subtype", b"Type0")? {
+        f.check_font_entries(dict, TWO_BYTE_KEYS)?
+        let inner = f.item(f.get(dict, b"DescendantFonts")?, 0)?
+        if !inner.is_dict() { fail .FontKind }
+        f.check_font_entries(inner, INNER_KEYS)?
+        let info = f.get(inner, b"CIDSystemInfo")?
+        f.check_font_entries(info, [("Ordering", .Text)])?
+        f.check_font_entries(f.get(inner, b"FontDescriptor")?, DESCRIPTOR_KEYS)?
+        let widths = f.get(inner, b"W")?
+        f.count_font_reading(list_len(widths))?
+        for i in 0..list_len(widths) {
+            let v = f.item(widths, i)?
+            if v.is_list() { f.check_font_numbers(v)? } else if !is_font_number(v) { fail .FontKind }
+        }
+        return
+    }
+    f.check_font_entries(dict, ONE_BYTE_KEYS)?
+    f.check_differences(f.get(dict, b"Encoding")?)?
+    if f.has_name(dict, b"Subtype", b"Type3")? {
+        f.check_font_entries(dict, TYPE3_KEYS)?
+        // PDFium leaves out a matrix of another length
+        let matrix = f.get(dict, b"FontMatrix")?
+        if matrix.is_list() && list_len(matrix) != 6 { fail .FontKind }
+        return
+    }
+    f.check_font_entries(dict, [("FontDescriptor", .Dict)])?
+    f.check_font_entries(f.get(dict, b"FontDescriptor")?, DESCRIPTOR_KEYS)?
+}
+
+/// Refuses values of `dict` of another kind than `keys` say. Those that aren't there at all are fine.
+priv fn PdfFile.check_font_entries(mut f: PdfFile, dict: PdfValue, keys: [(str, FontValueKind)]) fails { Refusal } {
+    let entries = f.dict_of(dict)
+    f.count_font_reading(entries.count.to_u64() * keys.len())?
+    for (key, kind) in keys {
+        if !f.store.has(entries, key) { continue }
+        let v = f.get(dict, key)?
+        let is_right = match kind {
+            .Number => is_font_number(v)
+            .Name => v.is_name()
+            .Text => v is .Text(_)
+            .Dict => v.is_dict()
+            .Stream => v.is_stream()
+            .NameOrStream => v.is_name() || v.is_stream()
+            .NameOrDict => v.is_name() || v.is_dict()
+            .List | .Numbers => v.is_list()
+        }
+        if !is_right { fail .FontKind }
+        if kind is .Numbers { f.check_font_numbers(v)? }
+    }
+}
+
+priv fn PdfFile.check_font_numbers(mut f: PdfFile, list: PdfValue) fails { Refusal } {
+    f.count_font_reading(list_len(list))?
+    for i in 0..list_len(list) { if !is_font_number(f.item(list, i)?) { fail .FontKind } }
+}
+
+/// Refuses an encoding with a base that isn't a name, or whose differences aren't codes and names.
+priv fn PdfFile.check_differences(mut f: PdfFile, encoding: PdfValue) fails { Refusal } {
+    if !encoding.is_dict() { return }
+    f.check_font_entries(encoding, [("BaseEncoding", .Name), ("Differences", .List)])?
+    let list = f.get(encoding, b"Differences")?
+    f.count_font_reading(list_len(list))?
+    for i in 0..list_len(list) {
+        let is_right = match f.item(list, i)? {
+            .Whole(n) => n >= 0 && n < 65536
+            .Name(place) => place.len > 0
+            _ => false
+        }
+        if !is_right { fail .FontKind }
+    }
+}
+
+priv fn is_font_number(v: PdfValue) -> bool {
+    match v {
+        .Whole(n) => n.to_f32().abs() <= LARGEST_FONT_NUMBER
+        .Real(x) => x.abs() <= LARGEST_FONT_NUMBER
+        _ => false
+    }
+}

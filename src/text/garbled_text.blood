@@ -34,8 +34,8 @@ const MISREAD_MIN_WORDS: u64 = 3
 const MISREAD_MIN_TAILS: u64 = 2
 
 /// How often something odd was found, and among how many.
-@derive(Copy, Default)
-priv struct Tally { odd: u64 = 0, all: u64 = 0 }
+@derive(Copy, Eq, Show, Default)
+struct Tally { odd: u64 = 0, all: u64 = 0 }
 
 priv fn Tally.add(mut t: Tally, o: Tally) {
     t.odd += o.odd
@@ -45,8 +45,8 @@ priv fn Tally.add(mut t: Tally, o: Tally) {
 priv fn Tally.at_least(t: Tally, least: u64, rate: f32) -> bool { t.odd >= least && t.odd.to_f32() >= t.all.to_f32() * rate }
 
 /// What the checks count in some text.
-@derive(Default)
-priv struct GarbleCounts {
+@derive(Eq, Show, Default)
+struct GarbleCounts {
     letters: u64 = 0
     vowels: u64 = 0
     other_letters: u64 = 0
@@ -59,9 +59,14 @@ priv struct GarbleCounts {
     slips: EncodingSlips = EncodingSlips {}
 }
 
+/// What decides which checks a text gets: whether its font is one of symbols, and whether PDFium had no Unicode for it.
+@derive(Copy)
+struct TextOrigin { symbol_font: bool, unmapped: bool }
+
 /// Adds the counts of one text item. A formula's text is LaTeX that this program wrote, and the
 /// codes of a symbol font are odd on purpose.
-priv fn GarbleCounts.add_item(mut c: GarbleCounts, cs: [u32], symbol_font: bool, unmapped: bool) {
+fn GarbleCounts.add_item(mut c: GarbleCounts, cs: [u32], from: TextOrigin) {
+    let TextOrigin { symbol_font, unmapped } = from
     if !symbol_font {
         c.controls.add(control_chars(cs))
         c.malformed.add(malformed_tokens(cs))
@@ -76,6 +81,137 @@ priv fn GarbleCounts.add_item(mut c: GarbleCounts, cs: [u32], symbol_font: bool,
     c.intrusions.add(script_intrusions(cs))
     c.symbols.add(symbol_intrusions(cs))
 }
+
+/// Adds a text item word by word, and the glyphs that may be misread to `base`, but for a symbol font. Every count is of
+/// a word on its own, but for control characters between words. So plain words, which nearly all are, are counted
+/// as they are read, and only others go to `add_item`.
+fn GarbleCounts.add_text(mut c: GarbleCounts, text: str, origin: TextOrigin, mut base: BaseFontCounts) {
+    let TextOrigin { symbol_font, unmapped } = origin
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if CHAR_KINDS[b.to_u64()] & KIND_SPACE != 0 {
+            // a vertical tab or form feed is a control character too
+            if !symbol_font && (b == 11 || b == 12) { c.controls.add(Tally { odd: 1, all: 1 }) }
+            at += 1
+            continue
+        }
+        let w = PlainWord.read(bytes, at)
+        let from = at
+        at += w.len
+        if !w.is_plain {
+            let cs = to_chars(text[from..at])
+            c.add_item(cs, origin)
+            if symbol_font { continue }
+            base.replacements += count_of(cs, 0xFFFD)
+            for m in misread_glyphs(cs) { base.add_misread(m) }
+            continue
+        }
+        if !symbol_font {
+            c.controls.all += w.len
+            if !unmapped { c.unmapped.all += w.len }
+            if w.can_be_judged() { c.malformed.all += 1 }
+        }
+        c.symbols.all += w.letters
+        c.slips.letters += w.letters
+        c.slips.visible += w.len
+        if !w.is_code() {
+            c.letters += w.letters
+            c.vowels += w.vowels
+        }
+    }
+}
+
+priv fn GarbleCounts.add(mut c: GarbleCounts, o: GarbleCounts) {
+    c.letters += o.letters
+    c.vowels += o.vowels
+    c.other_letters += o.other_letters
+    c.intrusions.add(o.intrusions)
+    c.symbols.add(o.symbols)
+    c.controls.add(o.controls)
+    c.unmapped.add(o.unmapped)
+    c.malformed.add(o.malformed)
+    c.slips.add(o.slips)
+}
+
+const KIND_LOWER: u8 = 1
+const KIND_UPPER: u8 = 2
+const KIND_DIGIT: u8 = 4
+const KIND_VOWEL: u8 = 8
+/// A sign of a code or an address.
+const KIND_CODE: u8 = 16
+/// What some check looks for, or a character outside of ASCII: the word isn't plain.
+const KIND_ODD: u8 = 32
+const KIND_SPACE: u8 = 64
+
+/// The kinds of each byte of UTF-8.
+const CHAR_KINDS: [u8; 256] = char_kinds()
+
+priv fn char_kinds() -> [u8; 256] {
+    let out = [0u8; 256]
+    for i in 0u64..256 {
+        let c = i.to_u32()
+        let k: u8 = if c >= 0x7F { KIND_ODD } else if c == ' ' || (c >= 9 && c <= 13) { KIND_SPACE } else if c < 0x20 { KIND_ODD } else { 0 }
+        if c >= 'a' && c <= 'z' { k = KIND_LOWER }
+        if c >= 'A' && c <= 'Z' { k = KIND_UPPER }
+        if c >= '0' && c <= '9' { k = KIND_DIGIT }
+        let low = c | 32
+        if k & (KIND_LOWER | KIND_UPPER) != 0 && (low == 'a' || low == 'e' || low == 'i' || low == 'o' || low == 'u') { k |= KIND_VOWEL }
+        if c == '_' || c == '[' || c == '/' { k = KIND_CODE }
+        if (c >= ';' && c <= '@') || c == '$' || c == '\\' || c == '!' || c == '%' || c == '*' { k = KIND_ODD }
+        out[i] = k
+    }
+    out
+}
+
+/// What a word of ASCII is made of, counted in one go.
+@derive(Copy)
+priv struct PlainWord {
+    /// In bytes, up to the next whitespace of ASCII.
+    len: u64
+    /// Nothing in it could be odd to any of the checks.
+    is_plain: bool
+    letters: u64 = 0
+    vowels: u64 = 0
+    /// The kinds of all its characters.
+    kinds: u8 = 0
+    /// How many characters are left without the signs around it.
+    inner: u64 = 0
+}
+
+/// Reads the word at `from`, which isn't whitespace.
+priv fn PlainWord.read(bytes: [u8], from: u64) -> PlainWord {
+    let (letters, vowels) = (0u64, 0u64)
+    let (kinds, before) = (0u8, 0u8)
+    let is_odd = false
+    let (first, last) = (0u64, 0u64)
+    let at = from
+    while at < bytes.len() {
+        let b = bytes[at]
+        let k = CHAR_KINDS[b.to_u64()]
+        if k & KIND_SPACE != 0 { break }
+        at += 1
+        kinds |= k
+        if k & (KIND_LOWER | KIND_UPPER | KIND_DIGIT) != 0 {
+            if first == 0 { first = at }
+            last = at
+            if k & KIND_DIGIT == 0 { letters += 1 }
+            if k & KIND_VOWEL != 0 { vowels += 1 }
+            // a capital inside a word, or "www"
+            if k & KIND_UPPER != 0 && before & KIND_LOWER != 0 { is_odd = true }
+            if b == 'w' && at - from >= 2 && bytes[at - 2] == 'w' { is_odd = true }
+        }
+        before = k
+    }
+    PlainWord { len: at - from, is_plain: !is_odd && kinds & KIND_ODD == 0, letters, vowels, kinds, inner: if first == 0 { 0 } else { last + 1 - first } }
+}
+
+/// As `is_code_token`.
+priv fn PlainWord.is_code(w: PlainWord) -> bool { w.kinds & (KIND_DIGIT | KIND_CODE) != 0 || (w.letters <= 5 && w.kinds & KIND_LOWER == 0) }
+
+/// Whether `token_is_malformed` finds it long enough.
+priv fn PlainWord.can_be_judged(w: PlainWord) -> bool { w.inner >= 3 && w.letters >= 2 }
 
 /// The checks but for the vowels, which for a font also depend on its share of the page.
 priv fn GarbleCounts.looks_wrong(c: GarbleCounts) -> bool {
@@ -93,18 +229,18 @@ priv fn ratio_is_garbled(letters: u64, vowels: u64) -> bool { letters >= GARBLE_
 
 /// The words and endings that a misread character was found in.
 @derive(Default)
-priv struct MisreadUse { ch: u32 = 0, words: Set<str> = Set.new(), tails: Set<str> = Set.new() }
+struct MisreadUse { ch: u32 = 0, words: Set<str> = Set.new(), tails: Set<str> = Set.new() }
 
 /// What is counted over all subsets of a font.
 @derive(Default)
-priv struct BaseFontCounts { replacements: u64 = 0, misread: Vec<MisreadUse> = [] }
+struct BaseFontCounts { replacements: u64 = 0, misread: Vec<MisreadUse> = [] }
 
 priv fn BaseFontCounts.is_garbled(b: BaseFontCounts) -> bool {
     if b.replacements >= REPLACEMENTS_MIN { return true }
     b.misread.any { u => u.words.len() >= MISREAD_MIN_WORDS && u.tails.len() >= MISREAD_MIN_TAILS }
 }
 
-priv fn BaseFontCounts.add_misread(mut b: BaseFontCounts, m: Misread) {
+fn BaseFontCounts.add_misread(mut b: BaseFontCounts, m: Misread) {
     let at: u64 = 0
     while at < b.misread.len() && b.misread[at].ch != m.ch { at += 1 }
     if at == b.misread.len() { b.misread.push(MisreadUse { ch: m.ch }) }
@@ -112,37 +248,41 @@ priv fn BaseFontCounts.add_misread(mut b: BaseFontCounts, m: Misread) {
     let _ = b.misread[at].tails.insert(m.tail.clone())
 }
 
+/// What is known of a font on the page, and `base`, the place of its name without the subset's tag.
+priv struct FontText { name: Option<str>, is_symbols: bool, base: u64, counts: GarbleCounts = GarbleCounts {} }
+
 /// Finds the garbled text of a page. The page as a whole is judged first, as its fonts can each
 /// have too little text, and then each font, as a healthy one can hide a broken one.
 pub fn garbled_scope(page: Page) -> GarbledScope {
-    let total = GarbleCounts {}
-    let fonts: Vec<(Option<str>, GarbleCounts)> = []
+    let fonts: Vec<FontText> = []
     let bases: Vec<(Option<str>, BaseFontCounts)> = []
     let font_places: Map<str, u64> = Map.new()
     let base_places: Map<str, u64> = Map.new()
+    let f: u64 = 0
     for it in page.text_items {
         if it.math { continue }
-        let cs = to_chars(it.text)
-        let symbol_font = is_symbol_font(it.font_name)
-        let f = place_of(mut font_places, it.font_name)
-        if f == fonts.len() { fonts.push((it.font_name.clone(), GarbleCounts {})) }
-        fonts[f].1.add_item(cs, symbol_font, it.has_unicode_map_error)
-        total.add_item(cs, symbol_font, it.has_unicode_map_error)
-        if symbol_font { continue }
-        let base = base_font_name(it.font_name)
-        let b = place_of(mut base_places, base)
-        if b == bases.len() { bases.push((move base, BaseFontCounts {})) }
-        bases[b].1.replacements += count_of(cs, 0xFFFD)
-        for m in misread_glyphs(cs) {
-            bases[b].1.add_misread(m)
+        // an item is mostly in the font of the one before
+        if f >= fonts.len() || fonts[f].name != it.font_name {
+            f = place_of(mut font_places, it.font_name)
+            if f == fonts.len() {
+                let base = base_font_name(it.font_name)
+                let b = place_of(mut base_places, base)
+                if b == bases.len() { bases.push((move base, BaseFontCounts {})) }
+                fonts.push(FontText { name: it.font_name.clone(), is_symbols: is_symbol_font(it.font_name), base: b })
+            }
         }
+        let b = fonts[f].base
+        let origin = TextOrigin { symbol_font: fonts[f].is_symbols, unmapped: it.has_unicode_map_error }
+        fonts[f].counts.add_text(it.text, origin, mut bases[b].1)
     }
+    let total = GarbleCounts {}
+    for f in fonts { total.add(f.counts) }
     if total.lacks_vowels() || total.looks_wrong() { return .WholePage }
 
     let least = (total.letters.to_f32() * GARBLE_MIN_FONT_SHARE).ceil().to_u64()
     let out: Vec<Option<str>> = []
     for f in fonts {
-        if (f.1.letters >= least && f.1.lacks_vowels()) || f.1.looks_wrong() { out.push(f.0.clone()) }
+        if (f.counts.letters >= least && f.counts.lacks_vowels()) || f.counts.looks_wrong() { out.push(f.name.clone()) }
     }
     let bad_bases: Vec<Option<str>> = []
     for b in bases {
@@ -172,6 +312,7 @@ pub fn page_is_garbled(page: Page) -> bool { !(garbled_scope(page) is .None) || 
 
 /// Whether PDFium had no Unicode for a real share of the text.
 priv fn page_has_unmapped_text(page: Page) -> bool {
+    if !(page.text_items.any { it => it.has_unicode_map_error }) { return false }
     let t = Tally {}
     for it in page.text_items {
         let n = count_visible(to_chars(it.text))
@@ -181,10 +322,28 @@ priv fn page_has_unmapped_text(page: Page) -> bool {
 }
 
 /// An item whose text OCR would replace: its characters had no Unicode, or it has next to no vowels.
-pub fn is_unusable_native(item: TextItem) -> bool { item.has_unicode_map_error || is_likely_garbled(to_chars(item.text)) }
+pub fn is_unusable_native(item: TextItem) -> bool { item.has_unicode_map_error || is_likely_garbled(item.text) }
 
-priv fn is_likely_garbled(cs: [u32]) -> bool {
-    let (letters, vowels) = count_letters_and_vowels(cs)
+priv fn is_likely_garbled(text: str) -> bool {
+    let (letters, vowels) = (0u64, 0u64)
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        if CHAR_KINDS[bytes[at].to_u64()] & KIND_SPACE != 0 {
+            at += 1
+            continue
+        }
+        let w = PlainWord.read(bytes, at)
+        if !w.is_plain {
+            let (l, v) = count_letters_and_vowels(to_chars(text[at..at + w.len]))
+            letters += l
+            vowels += v
+        } else if !w.is_code() {
+            letters += w.letters
+            vowels += w.vowels
+        }
+        at += w.len
+    }
     letters >= 10 && vowels * 10 < letters
 }
 
@@ -300,7 +459,7 @@ priv fn script_intrusions(cs: [u32]) -> Tally {
 
 /// Signs of text read in the wrong code page, or stored back to front. Each character is a
 /// proper letter, so no other check sees it.
-@derive(Copy, Default)
+@derive(Copy, Eq, Show, Default)
 struct EncodingSlips {
     visible: u64 = 0
     /// One of `; < = > ? @` between capitals or digits: Cyrillic whose codes lost their high byte.
@@ -540,7 +699,7 @@ priv fn malformed_tokens(cs: [u32]) -> Tally {
 
 /// A character that a font's map put in the place of a letter, the word it is in (its letters, in
 /// lowercase) and the word's end from there; for a symbol, the word again.
-priv struct Misread { ch: u32, word: str, tail: str }
+struct Misread { ch: u32, word: str, tail: str }
 
 /// Finds single wrong characters. A map that is wrong for a few glyphs leaves text that is almost
 /// right: `!`, `%` or `*` between letters ("kter*ch"), or a capital before the last one or two

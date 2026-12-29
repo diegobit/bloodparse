@@ -1,0 +1,317 @@
+/// Reads the `ToUnicode` map of a font for our own reader: which characters a code stands for. The rules, odd ones included, are
+/// those of PDFium's cpdf_tounicodemap.cpp and cpdf_simple_parser.cpp: a section counts only if it is whole and has as many
+/// entries as it says, and the last entry for a code wins.
+namespace bloodparse;
+
+/// The sets of characters whose own table PDFium uses for codes that the map doesn't have.
+@derive(Copy, Eq, Show)
+pub enum BaseSet { None, Korea1, Japan1, Cns1, Gb1 }
+
+/// What a code stands for.
+@derive(Copy)
+pub enum MappedCode {
+    /// The map doesn't have it.
+    Missing
+    One(u32)
+    /// Several characters, or none: `ToUnicode.texts[from..from + count]`.
+    Several { from: u32, count: u32 }
+}
+
+pub struct ToUnicode {
+    /// For each first byte, 0 or 1 more than the number of its block of 256 in `values`.
+    priv blocks: Vec<u32> = []
+    /// As PDFium keeps them: a character, or in the high half the place in `several` and 0xFFFF in the low one.
+    priv values: Vec<u32> = []
+    priv several: Vec<(u32, u32)> = []
+    texts: Vec<u32> = []
+    /// The code that was last given a space, 0 if none was: PDFium's `ReverseLookup`.
+    space: u32 = 0
+    base: BaseSet = .None
+}
+
+priv const NOT_MAPPED: u32 = 0xFFFFFFFF
+/// PDFium has room for 65,536 texts. A few less leave `NOT_MAPPED` free.
+priv const MOST_MAPPED_TEXTS: u64 = 65_000
+priv const MOST_MAPPED_LETTERS: u64 = 4_000_000
+priv const MOST_MAPPED_ENTRIES: i64 = 160_000
+priv const HIGHEST_MAPPED_CODE: u32 = 0xFFFF
+
+/// An entry of a section: codes with one text that counts up, or, for one that isn't `whole`, a list in square brackets of
+/// which this is one item.
+@derive(Copy)
+priv struct MapEntry { low: u32, high: u32, text: ByteRange, is_range: bool }
+
+/// The map of the font that `dict` is. One that has none gives an empty one.
+fn PdfFile.read_to_unicode(mut f: PdfFile, dict: PdfValue) -> ToUnicode fails { Refusal } {
+    let v = f.get(dict, b"ToUnicode")?
+    if !v.is_stream() { return ToUnicode { blocks: Vec.filled(256, 0u32) } }
+    let d = f.unpack(v)?
+    read_to_unicode_map(d)?
+}
+
+fn read_to_unicode_map(d: [u8]) -> ToUnicode fails { Refusal } {
+    let m = ToUnicode { blocks: Vec.filled(256, 0u32) }
+    let at: u64 = 0
+    let before = ByteRange {}
+    let entries: Vec<MapEntry> = []
+    loop {
+        let .Some(w) = next_map_word(d, mut at) else { break }
+        let word = map_word(d, w)
+        if word[0] == 'b' {
+            let is_ranges = std.bytes.eq(word, b"beginbfrange")
+            if is_ranges || std.bytes.eq(word, b"beginbfchar") {
+                let count = leading_int(map_word(d, before))
+                entries.clear()
+                let is_good = if is_ranges {
+                    read_map_ranges(d, mut at, mut w, count, mut entries)?
+                } else {
+                    read_map_chars(d, mut at, mut w, count, mut entries)
+                }
+                if is_good {
+                    for e in entries { m.add_entry(d, e)? }
+                }
+            }
+        } else if word[0] == '/' && word.len() > 14 {
+            if std.bytes.eq(word, b"/Adobe-Korea1-UCS2") { m.base = .Korea1 }
+            if std.bytes.eq(word, b"/Adobe-Japan1-UCS2") { m.base = .Japan1 }
+            if std.bytes.eq(word, b"/Adobe-CNS1-UCS2") { m.base = .Cns1 }
+            if std.bytes.eq(word, b"/Adobe-GB1-UCS2") { m.base = .Gb1 }
+        }
+        before = w
+    }
+    m
+}
+
+/// Reads up to `endbfchar`, which `w` is then. Whether the section counts.
+priv fn read_map_chars(d: [u8], mut at: u64, mut w: ByteRange, count: i64, mut entries: Vec<MapEntry>) -> bool {
+    let is_good = count >= 0 && count <= MOST_MAPPED_ENTRIES
+    loop {
+        w = next_map_word(d, mut at) ?? ByteRange {}
+        if w.len == 0 || std.bytes.eq(map_word(d, w), b"endbfchar") { break }
+        if !is_good { continue }
+        let code = code_of_map_word(map_word(d, w)) ?? NOT_MAPPED
+        if code > HIGHEST_MAPPED_CODE {
+            is_good = false
+            continue
+        }
+        w = next_map_word(d, mut at) ?? ByteRange {}
+        entries.push(MapEntry { low: code, high: code, text: w, is_range: false })
+        if entries.len().to_i64() > count { is_good = false }
+    }
+    is_good && entries.len().to_i64() == count
+}
+
+/// Reads up to `endbfrange`, which `w` is then. Whether the section counts.
+priv fn read_map_ranges(d: [u8], mut at: u64, mut w: ByteRange, count: i64, mut entries: Vec<MapEntry>) -> bool fails { Refusal } {
+    let is_good = count >= 0 && count <= MOST_MAPPED_ENTRIES
+    let ranges: i64 = 0
+    loop {
+        w = next_map_word(d, mut at) ?? ByteRange {}
+        if w.len == 0 || std.bytes.eq(map_word(d, w), b"endbfrange") { break }
+        if !is_good { continue }
+        let .Some(low) = code_of_map_word(map_word(d, w)) else {
+            is_good = false
+            continue
+        }
+        w = next_map_word(d, mut at) ?? ByteRange {}
+        let .Some(last) = code_of_map_word(map_word(d, w)) else {
+            is_good = false
+            continue
+        }
+        let high = (low & 0xFFFFFF00) | (last & 0xFF)
+        if low > HIGHEST_MAPPED_CODE || high > HIGHEST_MAPPED_CODE || low > high {
+            is_good = false
+            continue
+        }
+        w = next_map_word(d, mut at) ?? ByteRange {}
+        ranges += 1
+        if std.bytes.eq(map_word(d, w), b"[") {
+            // as many words as there are codes, whatever they are
+            for code in low..=high {
+                w = next_map_word(d, mut at) ?? ByteRange {}
+                entries.push(MapEntry { low: code, high: code, text: w, is_range: false })
+            }
+            if entries.len() > 4_000_000 { fail .TooLarge }
+            if ranges > count {
+                is_good = false
+                continue
+            }
+            w = next_map_word(d, mut at) ?? ByteRange {}
+            if !std.bytes.eq(map_word(d, w), b"]") { is_good = false }
+            continue
+        }
+        entries.push(MapEntry { low, high, text: w, is_range: true })
+        if ranges > count { is_good = false }
+    }
+    is_good && ranges == count
+}
+
+priv fn ToUnicode.add_entry(mut m: ToUnicode, d: [u8], e: MapEntry) fails { Refusal } {
+    let from = m.texts.len()
+    add_map_letters(map_word(d, e.text), mut m.texts)
+    let count = m.texts.len() - from
+    if count == 1 {
+        let first = m.texts[from]
+        m.texts.truncate(from)
+        for code in e.low..=e.high { m.set(code, first + (code - e.low)) }
+        return
+    }
+    if !e.is_range {
+        // a text of no whole character leaves the code as it was
+        if count > 0 { m.set_text(e.low, from, count)? }
+        return
+    }
+    m.set_text(e.low, from, count)?
+    // each further code has the text of the one before with its last character counted up; after none comes U+0001
+    let last = if count > 0 { m.texts[from + count - 1] } else { 0 }
+    for code in e.low + 1..e.high + 1 {
+        let start = m.texts.len()
+        if count > 1 {
+            for i in from..from + count - 1 { m.texts.push(m.texts[i]) }
+        }
+        m.texts.push(last + (code - e.low))
+        m.set_text(code, start, m.texts.len() - start)?
+    }
+}
+
+priv fn ToUnicode.set_text(mut m: ToUnicode, code: u32, from: u64, count: u64) fails { Refusal } {
+    if m.several.len() >= MOST_MAPPED_TEXTS || m.texts.len() > MOST_MAPPED_LETTERS { fail .TooLarge }
+    m.set(code, (m.several.len().to_u32() << 16) | 0xFFFF)
+    m.several.push((from.to_u32(), count.to_u32()))
+}
+
+priv fn ToUnicode.set(mut m: ToUnicode, code: u32, value: u32) {
+    let high = (code >> 8).to_u64()
+    if m.blocks[high] == 0 {
+        for _ in 0..256 { m.values.push(NOT_MAPPED) }
+        m.blocks[high] = (m.values.len() / 256).to_u32()
+    }
+    m.values[(m.blocks[high].to_u64() - 1) * 256 + (code & 0xFF).to_u64()] = value
+    if value == ' ' { m.space = code }
+}
+
+/// What the map says of `code`.
+fn ToUnicode.look_up(m: ToUnicode, code: u32) -> MappedCode {
+    if code > HIGHEST_MAPPED_CODE { return .Missing }
+    let block = m.blocks[(code >> 8).to_u64()].to_u64()
+    if block == 0 { return .Missing }
+    let value = m.values[(block - 1) * 256 + (code & 0xFF).to_u64()]
+    if value == NOT_MAPPED { return .Missing }
+    if value & 0xFFFF != 0xFFFF { return .One(value & 0xFFFF) }
+    let place = (value >> 16).to_u64()
+    if place >= m.several.len() { return .Several { from: 0, count: 0 } }
+    let (from, count) = m.several[place]
+    .Several { from, count }
+}
+
+/// Adds the characters of a text in angle brackets: one for each four digits, up to what isn't a digit.
+priv fn add_map_letters(w: [u8], mut out: Vec<u32>) {
+    if w.len() <= 2 || w[0] != '<' || w[w.len() - 1] != '>' { return }
+    let digits: u64 = 0
+    let c: u32 = 0
+    for i in 1..w.len() - 1 {
+        if PDF_BYTES[w[i]] == 1 { continue }
+        let digit = HEX_DIGITS[w[i]]
+        if digit > 15 { break }
+        c = c * 16 + digit.to_u32()
+        digits += 1
+        if digits == 4 {
+            out.push(c)
+            digits = 0
+            c = 0
+        }
+    }
+}
+
+/// The code in angle brackets, if it is one of at most 32 bits.
+priv fn code_of_map_word(w: [u8]) -> Option<u32> {
+    if w.len() <= 2 || w[0] != '<' || w[w.len() - 1] != '>' { return .None }
+    let code: u64 = 0
+    for i in 1..w.len() - 1 {
+        if PDF_BYTES[w[i]] == 1 { continue }
+        let digit = HEX_DIGITS[w[i]]
+        if digit > 15 { return .None }
+        code = code * 16 + digit.to_u64()
+        if code > 0xFFFFFFFF { return .None }
+    }
+    .Some(code.to_u32())
+}
+
+/// What each byte is worth as a hexadecimal digit, 16 if it is none.
+priv const HEX_DIGITS: [u8; 256] = hex_digit_table()
+
+priv fn hex_digit_table() -> [u8; 256] {
+    let t: [u8; 256] = [16; 256]
+    for i in 0..10 { t[48 + i] = i.to_u8() }
+    for i in 0..6 {
+        t[65 + i] = (10 + i).to_u8()
+        t[97 + i] = (10 + i).to_u8()
+    }
+    t
+}
+
+/// The number that a word starts with, as PDFium's `StringToInt` has it: 0 for none, and the limit for one beyond 32 bits.
+priv fn leading_int(w: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < w.len() && (w[i] == ' ' || w[i] == '+' || w[i] == '-') { i += 1 }
+    let is_negative = i > 0 && w[i - 1] == '-'
+    let n: i64 = 0
+    while i < w.len() && w[i] >= '0' && w[i] <= '9' {
+        n = n * 10 + (w[i] - '0').to_i64()
+        if n > 2_147_483_647 {
+            n = 2_147_483_647
+            break
+        }
+        i += 1
+    }
+    if is_negative { -n } else { n }
+}
+
+priv fn map_word(d: [u8], w: ByteRange) -> [u8] from { d } { d[w.from.to_u64()..w.from.to_u64() + w.len.to_u64()] }
+
+/// The next word of a map from `at` on, and moves `at` behind it. PDFium's CPDF_SimpleParser.
+fn next_map_word(d: [u8], mut at: u64) -> Option<ByteRange> {
+    let i = at
+    // PDFium takes a comment to end with the line, and the end of the text for that of the map
+    i = skip_blank(d, i)
+    if i >= d.len() {
+        at = d.len()
+        return .None
+    }
+    let from = i
+    let c = d[i]
+    i += 1
+    match c {
+        '/' => {
+            i = word_end(d, i)
+            // a name that nothing follows isn't seen
+            if i >= d.len() {
+                at = d.len()
+                return .None
+            }
+        }
+        '<' => {
+            if i < d.len() {
+                let last = d[i]
+                i += 1
+                if last != '<' {
+                    while i < d.len() && last != '>' {
+                        last = d[i]
+                        i += 1
+                    }
+                }
+            }
+        }
+        '>' => { if i < d.len() && d[i] == '>' { i += 1 } }
+        '(' => {
+            let level: u64 = 1
+            while i < d.len() && level > 0 {
+                if d[i] == '(' { level += 1 } else if d[i] == ')' { level -= 1 }
+                i += 1
+            }
+        }
+        _ => { if PDF_BYTES[c] & 2 == 0 { i = word_end(d, i) } }
+    }
+    at = i
+    .Some(ByteRange { from: from.to_u32(), len: (i - from).to_u32() })
+}

@@ -1,0 +1,60 @@
+/// The fonts that PDFium has in itself, as `read_font_program` gives those in a PDF. Their data is in standard_fonts.blood.
+namespace bloodparse;
+
+/// The font that PDFium takes for the font `name`, which has no program in the file, as `read_font_program` gives one that
+/// has. Refused if an installed font could win, and until the installed fonts have been read: `is_wanted` says so then.
+pub fn load_standard_font(name: [u8], is_truetype: bool, flags: u32, mut installed: InstalledFonts) -> FontProgram fails { Refusal } {
+    built_in_font(find_standard_font(name, is_truetype, flags, mut installed)?)
+}
+
+/// A font of `BUILT_IN_FONTS`.
+fn built_in_font(font: u64) -> FontProgram {
+    let about = BUILT_IN_FONTS[font * 9..font * 9 + 9]
+    let count = about[1].to_u64()
+    let first_name = about[2].to_u64()
+    let names: Vec<NameSource> = Vec.with_capacity(count)
+    for i in 0..count {
+        let n = BUILT_IN_NAMES[first_name + i].to_u64()
+        names.push(if n < CFF_NAMES.len() {
+            .Standard(n.to_u16())
+        } else {
+            let k = n - CFF_NAMES.len()
+            let start = if k == 0 { 0u32 } else { MORE_BUILT_IN_NAME_ENDS[k - 1].to_u32() }
+            .Bytes(start, MORE_BUILT_IN_NAME_ENDS[k].to_u32() - start)
+        })
+    }
+    let p = FontProgram {
+        units_per_em: 1000, ascender: about[3], descender: about[4], left: about[5], bottom: about[6], right: about[7]
+        top: about[8], glyph_count: count.to_u32(), has_glyph_names: true, data: std.bytes.of_str(MORE_BUILT_IN_NAMES)
+        shapes: .BuiltIn(about[0].to_u32()), names: move names
+    }
+    index_names(mut p)
+    if letters_of_names(p, count) is .Some(letters) {
+        p.maps.push(CharMap { platform: 3, encoding_id: 1, encoding: .Unicode, codes: .Letters(move letters) })
+    }
+    let codes: Vec<u32> = Vec.with_capacity(256)
+    let is_generic = font >= GENERIC_SANS_FONT
+    for code in 0u64..256 {
+        codes.push(if is_generic {
+            GENERIC_FONT_CODES[code].to_u32()
+        } else {
+            let sid = STANDARD_ENCODING_SIDS[code].to_u64()
+            if sid == 0 { 0 } else { p.glyph_named(CFF_NAMES[sid]) }
+        })
+    }
+    p.maps.push(CharMap {
+        platform: 7, encoding_id: if is_generic { 2 } else { 0 }
+        encoding: if is_generic { .AdobeCustom } else { .AdobeStandard }, codes: .Codes(move codes)
+    })
+    p
+}
+
+/// A glyph of a font whose glyphs start at `first` in `BUILT_IN_MEASURES`.
+fn built_in_measure(first: u32, count: u32, glyph: u32) -> GlyphMeasure {
+    if glyph >= count { return .Missing }
+    let at = (first + glyph).to_u64() * 5
+    let m = BUILT_IN_MEASURES[at..at + 5]
+    .Found(GlyphFacts {
+        advance: m[0].to_i32(), left: m[1].to_i32(), bottom: m[2].to_i32(), right: m[3].to_i32(), top: m[4].to_i32()
+    })
+}

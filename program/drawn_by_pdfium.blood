@@ -1,0 +1,97 @@
+/// What a page draws as PDFium says it, in the types of our own reader. With this, what our reader makes of a drawn page is
+/// compared without what it reads from the page's commands.
+namespace bloodparse;
+
+/// The page and its characters. Of the text there is only what does not need its fonts.
+fn drawn_by_pdfium(page: PageH) -> (DrawnPage, PageLetters) needs { Pdfium } {
+    let g = read_geometry(page)
+    let p = DrawnPage { view_box: g.view_box, rotation: g.rotation }
+    p.forms.push(DrawnForm {})
+    let runs: Map<u64, u64> = Map.new()
+    add_drawn(mut p, mut runs, page_objects(page), 0)
+    let letters = PageLetters {}
+    if Pdfium.load_text(page) is .Some(text) {
+        defer Pdfium.close_text(text)
+        letters.chars = read_chars(text)
+        for i in 0..letters.chars.len() {
+            letters.chars[i].object = runs.lookup(letters.chars[i].object) ?? 0
+            let (x, y) = (0f64, 0f64)
+            if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) != 0 { letters.origins.push((x.to_f32(), y.to_f32())) }
+        }
+    }
+    (move p, move letters)
+}
+
+priv fn add_drawn(mut p: DrawnPage, mut runs: Map<u64, u64>, objects: Vec<ObjH>, form: u32) needs { Pdfium } {
+    for o in objects {
+        let kind = Pdfium.object_type(o)
+        let bounds = object_bounds(o) ?? RectF {}
+        let mcid = Pdfium.object_mcid(o)
+        let clip = drawn_clip(mut p.paths, o)
+        let matrix = object_matrix(o) ?? Matrix {}
+        let part: DrawnPart = .Run(0)
+        if kind == OBJ_TEXT {
+            part = .Run(p.runs.len().to_u32())
+            p.runs.push(TextRun { matrix, form, bounds, clip, mcid })
+            runs.insert(o.id(), p.runs.len())
+        } else if kind == OBJ_IMAGE {
+            part = .Image(p.paths.images.len().to_u32())
+            p.paths.images.push(DrawnImage { matrix, bounds, form, clip, mcid })
+        } else if kind == OBJ_PATH {
+            part = .Path(p.paths.paths.len().to_u32())
+            let (fill_mode, stroke, width) = (0i32, 0i32, 0f32)
+            let _ = Pdfium.path_mode(o, mut fill_mode, mut stroke)
+            let _ = Pdfium.object_stroke_width(o, mut width)
+            let (r, g, b, a) = (0u32, 0u32, 0u32, 0u32)
+            let _ = Pdfium.object_fill(o, mut r, mut g, mut b, mut a)
+            let fill: DrawnColor = .Rgba((r << 24) | (g << 16) | (b << 8) | a)
+            let _ = Pdfium.object_stroke(o, mut r, mut g, mut b, mut a)
+            let first = p.paths.points.len().to_u32()
+            for i in 0..Pdfium.path_count(o) {
+                if Pdfium.path_segment(o, i) is .Some(h) { p.paths.points.push(drawn_segment(h)) }
+            }
+            p.paths.paths.push(DrawnPath {
+                first
+                count: p.paths.points.len().to_u32() - first
+                fill_mode
+                is_stroked: stroke != 0
+                line_width: width
+                fill
+                stroke: .Rgba((r << 24) | (g << 16) | (b << 8) | a)
+                matrix
+                bounds
+                form
+                clip
+                mcid
+            })
+        } else if kind == OBJ_FORM {
+            let own = p.forms.len().to_u32()
+            part = .Form(own)
+            p.forms.push(DrawnForm { matrix: matrix_after(matrix, p.forms[form.to_u64()].matrix), form, own_matrix: matrix, bounds, clip, mcid })
+            add_drawn(mut p, mut runs, form_objects(o), own)
+        } else {
+            part = .Shading(p.paths.shadings.len().to_u32())
+            p.paths.shadings.push(DrawnShading { bounds, form, clip, mcid })
+        }
+        p.forms[form.to_u64()].parts.push(part)
+    }
+}
+
+priv fn drawn_segment(h: SegmentH) -> Segment needs { Pdfium } {
+    let (x, y) = (0f32, 0f32)
+    let _ = Pdfium.segment_point(h, mut x, mut y)
+    Segment { kind: Pdfium.segment_type(h), x, y, close: Pdfium.segment_close(h) != 0 }
+}
+
+/// The number of the object's clip, 0 for none, also where it can't be read.
+priv fn drawn_clip(mut d: DrawnPaths, o: ObjH) -> u32 needs { Pdfium } {
+    let before: u32 = 0
+    let .Some(all) = object_clip_paths(o) else { return 0 }
+    for path in all {
+        let first = d.points.len().to_u32()
+        for s in path { d.points.push(s) }
+        d.clips.push(DrawnClip { before, first, count: path.len().to_u32(), paths: d.clips[before.to_u64()].paths + 1 })
+        before = (d.clips.len() - 1).to_u32()
+    }
+    before
+}

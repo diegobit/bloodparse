@@ -1,0 +1,110 @@
+/// What our own PDF reader finds in the fonts of a file, for `scripts/compare_fonts.py`, which asks PDFium the same.
+namespace bloodparse;
+
+/// A code of a font with one byte per code.
+@derive(std.Json)
+struct FontCodeLine {
+    /// The characters, none if PDFium knows none.
+    text: Vec<u32>
+    /// Our reader refuses a page that shows this code.
+    is_left: bool
+    width: i32
+    /// Left, bottom, right and top.
+    bounds: Vec<i32>
+    name: Option<str>
+    /// The glyph's number, -1 for none.
+    glyph: i32
+    /// The character that the font program's own table gives.
+    own: Option<u32>
+}
+
+@derive(std.Json)
+struct FontLine {
+    /// The number of the font's object.
+    object: u32
+    /// Why our reader doesn't read it.
+    refusal: Option<str>
+    two_bytes: bool
+    base_name: str
+    kind: str
+    flags: i32
+    weight: i32
+    embedded: bool
+    ascent: i32
+    descent: i32
+    /// How far a line goes up and down.
+    line_top: i32
+    line_bottom: i32
+    encoding: str
+    has_to_unicode: bool
+    space: Option<u32>
+    /// The checksum of the font program, if its own character table can be used.
+    program: Option<u32>
+    codes: Vec<FontCodeLine>
+}
+
+priv fn DocumentFonts.line_of(mut d: DocumentFonts, mut f: PdfFile, object: u32) -> FontLine fails { Refusal } {
+    let k = d.open(mut f, .Ref(object))?
+    let i = k.to_u64()
+    let line = FontLine {
+        object
+        refusal: .None
+        two_bytes: d.fonts[i].two_bytes
+        base_name: d.facts[i].base_name.clone()
+        kind: "${d.facts[i].kind}"
+        flags: d.facts[i].flags
+        weight: d.facts[i].weight
+        embedded: d.facts[i].embedded
+        ascent: d.facts[i].type_ascent
+        descent: d.facts[i].type_descent
+        line_top: d.fonts[i].ascent
+        line_bottom: d.fonts[i].descent
+        encoding: d.facts[i].encoding.clone()
+        has_to_unicode: d.facts[i].has_to_unicode
+        space: d.fonts[i].space
+        program: d.program_checksum(k)
+        codes: []
+    }
+    if line.two_bytes { return line }
+    for code in 0u32..256 {
+        let is_left = (try d.see(k, code)) is .Err(_)
+        let c = d.fonts[i].facts(code)
+        let text: Vec<u32> = []
+        if c.longer > 0 {
+            for u in d.fonts[i].longer[c.longer.to_u64() - 1] { text.push(u) }
+        } else if c.unicode != NO_UNICODE {
+            text.push(c.unicode)
+        }
+        line.codes.push(FontCodeLine {
+            text: move text, is_left, width: c.width, bounds: [c.left, c.bottom, c.right, c.top]
+            name: d.glyph_name(k, code), glyph: d.glyph_number(k, code), own: d.glyph_char(k, code)
+        })
+    }
+    line
+}
+
+/// Writes a line for each object that is a font.
+fn dump_fonts(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
+    let f = try { PdfFile.open(move data)? } catch { e => {
+        std.sys.Stdio.eprintln("$e")
+        return
+    } }
+    let size = f.raw(.Dict(f.trailer), b"Size").as_int() ?? 0
+    let d = DocumentFonts.new()
+    let took: u64 = 0
+    for n in 1..std.num.clamp(size, 1, 4_194_304).to_u32() {
+        let .Ok(v) = try f.object(n) else { continue }
+        if !v.is_dict() || !f.store.is_name(f.raw(v, b"Type"), b"Font") { continue }
+        // one inside a Type0 font
+        if !f.raw(v, b"CIDSystemInfo").is_null() { continue }
+        let start = std.sys.Clock.now()
+        let line = try { d.line_of(mut f, n)? } catch { e => FontLine {
+            object: n, refusal: .Some("$e"), two_bytes: false, base_name: "", kind: std.text.from_utf8_lossy(f.store.bytes_of(f.raw(v, b"Subtype"))), flags: 0, weight: 0, embedded: false
+            ascent: 0, descent: 0, line_top: 0, line_bottom: 0, encoding: "", has_to_unicode: false, space: .None, program: .None, codes: []
+        } }
+        took += std.sys.Clock.now() - start
+        try { std.sys.Stdio.write_out("${std.json.encode(line)}\n")? } catch { e => fail io_failed(e) }
+    }
+    std.sys.Stdio.eprintln("fonts: ${millis(took)} ms")
+}

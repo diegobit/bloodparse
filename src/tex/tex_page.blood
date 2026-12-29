@@ -7,8 +7,15 @@ namespace bloodparse;
 pub fn page_formulas(p: PageSource, table: FontTable, rules: Option<Vec<TexRule>>) -> Vec<MathSpan> needs { Pdfium, GlyphShapes } {
     // most pages have no math font: ask before reading any glyph
     if !has_tex_font(p, table) { return [] }
-    let all = if rules is .Some(r) { r.clone() } else { page_paths(p.page, p.geometry, true).rules }
-    for r in image_rules(p.page, p.geometry.height) { all.push(r) }
+    let all: Vec<TexRule> = []
+    if rules is .Some(r) { all = r.clone() }
+    match p.from {
+        .Pdfium(page, _) => {
+            if rules.is_none() { all = page_paths(page, p.geometry, true).rules }
+            for r in image_rules(page, p.geometry.height) { all.push(r) }
+        }
+        .Own(o) => { for r in o.image_rules { all.push(r) } }
+    }
     let spans = page_math(read_tex_chars(p), all, p.geometry.width, p.geometry.height) ?? []
     spans.retain { s => s.has_structure() }
     spans
@@ -28,9 +35,9 @@ pub fn MathSpan.to_item(s: MathSpan) -> TextItem {
 }
 
 /// The font's name as the PDF has it, or else as the text page gives it for character `i`.
-priv fn tex_font_of(f: PdfFont, text: TextH, i: u64) -> TexFont needs { Pdfium } {
+priv fn tex_font_of(f: PdfFont, from: LetterSource, i: u64) -> TexFont needs { Pdfium } {
     if f.base_name is .Some(name) { return TexFont.of(name) }
-    if read_font_info(text, i.to_i32()).name is .Some(name) { TexFont.of(name) } else { TexFont {} }
+    if from.shown_font_name(i) is .Some(name) { TexFont.of(name) } else { TexFont {} }
 }
 
 priv fn has_tex_font(p: PageSource, table: FontTable) -> bool needs { Pdfium } {
@@ -40,7 +47,7 @@ priv fn has_tex_font(p: PageSource, table: FontTable) -> bool needs { Pdfium } {
         if p.fonts[i] == last { continue }
         last = p.fonts[i]
         let .Some(at) = last else { continue }
-        if seen.insert(at) && tex_font_of(table.fonts[at], p.text, i).marks_tex() { return true }
+        if seen.insert(at) && tex_font_of(table.fonts[at], p.from, i).marks_tex() { return true }
     }
     false
 }
@@ -67,7 +74,7 @@ priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { Pdfium, GlyphShape
     let out: Vec<TexChar> = []
     // Not the table the text is read with. Fonts with a garbage Unicode map are read through their
     // glyphs there; here the map is taken as it is.
-    let table = FontTable {}
+    let table = p.from.font_table()
     let fonts: Map<u64, TexFont> = Map.new()
     // by text object, from its first character
     let sizes: Map<u64, f32> = Map.new()
@@ -75,33 +82,31 @@ priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { Pdfium, GlyphShape
     for i in 0..p.chars.len() {
         let raw = p.chars[i]
         if raw.is_generated() || raw.render_mode == 3 || p.hidden.contains(i) { continue }
-        let angle = adjust_angle_for_rotation(Pdfium.char_angle(p.text, i.to_i32()).max(0.0), p.geometry.rotation)
+        let angle = adjust_angle_for_rotation(p.from.angle(i).max(0.0), p.geometry.rotation)
         if angle > 0.01 && angle < 2.0 * std.f32.PI - 0.01 { continue }
-        let at = table.of_char(p.text, i.to_i32(), raw.object)
+        let at = p.from.font_of(mut table, i, raw.object)
         let font = TexFont {}
         if at is .Some(f) {
             if fonts.lookup(f) is .Some(known) { font = known } else {
-                font = tex_font_of(table.fonts[f], p.text, i)
+                font = tex_font_of(table.fonts[f], p.from, i)
                 fonts.insert(f, font)
             }
         }
         let size: f32 = 0.0
         if sizes.lookup(raw.object) is .Some(known) { size = known } else {
-            let m = Matrix {}
-            let scale: f32 = if Pdfium.char_matrix(p.text, i.to_i32(), mut m) != 0 { decompose_scale(m).1 } else { 1.0 }
-            size = Pdfium.char_font_size(p.text, i.to_i32()).to_f32() * scale
+            let scale: f32 = if p.from.matrix(i) is .Some(m) { decompose_scale(m).1 } else { 1.0 }
+            size = p.from.font_size(i) * scale
             sizes.insert(raw.object, size)
         }
         let .Some(text) = read_tex_text(mut table, mut names, at, font, raw) else { continue }
-        let (x, y) = (0f64, 0f64)
-        if Pdfium.char_origin(p.text, i.to_i32(), mut x, mut y) == 0 { continue }
+        let .Some((x, y)) = p.from.origin(i) else { continue }
         let loose = p.geometry.view.bounds(raw.loose)
         out.push(TexChar {
             index: i
             text
             font
             size: if size > 0.0 { size } else { loose.bottom - loose.top }
-            baseline: p.geometry.view.apply(x.to_f32(), y.to_f32()).1
+            baseline: p.geometry.view.apply(x, y).1
             loose
             ink: p.geometry.view.bounds(raw.ink())
         })
@@ -115,10 +120,10 @@ priv fn read_tex_text(
     mut table: FontTable, mut names: Map<(u64, u32), Option<u32>>, at: Option<u64>, font: TexFont, raw: RawChar,
 ) -> Option<TexText> needs { Pdfium, GlyphShapes } {
     if font.needs_codes() { return .Some(.Code(raw.code)) }
-    if at is .Some(f) && Pdfium.font_has_unicode(table.fonts[f].handle) == 0 {
+    if at is .Some(f) && !table.fonts[f].glyphs.has_unicode() {
         let c: Option<u32> = .None
         if names.lookup((f, raw.code)) is .Some(known) { c = known } else {
-            if read_glyph_name(table.fonts[f].handle, raw.code) is .Some(name) && resolve_glyph_name(name) is .Some(s) {
+            if table.fonts[f].glyphs.name(raw.code) is .Some(name) && resolve_glyph_name(name) is .Some(s) {
                 let cs = to_chars(s)
                 if cs.len() == 1 && !is_control(cs[0]) { c = .Some(cs[0]) }
             }

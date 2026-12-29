@@ -1,0 +1,166 @@
+/// Whether PDFium draws a shading of the file: what it asks of the colour space and the functions before.
+/// Ported from PDFium's cpdf_shadingpattern.cpp, cpdf_function.cpp and cpdf_colorspace.cpp.
+///
+/// `None` and false stand for what PDFium takes for nothing, and also for what isn't clear here.
+namespace bloodparse;
+
+/// How many functions a shading may have, those inside others too.
+priv const MOST_SHADING_FUNCTIONS: u64 = 4096
+priv const DEEPEST_SHADING_FUNCTION: u64 = 8
+
+/// What is known of a colour space without its colours.
+@derive(Copy)
+struct SpaceFacts {
+    /// How many numbers a colour has.
+    parts: u64
+    /// It stands on another one, so none of inks may stand on it.
+    is_special: bool = false
+    is_indexed: bool = false
+}
+
+/// How many numbers a colour of the plain space with a name has, by its long or short name.
+fn device_parts(name: [u8]) -> Option<u64> {
+    if std.bytes.eq(name, b"G") || std.bytes.eq(name, b"DeviceGray") { return .Some(1) }
+    if std.bytes.eq(name, b"RGB") || std.bytes.eq(name, b"DeviceRGB") { return .Some(3) }
+    if std.bytes.eq(name, b"CMYK") || std.bytes.eq(name, b"DeviceCMYK") { return .Some(4) }
+    .None
+}
+
+/// What PDFium's `GetColorSpace` finds in `space`.
+fn PdfFile.space_facts(mut f: PdfFile, space: PdfValue) -> Option<SpaceFacts> fails { Refusal } {
+    let v = space
+    // a list of one name is that name
+    for _ in 0..4 {
+        if list_len(v) != 1 { break }
+        v = f.item(v, 0)?
+    }
+    if v.is_name() { return .Some(SpaceFacts { parts: device_parts(f.store.bytes_of(v))? }) }
+    if list_len(v) < 2 { return .None }
+    let name = f.item(v, 0)?
+    if !name.is_name() { return .None }
+    let kind = f.store.bytes_of(name).to_vec()
+    let second = f.item(v, 1)?
+    if std.bytes.eq(kind, b"ICCBased") {
+        let n = f.int(second, b"N")?
+        return if second.is_stream() && n is 1 | 3 | 4 { .Some(SpaceFacts { parts: n.to_u64() }) } else { .None }
+    }
+    if std.bytes.eq(kind, b"CalGray") { return if f.has_white(second)? { .Some(SpaceFacts { parts: 1 }) } else { .None } }
+    if std.bytes.eq(kind, b"CalRGB") || std.bytes.eq(kind, b"Lab") {
+        return if f.has_white(second)? { .Some(SpaceFacts { parts: 3 }) } else { .None }
+    }
+    if std.bytes.eq(kind, b"Separation") {
+        if f.store.is_name(second, b"None") { return .Some(SpaceFacts { parts: 1, is_special: true }) }
+        let _ = f.space_below(v, 2)?
+        return .Some(SpaceFacts { parts: 1, is_special: true })
+    }
+    if std.bytes.eq(kind, b"DeviceN") {
+        let below = f.space_below(v, 2)?
+        let left = MOST_SHADING_FUNCTIONS
+        let shape = f.function_shape(f.item(v, 3)?, 0, mut left)?
+        let .Some(s) = shape else { return .None }
+        if list_len(second) == 0 || s.1 < below { return .None }
+        return .Some(SpaceFacts { parts: list_len(second), is_special: true })
+    }
+    if std.bytes.eq(kind, b"Indexed") {
+        if f.item(v, 3)?.is_null() { return .None }
+        let _ = f.space_below(v, 1)?
+        return .Some(SpaceFacts { parts: 1, is_special: true, is_indexed: true })
+    }
+    .None
+}
+
+/// How many numbers a colour has of the space that `v` says at place `i` that it stands on. One that isn't plain is refused.
+priv fn PdfFile.space_below(mut f: PdfFile, v: PdfValue, i: u64) -> u64 fails { Refusal } {
+    let below = f.item(v, i)?
+    // looked at first, so that no space leads into itself
+    let kind = f.item(below, 0)?
+    for name in ["Separation", "DeviceN", "Indexed", "Pattern"] {
+        if f.store.is_name(kind, std.bytes.of_str(name)) { fail .Color }
+    }
+    if list_len(below) == 1 && !kind.is_name() { fail .Color }
+    let .Some(s) = f.space_facts(below)? else { fail .Color }
+    s.parts
+}
+
+/// PDFium's `GetWhitePoint`.
+fn PdfFile.has_white(mut f: PdfFile, settings: PdfValue) -> bool fails { Refusal } {
+    if !settings.is_dict() { return false }
+    let white = f.get(settings, b"WhitePoint")?
+    if list_len(white) != 3 { return false }
+    let (x, y, z) = (f.item(white, 0)?.as_float() ?? 0.0, f.item(white, 1)?.as_float() ?? 0.0, f.item(white, 2)?.as_float() ?? 0.0)
+    x > 0.0 && y == 1.0 && z > 0.0
+}
+
+/// How many numbers the function `v` takes and gives, `None` if PDFium might not take it.
+priv fn PdfFile.function_shape(mut f: PdfFile, v: PdfValue, depth: u64, mut left: u64) -> Option<(u64, u64)> fails { Refusal } {
+    if left == 0 { fail .TooLarge }
+    left -= 1
+    if !v.has_dict() || depth > DEEPEST_SHADING_FUNCTION { return .None }
+    let inputs = list_len(f.get(v, b"Domain")?) / 2
+    let outputs = list_len(f.get(v, b"Range")?) / 2
+    if inputs == 0 { return .None }
+    match f.int(v, b"FunctionType")? {
+        0 => if v.is_stream() && outputs > 0 && f.has_samples(v, inputs, outputs)? { .Some((inputs, outputs)) } else { .None }
+        2 => {
+            // PDFium takes none behind a reference
+            if !f.look(v, b"N")?.is_number() { return .None }
+            if outputs == 0 { outputs = std.num.max(list_len(f.get(v, b"C0")?), 1) }
+            .Some((inputs, outputs * inputs))
+        }
+        3 => {
+            let parts = f.get(v, b"Functions")?
+            let n = list_len(parts)
+            let bounds = f.get(v, b"Bounds")?
+            if inputs != 1 || n == 0 || !bounds.is_list() || list_len(bounds) + 1 < n || list_len(f.get(v, b"Encode")?) < n * 2 { return .None }
+            let given: u64 = 0
+            for i in 0..n {
+                let part = f.item(parts, i)?
+                let .Some((a, b)) = f.function_shape(part, depth + 1, mut left)? else { return .None }
+                if a != 1 || b == 0 || (i > 0 && b != given) { return .None }
+                given = b
+            }
+            .Some((1, given))
+        }
+        4 => if v.is_stream() && outputs > 0 && f.is_program(v)? { .Some((inputs, outputs)) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether the stream `v` has all the samples that it says.
+priv fn PdfFile.has_samples(mut f: PdfFile, v: PdfValue, inputs: u64, outputs: u64) -> bool fails { Refusal } {
+    let bits = f.int(v, b"BitsPerSample")?
+    if !(bits is 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32) || outputs > 65536 { return false }
+    let sizes = f.get(v, b"Size")?
+    let total = bits.to_u64() * outputs
+    for i in 0..inputs {
+        let n = whole_of(f.item(sizes, i)?)
+        if n <= 0 { return false }
+        total *= n.to_u64()
+        // PDFium counts in 32 bits
+        if total > 0xFFFFFFF0 { return false }
+    }
+    f.unpack(v)?.len() >= (total + 7) / 8
+}
+
+/// Whether PDFium draws the shading `v` and it fills all that the clip leaves.
+fn PdfFile.is_plain_shading(mut f: PdfFile, v: PdfValue) -> bool fails { Refusal } {
+    let kind = f.int(v, b"ShadingType")?
+    // of the others the box is that of what they draw
+    if kind < 1 || kind > 3 || !v.is_dict() { return false }
+    let .Some(space) = f.space_facts(f.get(v, b"ColorSpace")?)? else { return false }
+    if space.is_indexed { return false }
+    let function = f.get(v, b"Function")?
+    // PDFium looks at no more than four
+    let count = if function.is_list() { std.num.min(list_len(function), 4) } else { 1 }
+    let inputs: u64 = if kind == 1 { 2 } else { 1 }
+    let left = MOST_SHADING_FUNCTIONS
+    // one function that gives all numbers of a colour, or one for each
+    let outputs = if count == 1 { space.parts } else { 1 }
+    if count != 1 && count != space.parts { return false }
+    for i in 0..count {
+        let one = if function.is_list() { f.item(function, i)? } else { function }
+        let (a, b) = f.function_shape(one, 0, mut left)? ?? (0, 0)
+        if a != inputs || b != outputs { return false }
+    }
+    true
+}

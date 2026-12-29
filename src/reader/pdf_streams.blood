@@ -1,0 +1,245 @@
+/// Unpacks the streams of a PDF file for our own reader. One that is cut off gives what PDFium gets out of it, and any other
+/// that is damaged is a `Refusal`.
+namespace bloodparse;
+
+/// A filter with what its parameters say.
+@derive(Copy)
+pub struct StreamFilter {
+    kind: FilterKind
+    predictor: i32 = 1
+    colors: i32 = 1
+    bits: i32 = 8
+    columns: i32 = 1
+    early_change: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterKind { Flate, Lzw, Ascii85, Hexadecimal, RunLength }
+
+/// Which filter a name in the file stands for. Those of pictures aren't unpacked here.
+fn filter_kind(name: [u8]) -> Option<FilterKind> {
+    if std.bytes.eq(name, b"FlateDecode") || std.bytes.eq(name, b"Fl") { return .Some(.Flate) }
+    if std.bytes.eq(name, b"LZWDecode") || std.bytes.eq(name, b"LZW") { return .Some(.Lzw) }
+    if std.bytes.eq(name, b"ASCII85Decode") || std.bytes.eq(name, b"A85") { return .Some(.Ascii85) }
+    if std.bytes.eq(name, b"ASCIIHexDecode") || std.bytes.eq(name, b"AHx") { return .Some(.Hexadecimal) }
+    if std.bytes.eq(name, b"RunLengthDecode") || std.bytes.eq(name, b"RL") { return .Some(.RunLength) }
+    .None
+}
+
+/// Adds what the stream `d` holds, packed with `f`, to the empty `out`, which may get `most` bytes.
+fn unpack_stream(d: [u8], f: StreamFilter, most: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) fails { Refusal } {
+    match f.kind {
+        .Flate => unpack_flate(d, most, mut scratch, mut out)?
+        .Lzw => unpack_lzw_stream(d, f.early_change, most, mut out)?
+        .Ascii85 => unpack_ascii85(d, most, mut out)?
+        .Hexadecimal => unpack_hexadecimal(d, most, mut out)?
+        .RunLength => unpack_run_length(d, most, mut out)?
+    }
+    if f.kind is .Flate | .Lzw { undo_predictor(f, mut out)? }
+}
+
+priv fn unpack_flate(d: [u8], most: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) fails { Refusal } {
+    if d.len() < 2 { return }
+    // PDFium minds neither a wrong checksum at the end nor a header that names a smaller window than is used, so only the rest
+    // of the header is looked at
+    if d[0] & 15 != 8 || d[0] > 0x78 || d[1] & 32 != 0 || (d[0].to_u32() * 256 + d[1].to_u32()) % 31 != 0 { fail .Damaged }
+    let options = std.compress.deflate.Options { max_out: most, size_hint: std.num.min(d.len() * 4, most) }
+    let end = try std.compress.deflate.inflate_prefix_with_scratch_into(d[2..], options, 32768, mut scratch, mut out)
+    match end {
+        // what came before the stream was cut off counts for PDFium too
+        .Ok(.Complete { .. }) | .Ok(.NeedInput { .. }) => {}
+        .Ok(.PrefixReached { .. }) | .Err(.OutputTooLarge) | .Err(.BlockLimit) => fail .TooLarge
+        _ => fail .Damaged
+    }
+}
+
+priv const FIRST_LZW_STRING: u64 = 258
+/// The longest text of one LZW code that PDFium unpacks.
+priv const LONGEST_LZW_STRING: u32 = 4000
+
+/// The texts that LZW codes stand for: each is another with a byte behind it.
+priv struct LzwStrings {
+    before: Vec<u32> = []
+    last: Vec<u8> = []
+    len: Vec<u32> = []
+}
+
+priv fn unpack_lzw_stream(d: [u8], early_change: bool, most: u64, mut out: Vec<u8>) fails { Refusal } {
+    let early: u64 = if early_change { 1 } else { 0 }
+    let s = LzwStrings {}
+    let width: u64 = 9
+    let bits: u64 = 0
+    let held: u64 = 0
+    let i: u64 = 0
+    // the code before, and the first byte of its text
+    let before: Option<u32> = .None
+    let first: u8 = 0
+    loop {
+        while held < width && i < d.len() {
+            bits = (bits << 8 | d[i].to_u64()) & 0xFFFFFFFF
+            held += 8
+            i += 1
+        }
+        if held < width { break }
+        held -= width
+        let code = bits >> held & ((1 << width) - 1)
+        if code == 256 {
+            width = 9
+            s.before.clear()
+            s.last.clear()
+            s.len.clear()
+            before = .None
+            continue
+        }
+        if code == 257 { break }
+        let start = out.len()
+        if code < 256 {
+            first = code.to_u8()
+            out.push(first)
+        } else {
+            let .Some(b) = before else { fail .Damaged }
+            let k = code - FIRST_LZW_STRING
+            if k > s.last.len() { fail .Damaged }
+            // a code that is only made by this very text: the one before, with its first byte again
+            let is_next = k == s.last.len()
+            let c = if is_next { b } else { code.to_u32() }
+            let len = (if c < 256 { 1 } else { s.len[c.to_u64() - FIRST_LZW_STRING] }) + (if is_next { 1 } else { 0 })
+            if len >= LONGEST_LZW_STRING { fail .TooLarge }
+            if start + len.to_u64() > most { fail .TooLarge }
+            out.resize_u8(start + len.to_u64(), 0)
+            let at = start + len.to_u64()
+            if is_next {
+                at -= 1
+                out[at] = first
+            }
+            while c >= 256 {
+                at -= 1
+                out[at] = s.last[c.to_u64() - FIRST_LZW_STRING]
+                c = s.before[c.to_u64() - FIRST_LZW_STRING]
+            }
+            out[start] = c.to_u8()
+            first = c.to_u8()
+        }
+        if out.len() > most { fail .TooLarge }
+        if before is .Some(b) && s.last.len() + early < 4094 {
+            s.before.push(b)
+            s.last.push(first)
+            s.len.push(1 + if b < 256 { 1 } else { s.len[b.to_u64() - FIRST_LZW_STRING] })
+            let n = s.last.len() + early
+            if n == 512 - FIRST_LZW_STRING { width = 10 }
+            if n == 1024 - FIRST_LZW_STRING { width = 11 }
+            if n == 2048 - FIRST_LZW_STRING { width = 12 }
+        }
+        before = .Some(code.to_u32())
+    }
+}
+
+@overflow(wrap)
+priv fn unpack_ascii85(d: [u8], most: u64, mut out: Vec<u8>) fails { Refusal } {
+    let sum: u32 = 0
+    let n: u64 = 0
+    for c in d {
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { continue }
+        // the end, which is `~>`, or something wrong, after which PDFium reads no more
+        if (c < '!' || c > 'u') && c != 'z' { break }
+        if out.len() + 4 > most { fail .TooLarge }
+        if c == 'z' {
+            if n > 0 { fail .Damaged }
+            out.push_bytes(b"\0\0\0\0")
+            continue
+        }
+        sum = sum * 85 + (c - '!').to_u32()
+        n += 1
+        if n == 5 {
+            for k in 0..4 { out.push((sum >> (24 - 8 * k.to_u32())).to_u8()) }
+            sum = 0
+            n = 0
+        }
+    }
+    if n > 0 {
+        for _ in n..5 { sum = sum * 85 + 84 }
+        for k in 0..n - 1 { out.push((sum >> (24 - 8 * k.to_u32())).to_u8()) }
+    }
+}
+
+priv fn unpack_hexadecimal(d: [u8], most: u64, mut out: Vec<u8>) fails { Refusal } {
+    if d.len() / 2 > most { fail .TooLarge }
+    if std.bytes.find_byte(d, 0, d.len(), '>') < d.len() {
+        let _ = read_hex_text(d, 0, mut out)?
+        return
+    }
+    let whole = d.to_vec()
+    whole.push('>')
+    let _ = read_hex_text(whole, 0, mut out)?
+}
+
+priv fn unpack_run_length(d: [u8], most: u64, mut out: Vec<u8>) fails { Refusal } {
+    let i: u64 = 0
+    while i < d.len() && d[i] != 128 {
+        let n = d[i].to_u64()
+        if n < 128 {
+            if i + n + 2 > d.len() { fail .Damaged }
+            out.push_bytes(d[i + 1..i + n + 2])
+            i += n + 2
+        } else {
+            if i + 1 >= d.len() { fail .Damaged }
+            out.resize_u8(out.len() + 257 - n, d[i + 1])
+            i += 2
+        }
+        if out.len() > most || out.len() >= LARGEST_RUN_LENGTH { fail .TooLarge }
+    }
+}
+
+/// PDFium doesn't unpack a longer one.
+priv const LARGEST_RUN_LENGTH: u64 = 20 * 1024 * 1024
+
+/// Undoes what makes rows of numbers easier to pack: each byte stored as the difference from those before and above it.
+priv fn undo_predictor(f: StreamFilter, mut out: Vec<u8>) fails { Refusal } {
+    if f.predictor != 2 && f.predictor < 10 || out.is_empty() { return }
+    if f.colors < 1 || f.colors > 32 || f.columns < 1 || f.columns > 1_000_000 { fail .Filter }
+    if !(f.bits is 1 | 2 | 4 | 8 | 16) { fail .Filter }
+    let pixel_bits = (f.colors * f.bits).to_u64()
+    let step = (pixel_bits + 7) / 8
+    let row = (pixel_bits * f.columns.to_u64() + 7) / 8
+    if f.predictor == 2 {
+        if f.bits != 8 || out.len() % row != 0 { fail .Filter }
+        for i in 0..out.len() {
+            if i % row >= step { out[i] = out[i].wrapping_add(out[i - step]) }
+        }
+        return
+    }
+    // rows move up as the byte in front of each is taken out. The last may be cut off
+    let rows = (out.len() + row) / (row + 1)
+    let kept = out.len() - rows
+    for r in 0..rows {
+        let from = r * (row + 1) + 1
+        let to = r * row
+        let kind = out[from - 1]
+        for x in 0..std.num.min(row, out.len() - from) {
+            let left: u8 = if x >= step { out[to + x - step] } else { 0 }
+            let up: u8 = if r > 0 { out[to + x - row] } else { 0 }
+            let guess: u8 = match kind {
+                0 => 0
+                1 => left
+                2 => up
+                3 => ((left.to_u32() + up.to_u32()) / 2).to_u8()
+                4 => {
+                    let corner: u8 = if r > 0 && x >= step { out[to + x - row - step] } else { 0 }
+                    nearest_neighbour(left, up, corner)
+                }
+                _ => 0
+            }
+            out[to + x] = out[from + x].wrapping_add(guess)
+        }
+    }
+    out.truncate(kept)
+}
+
+/// The one of three neighbours that is closest to left + up - corner, by the rule of the PNG format.
+priv fn nearest_neighbour(left: u8, up: u8, corner: u8) -> u8 {
+    let guess = left.to_i32() + up.to_i32() - corner.to_i32()
+    let a = (guess - left.to_i32()).abs()
+    let b = (guess - up.to_i32()).abs()
+    let c = (guess - corner.to_i32()).abs()
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}

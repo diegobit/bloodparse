@@ -358,3 +358,146 @@ test "upside-down text has LiteParse's rotation and font metrics" {
         }
     }
 }
+
+/// Everything a parse finds that our own reader can give, as text.
+priv fn all_found(data: [u8], c: LiteParseConfig) -> str needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let result = match move (try parse_bytes(data, c)) {
+        .Ok(r) => move r
+        .Err(e) => { return "error: ${e.message()}" }
+    }
+    // PDFium has the angle from the C library, whose last digits aren't the same everywhere
+    for p in mut result.pages {
+        for t in mut p.text_items { t.rotation = (t.rotation * 1000.0).round() / 1000.0 }
+    }
+    "${result.creator} ${result.producer}\n${format_json(result, true)}"
+}
+
+const OWN_READER_REFUSES: str = "error: bloodparse's own PDF reader can't read "
+
+/// Configurations of which our own reader can do everything.
+priv fn configs_for_readers() -> Vec<LiteParseConfig> {
+    let signals = plain()
+    signals.include_complexity = true
+    signals.extract_text_metadata = true
+    let words = plain()
+    words.emit_word_boxes = true
+    words.keep_clipped_text = true
+    words.normalize_punctuation = false
+    words.max_pages = 2
+    let markdown = plain()
+    markdown.output_format = .Markdown
+    let blocks = plain()
+    blocks.extract_blocks = true
+    blocks.extract_text_metadata = true
+    [plain(), signals, words, markdown, blocks]
+}
+
+/// The fixtures that our reader leaves to PDFium: one has form fields that show text, the others a shape whose colour is given with
+/// a profile. All others it has to read.
+const LEFT_TO_PDFIUM: [str; 4] = ["filled_acroform", "sample", "sample_rotated_180", "sample_rotated_90cw"]
+
+/// With `.Auto` every fixture is read, and with `.Blood` those that are left to PDFium are an error.
+test "our own reader finds what PDFium finds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let names = [
+            "annotation_text", "diagonal_column", "diagonal_text", "filled_acroform", "negative_font_size", "no_outline", "outline", "page_labels", "receipt_scan"
+            "rotated_map_labels", "sample", "sample_rotated_180", "sample_rotated_90cw", "tex_math_operators", "wrapped_outline_heading_546"
+        ]
+        for name in names {
+            let data = fixture(name)?
+            for c in move configs_for_readers() {
+                let expected = all_found(data, c)
+                c.pdf_reader = .Auto
+                // not in the message of a failure, as it is long
+                let is_same = all_found(data, c) == expected
+                assert "$name $is_same" == "$name true"
+                c.pdf_reader = .Blood
+                let own = all_found(data, c)
+                // whether an annotation shows text is only asked for the signals
+                let is_left = (LEFT_TO_PDFIUM[..].any { n => n == name }) || (name == "annotation_text" && c.include_complexity)
+                let is_right = if is_left { own.starts_with(OWN_READER_REFUSES) } else { own == expected }
+                assert "$name $is_right" == "$name true"
+            }
+        }
+    }
+}
+
+test "with OCR on, our own reader finds what PDFium finds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        // the scan needs OCR, and the others don't
+        for name in ["receipt_scan", "diagonal_column", "sample"] {
+            let data = fixture(name)?
+            let c = LiteParseConfig { quiet: true, include_complexity: true }
+            let expected = all_found(data, c)
+            c.pdf_reader = .Auto
+            assert "$name ${all_found(data, c) == expected}" == "$name true"
+            c.pdf_reader = .Blood
+            let own = all_found(data, c)
+            assert "$name ${if name == "sample" { own.starts_with(OWN_READER_REFUSES) } else { own == expected }}" == "$name true"
+        }
+    }
+}
+
+test "both readers give the same signals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        for name in ["complexity/ocr_signals_1", "complexity/ocr_signals_2", "complexity/ocr_signals_3", "complexity/ocr_signals_4", "complexity/ocr_signals_5", "complexity/ocr_signals_6", "pdf/receipt_scan", "pdf/sample"] {
+            let data = std.sys.Fs.read("fixtures/$name.pdf")?
+            let expected = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true })?, false)
+            let own = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Auto })?, false)
+            assert "$name ${own == expected}" == "$name true"
+            // right-to-left text, and a colour with a profile
+            if name == "complexity/ocr_signals_2" || name == "pdf/sample" { continue }
+            let alone = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Blood })?, false)
+            assert "$name ${alone == expected}" == "$name true"
+        }
+    }
+}
+
+/// The file is only in the memory of the test, where PDFium can't find it.
+test "a PDF with text needs no PDFium, also with OCR on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let data = fixture("diagonal_column")?
+        let c = LiteParseConfig { quiet: true, include_complexity: true }
+        let expected = format_json(parse_bytes(data, c)?, true)
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("only_in_memory.pdf", data)?
+            let with_pdfium = try parse_file("only_in_memory.pdf", c)
+            assert with_pdfium.is_err()
+            for reader in [PdfReader.Auto, PdfReader.Blood] {
+                c.pdf_reader = reader
+                let result = parse_file("only_in_memory.pdf", c)?
+                assert !(result.pages.any { p => p.complexity is .Some(s) && s.needs_ocr })
+                assert "$reader ${format_json(result, true) == expected}" == "$reader true"
+            }
+        }
+    }
+}
+
+test "our own reader says what it can't do when no other may" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let only = plain()
+        only.pdf_reader = .Blood
+        let scan = fixture("receipt_scan")?
+        assert error_of(scan, only) == "no error"
+        let with_annotations = only.clone()
+        with_annotations.extract_annotations = true
+        let with_pictures = only.clone()
+        with_pictures.extract_screenshots = true
+        let refused = "needs PDFium, so pdf_reader can't be blood"
+        assert error_of(scan, with_annotations).contains("extract_annotations $refused")
+        assert error_of(scan, with_pictures).contains("extract_screenshots $refused")
+        let with_model = only.clone()
+        with_model.table_model = .Some("model.bin")
+        assert error_of(scan, with_model).contains("a table model $refused")
+        // a password that the file doesn't need changes nothing
+        let with_password = only.clone()
+        with_password.password = .Some("secret")
+        assert error_of(scan, with_password) == "no error"
+        // the value of a form field is text that isn't on the page
+        let form = error_of(fixture("filled_acroform")?, only)
+        assert "error: $form".starts_with("${OWN_READER_REFUSES}page ")
+        // a page that isn't there is no reason for it to guess
+        assert "error: ${error_of(pdf_with_missing_page(), only)}".starts_with(OWN_READER_REFUSES)
+        assert "error: ${error_of(b"%PDF-1.7\nnothing", only)}".starts_with(OWN_READER_REFUSES)
+    }
+}

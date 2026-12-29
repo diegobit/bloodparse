@@ -1,0 +1,56 @@
+/// The answers here are PDFium's, from FPDFFont_GetFamilyName.
+namespace bloodparse;
+
+priv const TRUETYPE_NAMES: [(str, u64); 5] = [
+    ("Arial,Bold", 5), ("TimesNewRomanPSMT", 8), ("Verdana", GENERIC_SANS_FONT), ("ABCDEF+Arial-BoldMT", 5), ("@Arial", 4)
+]
+
+priv fn chosen(name: [u8], is_truetype: bool, flags: u32) -> Option<u64> {
+    let installed = InstalledFonts.none()
+    chosen_with(name, is_truetype, flags, mut installed)
+}
+
+priv fn chosen_with(name: [u8], is_truetype: bool, flags: u32, mut installed: InstalledFonts) -> Option<u64> {
+    try find_standard_font(name, is_truetype, flags, mut installed)
+}
+
+test "without installed fonts, a name leads to one of PDFium's own" {
+    for i in 0..STANDARD_FONTS.len() { assert chosen(STANDARD_FONTS[i], false, 32) == .Some(i) }
+    for (name, font) in TRUETYPE_NAMES { assert chosen(name, true, 32) == .Some(font) }
+    // Only marked as symbolic does a TrueType font of that name lead to Symbol
+    assert chosen("Symbol", true, 4) == .Some(SYMBOL_FONT)
+    assert chosen("Symbol", true, 32) == .Some(GENERIC_SANS_FONT)
+    assert chosen("Garamond", false, 34) == .Some(GENERIC_SERIF_FONT)
+    assert chosen("MyriadPro-Regular", false, 34) == .Some(GENERIC_SANS_FONT)
+    assert chosen("Helvetica,Foo", false, 34) == .Some(GENERIC_SANS_FONT)
+    assert chosen("Helvetica,BoldItalic", false, 32) == .Some(6)
+}
+
+test "names that aren't sure are refused" {
+    assert chosen("", false, 32) == .None
+    assert chosen(b"Ari\0al", false, 32) == .None
+    // SimSun in GBK, which PDFium reads as a font with two bytes per code if it is TrueType
+    assert chosen([0xCB, 0xCE, 0xCC, 0xE5], true, 32) == .None
+    assert chosen([0xCB, 0xCE, 0xCC, 0xE5], false, 32) == .Some(GENERIC_SANS_FONT)
+}
+
+test "an installed font that could win refuses the name, but not Symbol and ZapfDingbats" {
+    let installed = InstalledFonts { names: [b"Arial".to_vec(), b"OpenSymbol".to_vec(), b"Verdana".to_vec()], was_read: true }
+    assert chosen_with("Helvetica", false, 32, mut installed) == .None
+    assert chosen_with("Arial-BoldMT", true, 32, mut installed) == .Some(5)
+    assert chosen_with("Verdana-Bold", true, 32, mut installed) == .None
+    assert chosen_with("Times-Roman", false, 32, mut installed) == .Some(8)
+    assert chosen_with("Symbol", false, 4, mut installed) == .Some(SYMBOL_FONT)
+    assert chosen_with("Symbol", true, 4, mut installed) == .None
+    assert chosen_with("ZapfDingbats", true, 4, mut installed) == .Some(DINGBATS_FONT)
+    let unsure = InstalledFonts { was_read: true, is_unsure: true }
+    assert chosen_with("Helvetica", false, 32, mut unsure) == .None
+}
+
+test "before the folders have been read only names that need no answer from them are known" {
+    let installed = InstalledFonts {}
+    assert chosen_with("ZapfDingbats", false, 4, mut installed) == .Some(DINGBATS_FONT)
+    assert !installed.is_wanted
+    assert chosen_with("Helvetica", false, 32, mut installed) == .None
+    assert installed.is_wanted
+}

@@ -1,0 +1,69 @@
+/// The forms of a file, kept unpacked for the next page that draws them.
+namespace bloodparse;
+
+/// A form: commands that pages draw like a picture.
+struct KeptForm {
+    stream: u32
+    /// From its space to that of whatever draws it.
+    matrix: Matrix = Matrix {}
+    /// Its box as the file has it, the edges maybe the wrong way round.
+    box: Option<RectF> = .None
+    resources: PdfValue = .Null
+    /// It is mixed with what is below as a whole, so its opacity starts anew.
+    is_group: bool = false
+    commands: Vec<u8> = []
+    /// It is being drawn, and its commands are with whoever does that.
+    is_open: bool = false
+}
+
+pub struct KeptForms {
+    forms: Vec<KeptForm> = []
+    /// The place in `forms` of a stream's form.
+    priv places: Map<u32, u32> = Map.new()
+    /// How many bytes of commands are kept.
+    priv size: u64 = 0
+}
+
+/// The most bytes and forms that are kept.
+priv const MOST_KEPT_COMMANDS: u64 = 64_000_000
+priv const MOST_KEPT_FORMS: u64 = 20_000
+
+/// Reads the form that a stream is, unless it is there. Its place in `kept.forms`.
+fn PdfFile.keep_form(mut f: PdfFile, stream: u32) -> u64 fails { Refusal } {
+    if f.kept.places.get_view(stream) is .Some(i) { return i.to_u64() }
+    if (f.kept.size > MOST_KEPT_COMMANDS || f.kept.forms.len() >= MOST_KEPT_FORMS) && !(f.kept.forms.any { x => x.is_open }) {
+        f.kept = KeptForms {}
+    }
+    let v: PdfValue = .Stream(stream)
+    let form = KeptForm { stream }
+    let m = f.get(v, b"Matrix")?
+    form.matrix = f.matrix_of(m)?.followed_by(Matrix {})
+    let b = f.get(v, b"BBox")?
+    if b.is_list() {
+        let x: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if list_len(b) == 4 {
+            for i in 0..4 { x[i] = f.item(b, i)?.as_float() ?? 0.0 }
+        }
+        form.box = .Some(RectF { left: x[0], bottom: x[1], right: x[2], top: x[3] })
+    }
+    let r = f.get(v, b"Resources")?
+    if r.is_dict() || r.is_stream() { form.resources = r }
+    let group = f.get(v, b"Group")?
+    form.is_group = f.has_text_or_name(group, b"S", b"Transparency")?
+    form.commands = f.unpack(v)?
+    if f.kept.forms.len() >= HIGHEST_FORM_COUNT { fail .TooLarge }
+    f.kept.size += form.commands.len()
+    f.kept.forms.push(move form)
+    let i = f.kept.forms.len() - 1
+    f.kept.places.insert(stream, i.to_u32())
+    i
+}
+
+/// No page has more, even while none can be dropped.
+priv const HIGHEST_FORM_COUNT: u64 = 1_000_000
+
+/// Whether `v` has the text or name `what` for `key`: PDFium's `GetByteStringFor`.
+fn PdfFile.has_text_or_name(mut f: PdfFile, v: PdfValue, key: [u8], what: [u8]) -> bool fails { Refusal } {
+    let x = f.get(v, key)?
+    std.bytes.eq(f.store.bytes_of(x), what)
+}

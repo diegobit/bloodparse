@@ -44,8 +44,9 @@ LiteParse counts in 32-bit numbers and hands them on as they are, so both packag
 
 ## Checked against LiteParse's packages
 `scripts/compare_packages.py --with LITEPARSE` makes about 7,500 calls of LiteParse's packages and of these, and compares
-every field. All give the same but for five made-up PDFs, `made_up_1` and `made_up_2`, and in the layout blocks also
-`made_up_pages`, `made_up_tables` and `borderless_tables`, for which bugs of LiteParse are fixed or tables read better here
+every field. All give the same but for five made-up PDFs, `made_up_1`, `made_up_2`, `made_up_pages`, `made_up_tables` and
+`borderless_tables`, and the Markdown of one made-up page of the caller's, for which bugs of LiteParse are fixed or text and
+tables read better here
 ([DIFFERENCES.md](../DIFFERENCES.md)).
 
 It takes other files too. Of 11,920 calls for the pictures in `fixtures/pictures`, 11,153 give the same. The others are
@@ -76,6 +77,9 @@ link-arg=dynamic_lookup`. If Node can't load the other one ("mis-aligned LINKEDI
 - `officeReader` / `office_reader` and `includeHiddenCells` / `include_hidden_cells` are new. For Markdown and text a
   Word, Excel or PowerPoint file is read without LibreOffice, unless `libreoffice` is asked for. A Word document is one page, and
   each sheet or slide is one, all without a size or text items. The name of a sheet is in `pageLabel` / `page_label`.
+- `pdfReader` / `pdf_reader` is new, and an experiment: `auto` reads PDFs with bloodparse's own reader where it can, and PDFium
+  does the rest. `blood` raises an error for a page or an option that needs PDFium. Pictures for OCR come from PDFium with
+  each. The default is `pdfium`. [docs/usage.md](../docs/usage.md#more-options) says what else needs PDFium.
 - The command that comes with them is the program itself, so it has no `--config` in Node.
 - An option of the wrong type is refused in other words, and so is a number that isn't finite, such as `dpi` infinity,
   which LiteParse takes. JSON has no such numbers. `parsePages` in Node refuses them too.

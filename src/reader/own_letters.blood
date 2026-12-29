@@ -1,0 +1,222 @@
+/// What the layout asks about letters, from what our own reader found: the counterpart of the calls to PDFium in
+/// letter_source.blood and pdf_fonts.blood.
+namespace bloodparse;
+
+/// The letters of a page with the facts of their runs and fonts. `view` is that of the page as it is laid out.
+fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letters: PageLetters, view: Matrix) -> OwnLetters fails { Refusal } {
+    let out = OwnLetters { letters: move letters }
+    // the place of each font of the document in `out.fonts`, once it has one
+    let places: Vec<Option<u64>> = Vec.filled(d.fonts.len(), .None)
+    for run in drawn.runs {
+        // a white line behind white text is no underline, so a wrong colour could change more than itself
+        if run.fill is .Unknown || run.stroke is .Unknown { fail .Color }
+        let f = run.font.to_u64()
+        let at = if places[f] is .Some(known) { known } else {
+            out.fonts.push(d.table_font(run.font)?)
+            places[f] = .Some(out.fonts.len() - 1)
+            out.fonts.len() - 1
+        }
+        let form = drawn.forms[run.form.to_u64()].matrix
+        let matrix = matrix_after(run.matrix, form)
+        out.runs.push(RunFacts { meta: run_meta(run, matrix, out.fonts[at], at, d.facts[f]), matrix, angle: writing_angle(matrix), form })
+    }
+    d.find_widths(mut out, places)?
+    d.look_up_glyphs(drawn, mut out, places)?
+    out.clips = drawn.text_clips()
+    out.spaces = undrawn_spaces(drawn, view)
+    out
+}
+
+/// The width of every code of the page in each of its fonts, whose places in `out.fonts` are `places`.
+priv fn DocumentFonts.find_widths(mut d: DocumentFonts, mut out: OwnLetters, places: Vec<Option<u64>>) fails { Refusal } {
+    let highest: u32 = 0
+    for c in out.letters.chars { highest = std.num.max(highest, c.code) }
+    if highest > 0xFFFF { fail .FontProgram }
+    let codes: Vec<u32> = []
+    // 1 more than the place of each code in `codes`
+    let known: Vec<u32> = Vec.filled(highest.to_u64() + 1, 0)
+    for c in out.letters.chars {
+        let at = c.code.to_u64()
+        if known[at] == 0 {
+            codes.push(c.code)
+            known[at] = codes.len().to_u32()
+        }
+        out.places.push(known[at] - 1)
+    }
+    let fonts: Vec<u32> = Vec.filled(out.fonts.len(), 0)
+    for i in 0..places.len() {
+        if places[i] is .Some(at) { fonts[at] = i.to_u32() }
+    }
+    out.widths = CodeWidths { codes: codes.len() }
+    for font in fonts {
+        for code in codes {
+            // a font whose codes have one byte takes any other for 0
+            let asked = if code > 0xFF && !d.fonts[font.to_u64()].two_bytes { 0 } else { code }
+            d.see(font, asked)?
+            out.widths.widths.push(d.fonts[font.to_u64()].facts(asked).width)
+        }
+    }
+}
+
+/// PDFium's `FPDFText_GetCharAngle`. Its last digit depends on the C library that PDFium runs with: some round it wrongly.
+priv fn writing_angle(m: Matrix) -> f32 {
+    // the zero keeps its sign
+    if m.c == 0.0 && m.a > 0.0 { return m.c }
+    let angle = std.f32.atan2(m.c, m.a)
+    if angle < 0.0 { 2.0 * std.f32.PI + angle } else { angle }
+}
+
+/// The width that `space_width` finds: of code 32, or else of the font's space, for which PDFium takes code 0 if it has none.
+fn DocumentFonts.own_space_width(mut d: DocumentFonts, font: u32) -> i32 fails { Refusal } {
+    let i = font.to_u64()
+    d.see(font, 0x20)?
+    if d.fonts[i].facts(0x20).width > 0 { return d.fonts[i].facts(0x20).width }
+    let space = d.fonts[i].space ?? 0
+    d.see(font, space)?
+    d.fonts[i].facts(space).width
+}
+
+/// The font as `FontTable.of_object` makes it.
+priv fn DocumentFonts.table_font(mut d: DocumentFonts, font: u32) -> PdfFont fails { Refusal } {
+    let space = d.own_space_width(font)?
+    let f: view FontFacts = d.facts[font.to_u64()]
+    let name: Option<str> = .Some(f.base_name.clone())
+    PdfFont {
+        glyphs: .Known(KnownGlyphs { has_unicode: f.has_to_unicode, encoding: f.encoding.clone() })
+        base_name: .Some(f.base_name.clone())
+        kind: f.kind
+        embedded: f.embedded
+        buggy_name: f.embedded && is_buggy_font(f.base_name, f.kind)
+        space_width: if space > 0 { .Some(space.to_f32() / 1000.0) } else { .None }
+        em_metrics: .Some((f.type_ascent.to_f32() / 1000.0, f.type_descent.to_f32() / 1000.0))
+        may_be_symbols: is_symbol_name(name)
+        info: .Some(FontInfo { name, flags: .Some(f.flags), weight: if f.weight > 0 { .Some(f.weight) } else { .None } })
+        decoder: FontDecoder {}
+    }
+}
+
+/// The run's metadata as `read_meta` gives it.
+priv fn run_meta(run: TextRun, matrix: Matrix, font: PdfFont, at: u64, f: FontFacts) -> ObjTextMeta {
+    let sized = run.size > 0.0
+    ObjTextMeta {
+        font_name: font.base_name.clone()
+        font_flags: .Some(f.flags)
+        font_weight: if f.weight > 0 { .Some(f.weight) } else { .None }
+        font_size: run.size
+        font_ascent: if sized { .Some(f.type_ascent.to_f32() * run.size / 1000.0) } else { .None }
+        font_descent: if sized { .Some(f.type_descent.to_f32() * run.size / 1000.0) } else { .None }
+        font_em_metrics: font.em_metrics
+        scale_y: .Some(decompose_scale(matrix).1)
+        font_is_embedded: font.embedded
+        font_name_is_buggy: font.buggy_name
+        may_be_symbols: font.may_be_symbols
+        font: .Some(at)
+        font_space_width: font.space_width
+        fill_color: hex_color(run.fill)
+        stroke_color: hex_color(run.stroke)
+        mcid: if run.mcid >= 0 { .Some(run.mcid) } else { .None }
+    }
+}
+
+priv fn hex_color(c: DrawnColor) -> Option<str> {
+    let .Rgba(v) = c else { return .None }
+    .Some(argb_hex(v >> 24, (v >> 16) & 255, (v >> 8) & 255, v & 255))
+}
+
+/// Finds the names and characters of the glyphs that `FontTable.decode` and `page_formulas` may ask for: those with an odd
+/// character, and all of a font whose characters can't be trusted.
+priv fn DocumentFonts.look_up_glyphs(mut d: DocumentFonts, drawn: DrawnPage, mut out: OwnLetters, places: Vec<Option<u64>>) fails { Refusal } {
+    let trusted: Vec<bool> = []
+    let found: Vec<KnownGlyphs> = []
+    for f in out.fonts {
+        let .Known(k) = f.glyphs else { fail .FontProgram }
+        found.push(k.clone())
+        trusted.push(!f.buggy_name && (k.has_unicode || is_plain_encoding(k.encoding)))
+    }
+    // formulas are read by the names of glyphs where a font has no Unicode map
+    if (out.fonts.any { f => f.base_name is .Some(name) && TexFont.of(name).marks_tex() }) {
+        for i in 0..found.len() {
+            if !found[i].has_unicode { trusted[i] = false }
+        }
+    }
+    if !(trusted.any { t => !t }) && !(out.letters.chars.any { c => c.kind == CHAR_UNMAPPED || is_odd_char(c.unicode) }) { return }
+    let fonts: Vec<Option<u64>> = []
+    for c in out.letters.chars { fonts.push(if c.object == 0 { .None } else { out.runs[c.object - 1].meta.font }) }
+    let garbage = garbage_fonts(out.letters.chars, fonts)
+    for i in 0..fonts.len() {
+        let .Some(at) = fonts[i] else { continue }
+        let c = out.letters.chars[i]
+        if trusted[at] && c.kind != CHAR_UNMAPPED && !is_odd_char(c.unicode) && !garbage.contains(at) { continue }
+        if !found[at].seen.insert(c.code) { continue }
+        let font = drawn.runs[c.object - 1].font
+        if d.glyph_name(font, c.code) is .Some(name) { found[at].names.insert(c.code, name) }
+        if d.glyph_char(font, c.code) is .Some(u) { found[at].chars.insert(c.code, u) }
+    }
+    for at in 0..out.fonts.len() { out.fonts[at].glyphs = .Known(std.mem.take(mut found[at])) }
+}
+
+/// The spaces that PDFium leaves out of the page's text: what `read_dropped_spaces` finds. Runs in forms don't count there.
+priv fn undrawn_spaces(drawn: DrawnPage, view: Matrix) -> DroppedSpaces {
+    let out = DroppedSpaces { read: true }
+    for i in 0..drawn.runs.len() {
+        let run = drawn.runs[i]
+        if run.form != 0 { continue }
+        out.order.insert(i + 1, i)
+        let b = run.bounds
+        if b.width().abs() >= 0.01 || b.tall() >= 0.01 || run.count == 0 { continue }
+        // one that stands for something else, such as a soft hyphen or a thin space, ends no word
+        if run.mark != 0 {
+            let text = drawn.marks[run.mark.to_u64() - 1].text
+            if text != 0 && !drawn.actual_texts[text.to_u64() - 1].is_blank { continue }
+        }
+        let (x, y) = view.apply(b.left, b.bottom)
+        out.spaces.push(DroppedSpace { x, y, index: i })
+    }
+    out
+}
+
+/// What clips leave of a form, for what is in it.
+@derive(Copy)
+priv struct FormClip { is_known: bool = false, bounds: Option<RectF> = .None, matrix: Matrix = Matrix {} }
+
+/// The clips of the page's text as `text_clips` finds them, by the runs' numbers as `RawChar.object` has them.
+priv fn DrawnPage.text_clips(p: DrawnPage) -> ObjectClips {
+    let out = ObjectClips {}
+    if p.paths.clips.len() <= 1 { return out }
+    // each after the form it is in
+    let forms: Vec<FormClip> = [FormClip { is_known: true }]
+    for i in 1..p.forms.len() {
+        let f: view DrawnForm = p.forms[i]
+        let clip = FormClip {}
+        if f.form.to_u64() < i {
+            let outer = forms[f.form.to_u64()]
+            clip.matrix = compose(outer.matrix, f.own_matrix)
+            if outer.is_known && is_valid_matrix(clip.matrix) && p.paths.narrowed_by(outer, f.clip) is .Some(b) {
+                clip.is_known = true
+                clip.bounds = b
+            }
+        }
+        forms.push(clip)
+    }
+    // the runs under one clip mostly follow each other
+    let last: Option<(u32, u32)> = .None
+    let bounds: Option<Option<RectF>> = .None
+    for i in 0..p.runs.len() {
+        let run = p.runs[i]
+        if last != .Some((run.form, run.clip)) {
+            last = .Some((run.form, run.clip))
+            let form = forms[run.form.to_u64()]
+            bounds = if form.is_known { p.paths.narrowed_by(form, run.clip) } else { .None }
+        }
+        let .Some(shown) = bounds else { continue }
+        let _ = out.known.insert(i + 1)
+        if shown is .Some(b) { out.bounds.insert(i + 1, b) }
+    }
+    out
+}
+
+/// What shows of something in `form` that is under `clip` too.
+priv fn DrawnPaths.narrowed_by(d: DrawnPaths, form: FormClip, clip: u32) -> Option<Option<RectF>> {
+    if clip == 0 { return .Some(form.bounds) }
+    narrowed(form.bounds, d.clip_paths(clip)?, form.matrix)
+}

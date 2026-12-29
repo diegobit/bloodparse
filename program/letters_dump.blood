@@ -1,0 +1,345 @@
+/// Whether our own PDF reader gives the same characters as PDFium, and how long both take, for `scripts/compare_readers.py`.
+///
+/// Every field of every character has to be the same, bit for bit. Only the text object is compared by which characters
+/// share it, as PDFium's is an address. What else a parse asks of them and of their fonts is in font_answers.blood.
+namespace bloodparse;
+
+@derive(std.Json)
+struct LetterDifference {
+    /// The place of the character on the page.
+    index: u64
+    field: str
+    ours: str
+    pdfium: str
+    /// PDFium's text around it.
+    around: str
+}
+
+/// What is said of each page.
+@derive(std.Json)
+struct LettersPageLine {
+    page: u64
+    /// `same`, `differs`, or `left` to PDFium.
+    state: str
+    /// Why it was left.
+    reason: Option<str>
+    /// How many characters PDFium finds.
+    chars: u64
+    differences: Vec<LetterDifference>
+    /// What is wrong with the size, the rotation or the commands of the page, also if it was left.
+    layer: Option<str>
+}
+
+/// What is said of the file, after its pages. Times are in milliseconds.
+@derive(std.Json)
+struct LettersFileLine {
+    /// Why our reader left the whole file.
+    reason: Option<str>
+    /// How many pages both find. `None` if a reader doesn't open it.
+    pages: Option<u64>
+    pdfium_pages: Option<u64>
+    /// Why it differs, though no page does.
+    problem: Option<str>
+    open_ms: f64
+    pdfium_open_ms: f64
+    /// Of the pages that our reader reads.
+    pages_ms: f64
+    pdfium_pages_ms: f64
+    /// Of all pages, those that our reader leaves too.
+    all_ms: f64
+    pdfium_all_ms: f64
+    /// The time of `pages_ms` with opening the file, the middle one of several more rounds.
+    warm_ms: Option<f64>
+    pdfium_warm_ms: Option<f64>
+}
+
+/// How many differences of a page are written.
+priv const SHOWN_DIFFERENCES: u64 = 5
+
+/// Two readers' numbers for the text objects of a page, each with its counterpart.
+priv struct ObjectPairs {
+    theirs: Map<u64, u64> = Map.new()
+    ours: Map<u64, u64> = Map.new()
+}
+
+/// Whether the two stand for the same text object, going by the characters before.
+priv fn ObjectPairs.agree(mut p: ObjectPairs, ours: u64, theirs: u64) -> bool {
+    if ours == 0 || theirs == 0 { return ours == theirs }
+    let a = p.theirs.lookup(ours)
+    let b = p.ours.lookup(theirs)
+    if a.is_none() && b.is_none() {
+        p.theirs.insert(ours, theirs)
+        p.ours.insert(theirs, ours)
+        return true
+    }
+    a is .Some(x) && x == theirs && b is .Some(y) && y == ours
+}
+
+/// The first differences between the characters of a page, at most one of each character.
+fn letter_differences(ours: PageLetters, pdfium: PageLetters) -> Vec<LetterDifference> {
+    let found: Vec<LetterDifference> = []
+    let pairs = ObjectPairs {}
+    let count = std.num.min(ours.chars.len(), pdfium.chars.len())
+    for i in 0..count {
+        let (a, b) = (ours.chars[i], pdfium.chars[i])
+        let field = ""
+        let (x, y) = ("", "")
+        if a.unicode != b.unicode {
+            field = "unicode"
+            x = "${a.unicode}"
+            y = "${b.unicode}"
+        } else if a.code != b.code {
+            field = "code"
+            x = "${a.code}"
+            y = "${b.code}"
+        } else if a.kind != b.kind {
+            field = "kind"
+            x = "${a.kind}"
+            y = "${b.kind}"
+        } else if a.render_mode != b.render_mode {
+            field = "render_mode"
+            x = "${a.render_mode}"
+            y = "${b.render_mode}"
+        } else if !pairs.agree(a.object, b.object) {
+            field = "object"
+            x = "${a.object}"
+            y = "${b.object}"
+        } else if a.font_size.to_bits() != b.font_size.to_bits() {
+            field = "font_size"
+            x = "${a.font_size}"
+            y = "${b.font_size}"
+        } else if !same_place(ours, pdfium, i) {
+            field = "origin"
+            x = place_text(ours, i)
+            y = place_text(pdfium, i)
+        } else {
+            let mine: [f64; 8] = [a.left, a.right, a.bottom, a.top, a.loose.left.to_f64(), a.loose.top.to_f64(), a.loose.right.to_f64(), a.loose.bottom.to_f64()]
+            let its: [f64; 8] = [b.left, b.right, b.bottom, b.top, b.loose.left.to_f64(), b.loose.top.to_f64(), b.loose.right.to_f64(), b.loose.bottom.to_f64()]
+            for k in 0..8 {
+                if field.is_empty() && mine[k].to_bits() != its[k].to_bits() {
+                    field = BOX_FIELDS[k].clone()
+                    x = "${mine[k]}"
+                    y = "${its[k]}"
+                }
+            }
+        }
+        if field.is_empty() { continue }
+        found.push(LetterDifference { index: i, field, ours: x, pdfium: y, around: text_around(pdfium.chars, i) })
+        if found.len() == SHOWN_DIFFERENCES { return found }
+    }
+    if ours.chars.len() != pdfium.chars.len() {
+        let around = if count < pdfium.chars.len() { text_around(pdfium.chars, count) } else { text_around(ours.chars, count) }
+        found.push(LetterDifference { index: count, field: "count", ours: "${ours.chars.len()}", pdfium: "${pdfium.chars.len()}", around })
+    }
+    found
+}
+
+priv const BOX_FIELDS: [str; 8] = ["left", "right", "bottom", "top", "loose.left", "loose.top", "loose.right", "loose.bottom"]
+
+/// Whether character `i` stands at the same place. One that is made up has none.
+priv fn same_place(ours: PageLetters, pdfium: PageLetters, i: u64) -> bool {
+    if pdfium.chars[i].kind == 1 { return true }
+    if i >= ours.origins.len() || i >= pdfium.origins.len() { return false }
+    let (ax, ay) = ours.origins[i]
+    let (bx, by) = pdfium.origins[i]
+    ax.to_bits() == bx.to_bits() && ay.to_bits() == by.to_bits()
+}
+
+priv fn place_text(p: PageLetters, i: u64) -> str {
+    if i >= p.origins.len() { return "none" }
+    let (x, y) = p.origins[i]
+    "$x $y"
+}
+
+/// The text up to 15 characters before and behind character `i`.
+fn text_around(chars: Vec<RawChar>, i: u64) -> str {
+    let out = ""
+    let from = i - std.num.min(i, 15)
+    for k in from..std.num.min(chars.len(), i + 16) {
+        let c = chars[k].unicode
+        let is_plain = c >= 32 && c < 0xD800 || c >= 0xE000 && c < 0x110000
+        if is_plain { std.text.push_char(mut out, std.text.Char(c)) } else { out.push("\\u{$c}") }
+    }
+    out
+}
+
+/// The characters of a page that PDFium has loaded.
+fn pdfium_letters(text: TextH) -> PageLetters needs { Pdfium } {
+    let chars = read_chars(text)
+    let origins: Vec<(f32, f32)> = []
+    for i in 0..chars.len() {
+        let (x, y) = (0.0f64, 0.0f64)
+        let _ = Pdfium.char_origin(text, i.to_i32(), mut x, mut y)
+        // PDFium has them as 32-bit floats
+        origins.push((x.to_f32(), y.to_f32()))
+    }
+    PageLetters { chars, origins }
+}
+
+/// The name of a refusal alone.
+priv fn refusal_name(e: Refusal) -> str { "$e".replace("Refusal.", "") }
+
+priv fn milliseconds(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
+
+/// The time in the middle.
+priv fn middle(mut times: Vec<u64>) -> Option<f64> {
+    if times.is_empty() { return .None }
+    times.sort()
+    .Some(milliseconds(times[times.len() / 2]))
+}
+
+/// What our reader and PDFium say differently of a page's size and rotation, or why our reader doesn't have its commands.
+priv fn layer_problem(mut r: OwnReader, i: u64, page: PageH) -> Option<str> needs { Pdfium } {
+    let own = r.pages[i]
+    let b = RectF {}
+    let _ = Pdfium.bounding_box(page, mut b)
+    let a = try { r.file.view_box(own)? } catch { e => return .Some("box: ${refusal_name(e)}") }
+    if a.left.to_bits() != b.left.to_bits() || a.top.to_bits() != b.top.to_bits() || a.right.to_bits() != b.right.to_bits() || a.bottom.to_bits() != b.bottom.to_bits() {
+        return .Some("box: ${a.left} ${a.bottom} ${a.right} ${a.top}, PDFium's ${b.left} ${b.bottom} ${b.right} ${b.top}")
+    }
+    if quarter_turns(own) != Pdfium.rotation(page) { return .Some("rotation: ${quarter_turns(own)}, PDFium's ${Pdfium.rotation(page)}") }
+    let _ = try { r.file.page_commands(own)? } catch {
+        // the page has been read before, and a file may be unpacked only so often
+        Refusal.TooLarge => return .None
+        e => return .Some("commands: ${refusal_name(e)}")
+    }
+    .None
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } fails { CommandError } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+}
+
+/// Reads every page with both and writes a line for each, then one for the file. `rounds` more rounds measure the time.
+fn compare_letters(path: str, rounds: u64) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
+    defer keep(data)
+    let file = LettersFileLine {
+        reason: .None, pages: .None, pdfium_pages: .None, problem: .None, open_ms: 0.0, pdfium_open_ms: 0.0
+        pages_ms: 0.0, pdfium_pages_ms: 0.0, all_ms: 0.0, pdfium_all_ms: 0.0, warm_ms: .None, pdfium_warm_ms: .None
+    }
+    Pdfium.init()
+    let copy = data.clone()
+    let start = std.sys.Clock.now()
+    // one, or none if it left the file
+    let readers: Vec<OwnReader> = []
+    try { readers.push(OwnReader.open(move copy, .None)?) } catch { e => { file.reason = .Some(refusal_name(e)) } }
+    file.open_ms = milliseconds(std.sys.Clock.now() - start)
+    let own_count: u64 = if readers.is_empty() { 0 } else { readers[0].pages.len() }
+    if !readers.is_empty() { file.pages = .Some(own_count) }
+
+    let before = std.sys.Clock.now()
+    let loaded = Pdfium.load(data, .None)
+    file.pdfium_open_ms = milliseconds(std.sys.Clock.now() - before)
+    let .Some(doc) = loaded else {
+        if file.pages.is_some() { file.problem = .Some("PDFium doesn't open it: ${Pdfium.last_error()}") }
+        write_line(std.json.encode(file))?
+        return
+    }
+    defer Pdfium.close(doc)
+    let count = std.num.max(Pdfium.page_count(doc), 0).to_u64()
+    file.pdfium_pages = .Some(count)
+    if file.pages is .Some(n) && n != count { file.problem = .Some("$n pages, PDFium has $count") }
+
+    let read_pages: Vec<u64> = []
+    let programs = ProgramTables {}
+    for i in 0..count {
+        let line = LettersPageLine { page: i + 1, state: "left", reason: file.reason.clone(), chars: 0, differences: [], layer: .None }
+        let ours: Option<(DrawnPage, PageLetters)> = .None
+        let took: u64 = 0
+        if i < own_count {
+            let t = std.sys.Clock.now()
+            try { ours = .Some(readers[0].drawn_letters(i)?) } catch { e => { line.reason = .Some(refusal_name(e)) } }
+            took = std.sys.Clock.now() - t
+            file.all_ms += milliseconds(took)
+        }
+        let t = std.sys.Clock.now()
+        if Pdfium.load_page(doc, i.to_i32()) is .Some(page) {
+            defer Pdfium.close_page(page)
+            if Pdfium.load_text(page) is .Some(text) {
+                defer Pdfium.close_text(text)
+                let theirs = pdfium_letters(text)
+                let its_time = std.sys.Clock.now() - t
+                line.chars = theirs.chars.len()
+                file.pdfium_all_ms += milliseconds(its_time)
+                if ours is .Some((drawn, o)) {
+                    file.pages_ms += milliseconds(took)
+                    file.pdfium_pages_ms += milliseconds(its_time)
+                    read_pages.push(i)
+                    line.differences = letter_differences(o, theirs)
+                    line.state = if line.differences.is_empty() { "same" } else { "differs" }
+                    // more can only be asked about the same characters
+                    if o.chars.len() == theirs.chars.len() {
+                        match try answer_differences(mut readers[0], i, drawn, o, page, text, mut programs) {
+                            .Ok(more) => {
+                                if !more.is_empty() { line.state = "differs" }
+                                for d in more { line.differences.push(d.clone()) }
+                            }
+                            .Err(e) => {
+                                // a parse leaves the page then
+                                if line.state == "same" { line.state = "left" }
+                                line.reason = .Some(refusal_name(e))
+                            }
+                        }
+                    }
+                }
+            } else if ours.is_some() {
+                line.state = "differs"
+                line.reason = .Some("PDFium has no text for it")
+            }
+            if i < own_count { line.layer = layer_problem(mut readers[0], i, page) }
+        } else if ours.is_some() {
+            line.state = "differs"
+            line.reason = .Some("PDFium doesn't load it")
+        }
+        if line.state != "left" && line.layer.is_some() { line.state = "differs" }
+        write_line(std.json.encode(line))?
+    }
+
+    let own_times: Vec<u64> = []
+    let its_times: Vec<u64> = []
+    if !read_pages.is_empty() {
+        for _ in 0..rounds {
+            let copy = data.clone()
+            let t = std.sys.Clock.now()
+            let _ = try read_with_own(move copy, read_pages)
+            own_times.push(std.sys.Clock.now() - t)
+            let t = std.sys.Clock.now()
+            read_with_pdfium(data, read_pages)
+            its_times.push(std.sys.Clock.now() - t)
+        }
+    }
+    file.warm_ms = middle(mut own_times)
+    file.pdfium_warm_ms = middle(mut its_times)
+    write_line(std.json.encode(file))?
+}
+
+/// Reads every page with our reader only, as a parse does.
+fn read_letters_alone(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
+    let r = try { OwnReader.open(move data, .None)? } catch { e => return write_line(refusal_name(e))? }
+    let left: u64 = 0
+    for i in 0..r.pages.len() {
+        if (try r.page(i, PageOptions { links: true, struct_nodes: true }, true)) is .Err(_) { left += 1 }
+    }
+    write_line("${r.pages.len()} pages, $left left")?
+}
+
+/// The same with our reader.
+priv fn read_with_own(move data: Vec<u8>, pages: Vec<u64>) needs { std.sys.Fs } fails { Refusal } {
+    let r = OwnReader.open(move data, .None)?
+    for i in pages { let _ = r.letters(i)? }
+}
+
+/// Opens the file with PDFium and reads the characters of some pages, only for the time it takes.
+priv fn read_with_pdfium(data: Vec<u8>, pages: Vec<u64>) needs { Pdfium } {
+    let .Some(doc) = Pdfium.load(data, .None) else { return }
+    defer Pdfium.close(doc)
+    for i in pages {
+        let .Some(page) = Pdfium.load_page(doc, i.to_i32()) else { continue }
+        defer Pdfium.close_page(page)
+        let .Some(text) = Pdfium.load_text(page) else { continue }
+        defer Pdfium.close_text(text)
+        let _ = pdfium_letters(text)
+    }
+}

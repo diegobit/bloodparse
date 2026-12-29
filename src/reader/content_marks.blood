@@ -1,0 +1,82 @@
+/// The marked content of a page for our own reader, with the text that it says it stands for (`/ActualText`). Follows
+/// PDFium's cpdf_contentmarks.cpp and what cpdf_textpage.cpp asks of it.
+///
+/// `BMC` and `BDC` give the mark that the runs from there on are in. A form starts without one, and so does what is in it.
+namespace bloodparse;
+
+/// How many bytes the texts of a page's marks may have, together.
+priv const MOST_MARK_TEXT: u64 = 1_000_000
+
+/// Begins marked content inside `outer`, and returns the mark. `dict` is what `BDC` names in the resources'
+/// `/Properties`, or `Null` for `BMC`; `raw` is the same before looking behind a reference.
+fn PdfFile.open_mark(mut f: PdfFile, mut p: DrawnPage, outer: u32, raw: PdfValue, dict: PdfValue) -> u32 fails { Refusal } {
+    let params: u64 = match dict {
+        // a dictionary is known by its place, but one that is empty may share that with others: by its object then
+        .Dict(r) if r.count > 0 => (r.from.to_u64() << 2) | 2
+        .Dict(_) => match raw {
+            .Ref(n) => (n.to_u64() << 2) | 1
+            // it counts only inside a text
+            _ => if outer != 0 && p.marks[outer.to_u64() - 1].text != 0 { fail .Command } else { 1 }
+        }
+        .Stream(s) => (s.to_u64() << 2) | 3
+        _ => 0
+    }
+    let text = f.look(dict, b"ActualText")?
+    p.add_mark(outer, params, text, f.store.bytes_of(text))?
+}
+
+/// Begins marked content whose dictionary stands among the commands, read into `store`. No other mark has the same.
+fn DrawnPage.open_inline_mark(mut p: DrawnPage, outer: u32, store: ValueStore, dict: ValueRange) -> u32 fails { Refusal } {
+    let text = store.entry(dict, b"ActualText")
+    let params = (p.marks.len() + 1) << 34
+    p.add_mark(outer, params, text, store.bytes_of(text))?
+}
+
+/// The mark that `EMC` goes back to.
+fn DrawnPage.mark_around(p: DrawnPage, mark: u32) -> u32 { if mark == 0 { 0 } else { p.marks[mark.to_u64() - 1].before } }
+
+/// Begins marked content that has `text`, whose bytes are given too.
+fn DrawnPage.add_mark(mut p: DrawnPage, outer: u32, params: u64, text: PdfValue, bytes: [u8]) -> u32 fails { Refusal } {
+    let mark = DrawnMark { before: outer, depth: 1, params }
+    if outer != 0 {
+        let around = p.marks[outer.to_u64() - 1]
+        mark.depth = around.depth + 1
+        mark.text = around.text
+        mark.is_own = around.is_own
+    }
+    if params != 0 {
+        mark.is_own = false
+        match text {
+            .Text(_) => {
+                if p.mark_bytes + bytes.len() > MOST_MARK_TEXT { fail .TooLarge }
+                p.mark_bytes += bytes.len()
+                p.actual_texts.push(ActualText.of(bytes))
+                mark.text = p.actual_texts.len().to_u32()
+                mark.is_own = true
+            }
+            .Null => ()
+            // PDFium looks behind a reference and takes a name in one place, but not in another
+            _ => if mark.text != 0 { fail .Command }
+        }
+    }
+    p.marks.push(mark)
+    p.marks.len().to_u32()
+}
+
+priv fn ActualText.of(bytes: [u8]) -> ActualText {
+    let chars = decoded_text(bytes)
+    // what the layout reads itself with PDFium, it decodes in a way of its own
+    let read = to_chars(pdf_text(bytes))
+    ActualText {
+        is_blank: !read.is_empty() && !(read.any { c => !is_whitespace(c) || is_thin_space(c) })
+        is_shown: chars.any { c => c < 0xFFFD && is_shown_char(c) }
+        is_hard: (chars.any { c => is_hard_char(c) }) || (read.any { c => is_hard_char(c) })
+        chars
+    }
+}
+
+priv fn is_hard_char(c: u32) -> bool { is_right_to_left(c) || is_rtl_char(c) || is_mark(c) }
+
+/// Whether PDFium shows a character of an /ActualText as it is. Any other is a space.
+@inline
+fn is_shown_char(c: u32) -> bool { c > 0x80 || (c >= 0x20 && c < 0x7F) }

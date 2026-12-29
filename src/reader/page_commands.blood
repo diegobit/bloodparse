@@ -1,0 +1,1384 @@
+/// Runs the commands of a page for our own reader and notes what they draw: text, forms, paths and pictures.
+/// Ported from PDFium's cpdf_streamcontentparser.cpp, cpdf_streamparser.cpp, cpdf_contentparser.cpp and cpdf_allstates.cpp.
+///
+/// Every sum is made as PDFium makes it, in 32-bit floats and in its order, as the results are compared bit for bit. What
+/// PDFium takes in a way of its own, such as a list with something odd in it, is a `Refusal`.
+namespace bloodparse;
+
+/// The commands, each as its letters packed into a number, the first the highest (`pack_command`).
+priv const DO_SAVE: u32 = 0x71  // q
+priv const DO_RESTORE: u32 = 0x51  // Q
+priv const DO_CONCAT: u32 = 0x636D  // cm
+priv const DO_LINE_WIDTH: u32 = 0x77  // w
+priv const DO_LINE_CAP: u32 = 0x4A  // J
+priv const DO_MITER: u32 = 0x4D  // M
+priv const DO_STATE: u32 = 0x6773  // gs
+priv const DO_TEXT: u32 = 0x4254  // BT
+priv const DO_TEXT_END: u32 = 0x4554  // ET
+priv const DO_CHAR_SPACE: u32 = 0x5463  // Tc
+priv const DO_WORD_SPACE: u32 = 0x5477  // Tw
+priv const DO_STRETCH: u32 = 0x547A  // Tz
+priv const DO_LEADING: u32 = 0x544C  // TL
+priv const DO_FONT: u32 = 0x5466  // Tf
+priv const DO_MODE: u32 = 0x5472  // Tr
+priv const DO_RISE: u32 = 0x5473  // Ts
+priv const DO_MOVE_TEXT: u32 = 0x5464  // Td
+priv const DO_MOVE_TEXT_LEADING: u32 = 0x5444  // TD
+priv const DO_TEXT_MATRIX: u32 = 0x546D  // Tm
+priv const DO_NEXT_LINE: u32 = 0x542A  // T*
+priv const DO_SHOW: u32 = 0x546A  // Tj
+priv const DO_SHOW_LIST: u32 = 0x544A  // TJ
+priv const DO_NEXT_SHOW: u32 = 0x27  // '
+priv const DO_NEXT_SHOW_SPACED: u32 = 0x22  // "
+priv const DO_OBJECT: u32 = 0x446F  // Do
+priv const DO_IMAGE: u32 = 0x4249  // BI
+priv const DO_SHADE: u32 = 0x7368  // sh
+priv const DO_MARK: u32 = 0x424D43  // BMC
+priv const DO_MARK_WITH: u32 = 0x424443  // BDC
+priv const DO_MARK_END: u32 = 0x454D43  // EMC
+priv const DO_MOVE: u32 = 0x6D  // m
+priv const DO_LINE: u32 = 0x6C  // l
+priv const DO_CURVE: u32 = 0x63  // c
+priv const DO_CURVE_FROM: u32 = 0x76  // v
+priv const DO_CURVE_TO: u32 = 0x79  // y
+priv const DO_CLOSE: u32 = 0x68  // h
+priv const DO_BOX: u32 = 0x7265  // re
+priv const DO_STROKE: u32 = 0x53  // S
+priv const DO_CLOSE_STROKE: u32 = 0x73  // s
+priv const DO_FILL: u32 = 0x66  // f
+priv const DO_FILL_OLD: u32 = 0x46  // F
+priv const DO_FILL_ODD: u32 = 0x662A  // f*
+priv const DO_BOTH: u32 = 0x42  // B
+priv const DO_BOTH_ODD: u32 = 0x422A  // B*
+priv const DO_CLOSE_BOTH: u32 = 0x62  // b
+priv const DO_CLOSE_BOTH_ODD: u32 = 0x622A  // b*
+priv const DO_DROP_PATH: u32 = 0x6E  // n
+priv const DO_CLIP: u32 = 0x57  // W
+priv const DO_CLIP_ODD: u32 = 0x572A  // W*
+priv const DO_GRAY: u32 = 0x67  // g
+priv const DO_GRAY_STROKE: u32 = 0x47  // G
+priv const DO_RGB: u32 = 0x7267  // rg
+priv const DO_RGB_STROKE: u32 = 0x5247  // RG
+priv const DO_CMYK: u32 = 0x6B  // k
+priv const DO_CMYK_STROKE: u32 = 0x4B  // K
+priv const DO_SPACE: u32 = 0x6373  // cs
+priv const DO_SPACE_STROKE: u32 = 0x4353  // CS
+priv const DO_COLOR: u32 = 0x7363  // sc
+priv const DO_COLOR_STROKE: u32 = 0x5343  // SC
+priv const DO_COLOR_ANY: u32 = 0x73636E  // scn
+priv const DO_COLOR_ANY_STROKE: u32 = 0x53434E  // SCN
+
+/// How many operands PDFium keeps.
+priv const MOST_OPERANDS: u64 = 16
+/// PDFium cuts a longer text off.
+priv const LONGEST_TEXT: u64 = 32767
+/// PDFium draws forms no deeper in each other.
+priv const DEEPEST_FORM: u64 = 40
+priv const DEEPEST_STATE: u64 = 10_000
+/// The most that a page may have of each.
+priv const MOST_RUNS: u64 = 1_000_000
+priv const MOST_CODES: u64 = 4_000_000
+priv const MOST_PATHS: u64 = 2_000_000
+priv const MOST_POINTS: u64 = 16_000_000
+priv const MOST_CLIPS: u64 = 1_000_000
+/// How many bytes of commands may be run for a page, those of a form each time it is drawn.
+priv const MOST_COMMAND_BYTES: u64 = 1 << 28
+/// The most colour spaces with inks of the file that are understood on a page.
+priv const MOST_INK_SPACES: u64 = 256
+/// How many entries of resources may be looked at for a page.
+priv const MOST_LOOKED_AT: u64 = 100_000_000
+
+/// What finding a colour space counts as, next to that.
+priv const COLOR_SPACE_WORK: u64 = 2048
+
+/// In place of a font: none was set, or one that can't be used, for the reason in `Drawing.troubles`.
+priv const NO_FONT: u32 = 0xFFFFFFFF
+priv const FONT_TROUBLE: u32 = 0x80000000
+
+/// What q keeps and Q brings back.
+@derive(Copy)
+priv struct DrawState {
+    /// From the space of the commands to that of the page or form.
+    space: Matrix = Matrix {}
+    text_space: Matrix = Matrix {}
+    /// The stretch, `text_space` and `space` in one, without the shift. It isn't made anew where PDFium doesn't.
+    turned: Matrix = Matrix {}
+    x: f32 = 0.0
+    y: f32 = 0.0
+    line_x: f32 = 0.0
+    line_y: f32 = 0.0
+    leading: f32 = 0.0
+    rise: f32 = 0.0
+    /// How much text is stretched across.
+    stretch: f32 = 1.0
+    font: u32 = 0xFFFFFFFF
+    size: f32 = 1.0
+    char_space: f32 = 0.0
+    word_space: f32 = 0.0
+    mode: i32 = 0
+    line_width: f32 = 1.0
+    line_cap: i32 = 0
+    fill_space: ColorSpaceKind = .Gray
+    stroke_space: ColorSpaceKind = .Gray
+    fill: u32 = 0
+    stroke: u32 = 0
+    fill_opacity: u32 = 255
+    stroke_opacity: u32 = 255
+    clip: u32 = 0
+    /// Text clips too, which isn't noted.
+    clips_to_text: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum OperandKind {
+    /// Something that counts as 0 and has no text.
+    Other
+    Number
+    Name
+    /// `from..to` of `Drawing.text`.
+    Text
+    /// `from..to` of `Drawing.items`.
+    List
+    /// A dictionary with nothing but the number of a marked content, which is `from`.
+    MarkNumber
+    /// A dictionary, in `Drawing.dicts` at `from`.
+    Dict
+}
+
+@derive(Copy)
+priv struct Operand { kind: OperandKind = .Other, number: f32 = 0.0, from: u32 = 0, to: u32 = 0 }
+
+/// An item of a list among the commands: a number, or a text that takes `len` bytes of `Drawing.text`.
+@derive(Copy)
+priv struct ListItem { is_text: bool = false, number: f32 = 0.0, from: u32 = 0, to: u32 = 0 }
+
+/// A marked content with those around it.
+@derive(Copy)
+priv struct ContentMark {
+    mcid: i32 = -1
+    /// One of them says a number, whatever that is.
+    has_number: bool = false
+    /// As in `TextRun.mark`.
+    mark: u32 = 0
+}
+
+/// What a graphics state of the file sets.
+@derive(Copy)
+priv struct StateChange {
+    line_width: Option<f32> = .None
+    line_cap: Option<i32> = .None
+    fill_opacity: Option<u32> = .None
+    stroke_opacity: Option<u32> = .None
+    /// It sets a font, which PDFium looks for in a way that finds none, and this size.
+    font_size: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResourceKind { Font, Object, State, ColorSpace, Shading }
+
+/// A name of a page's or form's resources that has been looked up.
+@derive(Copy)
+priv struct KnownName {
+    is_set: bool = false
+    kind: ResourceKind = .Font
+    hash: u64 = 0
+    /// The resources it was looked up in.
+    owner: ValueRange = ValueRange {}
+    from: u32 = 0
+    len: u32 = 0
+    found: u32 = 0
+}
+
+priv const NAME_SLOTS: u64 = 64
+/// How much is kept of names before all are forgotten.
+priv const MOST_NAME_BYTES: u64 = 65536
+
+/// What stands for a name of the objects: nothing, or a form or picture with the place of its stream.
+priv const NOT_FOUND: u32 = 0xFFFFFFFF
+priv const IS_PICTURE: u32 = 0x80000000
+
+/// A page while its commands are run.
+struct Drawing {
+    page: DrawnPage = DrawnPage {}
+    s: DrawState = DrawState {}
+    states: Vec<DrawState> = []
+    marks: Vec<ContentMark> = []
+    path: OpenPath = OpenPath {}
+    /// W has been seen since the last path was painted.
+    is_clipping: bool = false
+    /// Text in a mode that clips has been shown, and ET not been seen yet.
+    has_clip_text: bool = false
+    /// For each of the page's clips, what it is if it is a rectangle.
+    corners: Vec<Option<TwoCorners>> = [.None]
+    /// The form whose commands are run, by its place in `page.forms`, and how many are around it.
+    form: u32 = 0
+    depth: u64 = 0
+    /// What the parts of that form take in, and its own box, which a shading fills.
+    extent: RectF = NO_EXTENT
+    form_box: RectF = RectF {}
+    resources: PdfValue = .Null
+    page_resources: PdfValue = .Null
+    operands: [Operand; 16]
+    /// How many operands there were since the last command, which may be more than are kept.
+    count: u64 = 0
+    text: Vec<u8> = []
+    items: Vec<ListItem> = []
+    values: ValueStore = ValueStore {}
+    dicts: Vec<PdfValue> = []
+    name: Vec<u8> = []
+    names: [KnownName; 64]
+    name_bytes: Vec<u8> = []
+    changes: Vec<StateChange> = []
+    /// The colour spaces with inks of the file.
+    inks: Vec<InkSpace> = []
+    troubles: Vec<Refusal> = []
+    /// For each font, whether its glyphs are drawn by commands.
+    draws_glyphs: Vec<bool> = []
+    bytes_left: u64 = MOST_COMMAND_BYTES
+    looked_at: u64 = 0
+}
+
+/// PDFium starts with this for the box of a form.
+priv const NO_EXTENT: RectF = RectF { left: 1000000.0, bottom: 1000000.0, right: -1000000.0, top: -1000000.0 }
+
+/// Runs the commands of `page`. The runs' codes have been looked up in `fonts` afterwards, and the runs measured.
+fn draw_page(mut f: PdfFile, mut fonts: DocumentFonts, page: FilePage) -> DrawnPage fails { Refusal } {
+    let w = Drawing { operands: [Operand {}; 16], names: [KnownName {}; 64] }
+    w.page.view_box = f.view_box(page)?
+    w.page.rotation = quarter_turns(page)
+    w.page.forms.push(DrawnForm {})
+    w.page_resources = page.resources
+    w.resources = page.resources
+    w.form_box = w.page.view_box
+    w.marks.push(ContentMark {})
+    let commands = f.page_commands(page)?
+    w.run_commands(mut f, mut fonts, commands)?
+    w.page
+}
+
+/// The operand that is `i` from the last. One that isn't there counts as 0 and has no text.
+@inline
+priv fn Drawing.operand(w: Drawing, i: u64) -> Operand {
+    if i >= w.count || i >= MOST_OPERANDS { Operand {} } else { w.operands[(w.count - 1 - i) & 15] }
+}
+
+@inline
+priv fn Drawing.number(w: Drawing, i: u64) -> f32 { w.operand(i).number }
+
+/// How many operands there are, of those that are kept.
+@inline
+priv fn Drawing.operand_count(w: Drawing) -> u64 { std.num.min(w.count, MOST_OPERANDS) }
+
+@inline
+priv fn Drawing.push(mut w: Drawing, o: Operand) {
+    // PDFium puts one too many in the place after the first's, so that the last read is an old one
+    w.operands[(if w.count < MOST_OPERANDS { w.count } else { w.count + 1 }) & 15] = o
+    w.count += 1
+}
+
+/// The number as PDFium's `GetInteger`, which has 0 for one that is too large.
+priv fn Drawing.whole(w: Drawing, i: u64) -> i32 fails { Refusal } {
+    let x = w.number(i)
+    if !(x.abs() < 16_777_216.0) { fail .Command }
+    x.to_i32()
+}
+
+/// The matrix that the last six operands are.
+priv fn Drawing.matrix_operand(w: Drawing) -> Matrix {
+    Matrix { a: w.number(5), b: w.number(4), c: w.number(3), d: w.number(2), e: w.number(1), f: w.number(0) }
+}
+
+/// Puts the name that operand `i` is into `w.name`. Without one it is empty.
+priv fn Drawing.take_name(mut w: Drawing, d: [u8], i: u64) fails { Refusal } {
+    w.name.clear()
+    let o = w.operand(i)
+    match o.kind {
+        .Name => {
+            let end = read_name(d, o.from.to_u64(), mut w.name)?
+            if end != o.to { fail .Command }
+        }
+        .Text => fail .Command
+        .Other if i < w.count => fail .Command
+        _ => {}
+    }
+}
+
+/// The number at `from`, and the place behind it. That is `from` if the word there isn't a number.
+@inline
+priv fn command_number(d: [u8], from: u64) -> (f32, u64) fails { Refusal } {
+    let i = from
+    let is_negative = d[i] == '-'
+    if is_negative || d[i] == '+' { i += 1 }
+    let first = i
+    let sum: u64 = 0
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' && i - first < 17 {
+        sum = sum * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == first && (i >= d.len() || d[i] != '.') { return odd_command_number(d, from)? }
+    if i >= d.len() || PDF_BYTES[d[i]] & 3 != 0 {
+        // a whole number has no negative zero
+        if sum < 16_777_216 { return (if is_negative { 0.0 - sum.to_f32() } else { sum.to_f32() }, i) }
+        return odd_command_number(d, from)?
+    }
+    if d[i] != '.' { return odd_command_number(d, from)? }
+    i += 1
+    let dot = i
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' && i - dot < 9 && sum < 16_777_216 {
+        sum = sum * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    // both are exact, so the quotient is the nearest float
+    if (i >= d.len() || PDF_BYTES[d[i]] & 3 != 0) && sum < 16_777_216 && i - first > 1 {
+        let x = sum.to_f32() / TENTHS[i - dot]
+        return (if is_negative { -x } else { x }, i)
+    }
+    odd_command_number(d, from)?
+}
+
+priv const TENTHS: [f32; 10] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0]
+
+@cold
+priv fn odd_command_number(d: [u8], from: u64) -> (f32, u64) fails { Refusal } {
+    let to = word_end(d, from)
+    if to - from >= LONGEST_WORD { fail .Command }
+    if !is_all_numeric(d[from..to]) { return (0.0, from) }
+    (number_of(d[from..to]).as_float() ?? 0.0, to)
+}
+
+/// Runs the commands `d` of the page or of the form that `w` is set to.
+fn Drawing.run_commands(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFonts, d: [u8]) fails { Refusal } {
+    // even an empty form takes some time
+    let cost = d.len() + 64
+    if cost > w.bytes_left || d.len() >= 1 << 32 { fail .TooLarge }
+    w.bytes_left -= cost
+    let first_state = w.states.len()
+    let first_mark = w.marks.len()
+    w.count = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let class = PDF_BYTES[c]
+        if class == 1 {
+            i += 1
+            continue
+        }
+        if class == 4 {
+            let (x, to) = command_number(d, i)?
+            if to > i {
+                w.push(Operand { kind: .Number, number: x })
+                i = to
+                continue
+            }
+        } else if class == 2 {
+            i = w.read_operand(d, i)?
+            continue
+        }
+        let from = i
+        i = word_end(d, i)
+        let len = i - from
+        if len > 3 {
+            if (len == 4 && (is_word(d, from, b"true") || is_word(d, from, b"null"))) || (len == 5 && is_word(d, from, b"false")) {
+                w.push(Operand {})
+                continue
+            }
+            // no command is that long
+            w.forget_operands()
+            continue
+        }
+        let command = c.to_u32()
+        if len > 1 { command = command << 8 | d[from + 1].to_u32() }
+        if len > 2 { command = command << 8 | d[from + 2].to_u32() }
+        match command {
+            DO_SHOW => w.show_text(mut fonts, w.operand(0))?
+            DO_SHOW_LIST => w.show_list(mut fonts)?
+            DO_MOVE_TEXT => w.move_text(w.number(1), w.number(0))
+            DO_TEXT_MATRIX => {
+                w.s.text_space = w.matrix_operand()
+                w.turn_text()
+                w.start_text()
+            }
+            DO_FONT => {
+                w.s.size = w.number(0)
+                w.take_name(d, 1)?
+                w.set_font(mut f, mut fonts)?
+            }
+            DO_TEXT => {
+                w.s.text_space = Matrix {}
+                w.turn_text()
+                w.start_text()
+            }
+            DO_TEXT_END => {
+                if w.has_clip_text && w.s.mode >= 4 { w.s.clips_to_text = true }
+                w.has_clip_text = false
+            }
+            DO_CHAR_SPACE => w.set_char_space(w.number(0))
+            DO_WORD_SPACE => w.set_word_space(w.number(0))
+            DO_STRETCH => {
+                if w.count == 1 {
+                    w.s.stretch = w.number(0) / 100.0
+                    w.turn_text()
+                }
+            }
+            DO_LEADING => w.s.leading = w.number(0)
+            DO_RISE => w.s.rise = w.number(0)
+            DO_MODE => {
+                let mode = w.whole(0)?
+                if mode >= 0 && mode <= 7 { w.s.mode = mode }
+            }
+            DO_MOVE_TEXT_LEADING => {
+                w.move_text(w.number(1), w.number(0))
+                w.s.leading = - w.number(0)
+            }
+            DO_NEXT_LINE => w.next_line()
+            DO_NEXT_SHOW => {
+                w.next_line()
+                w.show_text(mut fonts, w.operand(0))?
+            }
+            DO_NEXT_SHOW_SPACED => {
+                w.set_word_space(w.number(2))
+                w.set_char_space(w.number(1))
+                w.next_line()
+                w.show_text(mut fonts, w.operand(0))?
+            }
+            DO_SAVE => {
+                if w.states.len() >= DEEPEST_STATE { fail .TooLarge }
+                w.states.push(w.s)
+            }
+            DO_RESTORE => {
+                if w.states.len() > first_state && w.states.try_pop() is .Some(s) { w.s = s }
+            }
+            DO_CONCAT => {
+                w.s.space = w.matrix_operand().followed_by(w.s.space)
+                w.turn_text()
+            }
+            DO_LINE_WIDTH => w.s.line_width = w.number(0)
+            DO_LINE_CAP => w.s.line_cap = w.whole(0)?
+            DO_STATE => {
+                w.take_name(d, 0)?
+                w.change_state(mut f)?
+            }
+            DO_OBJECT => {
+                w.take_name(d, 0)?
+                w.draw_object(mut f, mut fonts)?
+            }
+            DO_IMAGE => {
+                if f.pass_inline_image(d, mut i, [w.resources, w.page_resources], mut w.values)? { w.add_picture(.Null)? }
+            }
+            DO_SHADE => {
+                w.take_name(d, 0)?
+                w.add_shading(mut f)?
+            }
+            DO_MARK => w.add_mark(mut f, .Null, .Null)?
+            DO_MARK_WITH => w.mark_with(mut f, d)?
+            DO_MARK_END => {
+                if w.marks.len() > first_mark { let _ = w.marks.try_pop() }
+            }
+            DO_MOVE => {
+                if w.count == 2 {
+                    w.path.add(w.number(1), w.number(0), SEG_MOVE)
+                    i = w.read_path(d, i)?
+                }
+            }
+            DO_LINE => {
+                if w.count == 2 { w.path.add(w.number(1), w.number(0), SEG_LINE) }
+            }
+            DO_CURVE => w.path.add_curve((w.number(5), w.number(4)), (w.number(3), w.number(2)), (w.number(1), w.number(0)))
+            DO_CURVE_FROM => w.path.add_curve((w.path.x, w.path.y), (w.number(3), w.number(2)), (w.number(1), w.number(0)))
+            DO_CURVE_TO => w.path.add_curve((w.number(3), w.number(2)), (w.number(1), w.number(0)), (w.number(1), w.number(0)))
+            DO_CLOSE => w.path.close()
+            DO_BOX => w.path.add_box(w.number(3), w.number(2), w.number(1), w.number(0))
+            DO_STROKE => w.paint_path(0, true)?
+            DO_CLOSE_STROKE => {
+                w.path.close()
+                w.paint_path(0, true)?
+            }
+            DO_FILL | DO_FILL_OLD => w.paint_path(FILL_WINDING, false)?
+            DO_FILL_ODD => w.paint_path(FILL_EVEN_ODD, false)?
+            DO_BOTH => w.paint_path(FILL_WINDING, true)?
+            DO_BOTH_ODD => w.paint_path(FILL_EVEN_ODD, true)?
+            DO_CLOSE_BOTH => {
+                w.path.close()
+                w.paint_path(FILL_WINDING, true)?
+            }
+            DO_CLOSE_BOTH_ODD => {
+                w.path.add_last(w.path.start_x, w.path.start_y)
+                w.paint_path(FILL_EVEN_ODD, true)?
+            }
+            DO_DROP_PATH => w.paint_path(0, false)?
+            DO_CLIP | DO_CLIP_ODD => w.is_clipping = true
+            DO_GRAY => w.set_color(.Gray, false)
+            DO_GRAY_STROKE => w.set_color(.Gray, true)
+            DO_RGB => {
+                if w.operand_count() == 3 { w.set_color(.Rgb, false) }
+            }
+            DO_RGB_STROKE => {
+                if w.operand_count() == 3 { w.set_color(.Rgb, true) }
+            }
+            DO_CMYK => {
+                if w.operand_count() == 4 { w.set_color(.Cmyk, false) }
+            }
+            DO_CMYK_STROKE => {
+                if w.operand_count() == 4 { w.set_color(.Cmyk, true) }
+            }
+            DO_SPACE | DO_SPACE_STROKE => {
+                w.take_name(d, 0)?
+                w.set_color_space(mut f, command == DO_SPACE_STROKE)?
+            }
+            DO_COLOR | DO_COLOR_STROKE => w.set_same_space_color(std.num.min(w.operand_count(), 4), command == DO_COLOR_STROKE)?
+            DO_COLOR_ANY | DO_COLOR_ANY_STROKE => w.set_any_color(mut f, d, command == DO_COLOR_ANY_STROKE)?
+            _ => {}
+        }
+        w.forget_operands()
+    }
+    w.states.truncate(first_state)
+    w.marks.truncate(first_mark)
+}
+
+@inline
+priv fn Drawing.forget_operands(mut w: Drawing) {
+    w.count = 0
+    if w.text.len() > 0 { w.text.clear() }
+    if w.items.len() > 0 { w.items.clear() }
+    if w.dicts.len() > 0 {
+        w.dicts.clear()
+        w.values.clear()
+    }
+}
+
+/// Reads the name, text, list or dictionary at `at`, or passes over a comment. Returns the place behind it.
+priv fn Drawing.read_operand(mut w: Drawing, d: [u8], at: u64) -> u64 fails { Refusal } {
+    let c = d[at]
+    if c == '/' {
+        let to = word_end(d, at + 1)
+        if to - at >= LONGEST_WORD { fail .Command }
+        w.push(Operand { kind: .Name, from: (at + 1).to_u32(), to: to.to_u32() })
+        return to
+    }
+    if c == '%' { return skip_blank(d, at) }
+    if c == '(' || (c == '<' && !(at + 1 < d.len() && d[at + 1] == '<')) {
+        let (to, item) = w.read_text(d, at)?
+        w.push(Operand { kind: .Text, from: item.from, to: item.to })
+        return to
+    }
+    if c == '[' { return w.read_list(d, at + 1)? }
+    if c != '<' { fail .Command }
+    if mark_number(d, at) is .Some(m) {
+        w.push(Operand { kind: .MarkNumber, from: m.0 })
+        return m.1
+    }
+    let i = at
+    let v = read_pdf_value(d, mut i, mut w.values, false, 0)?
+    w.dicts.push(v)
+    w.push(Operand { kind: .Dict, from: (w.dicts.len() - 1).to_u32() })
+    i
+}
+
+/// Adds the text at `at` to `w.text`.
+priv fn Drawing.read_text(mut w: Drawing, d: [u8], at: u64) -> (u64, ListItem) fails { Refusal } {
+    let from = w.text.len()
+    let to = if d[at] == '(' { read_bracket_text(d, at + 1, mut w.text)? } else { read_hex_text(d, at + 1, mut w.text)? }
+    if w.text.len() - from > LONGEST_TEXT { fail .TooLarge }
+    (to, ListItem { is_text: true, from: from.to_u32(), to: w.text.len().to_u32() })
+}
+
+/// Reads a list of texts and numbers. PDFium passes over what else there may be, each in its way.
+priv fn Drawing.read_list(mut w: Drawing, d: [u8], from: u64) -> u64 fails { Refusal } {
+    let first = w.items.len()
+    let i = from
+    loop {
+        if i >= d.len() { fail .Command }
+        let c = d[i]
+        let class = PDF_BYTES[c]
+        if class == 1 {
+            i += 1
+        } else if class == 4 {
+            let (x, to) = command_number(d, i)?
+            if to == i { fail .Command }
+            w.items.push(ListItem { number: x })
+            i = to
+        } else if c == '(' || (c == '<' && i + 1 < d.len() && d[i + 1] != '<') {
+            let (to, item) = w.read_text(d, i)?
+            w.items.push(item)
+            i = to
+        } else if c == ']' {
+            w.push(Operand { kind: .List, from: first.to_u32(), to: w.items.len().to_u32() })
+            return i + 1
+        } else if c == '%' {
+            i = skip_blank(d, i)
+        } else {
+            fail .Command
+        }
+    }
+}
+
+/// The number in `<</MCID 12>>` and the place behind that, if it is just that which stands at `at`.
+priv fn mark_number(d: [u8], at: u64) -> Option<(u32, u64)> {
+    let i = skip_blank(d, at + 2)
+    if !is_word(d, i + 1, b"MCID") || d[i] != '/' { return .None }
+    i = skip_blank(d, i + 5)
+    let from = i
+    let n: u32 = 0
+    while i < d.len() && i - from < 9 && d[i] >= '0' && d[i] <= '9' {
+        n = n * 10 + (d[i] - '0').to_u32()
+        i += 1
+    }
+    if i == from { return .None }
+    i = skip_blank(d, i)
+    if i + 1 < d.len() && d[i] == '>' && d[i + 1] == '>' { .Some((n, i + 2)) } else { .None }
+}
+
+/// Reads what follows a move as long as it builds a path. Returns the place behind the last command that did.
+/// PDFium has a loop of its own here, with other rules for operands than elsewhere.
+priv fn Drawing.read_path(mut w: Drawing, d: [u8], from: u64) -> u64 fails { Refusal } {
+    let x: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n: u64 = 0
+    let done = from
+    let i = from
+    loop {
+        i = skip_blank(d, i)
+        // PDFium is at the end then, whatever stood there
+        if i >= d.len() { return i }
+        let class = PDF_BYTES[d[i]]
+        if class == 4 {
+            let (v, to) = command_number(d, i)?
+            if to == i { return done }
+            if n < 6 {
+                x[n] = v
+                n += 1
+            }
+            i = to
+            continue
+        }
+        if class != 0 { return done }
+        let is_alone = i + 1 >= d.len() || PDF_BYTES[d[i + 1]] & 3 != 0
+        if !is_alone {
+            if !is_word(d, i, b"re") { return done }
+            w.path.add_box(x[0], x[1], x[2], x[3])
+            i += 1
+        } else {
+            match d[i] {
+                'l' => w.path.add(x[0], x[1], SEG_LINE)
+                'm' => w.path.add(x[0], x[1], SEG_MOVE)
+                'c' => w.path.add_curve((x[0], x[1]), (x[2], x[3]), (x[4], x[5]))
+                'v' => w.path.add_curve((w.path.x, w.path.y), (x[0], x[1]), (x[2], x[3]))
+                'y' => w.path.add_curve((x[0], x[1]), (x[2], x[3]), (x[2], x[3]))
+                'h' => w.path.close()
+                _ => return done
+            }
+        }
+        i += 1
+        n = 0
+        done = i
+    }
+}
+
+/// Puts the stretch, the text's space and that of the commands together.
+priv fn Drawing.turn_text(mut w: Drawing) {
+    let m = Matrix { a: w.s.stretch, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+    w.s.turned = m.followed_by(w.s.text_space).followed_by(w.s.space).followed_by(Matrix {})
+}
+
+priv fn Drawing.start_text(mut w: Drawing) {
+    w.s.x = 0.0
+    w.s.y = 0.0
+    w.s.line_x = 0.0
+    w.s.line_y = 0.0
+}
+
+priv fn Drawing.move_text(mut w: Drawing, x: f32, y: f32) {
+    w.s.line_x += x
+    w.s.line_y += y
+    w.s.x = w.s.line_x
+    w.s.y = w.s.line_y
+}
+
+priv fn Drawing.next_line(mut w: Drawing) {
+    w.s.line_y -= w.s.leading
+    w.s.x = w.s.line_x
+    w.s.y = w.s.line_y
+}
+
+/// PDFium keeps the old value where the new one is equal, which tells 0 from -0.
+priv fn Drawing.set_char_space(mut w: Drawing, x: f32) { if w.s.char_space != x { w.s.char_space = x } }
+
+priv fn Drawing.set_word_space(mut w: Drawing, x: f32) { if w.s.word_space != x { w.s.word_space = x } }
+
+/// Moves on by a number of a list, against the writing direction.
+@inline
+priv fn Drawing.move_back(mut w: Drawing, by: f32) { w.s.x += - (by * w.s.size / 1000.0 * w.s.stretch) }
+
+/// Whether there is a font to show text in. PDFium shows none before a first Tf.
+priv fn Drawing.has_font(w: Drawing) -> bool fails { Refusal } {
+    if w.s.font == NO_FONT { return false }
+    if w.s.font >= FONT_TROUBLE { fail w.troubles[(w.s.font - FONT_TROUBLE).to_u64()] }
+    true
+}
+
+/// Shows the text that an operand is: Tj.
+priv fn Drawing.show_text(mut w: Drawing, mut fonts: DocumentFonts, o: Operand) fails { Refusal } {
+    if o.kind is .Name || (o.kind is .Other && w.count > 0) { fail .Command }
+    if !(o.kind is .Text) || o.from == o.to || !w.has_font()? { return }
+    let first = w.page.codes.len()
+    w.add_codes(fonts.fonts[w.s.font.to_u64()].two_bytes, o.from.to_u64(), o.to.to_u64())
+    w.add_run(mut fonts, first)?
+}
+
+/// Shows texts with numbers between them that move what follows: TJ.
+priv fn Drawing.show_list(mut w: Drawing, mut fonts: DocumentFonts) fails { Refusal } {
+    let o = w.operand(0)
+    if !(o.kind is .List) { return }
+    let (from, to) = (o.from.to_u64(), o.to.to_u64())
+    let texts: u64 = 0
+    for i in from..to {
+        if w.items[i].is_text { texts += 1 }
+    }
+    if texts == 0 {
+        for i in from..to {
+            if w.items[i].number != 0.0 { w.move_back(w.items[i].number) }
+        }
+        return
+    }
+    if !w.has_font()? { return }
+    let two_bytes = fonts.fonts[w.s.font.to_u64()].two_bytes
+    let first = w.page.codes.len()
+    let shown: u64 = 0
+    let before: f32 = 0.0
+    // what the numbers since the last text add up to
+    let sum: f32 = 0.0
+    for i in from..to {
+        let item = w.items[i]
+        if !item.is_text {
+            if shown == 0 { before += item.number } else { sum += item.number }
+            continue
+        }
+        if item.from == item.to { continue }
+        if shown > 0 { w.page.codes[w.page.codes.len() - 1].kerning = sum }
+        sum = 0.0
+        shown += 1
+        w.add_codes(two_bytes, item.from.to_u64(), item.to.to_u64())
+    }
+    if before != 0.0 { w.move_back(before) }
+    if shown == 0 { return }
+    w.add_run(mut fonts, first)?
+    // PDFium looks for the last number at the place of the last text, counting empty ones, and finds none if there were any
+    if shown == texts && sum != 0.0 { w.move_back(sum) }
+}
+
+/// Adds the codes that a text of `w.text` has.
+priv fn Drawing.add_codes(mut w: Drawing, two_bytes: bool, from: u64, to: u64) {
+    let i = from
+    if !two_bytes {
+        while i < to {
+            w.page.codes.push(ShownCode { code: w.text[i].to_u32() })
+            i += 1
+        }
+        return
+    }
+    while i < to {
+        let low: u32 = if i + 1 < to { w.text[i + 1].to_u32() } else { 0 }
+        w.page.codes.push(ShownCode { code: w.text[i].to_u32() << 8 | low })
+        i += 2
+    }
+}
+
+/// Makes a run of the codes from `first` on, and moves on behind it.
+priv fn Drawing.add_run(mut w: Drawing, mut fonts: DocumentFonts, first: u64) fails { Refusal } {
+    let mark = w.marks[w.marks.len() - 1]
+    if w.page.codes.len() > MOST_CODES || w.page.runs.len() >= MOST_RUNS { fail .TooLarge }
+    for i in first..w.page.codes.len() {
+        let code = w.page.codes[i].code
+        if !fonts.fonts[w.s.font.to_u64()].facts(code).is_known { fonts.see(w.s.font, code)? }
+    }
+    let m = w.s.turned
+    let (tx, ty) = w.s.text_space.apply(w.s.x, w.s.y + w.s.rise)
+    let (sx, sy) = w.s.space.apply(tx, ty)
+    let (x, y) = Matrix {}.apply(sx, sy)
+    w.page.runs.push(TextRun {
+        font: w.s.font
+        first: first.to_u32()
+        count: (w.page.codes.len() - first).to_u32()
+        size: w.s.size
+        char_space: w.s.char_space
+        word_space: w.s.word_space
+        line_width: w.s.line_width
+        mode: w.s.mode
+        matrix: Matrix { a: m.a, b: m.b, c: m.c, d: m.d, e: x, f: y }
+        form: w.form
+        mcid: mark.mcid
+        mark: mark.mark
+        fill: drawn_color(w.s.fill, w.s.fill_opacity)
+        stroke: drawn_color(w.s.stroke, w.s.stroke_opacity)
+    })
+    let r = w.page.runs.len() - 1
+    let advance = measure_run(mut w.page, r, fonts.fonts[w.s.font.to_u64()])
+    w.s.x += advance * w.s.stretch
+    let bounds = w.page.runs[r].bounds
+    w.page.runs[r].clip = w.clip_of(bounds)
+    if w.s.mode >= 4 && !w.draws_glyphs[w.s.font.to_u64()] { w.has_clip_text = true }
+    w.add_part(.Run(r.to_u32()), bounds)
+}
+
+/// Notes what is drawn next in the form.
+priv fn Drawing.add_part(mut w: Drawing, part: DrawnPart, bounds: RectF) {
+    w.page.forms[w.form.to_u64()].parts.push(part)
+    w.extent.left = smaller_float(w.extent.left, bounds.left)
+    w.extent.right = larger_float(w.extent.right, bounds.right)
+    w.extent.bottom = smaller_float(w.extent.bottom, bounds.bottom)
+    w.extent.top = larger_float(w.extent.top, bounds.top)
+}
+
+/// The clip for something with a box: PDFium drops a rectangle that all of it lies in.
+priv fn Drawing.clip_of(w: Drawing, bounds: RectF) -> u32 {
+    let clip = w.s.clip
+    if clip == 0 || w.s.clips_to_text || w.page.paths.clips[clip.to_u64()].paths != 1 { return clip }
+    if w.corners[clip.to_u64()] is .Some(c) && c.holds(bounds) { 0 } else { clip }
+}
+
+priv const FILL_EVEN_ODD: i32 = 1
+priv const FILL_WINDING: i32 = 2
+
+/// Draws the path, clips to it if W said so, and starts a new one: PDFium's `AddPathObject`.
+priv fn Drawing.paint_path(mut w: Drawing, fill_mode: i32, is_stroked: bool) fails { Refusal } {
+    let is_clipping = w.is_clipping
+    w.is_clipping = false
+    let n = w.path.points.len()
+    if n == 0 { return }
+    if n == 1 {
+        if is_clipping {
+            w.path.points.clear()
+            for p in box_points(RectF {}) { w.path.points.push(p) }
+            w.add_clip(Matrix {})?
+            w.path.points.clear()
+            return
+        }
+        let p = w.path.points[0]
+        // a round end makes a dot of it
+        if p.kind != SEG_MOVE || !p.close || w.s.line_cap != 1 {
+            w.path.points.clear()
+            return
+        }
+        w.path.points[0].close = false
+        w.path.points.push(Segment { kind: SEG_LINE, ..p })
+    }
+    let last = w.path.points[w.path.points.len() - 1]
+    if last.kind == SEG_MOVE && !last.close { let _ = w.path.points.try_pop() }
+    let matrix = w.s.space.followed_by(Matrix {})
+    if is_stroked || fill_mode != 0 {
+        let paths = w.page.paths.paths.len()
+        let first = w.page.paths.points.len()
+        if paths >= MOST_PATHS || first + w.path.points.len() > MOST_POINTS { fail .TooLarge }
+        let width = w.s.line_width
+        let box = if is_stroked && width != 0.0 { stroke_box(w.path.points, width) } else { points_box(w.path.points) }
+        let bounds = matrix.moved_box(box)
+        if is_stroked && width == 0.0 { bounds = bounds.widened(0.5) }
+        w.page.paths.points.append_copy(w.path.points)
+        w.page.paths.paths.push(DrawnPath {
+            first: first.to_u32()
+            count: w.path.points.len().to_u32()
+            fill_mode
+            is_stroked
+            line_width: width
+            fill: drawn_color(w.s.fill, w.s.fill_opacity)
+            stroke: drawn_color(w.s.stroke, w.s.stroke_opacity)
+            matrix
+            bounds
+            form: w.form
+            clip: w.clip_of(bounds)
+            mcid: w.marks[w.marks.len() - 1].mcid
+        })
+        w.add_part(.Path(paths.to_u32()), bounds)
+    }
+    if is_clipping { w.add_clip(matrix)? }
+    w.path.points.clear()
+}
+
+/// Adds the path, moved by `m`, to the clip. One before it that is a rectangle around it is dropped, as in PDFium.
+priv fn Drawing.add_clip(mut w: Drawing, m: Matrix) fails { Refusal } {
+    let first = w.page.paths.points.len()
+    if first + w.path.points.len() > MOST_POINTS || w.page.paths.clips.len() >= MOST_CLIPS { fail .TooLarge }
+    let is_moved = m != Matrix {}
+    for p in w.path.points {
+        let q = p
+        if is_moved {
+            let (x, y) = m.apply(p.x, p.y)
+            q.x = x
+            q.y = y
+        }
+        w.page.paths.points.push(q)
+    }
+    let own = w.page.paths.points.view_of()[first..]
+    let corners = rectangle_corners(own)
+    let box = points_box(own)
+    let count = own.len().to_u32()
+    let before = w.s.clip
+    if w.corners[before.to_u64()] is .Some(c) && c.holds(box) { before = w.page.paths.clips[before.to_u64()].before }
+    let paths = w.page.paths.clips[before.to_u64()].paths + 1
+    w.page.paths.clips.push(DrawnClip { before, first: first.to_u32(), count, paths })
+    w.corners.push(corners)
+    w.s.clip = (w.page.paths.clips.len() - 1).to_u32()
+}
+
+priv fn Drawing.add_picture(mut w: Drawing, stream: PdfValue) fails { Refusal } {
+    let i = w.page.paths.images.len()
+    if i >= MOST_PATHS { fail .TooLarge }
+    let matrix = w.s.space.followed_by(Matrix {})
+    let bounds = matrix.moved_box(RectF { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 })
+    let mcid = w.marks[w.marks.len() - 1].mcid
+    w.page.paths.images.push(DrawnImage { stream, matrix, bounds, form: w.form, clip: w.clip_of(bounds), mcid })
+    w.add_part(.Image(i.to_u32()), bounds)
+}
+
+/// Fills all that the clip leaves with the shading in `w.name`.
+priv fn Drawing.add_shading(mut w: Drawing, mut f: PdfFile) fails { Refusal } {
+    let (slot, known) = w.name_slot(f, .Shading)
+    if !known.is_set {
+        known.found = if w.has_shading(mut f)? { 1 } else { NOT_FOUND }
+        w.know_name(slot, known, known.found)
+    }
+    if known.found == NOT_FOUND { return }
+    if w.s.clips_to_text { fail .Command }
+    let clip = w.s.clip
+    let bounds = w.form_box
+    if clip != 0 {
+        let c = w.page.paths.clips[clip.to_u64()]
+        // from the first to the last, as an empty box stays one at 0
+        let boxes: Vec<RectF> = []
+        while c.paths > 0 {
+            if c.count > w.bytes_left { fail .TooLarge }
+            w.bytes_left -= c.count.to_u64()
+            boxes.push(points_box(w.page.paths.points.view_of()[c.first.to_u64()..c.first.to_u64() + c.count.to_u64()]))
+            c = w.page.paths.clips[c.before.to_u64()]
+        }
+        bounds = boxes[boxes.len() - 1]
+        for i in 1..boxes.len() { bounds = bounds.cut_to(boxes[boxes.len() - 1 - i]) }
+    }
+    let i = w.page.paths.shadings.len()
+    if i >= MOST_PATHS { fail .TooLarge }
+    w.page.paths.shadings.push(DrawnShading { bounds, form: w.form, clip, mcid: w.marks[w.marks.len() - 1].mcid })
+    w.add_part(.Shading(i.to_u32()), bounds)
+}
+
+/// Whether the shading in `w.name` is there. One that PDFium might leave out is refused.
+priv fn Drawing.has_shading(mut w: Drawing, mut f: PdfFile) -> bool fails { Refusal } {
+    let v = w.find_resource(mut f, b"Shading")?
+    let v = f.resolve(v)?
+    if !v.has_dict() { return false }
+    if !f.is_plain_shading(v)? { fail .Command }
+    true
+}
+
+/// What the resources have of a kind for the name in `w.name`, not looking behind a reference: those of the form, and if they
+/// have none of that kind at all, those of the page.
+priv fn Drawing.find_resource(mut w: Drawing, mut f: PdfFile, kind: [u8]) -> PdfValue fails { Refusal } {
+    let holder = w.resource_holder(mut f, kind)?
+    f.look(holder, w.name)?
+}
+
+/// The dictionary with the names of a kind, else `Null`.
+priv fn Drawing.resource_holder(mut w: Drawing, mut f: PdfFile, kind: [u8]) -> PdfValue fails { Refusal } {
+    let holder = f.dict_for(w.resources, kind)?
+    if holder.is_null() { holder = f.dict_for(w.page_resources, kind)? }
+    w.looked_at += f.dict_of(holder).count.to_u64() + f.dict_of(w.resources).count.to_u64() + 16
+    if w.looked_at > MOST_LOOKED_AT { fail .TooLarge }
+    holder
+}
+
+/// Whether the resources have something of a kind for the name in `w.name`, be it `null`.
+priv fn Drawing.has_resource(mut w: Drawing, mut f: PdfFile, kind: [u8]) -> bool fails { Refusal } {
+    let holder = w.resource_holder(mut f, kind)?
+    f.direct_for(holder, w.name)? is .Some(_)
+}
+
+/// The slot of `w.names` for the name in `w.name`, and whether it is there.
+fn Drawing.name_slot(w: Drawing, f: PdfFile, kind: ResourceKind) -> (u64, KnownName) {
+    let hash: u64 = 0xcbf29ce484222325
+    for c in w.name { hash = (hash ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+    let slot = (hash ^ hash >> 32) % NAME_SLOTS
+    let k = w.names[slot]
+    let owner = f.dict_of(w.resources)
+    let is_same = k.is_set && k.kind == kind && k.hash == hash && k.owner.from == owner.from && k.owner.count == owner.count
+        && std.bytes.eq(w.name_bytes.view_of()[k.from.to_u64()..k.from.to_u64() + k.len.to_u64()], w.name)
+    (slot, KnownName { is_set: is_same, kind, hash, owner, found: k.found })
+}
+
+/// Notes what was found for the name in `w.name`.
+fn Drawing.know_name(mut w: Drawing, slot: u64, k: KnownName, found: u32) {
+    if w.name_bytes.len() > MOST_NAME_BYTES {
+        w.name_bytes.clear()
+        for i in 0..NAME_SLOTS { w.names[i].is_set = false }
+    }
+    w.names[slot] = KnownName { is_set: true, from: w.name_bytes.len().to_u32(), len: w.name.len().to_u32(), found, ..k }
+    w.name_bytes.push_bytes(w.name)
+}
+
+/// Sets the font in `w.name`. Whether it can be used counts only once text is shown in it.
+priv fn Drawing.set_font(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFonts) fails { Refusal } {
+    let (slot, k) = w.name_slot(f, .Font)
+    if !k.is_set {
+        k.found = w.open_font(mut f, mut fonts)?
+        w.know_name(slot, k, k.found)
+    }
+    w.s.font = k.found
+}
+
+priv fn Drawing.open_font(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFonts) -> u32 fails { Refusal } {
+    let v = w.find_resource(mut f, b"Font")?
+    let font = f.resolve(v)?
+    // PDFium takes Helvetica then
+    if !font.is_dict() { return w.add_trouble(.FontNotEmbedded) }
+    match try fonts.open(mut f, v) {
+        .Ok(i) => {
+            while w.draws_glyphs.len() <= i { w.draws_glyphs.push(false) }
+            w.draws_glyphs[i.to_u64()] = f.has_text_or_name(font, b"Subtype", b"Type3")?
+            i
+        }
+        .Err(why) => w.add_trouble(why)
+    }
+}
+
+/// Something that stands for a font that can't be used because of `why`.
+priv fn Drawing.add_trouble(mut w: Drawing, why: Refusal) -> u32 {
+    for i in 0..w.troubles.len() {
+        if w.troubles[i] == why { return FONT_TROUBLE + i.to_u32() }
+    }
+    w.troubles.push(why)
+    FONT_TROUBLE + (w.troubles.len() - 1).to_u32()
+}
+
+/// Sets what the graphics state in `w.name` does: gs.
+fn Drawing.change_state(mut w: Drawing, mut f: PdfFile) fails { Refusal } {
+    let (slot, k) = w.name_slot(f, .State)
+    if !k.is_set {
+        k.found = NOT_FOUND
+        let v = w.find_resource(mut f, b"ExtGState")?
+        let v = f.resolve(v)?
+        if v.is_dict() {
+            let change = read_state_change(mut f, v)?
+            w.looked_at += f.dict_of(v).count.to_u64()
+            w.changes.push(change)
+            k.found = (w.changes.len() - 1).to_u32()
+        }
+        w.know_name(slot, k, k.found)
+    }
+    if k.found == NOT_FOUND { return }
+    let c = w.changes[k.found.to_u64()]
+    if c.line_width is .Some(x) { w.s.line_width = x }
+    if c.line_cap is .Some(x) { w.s.line_cap = x }
+    if c.fill_opacity is .Some(x) { w.s.fill_opacity = x }
+    if c.stroke_opacity is .Some(x) { w.s.stroke_opacity = x }
+    if c.font_size is .Some(x) {
+        w.s.size = x
+        w.s.font = w.add_trouble(.FontNotEmbedded)
+    }
+}
+
+priv fn read_state_change(mut f: PdfFile, v: PdfValue) -> StateChange fails { Refusal } {
+    let c = StateChange {}
+    // PDFium goes by the first four bytes of a key
+    let r = f.dict_of(v)
+    for i in 0..r.count.to_u64() / 2 {
+        let key = f.store.bytes_of(f.store.values[r.from.to_u64() + 2 * i])
+        if (key.len() > 4 && std.bytes.eq(key[0..4], b"Font")) || (key.len() > 2 && key[2] == 0) { fail .Command }
+    }
+    // what isn't a number is 0 for PDFium, `null` too
+    if f.direct_for(v, b"LW")? is .Some(x) { c.line_width = .Some(x.as_float() ?? 0.0) }
+    if f.direct_for(v, b"LC")? is .Some(x) { c.line_cap = .Some(whole_of(x)) }
+    if f.direct_for(v, b"ca")? is .Some(x) { c.fill_opacity = .Some(opacity_byte(x.as_float() ?? 0.0)) }
+    if f.direct_for(v, b"CA")? is .Some(x) { c.stroke_opacity = .Some(opacity_byte(x.as_float() ?? 0.0)) }
+    if f.list_for(v, b"Font")? is .List(font) { c.font_size = .Some(f.item(.List(font), 1)?.as_float() ?? 0.0) }
+    c
+}
+
+/// Draws the form or picture in `w.name`: Do.
+priv fn Drawing.draw_object(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFonts) fails { Refusal } {
+    let (slot, k) = w.name_slot(f, .Object)
+    if !k.is_set {
+        k.found = NOT_FOUND
+        let v = w.find_resource(mut f, b"XObject")?
+        let v = f.resolve(v)?
+        if v is .Stream(s) {
+            if s >= IS_PICTURE { fail .TooLarge }
+            if f.has_text_or_name(v, b"Subtype", b"Form")? {
+                k.found = s
+            } else if f.has_text_or_name(v, b"Subtype", b"Image")? {
+                k.found = IS_PICTURE + s
+            }
+        }
+        w.know_name(slot, k, k.found)
+    }
+    if k.found == NOT_FOUND { return }
+    if k.found >= IS_PICTURE { return w.add_picture(.Stream(k.found - IS_PICTURE))? }
+    w.draw_form(mut f, mut fonts, k.found)?
+}
+
+/// Runs the commands of the form that a stream is, with a state of its own that starts with part of this one.
+priv fn Drawing.draw_form(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFonts, stream: u32) fails { Refusal } {
+    let kept = f.keep_form(stream)?
+    // PDFium draws a form that draws itself a few times over
+    if f.kept.forms[kept].is_open { fail .Command }
+    if w.depth >= DEEPEST_FORM || w.page.forms.len() >= MOST_RUNS { fail .TooLarge }
+    let own_matrix = w.s.space.followed_by(Matrix {})
+    let outer = w.s
+    let outer_form = w.form
+    let outer_extent = w.extent
+    let outer_box = w.form_box
+    let outer_resources = w.resources
+    let outer_path = std.mem.replace(mut w.path, OpenPath {})
+    let (was_clipping, had_clip_text) = (w.is_clipping, w.has_clip_text)
+    let mark = w.marks[w.marks.len() - 1]
+    let matrix = own_matrix.followed_by(w.page.forms[outer_form.to_u64()].matrix)
+    w.page.forms.push(DrawnForm { matrix, form: outer_form, own_matrix, mcid: mark.mcid })
+    w.form = (w.page.forms.len() - 1).to_u32()
+    w.depth += 1
+    w.is_clipping = false
+    w.has_clip_text = false
+    w.extent = NO_EXTENT
+    w.marks.push(ContentMark {})
+    let space = f.kept.forms[kept].matrix
+    w.s = DrawState {
+        space, text_space: Matrix {}, x: 0.0, y: 0.0, line_x: 0.0, line_y: 0.0, leading: 0.0, rise: 0.0, stretch: 1.0, clip: 0
+        clips_to_text: false, ..outer
+    }
+    w.form_box = RectF {}
+    if f.kept.forms[kept].box is .Some(b) {
+        for p in box_points(b) { w.path.points.push(p) }
+        // PDFium moves these even by a matrix that changes nothing
+        w.add_clip(space)?
+        w.path.points.clear()
+        w.form_box = space.moved_box(b)
+    }
+    if f.kept.forms[kept].is_group {
+        w.s.fill_opacity = 255
+        w.s.stroke_opacity = 255
+    }
+    if !f.kept.forms[kept].resources.is_null() { w.resources = f.kept.forms[kept].resources }
+    let commands = std.mem.take(mut f.kept.forms[kept].commands)
+    f.kept.forms[kept].is_open = true
+    let end = try w.run_commands(mut f, mut fonts, commands)
+    // the next page may draw it too, whatever became of this one
+    f.kept.forms[kept].commands = move commands
+    f.kept.forms[kept].is_open = false
+    end?
+    let _ = w.marks.try_pop()
+    let form = w.form
+    let own_box = if w.page.forms[form.to_u64()].parts.is_empty() { RectF {} } else { w.extent }
+    w.depth -= 1
+    w.s = outer
+    w.form = outer_form
+    w.extent = outer_extent
+    w.form_box = outer_box
+    w.resources = outer_resources
+    w.path = move outer_path
+    w.is_clipping = was_clipping
+    w.has_clip_text = had_clip_text
+    let bounds = own_matrix.moved_box(own_box)
+    w.page.forms[form.to_u64()].bounds = bounds
+    w.page.forms[form.to_u64()].clip = w.clip_of(bounds)
+    w.add_part(.Form(form), bounds)
+}
+
+/// Starts a marked content with a dictionary of the file, or without one: BMC. `raw` may be a reference to `dict`.
+priv fn Drawing.add_mark(mut w: Drawing, mut f: PdfFile, raw: PdfValue, dict: PdfValue) fails { Refusal } {
+    let m = w.marks[w.marks.len() - 1]
+    // one that leads to nothing is 0 for PDFium, as is `null`
+    let n: Option<i32> = if f.has_key(dict, b"MCID")? { .Some(f.int(dict, b"MCID")?) } else { .None }
+    let mark = f.open_mark(mut w.page, m.mark, raw, dict)?
+    w.push_mark(m, n, mark)?
+}
+
+/// The outermost number of a marked content counts, as in PDFium.
+priv fn Drawing.push_mark(mut w: Drawing, outer: ContentMark, number: Option<i32>, mark: u32) fails { Refusal } {
+    if w.marks.len() >= DEEPEST_STATE || w.page.marks.len() >= MOST_CODES { fail .TooLarge }
+    let inner = ContentMark { mark, ..outer }
+    if number is .Some(n) && !outer.has_number {
+        inner.mcid = n
+        inner.has_number = true
+    }
+    w.marks.push(inner)
+}
+
+/// Starts a marked content with a dictionary: BDC. Without one PDFium doesn't start it.
+priv fn Drawing.mark_with(mut w: Drawing, mut f: PdfFile, d: [u8]) fails { Refusal } {
+    let m = w.marks[w.marks.len() - 1]
+    let o = w.operand(0)
+    match o.kind {
+        .MarkNumber => {
+            let mark = w.page.open_inline_mark(m.mark, w.values, ValueRange {})?
+            w.push_mark(m, .Some(o.from.to_i32()), mark)?
+        }
+        .Dict => {
+            let .Dict(r) = w.dicts[o.from.to_u64()] else { fail .Command }
+            let mark = w.page.open_inline_mark(m.mark, w.values, r)?
+            let n: Option<i32> = if w.values.has(r, b"MCID") { .Some(whole_of(w.values.entry(r, b"MCID"))) } else { .None }
+            w.push_mark(m, n, mark)?
+        }
+        .Name => {
+            w.take_name(d, 0)?
+            let raw = w.find_resource(mut f, b"Properties")?
+            let v = f.resolve(raw)?
+            if v.has_dict() { w.add_mark(mut f, raw, v)? }
+        }
+        _ => {}
+    }
+}
+
+/// Sets a colour of the space `k` from the last operands.
+priv fn Drawing.set_color(mut w: Drawing, k: ColorSpaceKind, is_stroke: bool) {
+    let n = k.parts()
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..n { v[i] = w.number(n - 1 - i) }
+    w.note_color(k, k.color(v), is_stroke)
+}
+
+priv fn Drawing.note_color(mut w: Drawing, k: ColorSpaceKind, color: u32, is_stroke: bool) {
+    if is_stroke {
+        w.s.stroke_space = k
+        w.s.stroke = color
+    } else {
+        w.s.fill_space = k
+        w.s.fill = color
+    }
+}
+
+/// Sets a colour of the space that is set, from the last `n` operands.
+priv fn Drawing.set_same_space_color(mut w: Drawing, n: u64, is_stroke: bool) fails { Refusal } {
+    let k = if is_stroke { w.s.stroke_space } else { w.s.fill_space }
+    if k is .Pattern | .Other { return w.note_color(k, UNKNOWN_COLOR, is_stroke) }
+    if k is .Inks(i) { return w.set_ink_color(i.to_u64(), n, is_stroke)? }
+    // too few leave the colour as it is
+    if n < k.parts() { return }
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..k.parts() { v[i] = w.number(n - 1 - i) }
+    w.note_color(k, k.color(v), is_stroke)
+}
+
+/// Sets a colour of inks of the file from the last `n` operands.
+priv fn Drawing.set_ink_color(mut w: Drawing, i: u64, n: u64, is_stroke: bool) fails { Refusal } {
+    if n < w.inks[i].inks { return }
+    w.looked_at += w.inks[i].cost()
+    if w.looked_at > MOST_LOOKED_AT { fail .TooLarge }
+    let v: [f32; 16] = [0.0; 16]
+    for k in 0..w.inks[i].inks { v[k] = w.number(n - 1 - k) }
+    let color = w.inks[i].color(v)
+    w.note_color(.Inks(i.to_u32()), color, is_stroke)
+}
+
+/// Sets a colour or a pattern: scn.
+priv fn Drawing.set_any_color(mut w: Drawing, mut f: PdfFile, d: [u8], is_stroke: bool) fails { Refusal } {
+    if w.count == 0 { return }
+    // PDFium takes a whole number from 2^31 on for a negative one here
+    if w.number(0) >= 2_147_483_648.0 { fail .Command }
+    if !(w.operand(0).kind is .Name) { return w.set_same_space_color(w.operand_count(), is_stroke)? }
+    w.take_name(d, 0)?
+    let v = w.find_resource(mut f, b"Pattern")?
+    let v = f.resolve(v)?
+    if !v.is_dict() && !v.is_stream() { return }
+    let kind = f.int(v, b"PatternType")?
+    if kind != 1 && kind != 2 { return }
+    let k = if is_stroke { w.s.stroke_space } else { w.s.fill_space }
+    // what a pattern without colours of its own is drawn in, PDFium takes from the space below the pattern's
+    if k is .Inks(_) { k = .Other }
+    let color: u32 = if k is .Other { UNKNOWN_COLOR } else if kind == 1 && f.int(v, b"PaintType")? == 1 { 0xBFBFBF } else { 0xFFFFFF }
+    w.note_color(if k is .Other { k } else { .Pattern }, color, is_stroke)
+}
+
+/// Sets the colour space in `w.name`. The colour stays until the next is set, as in PDFium.
+priv fn Drawing.set_color_space(mut w: Drawing, mut f: PdfFile, is_stroke: bool) fails { Refusal } {
+    let (slot, known) = w.name_slot(f, .ColorSpace)
+    if !known.is_set {
+        known.found = w.find_color_space(mut f)?
+        w.know_name(slot, known, known.found)
+    }
+    if known.found == NOT_FOUND { return }
+    let k: ColorSpaceKind = match known.found {
+        0 => .Gray
+        1 => .Rgb
+        2 => .Cmyk
+        3 => .Pattern
+        LAB_SPACE => .Lab
+        OTHER_SPACE => .Other
+        i => .Inks(i - OTHER_SPACE - 1)
+    }
+    if is_stroke { w.s.stroke_space = k } else { w.s.fill_space = k }
+}
+
+priv fn Drawing.find_color_space(mut w: Drawing, mut f: PdfFile) -> u32 fails { Refusal } {
+    if std.bytes.eq(w.name, b"Pattern") { return 3 }
+    // a profile or a function may have to be unpacked
+    w.looked_at += COLOR_SPACE_WORK
+    if w.looked_at > MOST_LOOKED_AT { fail .TooLarge }
+    let device = device_space(w.name)
+    if device is .Some(k) {
+        // a file may say what it means by them
+        let own = std.mem.take(mut w.name)
+        w.name.push_bytes(b"Default")
+        w.name.push_bytes(own.view_of()[6..])
+        let other = try w.has_resource(mut f, b"ColorSpace")
+        w.name = move own
+        return if other? { OTHER_SPACE } else { k }
+    }
+    let v = w.find_resource(mut f, b"ColorSpace")?
+    let v = f.resolve(v)?
+    // a list of one name is that name
+    for _ in 0..4 {
+        if list_len(v) != 1 { break }
+        v = f.item(v, 0)?
+    }
+    if v.is_null() { return NOT_FOUND }
+    let k = f.plain_space(v)?
+    let kind = f.item(v, 0)?
+    if k != OTHER_SPACE || w.inks.len() >= MOST_INK_SPACES { return k }
+    if !f.store.is_name(kind, b"Separation") && !f.store.is_name(kind, b"DeviceN") { return OTHER_SPACE }
+    let base: ColorSpaceKind = match f.plain_space(f.item(v, 2)?)? {
+        0 => .Gray
+        1 => .Rgb
+        2 => .Cmyk
+        LAB_SPACE => .Lab
+        _ => return OTHER_SPACE
+    }
+    let Option.Some(s) = f.ink_space(v, base)? else { return OTHER_SPACE }
+    w.inks.push(move s)
+    OTHER_SPACE + w.inks.len().to_u32()
+}
+
+/// The number of a colour space that needs no function.
+priv fn PdfFile.plain_space(mut f: PdfFile, v: PdfValue) -> u32 fails { Refusal } {
+    if v.is_name() { return device_space(f.store.bytes_of(v)) ?? OTHER_SPACE }
+    if list_len(v) == 1 {
+        // a list of one name is that name
+        let only = f.item(v, 0)?
+        return if only.is_name() { device_space(f.store.bytes_of(only)) ?? OTHER_SPACE } else { OTHER_SPACE }
+    }
+    if f.has_srgb_profile(v)? { return 1 }
+    if !f.store.is_name(f.item(v, 0)?, b"Lab") { return OTHER_SPACE }
+    // PDFium doesn't take one whose white isn't as it should be
+    let settings = f.item(v, 1)?
+    if f.has_white(settings)? { LAB_SPACE } else { OTHER_SPACE }
+}
+
+priv const LAB_SPACE: u32 = 4
+priv const OTHER_SPACE: u32 = 5
+
+/// The number of a colour space that needs no more than its name.
+priv fn device_space(name: [u8]) -> Option<u32> {
+    if std.bytes.eq(name, b"DeviceGray") { return .Some(0) }
+    if std.bytes.eq(name, b"DeviceRGB") { return .Some(1) }
+    if std.bytes.eq(name, b"DeviceCMYK") { return .Some(2) }
+    .None
+}
+
+/// Whether a colour space has the profile that PDFium takes for plain RGB, by its size and name.
+priv fn PdfFile.has_srgb_profile(mut f: PdfFile, v: PdfValue) -> bool fails { Refusal } {
+    let kind = f.item(v, 0)?
+    let profile = f.item(v, 1)?
+    if !f.store.is_name(kind, b"ICCBased") || !profile.is_stream() || f.int(profile, b"N")? != 3 { return false }
+    // a longer one isn't it, and needn't be unpacked
+    let .Stream(place) = profile else { return false }
+    if f.streams[place.to_u64()].to - f.streams[place.to_u64()].from > 6288 { return false }
+    let d = try f.unpack(profile)
+    match d {
+        .Ok(b) => b.len() == 3144 && std.bytes.eq(b.view_of()[0x190..0x190 + 17], b"sRGB IEC61966-2.1")
+        .Err(_) => false
+    }
+}

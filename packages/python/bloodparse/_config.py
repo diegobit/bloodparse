@@ -63,6 +63,7 @@ _DEFAULTS: Dict[str, Any] = {
     "svg_linked_pictures": False,
     "office_reader": "auto",
     "include_hidden_cells": False,
+    "pdf_reader": "pdfium",
 }
 
 
@@ -142,6 +143,12 @@ def _office_reader(value: Any) -> str:
     return str(value)
 
 
+def _pdf_reader(value: Any) -> str:
+    if value not in ("pdfium", "auto", "blood"):
+        raise ValueError(f"invalid pdf_reader: {value} (expected 'pdfium', 'auto', or 'blood')")
+    return str(value)
+
+
 def _crop_box(value: Any) -> Dict[str, float]:
     top, right, bottom, left = map(_float, value)
     return {"top": top, "right": right, "bottom": bottom, "left": left}
@@ -169,6 +176,7 @@ _CHECKS: Dict[str, Callable[[Any], Any]] = {
     "ocr_hedge_delays_ms": lambda value: [_int(_U64)(delay) for delay in value],
     "crop_box": _crop_box,
     "office_reader": _office_reader,
+    "pdf_reader": _pdf_reader,
     "page_orientation_corrections": _corrections,
 }
 

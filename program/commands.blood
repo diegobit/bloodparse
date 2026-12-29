@@ -95,6 +95,8 @@ struct ParseCommand {
     svg_linked_pictures: bool
     /// What reads Word, Excel and PowerPoint files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
     @cli.Command(default: "auto") office_reader: str = "auto"
+    /// What reads PDFs: pdfium, blood (bloodparse's own reader, an experiment; an error where it doesn't understand a page) or auto (blood, with pdfium for those pages)
+    @cli.Command(default: "pdfium") pdf_reader: str = "pdfium"
     /// Also read hidden sheets, rows and columns of Excel files, hidden text of Word files, and hidden slides
     include_hidden: bool
 }
@@ -165,6 +167,8 @@ struct BatchParseCommand {
     svg_linked_pictures: bool
     /// What reads Word, Excel and PowerPoint files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
     @cli.Command(default: "auto") office_reader: str = "auto"
+    /// What reads PDFs: pdfium, blood (bloodparse's own reader, an experiment; an error where it doesn't understand a page) or auto (blood, with pdfium for those pages)
+    @cli.Command(default: "pdfium") pdf_reader: str = "pdfium"
     /// Also read hidden sheets, rows and columns of Excel files, hidden text of Word files, and hidden slides
     include_hidden: bool
 }
@@ -203,6 +207,8 @@ struct IsComplexCommand {
     @cli.Command(short: "q") quiet: bool
     /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
     svg_linked_pictures: bool
+    /// What reads PDFs: pdfium, blood (bloodparse's own reader, an experiment; an error where it doesn't understand a page) or auto (blood, with pdfium for those pages)
+    @cli.Command(default: "pdfium") pdf_reader: str = "pdfium"
 }
 
 @derive(cli.Command)
@@ -235,6 +241,16 @@ struct DumpCommand {
     ocria: bool
     /// What is damaged in a PDF, read without PDFium
     damage: bool
+    /// Whether our own PDF reader gives the same characters as PDFium, page by page
+    letters: bool
+    /// What our own PDF reader finds in the fonts, one on each line
+    fonts: bool
+    /// Whether our own PDF reader finds the same labels, links, tags and bookmarks as PDFium, and how long both take
+    page_facts: bool
+    /// With --letters: how many more rounds to measure the time with
+    @cli.Command(default: "0") rounds: u64 = 0
+    /// With --letters: read with our own reader only, to tell which of the two a file stops
+    alone: bool
     /// With --ocria: read large pictures in tiles
     with_tiling: bool
     /// With --ocria: say that the page has text of its own
@@ -311,6 +327,14 @@ priv fn office_reader(s: str) -> OfficeReader fails { CommandError } {
     fail .Usage("invalid value '$s' for '--office-reader <OFFICE_READER>': expected auto, direct or libreoffice")
 }
 
+priv fn pdf_reader(s: str) -> PdfReader fails { CommandError } {
+    let name = std.text.ascii_lower_str(s)
+    if name == "pdfium" { return .Pdfium }
+    if name == "auto" { return .Auto }
+    if name == "blood" { return .Blood }
+    fail .Usage("invalid value '$s' for '--pdf-reader <PDF_READER>': expected pdfium, auto or blood")
+}
+
 fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError } {
     // usage errors come first, as LiteParse finds them while reading the arguments
     let ocr_server_headers = headers(c.ocr_server_header)?
@@ -354,6 +378,7 @@ fn ParseCommand.config(c: ParseCommand) -> LiteParseConfig fails { CommandError 
         extract_vector_graphics: c.extract_vector_graphics
         svg_linked_pictures: c.svg_linked_pictures
         office_reader: office_reader(c.office_reader)?
+        pdf_reader: pdf_reader(c.pdf_reader)?
         include_hidden_cells: c.include_hidden
     }
 }
@@ -393,6 +418,7 @@ fn BatchParseCommand.config(c: BatchParseCommand) -> LiteParseConfig fails { Com
         extract_vector_graphics: c.extract_vector_graphics
         svg_linked_pictures: c.svg_linked_pictures
         office_reader: office_reader(c.office_reader)?
+        pdf_reader: pdf_reader(c.pdf_reader)?
         include_hidden_cells: c.include_hidden
     }
 }
@@ -605,7 +631,10 @@ priv fn hex_digest(data: [u8]) -> str {
 }
 
 fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
-    let config = LiteParseConfig { max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet, svg_linked_pictures: c.svg_linked_pictures }
+    let config = LiteParseConfig {
+        max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet
+        svg_linked_pictures: c.svg_linked_pictures, pdf_reader: pdf_reader(c.pdf_reader)?
+    }
     let pages = if c.file == "-" {
         let data = read_stdin()?
         try { data_complexity(data, config)? } catch { e => fail failed(e) }
@@ -635,7 +664,7 @@ fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes,
 }
 
 /// What most of the `scripts/compare_*.py` read.
-fn dump_table_model(net: TableNet, doc: Doc, options: PageOptions) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Stdio } fails { CommandError } {
+fn dump_table_model(net: TableNet, doc: Doc, options: PageOptions) needs { std.sys.Clock, Pdfium, Tesseract, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Stdio } fails { CommandError } {
     let pages: Vec<Page> = []
     for p in 0..Pdfium.page_count(doc) { pages.push(move (try { extract_page(doc, p, options)?.page } catch { e => fail failed(e) })) }
     let inputs = table_inputs(doc, pages, true)
@@ -681,6 +710,18 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime,
         })
         std.sys.Stdio.eprintln("${millis(took)}ms")
         try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+        return 0
+    }
+    if c.fonts {
+        dump_fonts(c.file)?
+        return 0
+    }
+    if c.letters {
+        if c.alone { read_letters_alone(c.file)? } else { compare_letters(c.file, c.rounds)? }
+        return 0
+    }
+    if c.page_facts {
+        compare_page_facts(c.file)?
         return 0
     }
     if c.ocr_merge {

@@ -1,0 +1,115 @@
+/// Which glyph each code of a font with one byte per code stands for, by the encodings that PDF files name: Annex D of the PDF
+/// standard, as PDFium has it (cpdf_fontencoding.cpp). Each comes with the characters of its names in the Adobe Glyph List.
+namespace bloodparse;
+
+/// An encoding that a font can start from.
+@derive(Copy, Eq, Show)
+pub enum BaseEncoding { Builtin, Windows, MacRoman, MacExpert, Standard, Symbol, Dingbats, PdfDoc, MsSymbol }
+
+/// The name of the glyph for `code`, empty if there is none.
+fn BaseEncoding.glyph_name(e: BaseEncoding, code: u8) -> str {
+    match e {
+        .Builtin | .MsSymbol => ""
+        .Windows => WINDOWS_NAMES[code]
+        .MacRoman => MAC_ROMAN_NAMES[code]
+        .MacExpert => MAC_EXPERT_NAMES[code]
+        .Standard => STANDARD_NAMES[code]
+        .Symbol => SYMBOL_NAMES[code]
+        .Dingbats => DINGBATS_NAMES[code]
+        .PdfDoc => PDF_DOC_NAMES[code]
+    }
+}
+
+/// The character of that name, 0 if there is none.
+fn BaseEncoding.name_letter(e: BaseEncoding, code: u8) -> u32 {
+    let c = match e {
+        .Builtin | .MsSymbol => 0
+        .Windows => WINDOWS_NAME_LETTERS[code]
+        .MacRoman => MAC_ROMAN_NAME_LETTERS[code]
+        .MacExpert => MAC_EXPERT_NAME_LETTERS[code]
+        .Standard => STANDARD_NAME_LETTERS[code]
+        .Symbol => SYMBOL_NAME_LETTERS[code]
+        .Dingbats => DINGBATS_NAME_LETTERS[code]
+        .PdfDoc => PDF_DOC_NAME_LETTERS[code]
+    }
+    c.to_u32()
+}
+
+/// The character that PDFium has for `code` where it goes by characters and not by names: `UnicodesForPredefinedCharSet`.
+fn BaseEncoding.letter(e: BaseEncoding, code: u8) -> u32 {
+    match e {
+        .MacRoman => MAC_ROMAN_LETTERS[code].to_u32()
+        .Symbol => SYMBOL_LETTERS[code].to_u32()
+        .Dingbats => DINGBATS_LETTERS[code].to_u32()
+        .MsSymbol => MS_SYMBOL_LETTERS[code].to_u32()
+        .PdfDoc => PDF_DOC_LETTERS[code].to_u32()
+        _ => e.name_letter(code)
+    }
+}
+
+/// The first code of MacRomanEncoding for the character `c`, 0 if it has none.
+fn mac_roman_code(c: u32) -> u32 {
+    for i in 0..256 {
+        if MAC_ROMAN_LETTERS[i] == c { return i.to_u32() }
+    }
+    0
+}
+
+/// The encoding that a file calls `name`.
+fn encoding_named(name: [u8]) -> Option<BaseEncoding> {
+    if std.bytes.eq(name, b"WinAnsiEncoding") { return .Some(.Windows) }
+    if std.bytes.eq(name, b"MacRomanEncoding") { return .Some(.MacRoman) }
+    if std.bytes.eq(name, b"MacExpertEncoding") { return .Some(.MacExpert) }
+    if std.bytes.eq(name, b"PDFDocEncoding") { return .Some(.PdfDoc) }
+    .None
+}
+
+/// The 14 fonts that every reader of PDF files has, in PDFium's order.
+const STANDARD_FONTS: [str; 14] = [
+    "Courier", "Courier-Bold", "Courier-BoldOblique", "Courier-Oblique", "Helvetica", "Helvetica-Bold", "Helvetica-BoldOblique",
+    "Helvetica-Oblique", "Times-Roman", "Times-Bold", "Times-BoldItalic", "Times-Italic", "Symbol", "ZapfDingbats"
+]
+
+/// The names under which PDFium knows them, in small letters and in order, with their places in `STANDARD_FONTS`.
+priv const STANDARD_FONT_NAMES: [(str, u8); 89] = [
+    ("arial", 4), ("arial,bold", 5), ("arial,bolditalic", 6), ("arial,italic", 7), ("arial-bold", 5), ("arial-bolditalic",
+    6), ("arial-bolditalicmt", 6), ("arial-boldmt", 5), ("arial-italic", 7), ("arial-italicmt", 7), ("arialbold", 5),
+    ("arialbolditalic", 6), ("arialitalic", 7), ("arialmt", 4), ("arialmt,bold", 5), ("arialmt,bolditalic", 6),
+    ("arialmt,italic", 7), ("arialroundedmtbold", 5), ("courier", 0), ("courier,bold", 1), ("courier,bolditalic", 2),
+    ("courier,italic", 3), ("courier-bold", 1), ("courier-boldoblique", 2), ("courier-oblique", 3), ("courierbold", 1),
+    ("courierbolditalic", 2), ("courieritalic", 3), ("couriernew", 0), ("couriernew,bold", 1), ("couriernew,bolditalic", 2),
+    ("couriernew,italic", 3), ("couriernew-bold", 1), ("couriernew-bolditalic", 2), ("couriernew-italic", 3),
+    ("couriernewbold", 1), ("couriernewbolditalic", 2), ("couriernewitalic", 3), ("couriernewps-bolditalicmt", 2),
+    ("couriernewps-boldmt", 1), ("couriernewps-italicmt", 3), ("couriernewpsmt", 0), ("courierstd", 0), ("courierstd-bold",
+    1), ("courierstd-boldoblique", 2), ("courierstd-oblique", 3), ("helvetica", 4), ("helvetica,bold", 5),
+    ("helvetica,bolditalic", 6), ("helvetica,italic", 7), ("helvetica-bold", 5), ("helvetica-bolditalic", 6),
+    ("helvetica-boldoblique", 6), ("helvetica-italic", 7), ("helvetica-oblique", 7), ("helveticabold", 5),
+    ("helveticabolditalic", 6), ("helveticaitalic", 7), ("symbol", 12), ("symbolmt", 12), ("times-bold", 9),
+    ("times-bolditalic", 10), ("times-italic", 11), ("times-roman", 8), ("timesbold", 9), ("timesbolditalic", 10),
+    ("timesitalic", 11), ("timesnewroman", 8), ("timesnewroman,bold", 9), ("timesnewroman,bolditalic", 10),
+    ("timesnewroman,italic", 11), ("timesnewroman-bold", 9), ("timesnewroman-bolditalic", 10), ("timesnewroman-italic", 11),
+    ("timesnewromanbold", 9), ("timesnewromanbolditalic", 10), ("timesnewromanitalic", 11), ("timesnewromanps", 8),
+    ("timesnewromanps-bold", 9), ("timesnewromanps-bolditalic", 10), ("timesnewromanps-bolditalicmt", 10),
+    ("timesnewromanps-boldmt", 9), ("timesnewromanps-italic", 11), ("timesnewromanps-italicmt", 11), ("timesnewromanpsmt",
+    8), ("timesnewromanpsmt,bold", 9), ("timesnewromanpsmt,bolditalic", 10), ("timesnewromanpsmt,italic", 11),
+    ("zapfdingbats", 13)
+]
+
+/// The place in `STANDARD_FONTS` of the font that a file calls `name`.
+fn standard_font_index(name: [u8]) -> Option<u64> {
+    if name.len() > 32 { return .None }
+    for i in 0..STANDARD_FONT_NAMES.len() {
+        if is_same_name(STANDARD_FONT_NAMES[i].0, name) { return .Some(STANDARD_FONT_NAMES[i].1.to_u64()) }
+    }
+    .None
+}
+
+/// Whether `name` is `small` but for capital letters.
+priv fn is_same_name(small: [u8], name: [u8]) -> bool {
+    if small.len() != name.len() { return false }
+    for i in 0..name.len() {
+        let c = if name[i] >= 'A' && name[i] <= 'Z' { name[i] + 32 } else { name[i] }
+        if c != small[i] { return false }
+    }
+    true
+}

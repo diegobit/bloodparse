@@ -1,0 +1,196 @@
+/// The trees that a PDF file keeps long lists in, by number (page labels, parents of tagged content) or by name (places that
+/// links and bookmarks go to). Ported from what PDFium's cpdf_numbertree.cpp and cpdf_nametree.cpp find in them.
+///
+/// PDFium goes through the tree for each question. Here it is read once into a sorted list. In a tree that isn't in order, or
+/// whose limits are wrong, PDFium finds some entries and others not, so that is a `Refusal`.
+namespace bloodparse;
+
+priv const DEEPEST_TREE: u64 = 32
+/// How many entries and nodes a tree may have.
+priv const MOST_TREE_ENTRIES: u64 = 2_000_000
+
+pub struct NumberTree {
+    keys: Vec<i32> = []
+    /// Not looked behind references.
+    values: Vec<PdfValue> = []
+    /// Every node ends with the number that it says it ends with.
+    ends_right: bool = true
+    priv nodes: u64 = 0
+}
+
+/// Reads the tree whose first node is `root`.
+fn PdfFile.number_tree(mut f: PdfFile, root: PdfValue) -> NumberTree fails { Refusal } {
+    let t = NumberTree {}
+    f.add_number_node(root, 0, mut t)?
+    t
+}
+
+priv fn PdfFile.add_number_node(mut f: PdfFile, node: PdfValue, depth: u64, mut t: NumberTree) fails { Refusal } {
+    t.nodes += 1
+    if depth > DEEPEST_TREE || t.nodes > MOST_TREE_ENTRIES { fail .TooLarge }
+    let from = t.keys.len()
+    let numbers = f.list_for(node, b"Nums")?
+    if numbers.is_list() {
+        let count = list_len(numbers) / 2
+        if t.keys.len() + count > MOST_TREE_ENTRIES { fail .TooLarge }
+        for i in 0..count {
+            let key = whole_of(f.item(numbers, i * 2)?)
+            if t.keys.len() > 0 && t.keys[t.keys.len() - 1] >= key { fail .Damaged }
+            t.keys.push(key)
+            t.values.push(f.raw_item(numbers, i * 2 + 1))
+        }
+    } else {
+        let kids = f.list_for(node, b"Kids")?
+        for i in 0..list_len(kids) {
+            let kid = f.item(kids, i)?
+            if kid.has_dict() { f.add_number_node(kid, depth + 1, mut t)? }
+        }
+    }
+    let limits = f.list_for(node, b"Limits")?
+    if !limits.is_list() { return }
+    if t.keys.len() == from {
+        t.ends_right = false
+        return
+    }
+    let low = whole_of(f.item(limits, 0)?)
+    let high = whole_of(f.item(limits, 1)?)
+    let last = t.keys[t.keys.len() - 1]
+    if low > t.keys[from] || high < last { fail .Damaged }
+    if high != last { t.ends_right = false }
+}
+
+/// The place of the last number that isn't above `n`.
+fn NumberTree.at_or_before(t: NumberTree, n: i32) -> Option<u64> {
+    let (low, high) = (0u64, t.keys.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if t.keys[mid] <= n { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { .None } else { .Some(low - 1) }
+}
+
+/// What stands beside the number `n`, else `Null`.
+fn NumberTree.value(t: NumberTree, n: i32) -> PdfValue {
+    let .Some(i) = t.at_or_before(n) else { return .Null }
+    if t.keys[i] == n { t.values[i] } else { .Null }
+}
+
+/// Names with a value each, sorted by the names' bytes.
+pub struct NameList {
+    priv bytes: Vec<u8> = []
+    priv keys: Vec<ByteRange> = []
+    priv values: Vec<PdfValue> = []
+    priv nodes: u64 = 0
+}
+
+priv fn NameList.key(l: NameList, i: u64) -> [u8] from { l } {
+    let k = l.keys[i]
+    l.bytes[k.from.to_u64()..k.from.to_u64() + k.len.to_u64()]
+}
+
+/// What stands beside `key`, not looked behind a reference, else `Null`.
+fn NameList.value(l: NameList, key: [u8]) -> PdfValue {
+    let (low, high) = (0u64, l.keys.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        match std.bytes.cmp(l.key(mid), key) {
+            .Less => { low = mid + 1 }
+            .Greater => { high = mid }
+            .Equal => return l.values[mid]
+        }
+    }
+    .Null
+}
+
+/// A text such that comparing the bytes compares the characters, as PDFium does.
+fn sorted_as_text(b: [u8]) -> Vec<u8> {
+    if is_plain_ascii(b) { return b.to_vec() }
+    let out: Vec<u8> = []
+    for c in decoded_text(b) {
+        // as UTF-8, but for halves of pairs too
+        if c < 0x80 {
+            out.push(c.to_u8())
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        } else if c < 0x10000 {
+            out.push((0xE0 | (c >> 12)).to_u8())
+            out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            out.push((0xF0 | (c >> 18)).to_u8())
+            out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        }
+    }
+    out
+}
+
+/// Reads the tree of names whose first node is `root`. Look its names up with `sorted_as_text`.
+fn PdfFile.name_tree(mut f: PdfFile, root: PdfValue) -> NameList fails { Refusal } {
+    let l = NameList {}
+    f.add_name_node(root, 0, mut l)?
+    l
+}
+
+priv fn PdfFile.add_name_node(mut f: PdfFile, node: PdfValue, depth: u64, mut l: NameList) fails { Refusal } {
+    l.nodes += 1
+    if depth > DEEPEST_TREE || l.nodes > MOST_TREE_ENTRIES { fail .TooLarge }
+    let from = l.keys.len()
+    let names = f.list_for(node, b"Names")?
+    if names.is_list() {
+        let count = list_len(names) / 2
+        if l.keys.len() + count > MOST_TREE_ENTRIES { fail .TooLarge }
+        for i in 0..count {
+            // PDFium takes a name behind a reference for empty
+            let name = f.raw_item(names, i * 2)
+            if !(name is .Text(_) | .Name(_)) { fail .Damaged }
+            let key = sorted_as_text(f.store.bytes_of(name))
+            if l.keys.len() > 0 && std.bytes.cmp(l.key(l.keys.len() - 1), key) != .Less { fail .Damaged }
+            if l.bytes.len() + key.len() > 0xFFFFFFFF { fail .TooLarge }
+            l.keys.push(ByteRange { from: l.bytes.len().to_u32(), len: key.len().to_u32() })
+            l.bytes.push_bytes(key)
+            l.values.push(f.raw_item(names, i * 2 + 1))
+        }
+    } else {
+        let kids = f.list_for(node, b"Kids")?
+        for i in 0..list_len(kids) {
+            let kid = f.item(kids, i)?
+            if kid.has_dict() { f.add_name_node(kid, depth + 1, mut l)? }
+        }
+    }
+    let limits = f.list_for(node, b"Limits")?
+    if !limits.is_list() || l.keys.len() == from { return }
+    let (first, last) = (f.raw_item(limits, 0), f.raw_item(limits, 1))
+    if !(first is .Text(_) | .Name(_)) || !(last is .Text(_) | .Name(_)) { fail .Damaged }
+    // many nodes can share a list of limits
+    f.count_read(f.store.bytes_of(first).len() + f.store.bytes_of(last).len())?
+    let low = sorted_as_text(f.store.bytes_of(first))
+    let high = sorted_as_text(f.store.bytes_of(last))
+    if std.bytes.cmp(low, l.key(from)) == .Greater || std.bytes.cmp(high, l.key(l.keys.len() - 1)) == .Less { fail .Damaged }
+}
+
+/// The entries of a dictionary as a list, to look many up. Look them up by their bytes.
+fn PdfFile.name_list(f: PdfFile, dict: PdfValue) -> NameList fails { Refusal } {
+    let r = f.dict_of(dict)
+    let from = r.from.to_u64()
+    let places: Vec<u64> = []
+    for i in 0..r.count.to_u64() / 2 { places.push(from + i * 2) }
+    // of two with one name, the last counts, so it comes first here
+    places.sort_by { a, b => match std.bytes.cmp(f.store.bytes_of(f.store.values[a]), f.store.bytes_of(f.store.values[b])) {
+        .Equal => b.cmp(a)
+        other => other
+    } }
+    let l = NameList {}
+    for at in places {
+        let key = f.store.bytes_of(f.store.values[at])
+        // PDFium leaves out an empty name
+        if key.is_empty() || (l.keys.len() > 0 && std.bytes.eq(l.key(l.keys.len() - 1), key)) { continue }
+        if l.bytes.len() + key.len() > 0xFFFFFFFF { fail .TooLarge }
+        l.keys.push(ByteRange { from: l.bytes.len().to_u32(), len: key.len().to_u32() })
+        l.bytes.push_bytes(key)
+        l.values.push(f.store.values[at + 1])
+    }
+    l
+}

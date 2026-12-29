@@ -1,0 +1,102 @@
+namespace bloodparse;
+
+/// A value as text: names with a slash, texts in brackets, floats with their exact bits if they aren't whole.
+priv fn value_text(s: ValueStore, v: PdfValue) -> str {
+    match v {
+        .Null => "null"
+        .Flag(b) => "$b"
+        .Whole(n) => "$n"
+        .Real(x) => "${x}f"
+        .Name(_) => "/${std.text.from_utf8_lossy(s.bytes_of(v))}"
+        .Text(_) => "(${std.text.from_utf8_lossy(s.bytes_of(v))})"
+        .List(r) | .Dict(r) => {
+            let inside = ""
+            for i in 0..r.count.to_u64() {
+                if i > 0 { inside.push(" ") }
+                inside.push(value_text(s, s.values[r.from.to_u64() + i]))
+            }
+            if v.is_dict() { "<<$inside>>" } else { "[$inside]" }
+        }
+        .Ref(n) => "$n R"
+        .Stream(n) => "stream $n"
+    }
+}
+
+/// The first value of a text, and what stands behind it.
+priv fn value_in(text: str, refs: bool) -> str {
+    let s = ValueStore {}
+    let at: u64 = 0
+    let d = std.bytes.of_str(text)
+    let v = try { read_pdf_value(d, mut at, mut s, refs, 0)? } catch { e => return "$e" }
+    "${value_text(s, v)}|${std.text.from_utf8_lossy(d[at..])}"
+}
+
+test "values are read with what lies in them" {
+    assert value_in(" % a comment\n<</A[1 -2.5(x)]/B<</C true>>/D null>> rest", true) == "<</A [1 -2.5f (x)] /B <</C true>> /D null>>| rest"
+    assert value_in("[/A/B<414>(c)]", true) == "[/A /B (A@) (c)]|"
+    assert value_in("[]", true) == "[]|" && value_in("<<>>", true) == "<<>>|"
+}
+
+test "two numbers and an R are a reference, but not among commands" {
+    assert value_in("[12 0 R 3 4]", true) == "[12 R 3 4]|"
+    assert value_in("12 % why not\n 0 R/A", true) == "12 R|/A"
+    assert value_in("12 0 Rx", true) == "12| 0 Rx"
+    assert value_in("12 0 R", false) == "12| 0 R"
+    assert value_in("+12 0 R", true) == "12| 0 R"
+    // PDFium takes neither for a reference
+    assert value_in("1234567890 0 R", true) == "Refusal.Damaged"
+}
+
+test "numbers are PDFium's" {
+    assert value_in("007", true) == "7|" && value_in("-0", true) == "0|" && value_in("+5", true) == "5|"
+    assert value_in("4294967295", true) == "4294967295|" && value_in("4294967296", true) == "0|"
+    assert value_in("-2147483648", true) == "-2147483648|" && value_in("-2147483649", true) == "0|" && value_in("+2147483648", true) == "0|"
+    assert value_in("99999999999999999999999999", true) == "0|"
+    assert value_in(".5", true) == "0.5f|" && value_in("5.", true) == "5.0f|" && value_in("-.5", true) == "-0.5f|"
+    // more digits than a float holds
+    for (text, want) in [("0.1", 0.1f32), ("123456.789", 123456.789), ("0.123456789012345678901234567890", 0.12345679), ("16777217.0", 16777216.0)] {
+        assert number_of(std.bytes.of_str(text)) is .Real(x) && x.to_bits() == want.to_bits()
+    }
+}
+
+test "a number becomes an integer as in PDFium" {
+    let cases: [(str, i32); 10] = [
+        ("2147483647", 2147483647), ("2147483648", -2147483648), ("4294967295", -1), ("4294967296", 0), ("-2147483648", -2147483648)
+        ("+2147483648", 0), ("3000000000.", 2147483647), ("-3000000000.", -2147483648), ("2.9", 2), ("-2.9", -2)
+    ]
+    for c in cases { assert "${c.0} ${number_of(std.bytes.of_str(c.0)).as_int() ?? 7}" == "${c.0} ${c.1}" }
+}
+
+test "texts and names are unescaped" {
+    assert value_in("(a(b)c\\)\\(\\\\)", true) == "(a(b)c)(\\)|"
+    assert value_in("(\\101\\1012\\7x\\n\\q)", true) == "(AA2\x07x\nq)|"
+    assert value_in("(a\\\nb\\\r\nc)", true) == "(abc)|"
+    assert value_in("<4 1 zz 42>", true) == "(AB)|"
+    assert value_in("/A#42#43 1", true) == "/ABC| 1" && value_in("/ 1", true) == "/| 1"
+    assert value_in("/A#4", true) == "/A#4|"
+}
+
+test "what PDFium would have to guess is refused" {
+    for text in ["", "  ", "(never ends", "(a\\", "<41", "[1 2", "<</A 1", "<</A 1>", "<<1 2>>", "<</A>>", ")", ">", "]", "}", "true1", "nil", "1a", "1#", "/A#zz1"] {
+        assert value_in(text, true) == "Refusal.Damaged"
+    }
+    let long = std.text.repeat("1", 300)
+    assert value_in(long, true) == "Refusal.Damaged" && value_in("/$long", true) == "Refusal.Damaged"
+}
+
+test "lists may only lie so deep in each other" {
+    let deep: fn(u64) -> str = { n => value_in("${std.text.repeat("[", n)}${std.text.repeat("]", n)}", true) }
+    assert deep(60).ends_with("|")
+    assert deep(65) == "Refusal.Damaged" && deep(100_000) == "Refusal.Damaged"
+    assert value_in(std.text.repeat("<</A", 100_000), true) == "Refusal.Damaged"
+}
+
+test "of two entries with one name the last counts" {
+    let s = ValueStore {}
+    let at: u64 = 0
+    let v = read_pdf_value(b"<</A 1/B null/A 2>>", mut at, mut s, true, 0)?
+    assert v.is_dict()
+    let d: ValueRange = if v is .Dict(r) { r } else { ValueRange {} }
+    assert s.entry(d, b"A").as_int() == .Some(2)
+    assert s.has(d, b"B") && s.entry(d, b"B").is_null() && !s.has(d, b"C") && s.entry(d, b"C").is_null()
+}

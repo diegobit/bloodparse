@@ -1,0 +1,133 @@
+namespace bloodparse;
+
+priv fn encrypted(data: [u8], key: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let r = key
+    for b in data {
+        let c = b.to_u32() ^ (r >> 8)
+        out.push(c.to_u8())
+        r = ((c + r) * 52845 + 22719) & 0xFFFF
+    }
+    out
+}
+
+/// A Type 1 font. `random` bytes are in front of each charstring.
+priv fn type1_font(head: str, subrs: Vec<str>, glyphs: Vec<(str, str)>, random: u64) -> Vec<u8> {
+    let private: Vec<u8> = [0, 0, 0, 0]
+    push_all(mut private, "dup /Private 5 dict dup begin\n/RD {string currentfile exch readstring pop} def\n")
+    push_all(mut private, "/lenIV $random def\n/Subrs ${subrs.len()} array\n")
+    for i in 0..subrs.len() {
+        push_all(mut private, "dup $i ")
+        push_type1_code(mut private, subrs[i], random)
+        push_all(mut private, " NP\n")
+    }
+    push_all(mut private, "ND\n2 index /CharStrings ${glyphs.len()} dict dup begin\n")
+    for (name, code) in glyphs {
+        push_all(mut private, "/$name ")
+        push_type1_code(mut private, code, random)
+        push_all(mut private, " ND\n")
+    }
+    push_all(mut private, "end\nend\nreadonly put\nmark currentfile closefile\n")
+    let out: Vec<u8> = []
+    push_all(mut out, "%!PS-AdobeFont-1.0: Tiny\n/FontName /Tiny def\n$head\n")
+    if !head.contains("/FontBBox") { push_all(mut out, "/FontBBox {-10 -200 600.5 800} readonly def\n") }
+    push_all(mut out, "currentfile eexec\n")
+    push_all(mut out, encrypted(private, 55665))
+    out
+}
+
+priv fn push_type1_code(mut to: Vec<u8>, code: str, random: u64) {
+    let plain = Vec.filled<u8>(random, 0)
+    push_all(mut plain, glyph_code(code))
+    push_all(mut to, "${plain.len()} RD ")
+    push_all(mut to, encrypted(plain, 4330))
+}
+
+priv const PLAIN_MATRIX: str = "/FontMatrix [0.001 0 0 0.001 0 0] def\n/Encoding StandardEncoding def"
+priv const BOX_GLYPH: str = "50 400 hsbw 100 vmoveto 300 hlineto 500 vlineto -300 hlineto close endchar"
+
+priv fn tiny_glyphs() -> Vec<(str, str)> {
+    [(".notdef", "0 250 hsbw endchar"), ("A", BOX_GLYPH), ("acute", "20 100 hsbw 600 vmoveto 30 40 rlineto 10 hlineto close endchar")
+        ("Aacute", "50 400 hsbw 20 90 200 65 194 seac"), ("B", "0 700 hsbw 0 callsubr endchar")]
+}
+
+test "a Type 1 font" {
+    let p = read_font_program(type1_font(PLAIN_MATRIX, ["10 20 rmoveto 5 hlineto 5 vlineto close return"], tiny_glyphs(), 4)).get()?
+    assert !p.is_truetype && p.units_per_em == 1000 && p.glyph_count == 5 && p.has_glyph_names
+    assert "${p.left} ${p.bottom} ${p.right} ${p.top} ${p.ascender} ${p.descender}" == "-10 -200 601 800 800 -200"
+    assert box_text(p, 0) == "0 0 0 0 250" && box_text(p, 1) == "50 100 350 600 400" && box_text(p, 4) == "10 20 15 25 700"
+    assert box_text(p, 5) == "missing"
+    // The accent moves by 90 less its own bearing of 20, and starts at the bearing of the whole.
+    assert box_text(p, 3) == "50 100 350 840 400"
+    assert p.glyph_name(1) == "A" && p.glyph_named("Aacute") == 3 && p.glyph_named("C") == 0
+    assert p.maps.len() == 2 && p.default_map() == .Some(0)
+    assert p.maps[0].platform == 3 && p.maps[0].encoding == .Unicode && p.maps[1].platform == 7
+    assert p.maps[1].encoding == .AdobeStandard
+    assert p.char_index(0, 0xC1) == 3 && p.char_index(1, 65) == 1 && p.char_index(1, 0xC1) == 0 && p.char_index(1, 194) == 2
+}
+
+test "other matrices and encodings" {
+    let custom = "/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 7 /B put\ndup 8 /A put\nreadonly def"
+    let head = "/FontMatrix [0.0005 0 0.0001 0.0005 0 0] def\n$custom"
+    let p = read_font_program(type1_font(head, ["return"], tiny_glyphs(), 0)).get()?
+    assert p.units_per_em == 2000 && p.maps[1].encoding == .AdobeCustom
+    assert p.char_index(1, 7) == 4 && p.char_index(1, 8) == 1 && p.char_index(1, 65) == 0
+    // Leaning by a fifth: 100 up are 20 to the right.
+    assert box_text(p, 1) == "35 50 235 300 200"
+    for matrix in ["", "/FontMatrix [0.001 0.1 0 0.001 0 0] def", "/FontMatrix [0.002 0 0 0.001 0 0] def"
+        "/FontMatrix [0.001 0 0 0.001 5 0] def", "/FontMatrix [0 0 0 0 0 0] def"] {
+        assert read_font_program(type1_font("$matrix\n/Encoding StandardEncoding def", [], tiny_glyphs(), 4)).is_none()
+    }
+    assert read_font_program(type1_font("$PLAIN_MATRIX\n/WeightVector [1 0] def", [], tiny_glyphs(), 4)).is_none()
+}
+
+test "flex goes through other subroutines" {
+    let subrs: Vec<str> = ["3 0 callother pop pop setcurrentpoint return", "0 1 callother return", "0 2 callother return"]
+    let glyph = "0 500 hsbw 100 hmoveto 1 callsubr"
+    for step in ["0 10", "10 0", "20 5", "20 0", "20 0", "20 -5", "10 0"] { glyph.push(" $step rmoveto 2 callsubr") }
+    glyph.push(" 50 200 10 0 callsubr 50 vlineto close endchar")
+    let p = read_font_program(type1_font(PLAIN_MATRIX, subrs, [(".notdef", "0 0 hsbw endchar"), ("f", glyph)], 4)).get()?
+    assert box_text(p, 1) == "100 0 200 60 500"
+}
+
+test "Type 1 glyphs that go wrong" {
+    let glyphs: Vec<(str, str)> = [(".notdef", "0 0 hsbw endchar"), ("a", "0 0 hsbw 0 callsubr endchar"), ("b", "0 0 hsbw 9 callsubr endchar")
+        ("c", "0 0 hsbw 3 0 seac endchar"), ("d", "rlineto"), ("e", "")]
+    let p = read_font_program(type1_font(PLAIN_MATRIX, ["0 callsubr return"], glyphs, 4)).get()?
+    assert box_text(p, 1) == "missing" && box_text(p, 2) == "missing" && box_text(p, 3) == "missing"
+    assert box_text(p, 5) == "0 0 0 0 0"
+}
+
+test "an encoding with a number that is none ends the font, and not in a loop" {
+    for code in ["8#8", "1#0", "99#1"] {
+        let head = "/FontMatrix [0.001 0 0 0.001 0 0] def\n/Encoding 256 array\ndup $code /A put\nreadonly def"
+        assert read_font_program(type1_font(head, [], tiny_glyphs(), 4)).is_none()
+    }
+}
+
+test "halves of a Type 1 font are rounded away from 0" {
+    let glyphs: Vec<(str, str)> = [(".notdef", "0 -301 2 div hsbw endchar"), ("a", "0 255 2 div 257 2 22 callother pop hsbw endchar")]
+    let p = read_font_program(type1_font("$PLAIN_MATRIX\n/FontBBox {-10.5 -200.5 600.5 800.4} def", [], glyphs, 4)).get()?
+    assert "${p.left} ${p.bottom} ${p.right} ${p.top} ${p.descender}" == "-11 -201 601 800 -201"
+    // -151, which PDFium then takes to thousandths of an em; 32767.5 has no room in 16.16 once it is rounded
+    assert box_text(p, 0) == "0 0 0 0 -150" && box_text(p, 1) == "0 0 0 0 32768"
+}
+
+test "what an accented glyph draws before it names its parts is forgotten" {
+    let glyphs = tiny_glyphs()
+    glyphs.push(("Adieresis", "50 400 hsbw 500 900 rmoveto 90 hlineto 20 90 200 65 194 seac"))
+    let p = read_font_program(type1_font(PLAIN_MATRIX, ["return"], glyphs, 4)).get()?
+    assert box_text(p, 5) == box_text(p, 3) && box_text(p, 5) == "50 100 350 840 400"
+}
+
+test "too many hints and too few numbers" {
+    let hints = std.text.repeat("1 1 hstem ", 97)
+    let glyphs: Vec<(str, str)> = [(".notdef", "0 0 hsbw endchar"), ("a", "0 9 hsbw ${hints}5 vmoveto 6 hlineto close endchar")
+        ("b", "0 9 hsbw ${hints}vmoveto 6 hlineto close endchar"), ("c", "0 9 hsbw vmoveto 6 hlineto close endchar")]
+    let p = read_font_program(type1_font(PLAIN_MATRIX, [], glyphs, 4)).get()?
+    assert box_text(p, 1) == "0 5 6 5 9" && box_text(p, 2) == "unsure" && box_text(p, 3) == "missing"
+}
+
+test "broken Type 1 fonts" {
+    check_survives(type1_font(PLAIN_MATRIX, ["10 20 rmoveto 5 hlineto close return"], tiny_glyphs(), 1))
+}

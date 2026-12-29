@@ -43,7 +43,7 @@ priv fn odd_pdf(content: str, annots: str) -> Vec<u8> {
     ])
 }
 
-priv fn can_skip(content: str, annots: str) -> bool needs { Pdfium } fails { ParseError } {
+priv fn can_skip(content: str, annots: str) -> bool needs { std.sys.Clock, Pdfium } fails { ParseError } {
     let data = odd_pdf(content, annots)
     defer keep(data)
     Pdfium.init()
@@ -58,7 +58,7 @@ priv fn can_skip(content: str, annots: str) -> bool needs { Pdfium } fails { Par
 priv const LINE: str = "BT /F1 12 Tf 50 700 Td (Some words of text) Tj ET "
 
 test "text that was read, lines and boxes need no OCR" {
-    provide { Pdfium } {
+    provide { std.sys.Clock.Fixed, Pdfium } {
         let harmless: Vec<str> = [
             ""
             LINE
@@ -98,7 +98,7 @@ test "text that was read, lines and boxes need no OCR" {
 }
 
 test "whatever may be a letter is sent to OCR" {
-    provide { Pdfium } {
+    provide { std.sys.Clock.Fixed, Pdfium } {
         let unread: Vec<str> = [
             // outlines: curves, slanted lines, an L as one shape or one line
             "100 100 m 120 140 140 140 160 100 c f"
@@ -162,7 +162,7 @@ priv fn pages_sent(data: [u8]) -> (u64, u64) needs { Pdfium, std.sys.Fs, std.sys
     let options = OcrRunOptions.from_config(config, true)
     options.only_unread = true
     let (sent, at) = (0u64, 0u64)
-    while next_ocr_page(.Bytes(data), pages, mut at, Set.new(), config, options)?.is_some() { sent += 1 }
+    while next_ocr_page(.Bytes(data), pages, mut at, Set.new(), Map.new(), config, options)?.is_some() { sent += 1 }
     provide { GlyphShapes.Unknown } { (sent, document_complexity(.Bytes(data), config)?.count { p => p.needs_ocr }) }
 }
 
@@ -173,7 +173,7 @@ test "a page with nothing to read isn't sent to OCR, but still counts as one tha
         assert pages_sent(odd_pdf("$LINE 50 690 m 550 690 l S 50 100 500 300 re f", ""))? == (0, 1)
         assert pages_sent(odd_pdf("$LINE /Bars Do", ""))? == (1, 1)
         // for engines of others
-        assert pages_needing_ocr(.Bytes(odd_pdf("", "")), extracted_pages(odd_pdf("", ""))?, Set.new(), LiteParseConfig {})?.len() == 1
+        assert pages_needing_ocr(.Bytes(odd_pdf("", "")), extracted_pages(odd_pdf("", ""))?, Set.new(), Map.new(), LiteParseConfig {})?.len() == 1
         // the limits of the sum are outside the formula's box
         assert pages_sent(std.sys.Fs.read("fixtures/pdf/tex_math_operators.pdf")?)? == (0, 1)
     }

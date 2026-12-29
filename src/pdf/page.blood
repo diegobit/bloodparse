@@ -13,6 +13,8 @@ pub struct PageOptions {
     /// Shares of the page to cut off each side.
     crop_box: Option<CropBox> = .None
     skip_diagonal: bool = false
+    /// Judge whether the page needs OCR, while it is open.
+    complexity: bool = false
     /// The page's lines and boxes, with what they strike through or underline.
     graphics: bool = true
     image_refs: bool = true
@@ -29,6 +31,9 @@ pub struct ExtractedPage {
     geometry: PageGeometry
     images: Vec<ExtractedImage> = []
     image_errors: u32 = 0
+    complexity: Option<PageComplexity> = .None
+    /// In nanoseconds.
+    complexity_time: u64 = 0
 }
 
 pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
@@ -54,6 +59,7 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
         }
         crop_box: c.crop_box
         skip_diagonal: c.skip_diagonal_text
+        complexity: c.include_complexity || c.ocr_enabled
         graphics: !c.details_unused || styled || c.include_complexity || c.extract_vector_graphics
         image_refs: !c.details_unused || styled || c.effective_extract_images()
         brief: c.details_unused
@@ -61,7 +67,7 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
 }
 
 /// Reads one page on its own, without its form fields, and without what the options filter out.
-pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage needs { Pdfium, GlyphShapes } fails { ParseError } {
+pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage needs { Pdfium, GlyphShapes, std.sys.Clock } fails { ParseError } {
     let images = ImageCache {}
     let out = extract_page_with(doc, index, options, .None, mut images)?
     apply_content_filters(mut out.page, options.crop_box, options.skip_diagonal)
@@ -72,7 +78,7 @@ pub fn extract_page(doc: Doc, index: i32, options: PageOptions) -> ExtractedPage
 /// the pages before. A page whose text reads sideways is turned upright, in
 /// the open document too. The content filters are left to the caller, as the signals of
 /// `page_complexity` are about the whole page.
-pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Option<FormEnvironment>, mut cache: ImageCache) -> ExtractedPage needs { Pdfium, GlyphShapes } fails { ParseError } {
+pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Option<FormEnvironment>, mut cache: ImageCache) -> ExtractedPage needs { Pdfium, GlyphShapes, std.sys.Clock } fails { ParseError } {
     let .Some(page) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
     let turns = upright_turns(page)
     if turns != 0 {
@@ -81,7 +87,7 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
         let .Some(turned) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
         page = turned
     }
-    // closed before the page is flattened, and at the end otherwise
+    // closed before the page is flattened too, which then is loaded again
     let open = true
     defer { if open { Pdfium.close_page(page) } }
 
@@ -120,16 +126,12 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
         Pdfium.close_page(page)
         open = false
         let .Some(flat) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
-        defer Pdfium.close_page(flat)
-        items = read_items(doc, ListedPage.of(flat), g, rules, text, mut overhang)?
+        page = flat
+        open = true
+        items = read_items(doc, ListedPage.of(page), g, rules, text, mut overhang)?
         restore_covered_text(mut items, before, rects)
     }
-    let _ = repair_text_items(mut items)
-    let styles = assign_links(mut items, links)
-    assign_text_decorations(mut items, graphics, move styles)
-    if extra_words {
-        for it in mut items { it.words = [] }
-    }
+    finish_items(mut items, links, graphics, extra_words)
     // stays upright for layout, but for the extras
     let out = Page {
         page_number: number
@@ -148,13 +150,29 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
         structure_tree: extras.structure_tree
         form_fields: extras.form_fields
     }
-    ExtractedPage { page: out, flattened, geometry: g, images: extras.images, image_errors: extras.image_errors }
+    let start = std.sys.Clock.now()
+    // a form that is open may change how annotations look
+    let complexity: Option<PageComplexity> = if options.complexity && form is .None { .Some(complexity_of(page, out)) } else { .None }
+    ExtractedPage {
+        page: out, flattened, geometry: g, images: extras.images, image_errors: extras.image_errors
+        complexity, complexity_time: std.sys.Clock.now() - start
+    }
+}
+
+/// Repairs the items' text, and finds links and lines on them. `extra_words` is whether word boxes were only read for that.
+fn finish_items(mut items: Vec<TextItem>, links: [PdfLink], graphics: [GraphicPrimitive], extra_words: bool) {
+    let _ = repair_text_items(mut items)
+    let styles = assign_links(mut items, links)
+    assign_text_decorations(mut items, graphics, move styles)
+    if extra_words {
+        for it in mut items { it.words = [] }
+    }
 }
 
 priv fn read_items(doc: Doc, page: ListedPage, g: PageGeometry, rules: Option<Vec<TexRule>>, options: ExtractOptions, mut overhang: Vec<Rect>) -> Vec<TextItem> needs { Pdfium, GlyphShapes } fails { ParseError } {
     let .Some(text) = Pdfium.load_text(page.handle) else { fail .Pdf(.OperationFailed) }
     defer Pdfium.close_text(text)
-    page_text_items(page, text, g, reads_right_to_left(doc), rules, options, mut overhang)
+    page_text_items(.Pdfium(page.clone(), text), g, reads_right_to_left(doc), rules, options, mut overhang)
 }
 
 /// Puts back the page's own text that a form field's value knocked out. Text that is still

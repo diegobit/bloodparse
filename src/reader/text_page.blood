@@ -1,0 +1,1088 @@
+/// Puts the characters of a page together in the order and with the boxes that PDFium gives them. Ported from PDFium
+/// (branch chromium/8193, see NOTICE): core/fpdftext/cpdf_textpage.cpp, with what it uses of
+/// core/fpdfapi/page/cpdf_textobject.cpp and core/fxcrt/fx_coordinates.cpp.
+///
+/// Every number is worked out in the steps of the C++, mostly in 32 bits, so that each bit comes out the same. Don't
+/// rearrange the sums.
+///
+/// PDFium collects the runs of a line, from left to right, then the characters of the line, and closes the line when a
+/// run lies on another. It keeps the open line apart, with its text beside it. Here `PageLetters.chars` holds both: the
+/// open line is what follows `line_start`, and `shown_as` gives its text.
+///
+/// Right-to-left text isn't read here.
+namespace bloodparse;
+
+const NO_RUN: u32 = 0xFFFFFFFF
+const NO_CHARACTER: u32 = 0xFFFE
+/// The code of characters without a glyph while the page is put together: PDFium's `kInvalidCharCode`. They leave with 0.
+const NO_CODE: u32 = 0xFFFFFFFF
+
+const CHAR_HYPHEN: i32 = 3
+const CHAR_PIECE: i32 = 4
+
+/// How many characters a page may have.
+const MOST_LETTERS: u64 = 1_000_000
+/// How many places runs may move up, in all, to make room for runs drawn later but further left.
+const MOST_RUNS_MOVED: u64 = 50_000_000
+/// How wide or high a page may be to count its filled columns and rows.
+const LONGEST_SIDE: i32 = 200_000
+
+const CODE_SLOTS: u32 = 512
+
+/// Which way the lines of a page or run go.
+@derive(Copy, Eq, Show)
+priv enum LineWay { Unknown, Across, Down }
+
+/// What comes between a run and the one before it.
+@derive(Copy, Eq, Show)
+priv enum RunJoint { Nothing, Space, LineBreak, Hyphen }
+
+/// A run waiting in its line, with where it starts as the reader sees the page.
+@derive(Copy)
+priv struct QueuedRun { run: u32, x: f32, y: f32 }
+
+/// A form while its parts are gone through.
+@derive(Copy)
+priv struct FormWalk { form: u64, next: u64 = 0, last_run: u32 = NO_RUN }
+
+priv struct LetterState {
+    out: PageLetters = PageLetters {}
+    /// Where the open line starts.
+    line_start: u64 = 0
+    /// The open line has two spaces in a row or a ligature.
+    is_untidy: bool = false
+    /// The closed lines have text.
+    has_text: bool = false
+    queue: Vec<QueuedRun> = []
+    moved: u64 = 0
+    /// The run before, and the matrix of its form.
+    previous: u32 = NO_RUN
+    previous_form: Matrix = Matrix {}
+    /// The box of the runs of the line so far.
+    line_box: RectF = RectF {}
+    /// From the page to how the reader sees it, y down.
+    screen: Matrix = Matrix {}
+    way: LineWay = .Unknown
+    /// For each code, by its lowest bits: 1 more than the place where it was shown last, or a later one.
+    latest: Vec<u64> = []
+    /// Room to put a line right in.
+    spare_chars: Vec<RawChar> = []
+    spare_origins: Vec<(f32, f32)> = []
+}
+
+/// The characters of a page. It fills `x` of each code and `bounds` of each run.
+fn page_letters(mut p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails { Refusal } {
+    check_runs(p, fonts)?
+    for r in 0..p.runs.len() {
+        let _ = measure_run(mut p, r, fonts[p.runs[r].font.to_u64()])
+    }
+    measured_page_letters(p, fonts)?
+}
+
+/// `page_letters` for a page whose runs `measure_run` has seen already.
+fn measured_page_letters(p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails { Refusal } {
+    check_runs(p, fonts)?
+    let s = LetterState { latest: Vec.filled(CODE_SLOTS.to_u64(), 0) }
+    if p.forms.is_empty() || p.forms[0].parts.is_empty() { return s.out }
+    s.out.chars.reserve(p.codes.len() + p.codes.len() / 8)
+    s.out.origins.reserve(p.codes.len() + p.codes.len() / 8)
+    let (width, height) = seen_size(p)
+    s.screen = screen_matrix(p, width, height)
+    s.way = page_way(p, width, height)?
+    walk_forms(mut s, p, fonts)?
+    add_queued(mut s, p, fonts)?
+    close_line(mut s)
+    for i in 0..s.out.chars.len() {
+        if s.out.chars[i].code == NO_CODE { s.out.chars[i].code = 0 }
+    }
+    s.out
+}
+
+/// Refuses text that isn't put in order here, and runs that don't fit the page.
+priv fn check_runs(p: DrawnPage, fonts: [ReaderFont]) fails { Refusal } {
+    if p.right_to_left { fail Refusal.TextOrder }
+    if p.codes.len() > MOST_LETTERS { fail Refusal.TooLarge }
+    let codes: u64 = 0
+    for run in p.runs {
+        codes += run.count.to_u64()
+        // no two runs share codes, so that all of them take no longer than the page's codes
+        if codes > p.codes.len() || run.first.to_u64() + run.count.to_u64() > p.codes.len() { fail Refusal.Command }
+        if run.font >= fonts.len() || run.form >= p.forms.len() { fail Refusal.Command }
+        if fonts[run.font.to_u64()].vertical { fail Refusal.TextOrder }
+        if run.mark == 0 { continue }
+        if run.mark > p.marks.len() { fail Refusal.Command }
+        let text = p.marks[run.mark.to_u64() - 1].text
+        if text > p.actual_texts.len() { fail Refusal.Command }
+        if text != 0 && p.actual_texts[text.to_u64() - 1].is_hard { fail Refusal.TextOrder }
+    }
+}
+
+/// Goes through the runs of the page and its forms in the order they are drawn.
+priv fn walk_forms(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) fails { Refusal } {
+    // the run before each in the same form
+    let before: Vec<u32> = Vec.filled(p.runs.len(), NO_RUN)
+    let seen: Vec<bool> = Vec.filled(p.forms.len(), false)
+    let open: Vec<FormWalk> = [FormWalk { form: 0 }]
+    seen[0] = true
+    while !open.is_empty() {
+        let top = open.len() - 1
+        let walk = open[top]
+        if walk.next >= p.forms[walk.form].parts.len() {
+            open.truncate(top)
+            continue
+        }
+        open[top].next += 1
+        match p.forms[walk.form].parts[walk.next] {
+            .Run(r) => {
+                if r >= p.runs.len() { fail Refusal.Command }
+                // PDFium has no run without codes
+                if p.runs[r.to_u64()].count == 0 { continue }
+                before[r.to_u64()] = walk.last_run
+                open[top].last_run = r
+                queue_run(mut s, p, fonts, r, before)?
+            }
+            .Form(f) => {
+                if f >= p.forms.len() || seen[f.to_u64()] { fail Refusal.Command }
+                seen[f.to_u64()] = true
+                open.push(FormWalk { form: f.to_u64() })
+            }
+            .Path(_) | .Image(_) | .Shading(_) => {}
+        }
+    }
+}
+
+// Runs ----------------------------------------------------------------------------------------------------------------
+
+/// The text of a code that stands for several characters; `.None` for any other.
+@inline
+priv fn ReaderFont.long_text(f: ReaderFont, g: CodeFacts) -> Option<view Vec<u32>> {
+    if g.longer == 0 { return .None }
+    let text = f.longer.get_view((g.longer - 1).to_u64())?
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// Works out where each code of a run starts and the run's box, and returns how far it moves the text's position. That
+/// is before the horizontal scale and without what follows the last code of a TJ command: PDFium takes both into account
+/// after it. The run's matrix has to be set, and its codes have to be on the page.
+fn measure_run(mut p: DrawnPage, r: u64, font: ReaderFont) -> f32 {
+    let run = p.runs[r]
+    let size = run.size
+    let at: f32 = 0.0
+    let (left, right): (f32, f32) = (10000.0, -10000.0)
+    let (bottom, top): (f32, f32) = (10000.0, -10000.0)
+    let first = run.first.to_u64()
+    for i in first..first + run.count.to_u64() {
+        let c = p.codes[i]
+        p.codes[i].x = at
+        let g = font.facts(c.code)
+        let (g_top, g_bottom) = (g.top.to_f32(), g.bottom.to_f32())
+        bottom = least_of(least_of(bottom, g_top), g_bottom)
+        top = most_of(most_of(top, g_top), g_bottom)
+        let g_left = at + g.left.to_f32() * size / 1000.0
+        let g_right = at + g.right.to_f32() * size / 1000.0
+        left = least_of(least_of(left, g_left), g_right)
+        right = most_of(most_of(right, g_left), g_right)
+        at += g.width.to_f32() * size / 1000.0
+        if c.code == ' ' && !font.two_bytes { at += run.word_space }
+        at += run.char_space
+        at -= c.kerning * size / 1000.0
+    }
+    let own = RectF { left, bottom: bottom * size / 1000.0, right, top: top * size / 1000.0 }
+    let box = placed_box(run.matrix, own)
+    if run.mode == 1 || run.mode == 2 || run.mode == 5 || run.mode == 6 {
+        let half = run.line_width / 2.0
+        box = ordered_box(box)
+        box = RectF { left: box.left - half, bottom: box.bottom - half, right: box.right + half, top: box.top + half }
+    }
+    p.runs[r].bounds = box
+    at
+}
+
+/// The first character of a code, or the code itself if it has none.
+priv fn ReaderFont.first_char(f: ReaderFont, code: u32) -> u32 {
+    let g = f.facts(code)
+    if f.long_text(g) is .Some(text) { return text[0] }
+    if g.unicode == NO_UNICODE { code } else { g.unicode }
+}
+
+/// Whether the text of a code ends with a space.
+priv fn ReaderFont.ends_with_space(f: ReaderFont, code: u32) -> bool {
+    let g = f.facts(code)
+    if f.long_text(g) is .Some(text) { return text[text.len() - 1] == ' ' }
+    g.unicode == ' '
+}
+
+/// The advance of a code, or the width of its glyph if it has none.
+priv fn ReaderFont.char_width(f: ReaderFont, code: u32) -> i32 {
+    let g = f.facts(code)
+    if g.width > 0 { return g.width }
+    let wide = g.right.to_i64() - g.left.to_i64()
+    let high = g.top.to_i64() - g.bottom.to_i64()
+    let most = std.i32.MAX.to_i64()
+    if wide <= 0 || wide > most || high > most || high < - most { 0 } else { wide.to_i32() }
+}
+
+// Lines ---------------------------------------------------------------------------------------------------------------
+
+/// Puts a run into the line that is being collected, in order from left to right. One that lies on another line sends off
+/// the runs so far first, and one drawn over the same text is left out.
+priv fn queue_run(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32, before: [u32]) fails { Refusal } {
+    let run = p.runs[r.to_u64()]
+    if run.bounds.width().abs() < 0.01 { return }
+    let form = p.forms[run.form.to_u64()].matrix
+    let place = s.screen.at(form.at((run.matrix.e, run.matrix.f)))
+    let queued = QueuedRun { run: r, x: place.0, y: place.1 }
+    if s.queue.is_empty() {
+        s.queue.push(queued)
+        return
+    }
+    if is_drawn_before(s, p, fonts, r, before) { return }
+
+    let last = s.queue[s.queue.len() - 1]
+    let prev = p.runs[last.run.to_u64()]
+    let prev_code = p.codes[(prev.first + prev.count - 1).to_u64()].code
+    let prev_wide = fonts[prev.font.to_u64()].char_width(prev_code).to_f32() * prev.size / 1000.0
+    prev_wide = compose(p.forms[prev.form.to_u64()].matrix, prev.matrix).distance(prev_wide.abs())
+    let wide = fonts[run.font.to_u64()].char_width(p.codes[run.first.to_u64()].code).to_f32() * run.size / 1000.0
+    wide = compose(form, run.matrix).distance(wide.abs())
+    let limit = most_of(prev_wide, wide) / 4.0
+    if (queued.y - last.y).abs() > limit * 2.0 {
+        add_queued(mut s, p, fonts)?
+        s.queue.push(queued)
+        return
+    }
+    let i = s.queue.len()
+    while i > 0 && !(queued.x >= s.queue[i - 1].x) { i -= 1 }
+    s.moved += s.queue.len() - i
+    if s.moved > MOST_RUNS_MOVED { fail Refusal.TooLarge }
+    s.queue.insert(i, queued) catch { NotFound { .. } => fail Refusal.TooLarge }
+}
+
+/// Whether one of the five runs before it in its form shows the same at the same place, as for bold text or a shadow.
+priv fn is_drawn_before(s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32, before: [u32]) -> bool {
+    let other = before[r.to_u64()]
+    for _ in 0..5u64 {
+        if other == NO_RUN { return false }
+        if is_same_text(s, p, fonts, p.runs[r.to_u64()], p.runs[other.to_u64()]) { return true }
+        other = before[other.to_u64()]
+    }
+    false
+}
+
+priv fn is_same_text(s: LetterState, p: DrawnPage, fonts: [ReaderFont], run: TextRun, other: TextRun) -> bool {
+    let shared = run.bounds
+    let there = other.bounds
+    let both_empty = shared.is_empty_box() && there.is_empty_box()
+    if both_empty {
+        if s.line_start >= 2 {
+            let c = s.out.chars[s.line_start - 2]
+            if (shared.left - there.left).abs() > c.right.to_f32() - c.left.to_f32() { return false }
+        }
+    } else {
+        shared = shared_box(shared, there)
+        if shared.is_empty_box() { return false }
+        if (shared.width() - there.width()).abs() > there.width() / 2.0 { return false }
+        if run.size != other.size { return false }
+    }
+    if run.count != other.count { return false }
+    let (a, b, n) = (run.first.to_u64(), other.first.to_u64(), run.count.to_u64())
+    for i in 0..n {
+        if p.codes[a + i].code != p.codes[b + i].code { return false }
+    }
+    let wide = fonts[run.font.to_u64()].char_width(p.codes[a + n - 1].code).to_f32()
+    let most = most_of(most_of(shared.top - shared.bottom, shared.width()), run.size)
+    // the C++ has 64 bits here
+    (other.matrix.e - run.matrix.e).abs().to_f64() <= 0.9 * wide.to_f64() * run.size.to_f64() / 1000.0
+        && (other.matrix.f - run.matrix.f).abs() <= most / 8.0
+}
+
+/// Adds the characters of the runs collected, with what comes between runs.
+priv fn add_queued(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) fails { Refusal } {
+    for i in 0..s.queue.len() {
+        let r = s.queue[i].run
+        let run = p.runs[r.to_u64()]
+        let form = p.forms[run.form.to_u64()].matrix
+        let stand_in = stand_in_of(s, p, run)
+        if stand_in is .LeftOut {
+            s.previous = r
+            s.previous_form = form
+            continue
+        }
+        if s.previous != NO_RUN {
+            // what comes before a run is measured from the last character that has one
+            let object = last_object(s.out.chars)
+            if object != 0 { s.previous = (object - 1).to_u32() }
+            let joint = joint_before(s, p, fonts, run, form)
+            s.line_box = if joint is .LineBreak { run.bounds } else { box_with(s.line_box, run.bounds) }
+            match joint {
+                .Nothing => ()
+                .Space => if !s.out.chars.is_empty() {
+                    let c = made_up(s.out, p, fonts, ' ')
+                    push_letter(mut s, c.0, c.1)
+                }
+                .LineBreak => break_line(mut s, p, fonts)
+                .Hyphen => {
+                    // a hyphen after a hyphen is left out
+                    let code = p.codes[run.first.to_u64()].code
+                    if run.count == 1 && is_hyphen(fonts[run.font.to_u64()].first_char(code)) { continue }
+                    mark_hyphen(mut s)
+                }
+            }
+        } else {
+            s.line_box = run.bounds
+        }
+        s.previous = r
+        s.previous_form = form
+        if stand_in is .Text(text) { add_actual_text(mut s, p, fonts, r, text)? } else { add_run(mut s, p, fonts, r)? }
+    }
+    s.queue.clear()
+}
+
+/// What stands on the page for a run.
+@derive(Copy)
+priv enum StandIn {
+    Glyphs
+    /// Nothing: its text was given with the run before.
+    LeftOut
+    /// The /ActualText in this place.
+    Text(u64)
+}
+
+/// PDFium's `PreMarkedContent`.
+priv fn stand_in_of(s: LetterState, p: DrawnPage, run: TextRun) -> StandIn {
+    if run.mark == 0 { return .Glyphs }
+    let mark = p.marks[run.mark.to_u64() - 1]
+    if mark.text == 0 { return .Glyphs }
+    if s.previous != NO_RUN && p.runs[s.previous.to_u64()].mark != 0 {
+        let other = p.marks[p.runs[s.previous.to_u64()].mark.to_u64() - 1]
+        if other.depth == mark.depth && other.params == mark.params { return .LeftOut }
+    }
+    let at = mark.text.to_u64() - 1
+    if p.actual_texts[at].chars.is_empty() { return .Glyphs }
+    if p.actual_texts[at].is_shown { .Text(at) } else { .LeftOut }
+}
+
+/// Adds the /ActualText of a run in even steps over its box: PDFium's `ProcessMarkedContent`.
+priv fn add_actual_text(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32, at: u64) fails { Refusal } {
+    let run = p.runs[r.to_u64()]
+    // PDFium asks the glyphs which way the text goes
+    for i in run.first.to_u64()..run.first.to_u64() + run.count.to_u64() {
+        if is_right_to_left(fonts[run.font.to_u64()].first_char(p.codes[i].code)) { fail Refusal.TextOrder }
+    }
+    if !p.marks[run.mark.to_u64() - 1].is_own { return }
+    let count = p.actual_texts[at].chars.len()
+    if s.out.chars.len() + count > MOST_LETTERS { fail Refusal.TooLarge }
+    let box = run.bounds
+    box.right = box.left + box.width() / count.to_f32()
+    let step = box.width()
+    for k in 0..count {
+        let u = p.actual_texts[at].chars[k]
+        if u >= 0xFFFD { continue }
+        if !is_shown_char(u) { u = ' ' }
+        let move_by = k.to_f32() * step
+        let here = RectF { left: box.left + move_by, bottom: box.bottom, right: box.right + move_by, top: box.top }
+        push_letter(mut s, letter(r, run, u, NO_CODE, CHAR_ACTUAL_TEXT, here, here), (run.matrix.e, run.matrix.f))
+    }
+}
+
+/// What comes between a run and the one before it.
+priv fn joint_before(s: LetterState, p: DrawnPage, fonts: [ReaderFont], run: TextRun, form: Matrix) -> RunJoint {
+    let prev = p.runs[s.previous.to_u64()]
+    let (font, prev_font) = (run.font.to_u64(), prev.font.to_u64())
+    let way = run_way(s.way, p, run)
+    if way is .Unknown { way = run_way(s.way, p, prev) }
+    let prev_last = p.codes[(prev.first + prev.count - 1).to_u64()]
+    let code = p.codes[run.first.to_u64()].code
+    let unicode = fonts[font].first_char(code)
+
+    if (way is .Across && ends_across(run.bounds, prev.bounds))
+        || (way is .Down && ends_down(run, prev, s.line_box)) { return line_end(s, unicode) }
+
+    let prev_units = fonts[prev_font].char_width(prev_last.code)
+    let units = fonts[font].char_width(code)
+    let prev_wide = (prev_units.to_f32() * prev.size / 1000.0).abs()
+    let wide = (units.to_f32() * run.size / 1000.0).abs()
+    let limit = most_of(prev_wide, wide) / 4.0
+    let back = compose(s.previous_form, prev.matrix).inverse()
+    let start = (run.matrix.e, run.matrix.f)
+    let pos = back.at(form.at(start))
+    if prev_wide < wide { limit = back.distance(limit) }
+    if way is .Across && is_below(s, p, run, prev, prev_last.x, pos, limit) { return line_end(s, unicode) }
+
+    if run.count == 1 && is_hyphen(unicode) && ends_with_hyphen(s, unicode) { return .Hyphen }
+    if unicode == ' ' || fonts[prev_font].ends_with_space(prev_last.code) { return .Nothing }
+
+    let gap = share_of_width((if units > prev_units { units } else { prev_units }).to_f32(), 400.0, 700.0, 800.0)
+    if prev_units >= units {
+        gap *= prev.size.abs()
+    } else {
+        gap *= run.size.abs()
+        gap = compose(form, run.matrix).distance(gap)
+        gap = back.distance(gap)
+    }
+    gap /= 1000.0
+    let exact = gap.to_f64()
+    if (exact < 1.4881 && exact > 1.4879) || (exact < 1.39001 && exact > 1.38999) { gap *= 1.5 }
+    if leaves_gap(pos.0, prev_last.x, wide, prev_wide, gap) { .Space } else { .Nothing }
+}
+
+/// How a line ends before a run that starts with `unicode`: with a hyphen inside a word or without.
+priv fn line_end(s: LetterState, unicode: u32) -> RunJoint {
+    if ends_with_hyphen(s, unicode) { .Hyphen } else { .LineBreak }
+}
+
+/// Whether two runs share no height, so that a line of text across the page ends between them.
+priv fn ends_across(box: RectF, prev: RectF) -> bool {
+    if box.top - box.bottom <= 4.5 || prev.top - prev.bottom <= 4.5 { return false }
+    most_of(box.bottom, prev.bottom) >= least_of(box.top, prev.top)
+}
+
+/// Whether a run shares no width with its line, so that a line of text down the page ends before it.
+priv fn ends_down(run: TextRun, prev: TextRun, line: RectF) -> bool {
+    if run.bounds.width() <= run.size * 0.1 || prev.bounds.width() <= prev.size * 0.1 { return false }
+    least_of(run.bounds.right, line.right) <= most_of(run.bounds.left, line.left)
+}
+
+/// Whether a run that starts at `pos`, as the previous one sees it, is above or below it by enough for a new line.
+priv fn is_below(
+    s: LetterState, p: DrawnPage, run: TextRun, prev: TextRun, prev_last: f32, pos: (f32, f32), limit: f32
+) -> bool {
+    let is_flat = ordered_box(prev.bounds).is_empty_box() && prev.bounds.top - prev.bounds.bottom > 5.0
+    let is_off = (pos.1 > limit * 2.0 || pos.1 < limit * -3.0) && (pos.1.abs() >= 1.0 || pos.1.abs() > pos.0.abs())
+    if !is_flat && !is_off { return false }
+    let (v, m) = (s.screen, prev.matrix)
+    if prev.count > 1 && prev_last > p.codes[prev.first.to_u64()].x
+        && v.a.to_f64() > 0.9 && v.b.to_f64() < 0.1 && v.c.to_f64() < 0.1 && v.d.to_f64() < -0.9
+        && m.b.to_f64() < 0.1 && m.c.to_f64() < 0.1 {
+        return !is_level_with(prev.bounds, run.matrix) && !is_level_with(run.bounds, prev.matrix)
+    }
+    true
+}
+
+/// Whether a run with matrix `m` starts at the height of a box, within the first 1000 units of the page.
+priv fn is_level_with(box: RectF, m: Matrix) -> bool {
+    let r = ordered_box(RectF { left: 0.0, bottom: box.bottom, right: 1000.0, top: box.top })
+    m.e <= r.right && m.e >= r.left && m.f <= r.top && m.f >= r.bottom
+}
+
+/// Whether the gap before a run at `x`, `wide` in front, is one between words.
+priv fn leaves_gap(x: f32, prev_x: f32, wide: f32, prev_wide: f32, gap: f32) -> bool {
+    if (prev_x + prev_wide - x).abs() <= gap { return false }
+    let reach = gap + prev_wide
+    let step = x - prev_x
+    step.abs() > reach || (x < 0.0 && - reach > step) || step > wide + prev_wide
+}
+
+/// Which way a run goes on the page: that of the page's lines, if it can't be told from its first and last character.
+priv fn run_way(page: LineWay, p: DrawnPage, run: TextRun) -> LineWay {
+    if run.count <= 1 { return page }
+    let first = run.matrix.at((p.codes[run.first.to_u64()].x, 0.0))
+    let last = run.matrix.at((p.codes[(run.first + run.count - 1).to_u64()].x, 0.0))
+    let dx = (last.0 - first.0).abs()
+    let dy = (last.1 - first.1).abs()
+    if dx <= 0.0001 && dy <= 0.0001 { return .Unknown }
+    let long = hypot_f32(dx, dy)
+    if !(long < 0.0001) {
+        dx /= long
+        dy /= long
+    }
+    // 5 degrees
+    if dy <= 0.0872 { return if dx <= 0.0872 { page } else { .Across } }
+    if dx <= 0.0872 { .Down } else { page }
+}
+
+// Characters ----------------------------------------------------------------------------------------------------------
+
+/// Adds the characters of a run to the open line.
+priv fn add_run(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32) fails { Refusal } {
+    let run = p.runs[r.to_u64()]
+    let font_at = run.font.to_u64()
+    let m = compose(p.forms[run.form.to_u64()].matrix, run.matrix)
+    let size_across = (hypot_f32(run.matrix.a, run.matrix.b) * run.size).abs()
+    let spacing = even_spacing(p, run, m, size_across)
+    let reach = m.distance_across(0.07 * run.size)
+    let boxes = RunBoxes.of(p, fonts[font_at], run, m)
+    let first = run.first.to_u64()
+    if s.out.chars.len() + 2 * run.count.to_u64() > MOST_LETTERS { fail Refusal.TooLarge }
+
+    for i in 0..run.count.to_u64() {
+        let shown = p.codes[first + i]
+        let origin = m.at((shown.x, 0.0))
+        if i > 0 {
+            let kerning = p.codes[first + i - 1].kerning
+            let gap: f32 = 0.0
+            if kerning != 0.0 && follows_letter(s) { gap = - size_across * kerning / 1000.0 }
+            gap -= spacing
+            if gap != 0.0 {
+                let least = least_gap(fonts[font_at], size_across, shown.code)
+                if least != 0.0 && gap >= least {
+                    push_letter(mut s, letter(r, run, ' ', NO_CODE, CHAR_GENERATED, at_point(origin), at_point(origin)), origin)
+                }
+            }
+        }
+
+        let g = fonts[font_at].facts(shown.code)
+        let (box, loose) = boxes.of_glyph(g, shown.x, origin)
+        let c = letter(r, run, 0, shown.code, 0, box, loose)
+
+        let text = fonts[font_at].long_text(g)
+        if text.is_none() {
+            let unicode = g.unicode
+            if unicode == NO_UNICODE {
+                if shown.code == 0 {
+                    // neither a character nor a code: PDFium keeps its place, also where it is drawn twice
+                    push_letter(mut s, c, origin)
+                    continue
+                }
+                unicode = shown.code
+                c.kind = CHAR_UNMAPPED
+            }
+            if is_right_to_left(unicode) || (unicode == 0 && is_right_to_left(shown.code)) { fail Refusal.TextOrder }
+            if !is_drawn_over(mut s, p, shown.code, run.font, origin, reach) {
+                c.unicode = unicode
+                push_letter(mut s, c, origin)
+                continue
+            }
+        } else if text is .Some(text) {
+            if !is_drawn_over(mut s, p, shown.code, run.font, origin, reach) {
+                if s.out.chars.len() + text.len() > MOST_LETTERS { fail Refusal.TooLarge }
+                for u in text {
+                    if is_right_to_left(u) { fail Refusal.TextOrder }
+                    c.unicode = u
+                    push_letter(mut s, c, origin)
+                }
+                s.latest[(shown.code % CODE_SLOTS).to_u64()] = s.out.chars.len()
+                continue
+            }
+        }
+        // a run that starts over the text before it takes the space between them away
+        if i == 0 && ends_with_space(s) { drop_letter(mut s) }
+    }
+}
+
+/// A character of a run.
+@inline
+priv fn letter(r: u32, run: TextRun, unicode: u32, code: u32, kind: i32, box: RectF, loose: RectF) -> RawChar {
+    RawChar {
+        object: r.to_u64() + 1
+        left: box.left.to_f64()
+        right: box.right.to_f64()
+        bottom: box.bottom.to_f64()
+        top: box.top.to_f64()
+        loose
+        font_size: run.size
+        unicode, code, kind
+        render_mode: run.mode
+    }
+}
+
+/// The part of the space after each character that says nothing of words, as all characters of the run have it.
+priv fn even_spacing(p: DrawnPage, run: TextRun, m: Matrix, size_across: f32) -> f32 {
+    let space = run.char_space
+    let change: f32 = 0.0
+    if space > 0.001 { change = - m.distance(space) } else if space < -0.001 { change = m.distance(space.abs()) }
+    if space == 0.0 || run.count < 2 { return change + 0.0 }
+    let spacing = m.distance(space)
+    let least = spacing
+    let has_kerning = false
+    let first = run.first.to_u64()
+    for i in first..first + run.count.to_u64() {
+        let k = p.codes[i].kerning
+        if k != 0.0 {
+            least = least_of(least, - size_across * k / 1000.0 + spacing)
+            has_kerning = true
+        }
+    }
+    if least < 0.0 || (run.count == 2 && has_kerning) { least = 0.0 }
+    least + change
+}
+
+/// How wide a gap before a code has to be for a space.
+priv fn least_gap(font: ReaderFont, size: f32, code: u32) -> f32 {
+    let gap: f32 = 0.0
+    if font.space is .Some(space) { gap = size * font.facts(space).width.to_f32() / 1000.0 }
+    if gap > size / 3.0 { gap = 0.0 } else { gap /= 2.0 }
+    if gap == 0.0 { gap = size * share_of_width(font.char_width(code).to_f32(), 300.0, 500.0, 700.0) / 1000.0 }
+    gap
+}
+
+/// A share of a character's width: the wider, the less.
+priv fn share_of_width(w: f32, a: f32, b: f32, c: f32) -> f32 {
+    if w < a { return w / 2.0 }
+    if w < b { return w / 4.0 }
+    if w < c { return w / 5.0 }
+    w / 6.0
+}
+
+/// Whether one of the last seven characters of the line is the same one of the same font, less than `reach` away.
+@inline
+priv fn is_drawn_over(mut s: LetterState, p: DrawnPage, code: u32, font: u32, origin: (f32, f32), reach: f32) -> bool {
+    let end = s.out.chars.len()
+    let from = if end > s.line_start + 7 { end - 7 } else { s.line_start }
+    // most codes weren't shown so recently, and one look tells
+    let slot = (code % CODE_SLOTS).to_u64()
+    let latest = s.latest[slot]
+    s.latest[slot] = end + 1
+    if latest <= from { return false }
+    for i in from..end {
+        if s.out.chars[i].code == code && is_near_letter(s, p, i, font, origin, reach) { return true }
+    }
+    false
+}
+
+priv fn is_near_letter(s: LetterState, p: DrawnPage, i: u64, font: u32, origin: (f32, f32), reach: f32) -> bool {
+    let object = s.out.chars[i].object
+    if object == 0 || p.runs[object - 1].font != font { return false }
+    let there = s.out.origins[i]
+    (there.0 - origin.0).abs() < reach && (there.1 - origin.1).abs() < reach
+}
+
+/// What the boxes of a run's glyphs have in common.
+priv struct RunBoxes {
+    matrix: Matrix
+    back: Matrix
+    /// The size a thousandth has.
+    unit: f32
+    /// The font has a line box, from its descent to its ascent. Else the glyph's box stands for it.
+    has_line: bool
+    ascent: f32
+    descent: f32
+    /// The run is upright, with ordinary numbers, so that most of the sums aren't needed: they add or multiply by 0.
+    is_plain: bool
+    /// The line box of an upright run.
+    bottom: f32 = 0.0
+    top: f32 = 0.0
+}
+
+priv fn RunBoxes.of(p: DrawnPage, font: ReaderFont, run: TextRun, m: Matrix) -> RunBoxes {
+    let size = run.size.to_f64()
+    let b = RunBoxes {
+        matrix: m
+        back: m.inverse()
+        unit: run.size / 1000.0
+        has_line: !(size < 0.0001 && size > -0.0001) && font.ascent != font.descent
+        ascent: font.ascent.to_f32() * run.size / 1000.0
+        descent: font.descent.to_f32() * run.size / 1000.0
+        is_plain: m.b == 0.0 && m.c == 0.0 && is_ordinary(m.a) && is_ordinary(m.d) && is_ordinary(m.e) && is_ordinary(m.f)
+            && is_ordinary(run.size) && has_ordinary_places(p, run)
+    }
+    if b.is_plain {
+        let y = b.back.d * m.f + b.back.f
+        let (y0, y1) = (m.d * (y + b.ascent) + m.f, m.d * (y + b.descent) + m.f)
+        b.bottom = least_of(y0, y1)
+        b.top = most_of(y0, y1)
+    }
+    b
+}
+
+priv fn is_ordinary(v: f32) -> bool { v.abs() > 0.0000000001 && v.abs() < 10000000000.0 }
+
+/// Whether no code of the run starts at a place that is infinite or no number, given an ordinary matrix.
+priv fn has_ordinary_places(p: DrawnPage, run: TextRun) -> bool {
+    let (b, most): (RectF, f32) = (run.bounds, 1000000000000000.0)
+    // what isn't a number stays so to the end of the run, and what is infinite shows in the box
+    b.left > - most && b.right < most && b.bottom > - most && b.top < most
+        && run.count > 0 && p.codes[(run.first + run.count - 1).to_u64()].x.is_finite()
+}
+
+/// The boxes of the glyph that starts at `x` in the run and at `origin` on the page: its own, and as high as the line.
+@inline
+priv fn RunBoxes.of_glyph(b: RunBoxes, g: CodeFacts, x: f32, origin: (f32, f32)) -> (RectF, RectF) {
+    let left = g.left.to_f32() * b.unit + x
+    let bottom = g.bottom.to_f32() * b.unit + 0.0
+    let right = g.right.to_f32() * b.unit + x
+    let top = g.top.to_f32() * b.unit + 0.0
+    if (top - bottom).abs() < 0.01 { top = bottom + b.unit }
+    let wide = g.width.to_f32() * b.unit
+    if (right - left).abs() < 0.01 { right = left + wide }
+    let m = b.matrix
+    if !b.is_plain { return b.of_turned_glyph(RectF { left, bottom, right, top }, wide, origin) }
+
+    let (x0, x1, y0, y1) = (m.a * left + m.e, m.a * right + m.e, m.d * bottom + m.f, m.d * top + m.f)
+    let box = RectF { left: least_of(x0, x1), bottom: least_of(y0, y1), right: most_of(x0, x1), top: most_of(y0, y1) }
+    if !b.has_line || box.is_empty_box() { return (box, box) }
+    let from = b.back.a * origin.0 + b.back.e
+    let (x2, x3) = (m.a * from + m.e, m.a * (from + wide) + m.e)
+    let loose = RectF {
+        left: least_of(least_of(x2, x3), box.left)
+        bottom: least_of(b.bottom, box.bottom)
+        right: most_of(most_of(x2, x3), box.right)
+        top: most_of(b.top, box.top)
+    }
+    (box, loose)
+}
+
+/// `of_glyph` for any matrix, given the glyph's box in the run.
+priv fn RunBoxes.of_turned_glyph(b: RunBoxes, own: RectF, wide: f32, origin: (f32, f32)) -> (RectF, RectF) {
+    let box = placed_box(b.matrix, own)
+    if !b.has_line || box.is_empty_box() { return (box, box) }
+    let o = b.back.at(origin)
+    let line = RectF { left: o.0, bottom: o.1 + b.descent, right: o.0 + wide, top: o.1 + b.ascent }
+    (box, box_with(placed_box(b.matrix, line), box))
+}
+
+/// A character PDFium makes up between two runs, where the last one ends; it has no run of its own.
+priv fn made_up(out: PageLetters, p: DrawnPage, fonts: [ReaderFont], unicode: u32) -> (RawChar, (f32, f32)) {
+    let last = out.chars.len() - 1
+    let prev = out.chars[last]
+    let units: i32 = 0
+    let size = prev.top.to_f32() - prev.bottom.to_f32()
+    if prev.object != 0 {
+        let run = p.runs[prev.object - 1]
+        if prev.code != NO_CODE { units = fonts[run.font.to_u64()].char_width(prev.code) }
+        size = run.size
+    }
+    if size == 0.0 { size = 1.0 }
+    let from = out.origins[last]
+    let origin = (from.0 + units.to_f32() * size / 1000.0, from.1)
+    let c = letter(0, TextRun { size: 1.0, mode: -1 }, unicode, NO_CODE, CHAR_GENERATED, at_point(origin), at_point(origin))
+    c.object = 0
+    (c, origin)
+}
+
+/// Puts a character at the end of the open line.
+@inline
+priv fn push_letter(mut s: LetterState, c: RawChar, origin: (f32, f32)) {
+    if (c.unicode == ' ' && ends_with_space(s)) || is_ligature(c.unicode) { s.is_untidy = true }
+    s.out.chars.push(c)
+    s.out.origins.push(origin)
+}
+
+priv fn drop_letter(mut s: LetterState) {
+    let n = s.out.chars.len() - 1
+    s.out.chars.truncate(n)
+    s.out.origins.truncate(n)
+}
+
+/// What a character of the open line stands for in its text.
+priv fn shown_as(c: RawChar) -> u32 {
+    if c.unicode == 0 || c.kind == CHAR_HYPHEN { NO_CHARACTER } else { c.unicode }
+}
+
+@inline
+priv fn ends_with_space(s: LetterState) -> bool {
+    let n = s.out.chars.len()
+    n > s.line_start && s.out.chars[n - 1].unicode == ' '
+}
+
+/// Whether there is text before, and no space at its end. A closed line ends with a line break.
+@inline
+priv fn follows_letter(s: LetterState) -> bool {
+    let n = s.out.chars.len()
+    if n > s.line_start { s.out.chars[n - 1].unicode != ' ' } else { s.has_text }
+}
+
+/// The run of the last character, plus 1.
+priv fn last_object(v: [RawChar]) -> u64 { if v.is_empty() { 0 } else { v[v.len() - 1].object } }
+
+// The ends of lines ---------------------------------------------------------------------------------------------------
+
+priv fn is_hyphen(c: u32) -> bool { c == '-' || c == 0xAD }
+
+/// Whether the open line ends with a hyphen inside a word that goes on with `next`.
+priv fn ends_with_hyphen(s: LetterState, next: u32) -> bool {
+    let start = s.line_start
+    if s.out.chars.len() == start { return false }
+    let i = s.out.chars.len() - 1
+    while i > start && s.out.chars[i].unicode == ' ' { i -= 1 }
+    if !is_hyphen(s.out.chars[i].unicode) { return false }
+    if i > start && is_letter(shown_as(s.out.chars[i - 1])) && (is_letter(next) || is_decimal_digit(next)) {
+        return true
+    }
+    // PDFium also takes a hyphen that comes from /ActualText
+    let last = s.out.chars[s.out.chars.len() - 1]
+    last.kind == CHAR_ACTUAL_TEXT && is_hyphen(last.unicode)
+}
+
+/// Makes the hyphen that ends the open line one inside a word.
+priv fn mark_hyphen(mut s: LetterState) {
+    while ends_with_space(s) { drop_letter(mut s) }
+    let n = s.out.chars.len()
+    if n == s.line_start { return }
+    s.out.chars[n - 1].kind = CHAR_HYPHEN
+    s.out.chars[n - 1].unicode = 2
+}
+
+priv fn break_line(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) {
+    close_line(mut s)
+    if !s.has_text { return }
+    let ends: [u32; 2] = ['\r', '\n']
+    for u in ends {
+        let c = made_up(s.out, p, fonts, u)
+        s.out.chars.push(c.0)
+        s.out.origins.push(c.1)
+    }
+    s.line_start = s.out.chars.len()
+}
+
+/// Closes the open line: one space for several, letters for ligatures.
+priv fn close_line(mut s: LetterState) {
+    if s.is_untidy { tidy_line(mut s) }
+    s.is_untidy = false
+    let end = s.out.chars.len()
+    let i = s.line_start
+    while !s.has_text && i < end {
+        s.has_text = counts_as_text(s.out.chars[i])
+        i += 1
+    }
+    s.line_start = end
+}
+
+priv fn tidy_line(mut s: LetterState) {
+    s.spare_chars.clear()
+    s.spare_origins.clear()
+    for i in s.line_start..s.out.chars.len() {
+        s.spare_chars.push(s.out.chars[i])
+        s.spare_origins.push(s.out.origins[i])
+    }
+    s.out.chars.truncate(s.line_start)
+    s.out.origins.truncate(s.line_start)
+    let after_space = false
+    for i in 0..s.spare_chars.len() {
+        let c = s.spare_chars[i]
+        let is_space = c.unicode == ' '
+        if is_space && after_space { continue }
+        after_space = is_space
+        if !is_ligature(c.unicode) {
+            s.out.chars.push(c)
+            s.out.origins.push(s.spare_origins[i])
+            continue
+        }
+        c.kind = CHAR_PIECE
+        for u in LIGATURE_PIECES[(c.unicode - 0xFB00).to_u64()] {
+            if u == 0 { continue }
+            c.unicode = u
+            s.out.chars.push(c)
+            s.out.origins.push(s.spare_origins[i])
+        }
+    }
+}
+
+/// The Latin ligatures, which PDFium takes apart.
+priv fn is_ligature(c: u32) -> bool { c >= 0xFB00 && c <= 0xFB06 }
+
+const LIGATURE_PIECES: [[u32; 3]; 7] = [
+    ['f', 'f', 0], ['f', 'i', 0], ['f', 'l', 0], ['f', 'f', 'i'], ['f', 'f', 'l'], [0x17F, 't', 0], ['s', 't', 0]
+]
+
+/// Whether PDFium counts a character of a closed line as text.
+priv fn counts_as_text(c: RawChar) -> bool {
+    match c.unicode {
+        0 => c.code != 0
+        2 | 3 | 0x93 | 0x94 | 0x96 | 0x97 | 0x98 | 0xFFFE => c.kind == CHAR_HYPHEN
+        _ => true
+    }
+}
+
+// Kinds of characters -------------------------------------------------------------------------------------------------
+
+/// Characters of right-to-left scripts. It holds a few more than the letters that turn text around in PDFium.
+@inline
+priv fn is_right_to_left(c: u32) -> bool {
+    c >= 0x590 && (c <= 0x8FF || c == 0x200F || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFE))
+}
+
+priv fn is_letter(c: u32) -> bool {
+    if c < 128 { return is_ascii_letter(c) }
+    let (low, high) = (0u64, LETTER_ROWS.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if LETTER_ROWS[middle].1 < c { low = middle + 1 } else { high = middle }
+    }
+    low < LETTER_ROWS.len() && LETTER_ROWS[low].0 <= c
+}
+
+priv fn is_decimal_digit(c: u32) -> bool {
+    if c < 128 { return is_ascii_digit(c) }
+    for zero in DIGIT_ZEROS { if c >= zero && c - zero < 10 { return true } }
+    false
+}
+
+// The page ------------------------------------------------------------------------------------------------------------
+
+/// The size of the page as the reader sees it.
+priv fn seen_size(p: DrawnPage) -> (f32, f32) {
+    let w = p.view_box.right - p.view_box.left
+    let h = p.view_box.top - p.view_box.bottom
+    if p.rotation % 2 == 0 { (w, h) } else { (h, w) }
+}
+
+/// From the page to how the reader sees it: turned, and with y down.
+priv fn screen_matrix(p: DrawnPage, w: f32, h: f32) -> Matrix {
+    if w == 0.0 || h == 0.0 { return Matrix {} }
+    let v = p.view_box
+    let turned = match (p.rotation % 4 + 4) % 4 {
+        0 => Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: - v.left, f: - v.bottom }
+        1 => Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: - v.bottom, f: v.right }
+        2 => Matrix { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: v.right, f: v.top }
+        _ => Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: v.top, f: - v.left }
+    }
+    let down = Matrix { a: (w - 0.0) / w, b: (h - h) / w, c: (0.0 - 0.0) / h, d: (0.0 - h) / h, e: 0.0, f: h }
+    compose(down, turned)
+}
+
+/// Which way the lines of the page go, by how much of its width and height the runs fill. Those in forms don't count.
+priv fn page_way(p: DrawnPage, width: f32, height: f32) -> LineWay fails { Refusal } {
+    let (w, h) = (width.to_i32(), height.to_i32())
+    // 2^31, where the C++ gives up
+    if w <= 0 || h <= 0 || width >= 2147483648.0 || height >= 2147483648.0 { return .Unknown }
+    if w > LONGEST_SIDE || h > LONGEST_SIDE { fail Refusal.TooLarge }
+    let columns = FilledCells.new(w)
+    let rows = FilledCells.new(h)
+    let line: f32 = 0.0
+    for part in p.forms[0].parts {
+        let .Run(r) = part else { continue }
+        if r >= p.runs.len() { fail Refusal.Command }
+        if p.runs[r.to_u64()].count == 0 { continue }
+        let b = p.runs[r.to_u64()].bounds
+        if !b.left.is_finite() || !b.right.is_finite() || !b.bottom.is_finite() || !b.top.is_finite() { continue }
+        let (x0, x1) = (columns.cell(b.left), columns.cell(b.right))
+        let (y0, y1) = (rows.cell(b.bottom), rows.cell(b.top))
+        if x0 >= x1 || y0 >= y1 { continue }
+        columns.fill(x0, x1)
+        rows.fill(y0, y1)
+        if line <= 0.0 { line = b.top - b.bottom }
+    }
+    let two_lines = (2.0 * line).to_i32()
+    if rows.end - rows.start < two_lines { return .Across }
+    if columns.end - columns.start < two_lines { return .Down }
+    let across = columns.share()
+    if across > 0.8 { return .Across }
+    let down = rows.share()
+    if across > down { return .Across }
+    if across < down { .Down } else { .Unknown }
+}
+
+/// Which of the columns or rows of a page are filled.
+priv struct FilledCells {
+    /// How many runs start at a cell, less how many ended before it.
+    steps: Vec<i32>
+    start: i32
+    end: i32 = 0
+}
+
+priv fn FilledCells.new(n: i32) -> FilledCells { FilledCells { steps: Vec.filled(n.to_u64() + 1, 0), start: n } }
+
+/// The cell of a place, within the page.
+priv fn FilledCells.cell(c: FilledCells, v: f32) -> i32 {
+    let last = c.steps.len() - 1
+    if v < 0.0 { 0 } else if v > last.to_f32() { last.to_i32() } else { v.to_i32() }
+}
+
+priv fn FilledCells.fill(mut c: FilledCells, from: i32, to: i32) {
+    c.steps[from.to_u64()] += 1
+    c.steps[to.to_u64()] -= 1
+    if from < c.start { c.start = from }
+    if to > c.end { c.end = to }
+}
+
+/// How much is filled between the first and the last cell that is.
+priv fn FilledCells.share(c: FilledCells) -> f32 {
+    if c.start >= c.end { return 0.0 }
+    let open: i32 = 0
+    let filled: i32 = 0
+    for i in c.start.to_u64()..c.end.to_u64() {
+        open += c.steps[i]
+        if open > 0 { filled += 1 }
+    }
+    filled.to_f32() / (c.end - c.start).to_f32()
+}
+
+// PDFium's arithmetic -------------------------------------------------------------------------------------------------
+
+/// `std::min` and `std::max`, which give the first of two numbers when one is NaN.
+@inline
+priv fn least_of(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+@inline
+priv fn most_of(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// C's `hypotf`.
+priv fn hypot_f32(x: f32, y: f32) -> f32 {
+    if x.is_infinite() || y.is_infinite() { return std.f32.INFINITY }
+    let (dx, dy) = (x.to_f64(), y.to_f64())
+    (dx * dx + dy * dy).sqrt().to_f32()
+}
+
+@inline
+priv fn Matrix.at(m: Matrix, v: (f32, f32)) -> (f32, f32) { m.apply(v.0, v.1) }
+
+priv fn Matrix.inverse(m: Matrix) -> Matrix {
+    let i = m.a * m.d - m.b * m.c
+    if i == 0.0 { return Matrix {} }
+    let j = - i
+    Matrix {
+        a: m.d / i
+        b: m.b / j
+        c: m.c / j
+        d: m.a / i
+        e: (m.c * m.f - m.d * m.e) / i
+        f: (m.a * m.f - m.b * m.e) / j
+    }
+}
+
+/// How long a distance becomes, on average of both directions.
+priv fn Matrix.distance(m: Matrix, v: f32) -> f32 { v * (unit_stretch(m.a, m.b) + unit_stretch(m.d, m.c)) / 2.0 }
+
+/// How long a unit along one axis becomes.
+priv fn unit_stretch(along: f32, across: f32) -> f32 {
+    if across == 0.0 { return if along > 0.0 { along } else { - along } }
+    if along == 0.0 { return if across > 0.0 { across } else { - across } }
+    hypot_f32(along, across)
+}
+
+/// How long a distance along x becomes.
+priv fn Matrix.distance_across(m: Matrix, v: f32) -> f32 { hypot_f32(m.a * v, m.b * v) }
+
+/// The box around a box that a matrix moves.
+@inline
+priv fn placed_box(m: Matrix, r: RectF) -> RectF {
+    // what each edge adds, so that the corners share their products
+    let (al, ar, bl, br) = (m.a * r.left, m.a * r.right, m.b * r.left, m.b * r.right)
+    let (ct, cb, dt, db) = (m.c * r.top, m.c * r.bottom, m.d * r.top, m.d * r.bottom)
+    let (x0, x1, x2, x3) = (al + ct + m.e, al + cb + m.e, ar + ct + m.e, ar + cb + m.e)
+    let (y0, y1, y2, y3) = (bl + dt + m.f, bl + db + m.f, br + dt + m.f, br + db + m.f)
+    RectF {
+        left: least_of(least_of(least_of(x0, x1), x2), x3)
+        bottom: least_of(least_of(least_of(y0, y1), y2), y3)
+        right: most_of(most_of(most_of(x0, x1), x2), x3)
+        top: most_of(most_of(most_of(y0, y1), y2), y3)
+    }
+}
+
+@inline
+priv fn at_point(v: (f32, f32)) -> RectF { RectF { left: v.0, bottom: v.1, right: v.0, top: v.1 } }
+
+@inline
+priv fn RectF.is_empty_box(r: RectF) -> bool { r.left >= r.right || r.bottom >= r.top }
+
+/// The box with its edges the right way round.
+@inline
+priv fn ordered_box(r: RectF) -> RectF {
+    let (left, right) = if r.left > r.right { (r.right, r.left) } else { (r.left, r.right) }
+    let (bottom, top) = if r.bottom > r.top { (r.top, r.bottom) } else { (r.bottom, r.top) }
+    RectF { left, bottom, right, top }
+}
+
+/// The box around two boxes.
+@inline
+priv fn box_with(a: RectF, b: RectF) -> RectF {
+    let (one, other) = (ordered_box(a), ordered_box(b))
+    RectF {
+        left: least_of(one.left, other.left)
+        bottom: least_of(one.bottom, other.bottom)
+        right: most_of(one.right, other.right)
+        top: most_of(one.top, other.top)
+    }
+}
+
+/// What two boxes share; the empty box at 0 if nothing.
+priv fn shared_box(a: RectF, b: RectF) -> RectF {
+    let (one, other) = (ordered_box(a), ordered_box(b))
+    let r = RectF {
+        left: most_of(one.left, other.left)
+        bottom: most_of(one.bottom, other.bottom)
+        right: least_of(one.right, other.right)
+        top: least_of(one.top, other.top)
+    }
+    if r.left > r.right || r.bottom > r.top { RectF {} } else { r }
+}

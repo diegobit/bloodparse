@@ -45,14 +45,7 @@ priv fn walk_clips(mut out: ObjectClips, obj: ObjH, kind: i32, parent: Matrix, i
     let t = Pdfium.object_type(obj)
     if t != kind && t != OBJ_FORM { return }
     let .Some(paths) = object_clip_paths(obj) else { return }
-    let bounds = inherited
-    for p in paths {
-        let .Some(r) = clip_rectangle(p, parent) else { return }
-        if bounds is .Some(old) {
-            r = RectF { left: old.left.max(r.left), top: old.top.min(r.top), right: old.right.min(r.right), bottom: old.bottom.max(r.bottom) }
-        }
-        bounds = .Some(r)
-    }
+    let .Some(bounds) = narrowed(inherited, paths, parent) else { return }
     if t == kind {
         let _ = out.known.insert(obj.id())
         if bounds is .Some(b) { out.bounds.insert(obj.id(), b) }
@@ -62,6 +55,19 @@ priv fn walk_clips(mut out: ObjectClips, obj: ObjH, kind: i32, parent: Matrix, i
         if !is_valid_matrix(m) { return }
         for child in form_objects(obj) { walk_clips(mut out, child, kind, m, bounds, depth + 1) }
     }
+}
+
+/// What shows of `inherited` under the clips `paths` too, `.None` if one is no rectangle.
+fn narrowed(inherited: Option<RectF>, paths: Vec<Vec<Segment>>, parent: Matrix) -> Option<Option<RectF>> {
+    let bounds = inherited
+    for p in paths {
+        let r = clip_rectangle(p, parent)?
+        if bounds is .Some(old) {
+            r = RectF { left: old.left.max(r.left), top: old.top.min(r.top), right: old.right.min(r.right), bottom: old.bottom.max(r.bottom) }
+        }
+        bounds = .Some(r)
+    }
+    .Some(bounds)
 }
 
 priv fn is_valid_matrix(m: Matrix) -> bool {

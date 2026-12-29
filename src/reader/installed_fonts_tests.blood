@@ -1,0 +1,71 @@
+namespace bloodparse;
+
+priv fn put_number(mut out: Vec<u8>, n: u64, len: u64) {
+    for i in 0..len { out.push((n >> ((len - 1 - i) * 8) & 0xFF).to_u8()) }
+}
+
+/// A name table with these names for the Macintosh: kind and text.
+priv fn made_name_table(names: Vec<(u64, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_number(mut out, 0, 2)
+    put_number(mut out, names.len(), 2)
+    put_number(mut out, 6 + names.len() * 12, 2)
+    let at: u64 = 0
+    for (kind, text) in names {
+        for n in [1u64, 0, 0, kind, text.len(), at] { put_number(mut out, n, 2) }
+        at += text.len()
+    }
+    for (_, text) in names { for b in std.bytes.of_str(text) { out.push(b) } }
+    out
+}
+
+/// A font file with nothing but names.
+priv fn made_font_file(names: Vec<(u64, str)>) -> Vec<u8> {
+    let table = made_name_table(names)
+    let out: Vec<u8> = [0, 1, 0, 0]
+    put_number(mut out, 1, 2)
+    put_number(mut out, 0, 6)
+    for b in b"name" { out.push(b) }
+    put_number(mut out, 0, 4)
+    put_number(mut out, 28, 4)
+    put_number(mut out, table.len(), 4)
+    for b in table { out.push(b) }
+    out
+}
+
+test "font files in folders give the names that PDFium knows them by" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fonts/more")?
+        std.sys.Fs.write("/fonts/a.ttf", made_font_file([(1, "Arial"), (2, "Regular")]))?
+        std.sys.Fs.write("/fonts/more/b.OTF", made_font_file([(1, "Deja"), (2, "Bold Italic")]))?
+        std.sys.Fs.write("/fonts/more/c.txt", made_font_file([(1, "Other"), (2, "Regular")]))?
+        std.sys.Fs.write("/fonts/broken.ttf", b"\x00\x01")?
+        let installed = InstalledFonts {}
+        installed.read_folders(["/fonts", "/not there"])
+        assert installed.was_read
+        assert !installed.is_unsure
+        assert installed.names.len() == 2
+        assert installed.has("Arial")
+        assert installed.has("Deja Bold Italic")
+        assert installed.has_similar("deja-bold,italic")
+        assert !installed.has("Other")
+    }
+}
+
+test "a family is found inside a name unless a small letter follows" {
+    let installed = InstalledFonts { names: [b"Arial Black".to_vec(), b"Courierx".to_vec()], was_read: true }
+    assert installed.may_have("Arial")
+    assert installed.may_have("Black")
+    assert !installed.may_have("Courier")
+    assert !installed.may_have("Verdana")
+    assert installed.may_have("")
+}
+
+test "a name table that ends too soon has no names" {
+    let whole = made_name_table([(1, "Arial"), (2, "Regular")])
+    assert name_in_table(whole, 2) == b"Regular"
+    for n in 0..whole.len() {
+        let name = name_in_table(whole.view_of()[0..n], 2)
+        assert name.is_empty() || name == b"Regular"
+    }
+}

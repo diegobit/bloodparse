@@ -185,7 +185,9 @@ priv fn read_job(move j: OcrJob, mut kept: OcrKept) -> OcrAnswer needs { OcrEngi
 
 /// Reads the pages of the PDF that need OCR. `pages` are the same pages as they were extracted, and
 /// `flattened` the numbers of those whose form fields that made part of them. Meanwhile, `inputs` get their pictures.
-pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+/// `known` are the signals of pages by their numbers, where another reader gave them. Of those, only the ones that need OCR are
+/// loaded.
+pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
     let options = OcrRunOptions.from_config(config, OcrEngine.prefers_grayscale())
     // someone's own server may tell more of a page than its text, so it gets those LiteParse sends
     options.only_unread = config.ocr_server_url.is_none()
@@ -196,7 +198,7 @@ pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config:
     let at: u64 = 0
     run_ocr(workers) { can_send =>
         if can_send {
-            try next_ocr_page(input, pages, mut at, flattened, config, options)
+            try next_ocr_page(input, pages, mut at, flattened, known, config, options)
         } else { try add_passed_pictures(input, pages, at, config, mut inputs) }
     }?
 }
@@ -215,7 +217,8 @@ priv fn add_passed_pictures(input: PdfInput, pages: [Page], at: u64, config: Lit
 
 /// The next page from `pages[at]` on that needs OCR. Opens the document anew each time, so that no page's streams
 /// stay in memory while the engine works.
-fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+    while at < pages.len() && is_known_as_plain(known, pages[at]) { at += 1 }
     if at >= pages.len() { return .None }
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
@@ -229,8 +232,9 @@ fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32
     while at < pages.len() {
         let page = pages[at]
         at += 1
+        if is_known_as_plain(known, page) { continue }
         let flatten = !options.render_form_fields && flattened.contains(page.page_number.to_u32())
-        match move (try page_for_ocr(doc, page, flatten, form, options)) {
+        match move (try page_for_ocr(doc, page, flatten, known, form, options)) {
             .Ok(p) => if p.is_some() { return p }
             .Err(e) => {
                 if !options.continue_on_page_error { fail e }
@@ -269,9 +273,8 @@ priv fn load_for_ocr(doc: Doc, page: Page, flatten: bool) -> PageH needs { Pdfiu
     handle
 }
 
-/// `.None` if the page doesn't need OCR.
-priv fn ocr_need(handle: PageH, page: Page, keep_good_text: bool) -> Option<OcrNeed> needs { Pdfium } {
-    let stats = complexity_of(handle, page)
+/// `.None` if a page with these signals doesn't need OCR.
+priv fn ocr_need(stats: PageComplexity, page: Page, keep_good_text: bool) -> Option<OcrNeed> {
     if !stats.needs_ocr { return .None }
     let others = stats.reasons.filter { r => r != .InvisibleTextLayer }
     let replace_native = others.len() < stats.reasons.len()
@@ -284,19 +287,33 @@ priv fn ocr_need(handle: PageH, page: Page, keep_good_text: bool) -> Option<OcrN
     })
 }
 
+/// Whether it is known that the page needs no OCR.
+priv fn is_known_as_plain(known: Map<u64, PageComplexity>, page: Page) -> bool {
+    if known.get_view(page.page_number) is .Some(stats) { !stats.needs_ocr } else { false }
+}
+
 /// The numbers of the pages that need OCR, without rendering any. See `next_ocr_page` for the arguments. A page that
 /// can't be loaded counts too, so that rendering it says why.
-fn pages_needing_ocr(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig) -> Vec<u64> needs { Pdfium } fails { ParseError } {
+fn pages_needing_ocr(input: PdfInput, pages: [Page], flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig) -> Vec<u64> needs { Pdfium } fails { ParseError } {
+    if (pages.all { p => known.contains(p.page_number) }) {
+        let out: Vec<u64> = []
+        for p in pages { if !is_known_as_plain(known, p) { out.push(p.page_number) } }
+        return out
+    }
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     let doc = open_document(input, config)?
     defer Pdfium.close(doc)
     let out: Vec<u64> = []
     for page in pages {
+        if known.get_view(page.page_number) is .Some(stats) {
+            if stats.needs_ocr { out.push(page.page_number) }
+            continue
+        }
         let flatten = !config.render_form_fields && flattened.contains(page.page_number.to_u32())
         match (try load_for_ocr(doc, page, flatten)) {
             .Ok(handle) => {
-                if ocr_need(handle, page, false).is_some() { out.push(page.page_number) }
+                if complexity_of(handle, page).needs_ocr { out.push(page.page_number) }
                 Pdfium.close_page(handle)
             }
             .Err(_) => out.push(page.page_number)
@@ -306,21 +323,27 @@ fn pages_needing_ocr(input: PdfInput, pages: [Page], flattened: Set<u32>, config
 }
 
 /// Whether one of the pages needs OCR or can't be loaded. `doc` is the document they were extracted from, as long as
-/// that left it unchanged.
-fn any_needs_ocr(doc: Doc, pages: [Page]) -> bool needs { Pdfium } {
+/// that left it unchanged. `known` are the signals of pages that were judged before.
+fn any_needs_ocr(doc: Doc, pages: [Page], known: Map<u64, PageComplexity>) -> bool needs { Pdfium } {
     for page in pages {
+        if known.get_view(page.page_number) is .Some(stats) {
+            if stats.needs_ocr { return true }
+            continue
+        }
         let .Some(handle) = Pdfium.load_page(doc, (page.page_number - 1).to_i32()) else { return true }
         defer Pdfium.close_page(handle)
-        if ocr_need(handle, page, false).is_some() { return true }
+        if complexity_of(handle, page).needs_ocr { return true }
     }
     false
 }
 
 /// The page's picture, or `.None` if the page doesn't need OCR or has nothing that `options` want read.
-priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
+priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, known: Map<u64, PageComplexity>, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
     let handle = load_for_ocr(doc, page, flatten)?
     defer Pdfium.close_page(handle)
-    let OcrNeed { has_native_text, replace_native, looks_clear, alone } = ocr_need(handle, page, options.keep_good_text)?
+    let keep = options.keep_good_text
+    let need = if known.get_view(page.page_number) is .Some(stats) { ocr_need(stats, page, keep) } else { ocr_need(complexity_of(handle, page), page, keep) }
+    let OcrNeed { has_native_text, replace_native, looks_clear, alone } = need?
     if options.only_unread && has_nothing_to_read(doc, handle, page)? { return .None }
     let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: options.grayscale, clean_scans: options.clean_scans })?
     // The merge drops what the engine reads where it keeps the page's own text, so the engine needn't see that text.

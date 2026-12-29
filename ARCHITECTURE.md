@@ -1,7 +1,7 @@
 # How bloodparse is built
 
-A parse is a chain of steps, each of which hands plain values to the next. PDFium is behind one layer, so another PDF reader could
-take its place. Most files are ports: the comment at the top of each says what it does and which Rust file it comes from.
+A parse is a chain of steps, each of which hands plain values to the next. PDFium reads PDFs, behind one layer, and
+[a reader of our own](#our-own-pdf-reader) can take its place for the text of most pages. Most files are ports: the comment at the top of each says what it does and which Rust file it comes from.
 
 The library is in `src`, and its package, which other Blood projects can use, is the whole repository.
 `program` has the command line program and
@@ -17,6 +17,7 @@ two files have the same name, and this page names them without their folder.
 | `src` itself | A whole parse, with its types, options and errors |
 | `src/input` | Tells what a file is, and makes a PDF of it if it is none |
 | `src/pdf` | Reads the text, pictures, forms and the rest of a page with PDFium |
+| `src/reader` | Our own reader of a PDF's text, without PDFium |
 | `src/text` | Characters: what they are, repairs, glyphs, right-to-left text |
 | `src/tex` | Math set by TeX |
 | `src/ocr` | Which pages need OCR, the engines, and putting in what they read. `src/ocr/nano` is ocria-nano |
@@ -39,12 +40,12 @@ two files have the same name, and this page names them without their folder.
    `page_objects.blood` reads lines, images and links. What the program's output doesn't show, such as the colours of text, is
    left out (`details_unused` in `config.blood`); callers of the library get all of it.
    Beside that, `damage.blood` looks for damage (below).
-3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, `nothing_to_read.blood` leaves out those that show only
-   text already read, lines and boxes, `ocr_engine.blood` has the others read, and `ocr_merge.blood` puts the results among
-   the page's own text. `hidden_text.blood` keeps the hidden text of a scan if it is as good and none of it is covered, and
-   `ocr_lines.blood` joins words to lines. `clear_hidden_text.blood` is the quick way for hidden text that is clearly good:
-   OCR reads only five lines. `unread_scripts.blood` keeps text in scripts that OCR can't read. None of the five is from
-   LiteParse.
+3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, mostly while they are still open from step 2.
+   `ocr_engine.blood` opens only those again and has them read, but for those that show only text already read, lines and boxes,
+   which `nothing_to_read.blood` leaves out. `ocr_merge.blood` puts the results among the page's own text.
+   `hidden_text.blood` keeps the hidden text of a scan if it is as good and none of it is covered, and `ocr_lines.blood`
+   joins words to lines. `clear_hidden_text.blood` is the quick way for hidden text that is clearly good: OCR reads only five
+   lines. `unread_scripts.blood` keeps text in scripts that OCR can't read. None of the five is from LiteParse.
 4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
    lines (`lines.blood`) and draws them on a grid of characters (`grid.blood`).
 5. **Table model,** only if there is one: `table_model_stage.blood`.
@@ -83,6 +84,39 @@ When you change this:
 - Whatever opens a document again has to rebuild it too (`rescued_input`, `is_rebuilt`).
 - `DAMAGED_EXIT` in `program/commands.blood` is the exit code for a file that was read with warnings.
 
+## Our own PDF reader
+`src/reader` reads a page's text without PDFium. It is an experiment: only `--pdf-reader auto` and `--pdf-reader blood` use it.
+It gives exactly what PDFium gives, to the last bit of each number, and refuses a page that it doesn't understand in full. So
+nothing after it has to know which of the two read a page. There is one exception: with `--extract-text-metadata`, the last digits of
+`rotation` of slanted text can differ, natively and in WebAssembly, as the C library that PDFium uses rounds `atan2f` otherwise.
+
+1. `own_parse.blood` goes through the pages that are asked for, and `own_reader.blood` reads one. `pdf_file.blood` finds the
+   objects by the file's table of contents and unpacks what it needs.
+2. `page_commands.blood` runs the commands of a page and notes what they draw: text with its font and place, paths and pictures.
+   Nothing is painted.
+3. `document_fonts.blood` opens each font once. It says which character a code stands for, how wide it is and which box its glyph has.
+4. `text_page.blood` puts the characters in PDFium's order. From there `own_letters.blood` hands them to `extract.blood`, which works as
+   it does with PDFium.
+5. `own_page.blood` and the files it names answer what else a parse asks: size, labels, bookmarks, links, tags, lines and pictures.
+   `own_complexity.blood` says whether the page needs OCR.
+
+Whatever isn't understood is a `Refusal` (`reader_types.blood` lists the reasons), never a guess. A refusal costs only time, but a
+wrong result without notice is the worst that can happen here. Refused are:
+
+- the whole file, if it is damaged, encrypted in a way or with a password that PDFium doesn't open, or larger than 1 GB, or if a database of glyph shapes is in use
+- a page with right-to-left or vertical text, or with fonts that rely on ready-made maps for Chinese, Japanese and Korean
+- a page with a font that isn't in the file, if a font on this machine could stand in for it
+- a page with form fields that show text, and for `--complexity` and OCR one with next to no text and an annotation that may show some
+- a page whose text, lines or shapes have a colour that isn't understood, such as one given with a colour profile
+- anything over a limit, as files may be made to do harm
+
+With `auto`, PDFium then opens the file and reads the pages that are left. With `blood` that is an error, which names the first such
+page and the reason. `own_reader_lacks` says which options need PDFium for every page, such as those for annotations, form fields and
+screenshots: `auto` leaves such a parse to PDFium, and `blood` refuses it. Pages that need OCR are always drawn by PDFium, and only those.
+Otherwise PDFium isn't even loaded.
+
+After a change here, run `compare_readers.py` and `fuzz_reader.py` ([docs/checks.md](docs/checks.md#our-own-pdf-reader-against-pdfium)).
+
 ## Office files without a PDF
 For Markdown and text, a Word, Excel or PowerPoint file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
 PDF if the file can't be read. These files have no pages and no places in points, so everything that needs those goes the long way.
@@ -108,9 +142,13 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 |:---|:---|
 | Types and options | `types.blood`, `config.blood`, `errors.blood` |
 | The command line | `program/main.blood`, `program/commands.blood`, `program/arguments.blood`, `batch_output.blood`, `program/batch_jobs.blood` for `--jobs` |
-| Opening a PDF | `pdf_input.blood`, `pdf_page.blood`, `page.blood`, `page_tree.blood`. `pdf_save.blood` and `acroform_repair.blood` make copies in memory of files that are encrypted or whose form is broken |
+| Opening a PDF with PDFium | `pdf_input.blood`, `pdf_page.blood`, `page.blood`, `page_tree.blood`. `pdf_save.blood` and `acroform_repair.blood` make copies in memory of files that are encrypted or whose form is broken |
+| Our own PDF reader | `own_parse.blood` and `own_reader.blood` run it. `pdf_file.blood` finds the objects and pages of a file, with `pdf_objects.blood` for values, `pdf_streams.blood` for packed streams and `decryption.blood` for encrypted files, `page_commands.blood` runs a page's commands, with `page_forms.blood`, `inline_images.blood`, `drawn_paths.blood`, `drawn_colors.blood`, its table `cmyk_colors.blood` and `color_functions.blood`, `shadings.blood` says which shadings PDFium draws, `content_marks.blood` notes marked content, `document_fonts.blood` opens the fonts, `text_page.blood` puts the characters in order, with `letter_tables.blood` for what a letter is, `own_letters.blood` hands them to the layout, and `reader_types.blood` has what goes from one to the next |
+| Fonts of our own PDF reader | `font_program.blood` reads a font that a PDF brings along, with `type1_program.blood`, `cff_program.blood`, `charstrings.blood`, `truetype_program.blood`, `sfnt_maps.blood` and the table `font_names.blood`. `simple_fonts.blood` has fonts with one byte per code, with `font_encodings.blood` and its table `encoding_tables.blood`, `two_byte_fonts.blood` those with two, and `type3_fonts.blood` those drawn by commands. `to_unicode.blood` reads their maps to characters. `font_values.blood` refuses a font with values of other kinds than they should be, which PDFium takes for something here and not there. `program/fonts_dump.blood` says what was found, and `program/font_answers.blood` whether PDFium answers the same |
+| What our reader finds besides text | `own_page.blood` says which of PDFium's calls a parse makes and what answers them here, with the page's place on screen and its form fields. `own_document.blood` has labels and the document's facts, `own_outline.blood` bookmarks, `own_links.blood` links, `own_tags.blood` the structure of tagged files, `own_drawn.blood` lines and pictures, `own_complexity.blood` whether a page needs OCR. `value_rules.blood` and `value_trees.blood` take values and lists as PDFium does. `program/page_facts_dump.blood` and `program/drawn_by_pdfium.blood` compare all that with PDFium |
+| Fonts that a PDF only names | `standard_font_use.blood` finds the one of PDFium's own fonts that stands in for it, or leaves it to PDFium if a font on this machine could win, for which `installed_fonts.blood` reads their names. `built_in_font.blood` gives it as if it were in the PDF, from the names, widths and boxes in `standard_fonts.blood` |
 | PDFium's C functions | Declared in `pdfium.blood` and nowhere else. The files that read pages call them through its layer `Pdfium` |
-| Fonts and characters | `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood`, `geometry.blood` |
+| Fonts and characters | `letter_source.blood`, `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood`, `geometry.blood` |
 | Links and underlines, bookmarks, tags of a PDF | `decorations.blood`, `outline.blood`, `struct_nodes.blood` |
 | Layout, besides the steps above | `rotation.blood`, `gutter.blood`, `figure_cluster.blood`, `projected_lines.blood`, `text_styles.blood` |
 | Cuts that LiteParse doesn't have | `prose_gutter.blood` (columns of prose in a part of a region), `signatures.blood` (signature blocks side by side), `panels.blood` (panels of a slide). `xy_cut.blood` tries them. Their tests are in `reading_order_tests.blood` |
@@ -137,7 +175,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Python and Node packages | `packages`, `program/serve.blood`, `program/caller_watch.blood`, `library_json.blood`, `parse_session.blood` |
 | The WebAssembly package | `packages/wasm`, `wasm/wasm.blood`, `outside_ocr.blood` |
 | Use from another Blood project | `library.blood`, with a guide and a sample in `packages/blood` |
-| Written by a script, never by hand | `tables.blood`, `bidi_tables.blood`, `file_signatures.blood`, `tessdata_files.blood` |
+| Written by a script, never by hand | `tables.blood`, `bidi_tables.blood`, `file_signatures.blood`, `tessdata_files.blood`, `cmyk_colors.blood`, `standard_fonts.blood`, `encoding_tables.blood` |
 
 `x_tests.blood` mostly has the tests of `x.blood`. `*_dump.blood` files, mostly in
 `program`, and `signals.blood`, print the state between

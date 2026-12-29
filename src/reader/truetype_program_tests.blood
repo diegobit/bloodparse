@@ -1,0 +1,171 @@
+namespace bloodparse;
+
+priv fn sfnt_file(tables: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = shorts([1, 0, tables.len().to_i32(), 0, 0, 0])
+    let body: Vec<u8> = []
+    for (name, data) in tables {
+        push_all(mut out, name)
+        push_all(mut out, shorts([0, 0, 0, (12 + tables.len() * 16 + body.len()).to_i32(), 0, data.len().to_i32()]))
+        push_all(mut body, data)
+        while body.len() % 4 != 0 { body.push(0) }
+    }
+    push_all(mut out, body)
+    out
+}
+
+/// A cross from corner to corner of a box, as one line there and back.
+priv fn line_glyph(left: i32, bottom: i32, right: i32, top: i32) -> Vec<u8> {
+    let out = shorts([1, left, bottom, right, top, 1, 0])
+    push_all(mut out, [1, 1])
+    push_all(mut out, shorts([left, right - left, bottom, top - bottom]))
+    out
+}
+
+/// Glyphs: an empty one, a line, one made of that moved by 100 and 200, one made of itself, and one that is cut off.
+priv fn tiny_tables(cmap: Vec<u8>) -> Vec<(str, Vec<u8>)> {
+    glyph_tables(cmap, [
+        [], line_glyph(100, 0, 500, 700), shorts([-1, 200, 200, 600, 900, 3, 1, 100, 200]), shorts([-1, 0, 0, 0, 0, 3, 3, 0, 0])
+        shorts([1, 0, 0, 9, 9, 40])
+    ])
+}
+
+priv fn glyph_tables(cmap: Vec<u8>, glyphs: Vec<Vec<u8>>) -> Vec<(str, Vec<u8>)> {
+    let glyf: Vec<u8> = []
+    let places: Vec<i32> = [0]
+    for g in glyphs {
+        push_all(mut glyf, g)
+        places.push((glyf.len() / 2).to_i32())
+    }
+    let head = shorts([1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 2000, 0, 0, 0, 0, 0, 0, 0, 0, -10, -20, 1000, 1200, 0, 8, 2, 0, 0])
+    let hhea = shorts([1, 0, 1600, -400, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+    [("cmap", cmap.clone()), ("glyf", glyf), ("head", head), ("hhea", hhea), ("hmtx", shorts([600, 0, 1000, 80, 90, 0, 0]))
+        ("loca", shorts(places)), ("maxp", shorts([1, 0, glyphs.len().to_i32(), 9, 9, 9, 9, 1, 0, 0, 0, 0, 0, 0, 9, 9]))]
+}
+
+/// 65 and 66 by an offset, and U+F041 by a list.
+priv fn segment_map() -> Vec<u8> {
+    shorts([0, 1, 3, 1, 0, 12, 4, 42, 0, 6, 4, 1, 2, 66, 0xF041, 0xFFFF, 0, 65, 0xF041, 0xFFFF, -64, 0, 1, 0, 4, 0, 4])
+}
+
+test "a TrueType font" {
+    let p = read_font_program(sfnt_file(tiny_tables(segment_map()))).get()?
+    assert p.is_truetype && p.units_per_em == 2000 && p.glyph_count == 5 && !p.has_glyph_names
+    assert "${p.ascender} ${p.descender} ${p.left} ${p.top} ${p.normalized(p.ascender)}" == "1600 -400 -10 1200 800"
+    // The box starts at the bearing of `hmtx`, 80, and not at 100.
+    assert box_text(p, 0) == "0 0 0 0 300" && box_text(p, 1) == "40 0 240 350 500"
+    assert box_text(p, 2) == "45 100 245 450 500" && box_text(p, 3) == "missing" && box_text(p, 4) == "missing"
+    assert p.maps.len() == 1 && p.default_map() == .Some(0)
+    assert p.char_index(0, 65) == 1 && p.char_index(0, 66) == 2 && p.char_index(0, 67) == 0 && p.char_index(0, 0xF041) == 4
+    assert p.glyph_named("A") == 0 && p.glyph_name(1) == ""
+}
+
+test "other maps" {
+    // Format 6 for Macintosh, format 12, and one that is cut off
+    let maps = shorts([0, 3, 1, 0, 0, 28, 3, 10, 0, 42, 3, 1, 0, 70, 6, 14, 0, 65, 2, 3, 1, 12, 0, 0, 28, 0, 0, 0, 1, 1, 0xF600, 1, 0xF601
+        0, 2, 4, 90])
+    let p = read_font_program(sfnt_file(tiny_tables(maps))).get()?
+    assert p.maps.len() == 2 && p.maps[0].encoding == .AppleRoman && p.maps[1].encoding_id == 10 && p.default_map() == .Some(1)
+    assert p.char_index(0, 65) == 3 && p.char_index(0, 66) == 1 && p.char_index(0, 67) == 0
+    assert p.char_index(1, 0x1F601) == 3 && p.char_index(1, 0x1F602) == 0
+}
+
+test "a map of the last resort comes before others" {
+    let maps = shorts([0, 2, 0, 6, 0, 20, 3, 1, 0, 48, 13, 0, 0, 28, 0, 0, 0, 1, 0, 65, 0, 70, 0, 3, 6, 12, 0, 65, 1, 2])
+    let p = read_font_program(sfnt_file(tiny_tables(maps))).get()?
+    assert p.maps.len() == 2 && p.default_map() == .Some(0) && p.char_index(0, 70) == 3 && p.char_index(1, 65) == 2
+    // only in that format
+    maps[21] = 12
+    let p = read_font_program(sfnt_file(tiny_tables(maps))).get()?
+    assert p.maps.len() == 2 && p.default_map() == .Some(1)
+}
+
+test "a glyph of 4,095 contours is none" {
+    for (contours, is_good) in [(4094i32, true), (4095, false)] {
+        let ends: Vec<i32> = []
+        for i in 0..contours { ends.push(i) }
+        ends.push(0)
+        let data = shorts(ends)
+        for _ in 0..contours { data.push(0x31) }
+        let pen = TrueTypePen {}
+        assert load_truetype_points(data, 0, data.len(), contours.to_u64(), mut pen).is_some() == is_good
+    }
+}
+
+test "parts that are scaled up again and again are refused before they overflow" {
+    // each glyph is the one before, nearly twice as large
+    let glyphs: Vec<Vec<u8>> = [line_glyph(0, 0, 32000, 700)]
+    for i in 0i32..40 { glyphs.push(shorts([-1, 0, 0, 0, 0, 0xB, i, 0, 0, 0x7FFF])) }
+    let p = read_font_program(sfnt_file(glyph_tables(segment_map(), glyphs))).get()?
+    assert p.glyph_measure(4) is .Found
+    for glyph in [18u32, 40] { assert box_text(p, glyph) == "unsure" }
+    // each level goes over the points again
+    let (one, four) = (0u64, 0u64)
+    p.measure_glyph(0, mut one)
+    p.measure_glyph(4, mut four)
+    assert one > 0 && four >= one + 4 * 2
+}
+
+/// A map of format 4 of these segments, each with the first and last code and the glyph of code 0.
+priv fn map_of_segments(segments: Vec<(i32, i32, i32)>) -> Vec<u8> {
+    let n = segments.len().to_i32()
+    let v: Vec<i32> = [0, 1, 3, 1, 0, 12, 4, 16 + n * 8, 0, n * 2, 0, 0, 0]
+    for (_, last, _) in segments { v.push(last) }
+    v.push(0)
+    for (first, _, _) in segments { v.push(first) }
+    for (_, _, delta) in segments { v.push(delta) }
+    for _ in segments { v.push(0) }
+    shorts(v)
+}
+
+test "of segments that overlap, the first with the code counts" {
+    let segments: Vec<(i32, i32, i32)> = [(10, 20, -9), (10, 20, -8), (15, 25, -13), (16, 25, -12), (17, 30, -15), (40, 50, -39)]
+    let p = read_font_program(sfnt_file(tiny_tables(map_of_segments(segments)))).get()?
+    for code in 0i32..55 {
+        let expected: i32 = 0
+        for (first, last, delta) in segments {
+            if code >= first && code <= last {
+                expected = code + delta
+                break
+            }
+        }
+        if expected > 4 { expected = 0 }
+        assert "$code ${p.char_index(0, code.to_u32())}" == "$code $expected"
+    }
+}
+
+test "a map with very many segments out of order is left" {
+    for (count, is_read) in [(1000i32, true), (1001, false)] {
+        let segments: Vec<(i32, i32, i32)> = []
+        for i in 0..count { segments.push((count - i, count - i, 0)) }
+        assert read_font_program(sfnt_file(tiny_tables(map_of_segments(segments)))).is_some() == is_read
+    }
+}
+
+test "names in post" {
+    let post = shorts([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 36, 258, 259, 37])
+    push_all(mut post, [2, 97, 98, 1, 99])
+    let tables = tiny_tables([0u8, 0, 0, 0])
+    tables.push(("post", post))
+    let p = read_font_program(sfnt_file(tables)).get()?
+    assert p.has_glyph_names && p.glyph_name(0) == ".notdef" && p.glyph_name(1) == "A" && p.glyph_name(2) == "ab"
+    assert p.glyph_named("A") == 1 && p.glyph_named("c") == 3 && p.glyph_named("abc") == 0
+    // With no map of its own it gets one from the names.
+    assert p.maps.len() == 1 && p.maps[0].encoding == .Unicode && p.char_index(0, 65) == 1
+}
+
+test "TrueType fonts that aren't read" {
+    for other in ["fvar", "CFF2", "sbix", "CBDT"] {
+        let tables = tiny_tables(segment_map())
+        tables.push((other.clone(), [0u8, 0, 0, 0]))
+        assert read_font_program(sfnt_file(tables)).is_none()
+    }
+    for missing in ["glyf", "loca", "head", "hhea", "hmtx"] {
+        let tables: Vec<(str, Vec<u8>)> = []
+        for (name, data) in tiny_tables(segment_map()) {
+            if name != missing { tables.push((name.clone(), data.clone())) }
+        }
+        assert "$missing ${read_font_program(sfnt_file(tables)).is_none()}" == "$missing true"
+    }
+}
+
+test "broken TrueType fonts" { check_survives(sfnt_file(tiny_tables(segment_map()))) }

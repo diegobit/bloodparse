@@ -206,13 +206,13 @@ test "a scan is read, and a page with text isn't sent" {
         Pdfium.init()
         let pages = [Page { page_number: 1, page_width: 600.0, page_height: 800.0, text_items: [] }]
         let inputs: Vec<TableInput> = []
-        let outcomes = ocr_document(.Bytes(data), pages, Set.new(), config, mut inputs)?
+        let outcomes = ocr_document(.Bytes(data), pages, Set.new(), Map.new(), config, mut inputs)?
         assert outcomes.len() == 1
         assert !outcomes[0].has_native_text && outcomes[0].dpi == 72.0
         assert outcomes[0].results[0].text == "deu600x800"
         let sample = std.sys.Fs.read("fixtures/pdf/sample.pdf")?
         let read = extracted_pages(sample)?
-        assert ocr_document(.Bytes(sample), read, Set.new(), config, mut inputs)?.is_empty()
+        assert ocr_document(.Bytes(sample), read, Set.new(), Map.new(), config, mut inputs)?.is_empty()
     }
 }
 
@@ -261,7 +261,7 @@ priv fn picture_of_lines(line: str, count: u64) -> str needs { Pdfium } fails { 
 }
 
 /// How each scan is read: "kept" if nothing is, "beside" its own text, or "whole".
-priv fn readings_of(line: str, scans: [MadeUpScan]) -> Vec<str> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+priv fn readings_of(line: str, scans: [MadeUpScan]) -> Vec<str> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     Pdfium.init()
     let kids = ""
     let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"]
@@ -275,7 +275,7 @@ priv fn readings_of(line: str, scans: [MadeUpScan]) -> Vec<str> needs { Pdfium, 
     objects[1] = "<< /Type /Pages /Kids [$kids] /Count ${scans.len()} >>"
     let data = pdf_of(objects)
     let inputs: Vec<TableInput> = []
-    let outcomes = ocr_document(.Bytes(data), extracted_pages(data)?, Set.new(), LiteParseConfig { ocr_enabled: true }, mut inputs)?
+    let outcomes = ocr_document(.Bytes(data), extracted_pages(data)?, Set.new(), Map.new(), LiteParseConfig { ocr_enabled: true }, mut inputs)?
     assert outcomes.len() == scans.len()
     outcomes.map { o => if o.replace_native { "whole" } else if o.results.is_empty() { "kept" } else { "beside" } }
 }
@@ -306,7 +306,7 @@ test "clearly good hidden text of a scan stays" {
 }
 
 /// The pages of a PDF as they were extracted.
-priv fn extracted_pages(data: [u8]) -> Vec<Page> needs { Pdfium } fails { ParseError } {
+priv fn extracted_pages(data: [u8]) -> Vec<Page> needs { std.sys.Clock, Pdfium } fails { ParseError } {
     defer keep(data)
     let doc = open_document(.Bytes(data), LiteParseConfig {})?
     defer Pdfium.close(doc)

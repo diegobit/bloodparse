@@ -1,0 +1,462 @@
+/// Reads a font that a PDF brings along: Type 1, CFF or TrueType. It answers what PDFium asks FreeType about it, with the
+/// same answers, as the boxes and widths of PDFium's characters are made of them.
+///
+/// Font files are often broken in small ways, and FreeType's way around each is part of the answer. A font that isn't
+/// understood for certain is `.None`, and PDFium reads the page then. What each kind of font needs is in
+/// type1_program.blood, cff_program.blood and truetype_program.blood.
+namespace bloodparse;
+
+/// What a character map is keyed by: FreeType's `FT_Encoding`.
+@derive(Copy, Eq, Show, Hash)
+pub enum MapEncoding {
+    Unicode
+    MsSymbol
+    AppleRoman
+    AdobeStandard
+    AdobeExpert
+    AdobeCustom
+    AdobeLatin1
+    Sjis
+    Prc
+    Big5
+    Wansung
+    Johab
+    None
+}
+
+/// From codes to glyphs. The numbers are those of the font's `cmap` table; maps that FreeType makes itself have platform 3
+/// if they are by Unicode, and else 7.
+pub struct CharMap {
+    platform: u32 = 0
+    encoding_id: u32 = 0
+    encoding: MapEncoding = .None
+    codes: CodeTable = .Nothing
+}
+
+priv enum CodeTable {
+    /// A map that FreeType lists and finds nothing in.
+    Nothing
+    /// Glyphs by character, made from the glyphs' names, in order.
+    Letters(Vec<(u32, u32)>)
+    /// The glyphs of codes from 0 on.
+    Codes(Vec<u32>)
+    Sfnt(SfntMap)
+}
+
+/// Where a glyph's name is.
+@derive(Copy)
+priv enum NameSource {
+    None
+    /// The place in `CFF_NAMES`.
+    Standard(u16)
+    /// The place in `MAC_NAMES`.
+    Mac(u16)
+    /// Bytes of the program's data.
+    Bytes(u32, u32)
+}
+
+priv enum GlyphSource {
+    Charstrings(CharstringFont)
+    TrueType(TrueTypeGlyphs)
+    /// One of PDFium's own fonts, from this glyph of `BUILT_IN_MEASURES` on.
+    BuiltIn(u32)
+}
+
+pub struct FontProgram {
+    /// What `CFX_Font::IsTTFont` says: it is an sfnt file, which CFF glyphs in an OpenType file are too.
+    is_truetype: bool = false
+    units_per_em: u32 = 0
+    /// These and the box are in the font's units.
+    ascender: i32 = 0
+    descender: i32 = 0
+    left: i32 = 0
+    bottom: i32 = 0
+    right: i32 = 0
+    top: i32 = 0
+    /// One past the last glyph. Of a CFF font with CIDs, glyphs are asked for by CID, as from FreeType.
+    glyph_count: u32 = 0
+    has_glyph_names: bool = false
+    /// In FreeType's order.
+    maps: Vec<CharMap> = []
+    /// The font file, or for Type 1 its decrypted charstrings and names.
+    data: Vec<u8> = []
+    shapes: GlyphSource = .Charstrings(CharstringFont {})
+    names: Vec<NameSource> = []
+    /// Glyphs by their name's hash, each 1 more than it is. Empty if that didn't work out.
+    name_table: Vec<u32> = []
+    /// The names of a CFF font's glyphs as string numbers, or its CIDs.
+    sids: Vec<u16> = []
+    /// Glyphs by CID, if they are asked for that way.
+    cid_glyphs: Vec<u16> = []
+}
+
+/// Files larger than this are left to PDFium.
+priv const MOST_FONT_BYTES: u64 = 64_000_000
+
+/// Reads a font. `.None` means that it isn't understood here, not that it is broken.
+pub fn read_font_program(data: [u8]) -> Option<FontProgram> {
+    if data.len() < 4 || data.len() > MOST_FONT_BYTES { return .None }
+    match be32(data, 0)? {
+        0x00010000 | 0x00020000 | 0x74727565 | 0x4F54544F => read_sfnt_program(data)
+        _ => if data[0] == '%' || data[0] == 0x80 {
+            read_type1_program(data)
+        } else {
+            read_cff_program(data, 0, .None)
+        }
+    }
+}
+
+/// PDFium's `NormalizeFontMetric`: a size in the font's units in thousandths of its em.
+pub fn FontProgram.normalized(p: FontProgram, value: i32) -> i32 {
+    if p.units_per_em == 0 { return value }
+    let em = p.units_per_em.to_i64()
+    let scaled = (value.to_i64() * 1000 + em / 2) / em
+    std.num.clamp(scaled, -0x80000000, 0x7FFFFFFF).to_i32()
+}
+
+/// The box and advance of a glyph. Each call works it out anew.
+pub fn FontProgram.glyph_measure(p: FontProgram, glyph: u32) -> GlyphMeasure {
+    let work: u64 = 0
+    p.measure_glyph(glyph, mut work)
+}
+
+/// The same, and adds to `work` how many commands and points it took, as a small file can ask for very many.
+fn FontProgram.measure_glyph(p: FontProgram, glyph: u32, mut work: u64) -> GlyphMeasure {
+    let found = match p.shapes {
+        .Charstrings(font) => {
+            let at = glyph
+            if !p.cid_glyphs.is_empty() {
+                at = if glyph.to_u64() < p.cid_glyphs.len() { p.cid_glyphs[glyph.to_u64()].to_u32() } else { 0 }
+                if at == 0 && glyph != 0 { return .Missing }
+            }
+            draw_glyph(p, font, at, mut work)
+        }
+        .TrueType(glyphs) => measure_truetype_glyph(p.data, glyphs, glyph, mut work)
+        .BuiltIn(first) => built_in_measure(first, p.glyph_count, glyph)
+    }
+    let .Found(raw) = found else { return found }
+    .Found(GlyphFacts {
+        left: p.normalized(raw.left)
+        bottom: p.normalized(raw.bottom)
+        right: p.normalized(raw.right)
+        top: p.normalized(raw.top)
+        advance: p.normalized(raw.advance)
+    })
+}
+
+/// The glyph of a code in one of `maps`, 0 if there is none: `FT_Get_Char_Index`.
+pub fn FontProgram.char_index(p: FontProgram, map: u64, code: u32) -> u32 {
+    if map >= p.maps.len() { return 0 }
+    let glyph = match p.maps[map].codes {
+        .Nothing => 0
+        .Letters(letters) => glyph_of_letter(letters, code)
+        .Codes(codes) => if code.to_u64() < codes.len() { codes[code.to_u64()] } else { 0 }
+        .Sfnt(table) => glyph_in_sfnt_map(p.data, table, code, p.glyph_count)
+    }
+    if glyph < p.glyph_count { glyph } else { 0 }
+}
+
+/// The map that FreeType chooses when it opens a font: one by Unicode, best a full one.
+pub fn FontProgram.default_map(p: FontProgram) -> Option<u64> {
+    let n = p.maps.len()
+    for back in 0..n {
+        let m = p.maps[n - 1 - back]
+        // that of the last resort, for which each character of a block has the same glyph
+        let is_resort = m.platform == 0 && m.encoding_id == 6 && (if m.codes is .Sfnt(map) { map.format == 13 } else { false })
+        if m.encoding is .Unicode && ((m.platform == 3 && m.encoding_id == 10) || (m.platform == 0 && m.encoding_id == 4) || is_resort) {
+            return .Some(n - 1 - back)
+        }
+    }
+    for back in 0..n {
+        let m = p.maps[n - 1 - back]
+        if m.encoding is .Unicode && !(m.codes is .Nothing) { return .Some(n - 1 - back) }
+    }
+    .None
+}
+
+/// The first glyph with a name, 0 if there is none: `FT_Get_Name_Index`. A character up to 255 stands for the byte with its
+/// number, as in `glyph_name`.
+pub fn FontProgram.glyph_named(p: FontProgram, name: str) -> u32 {
+    if !p.has_glyph_names { return 0 }
+    if name.is_ascii() { return named_glyph(p, name).unwrap_or(0) }
+    let bytes: Vec<u8> = []
+    for c in name.chars() {
+        if c > 255 { return 0 }
+        bytes.push(c.to_u8())
+    }
+    glyph_with_bytes(p, bytes).unwrap_or(0)
+}
+
+/// The name of a glyph, empty if it has none: `FT_Get_Glyph_Name`. PDFium takes at most 255 bytes. Names are in ASCII; any
+/// other byte becomes the character with its number.
+pub fn FontProgram.glyph_name(p: FontProgram, glyph: u32) -> str {
+    if !p.has_glyph_names || glyph.to_u64() >= p.names.len() { return "" }
+    match p.names[glyph.to_u64()] {
+        .None => ""
+        .Standard(i) => CFF_NAMES[i.to_u64()]
+        .Mac(i) => MAC_NAMES[i.to_u64()]
+        .Bytes(start, length) => {
+            let out = ""
+            for i in start.to_u64()..start.to_u64() + std.num.min(length, 255).to_u64() {
+                out.push_char(std.text.Char(p.data[i].to_u32()))
+            }
+            out
+        }
+    }
+}
+
+/// The glyph of a CFF font with CIDs, 0 if there is none for the CID. `glyph_measure` takes the CID, not this.
+pub fn FontProgram.cid_glyph(p: FontProgram, cid: u32) -> u32 {
+    if cid.to_u64() < p.cid_glyphs.len() { p.cid_glyphs[cid.to_u64()].to_u32() } else { 0 }
+}
+
+/// The first glyph with a name, whether FreeType would say so or not.
+priv fn named_glyph(p: FontProgram, name: str) -> Option<u32> { glyph_with_bytes(p, name) }
+
+priv fn glyph_with_bytes(p: FontProgram, wanted: [u8]) -> Option<u32> {
+    if p.name_table.is_empty() {
+        for i in 0..p.names.len() {
+            if p.has_name(i, wanted) { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    let mask = p.name_table.len() - 1
+    let at = name_hash(wanted) & mask
+    // The table is never full.
+    while p.name_table[at] != 0 {
+        let i = (p.name_table[at] - 1).to_u64()
+        if p.has_name(i, wanted) { return .Some(i.to_u32()) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+priv fn FontProgram.has_name(p: FontProgram, i: u64, wanted: [u8]) -> bool {
+    match p.names[i] {
+        .None => false
+        .Standard(n) => same_bytes(CFF_NAMES[n.to_u64()], wanted)
+        .Mac(n) => same_bytes(MAC_NAMES[n.to_u64()], wanted)
+        .Bytes(start, length) => p.data[start.to_u64()..start.to_u64() + length.to_u64()] == wanted
+    }
+}
+
+/// So that text can be compared with bytes.
+@inline
+priv fn same_bytes(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn name_hash(name: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for b in name { h = (h ^ b.to_u64()).wrapping_mul(0x100000001B3) }
+    h ^ (h >> 29)
+}
+
+/// Puts the names in a table. Made up names could all fall in one place, so it gives up when many do.
+priv fn index_names(mut p: FontProgram) {
+    if p.names.len() < 8 { return }
+    let size: u64 = 16
+    while size < p.names.len() * 2 { size *= 2 }
+    let table = Vec.filled<u32>(size, 0)
+    let steps: u64 = 0
+    let most_steps = p.names.len() * 16 + 1000
+    for i in 0..p.names.len() {
+        let hash = match p.names[i] {
+            .None => continue
+            .Standard(n) => name_hash(CFF_NAMES[n.to_u64()])
+            .Mac(n) => name_hash(MAC_NAMES[n.to_u64()])
+            .Bytes(start, length) => name_hash(p.data[start.to_u64()..start.to_u64() + length.to_u64()])
+        }
+        let at = hash & (size - 1)
+        while table[at] != 0 {
+            steps += 1
+            if steps > most_steps { return }
+            at = (at + 1) & (size - 1)
+        }
+        table[at] = i.to_u32() + 1
+    }
+    p.name_table = table
+}
+
+/// Set in a character that is a variant, as in `a.small`: it is found if there is no plain one.
+priv const VARIANT: u32 = 0x80000000
+
+/// Names that stand for a second character, if no glyph has that one by its own name.
+priv const SECOND_LETTERS: [(str, u32); 10] = [
+    ("Delta", 0x394), ("Omega", 0x3A9), ("fraction", 0x2215), ("hyphen", 0xAD), ("macron", 0x2C9), ("mu", 0x3BC),
+    ("periodcentered", 0x2219), ("space", 0xA0), ("Tcommaaccent", 0x21A), ("tcommaaccent", 0x21B)
+]
+
+/// Makes the map by Unicode that FreeType makes from the names of `count` glyphs. `.None` if no name says a character.
+priv fn letters_of_names(p: FontProgram, count: u64) -> Option<Vec<(u32, u32)>> {
+    let letters: Vec<(u32, u32)> = Vec.with_capacity(count)
+    // For each of `SECOND_LETTERS`: 0, or 1 more than its glyph, or `NO_UNICODE` if the character has its own.
+    let seconds: [u32; 10] = [0; 10]
+    let sorted = true
+    for i in 0..std.num.min(count, p.names.len()) {
+        let letter: u32 = 0
+        match p.names[i] {
+            .None => continue
+            .Standard(n) => {
+                let name: [u8] = CFF_NAMES[n.to_u64()]
+                note_second(name, i, mut seconds)
+                letter = CFF_NAME_LETTERS[n.to_u64()].to_u32()
+            }
+            .Mac(n) => {
+                let name: [u8] = MAC_NAMES[n.to_u64()]
+                note_second(name, i, mut seconds)
+                letter = letter_of_name(name)
+            }
+            .Bytes(start, length) => {
+                let name: [u8] = p.data[start.to_u64()..start.to_u64() + length.to_u64()]
+                note_second(name, i, mut seconds)
+                letter = letter_of_name(name)
+            }
+        }
+        if letter & ~VARIANT == 0 { continue }
+        for k in 0u64..10 {
+            if SECOND_LETTERS[k].1 == letter { seconds[k] = NO_UNICODE }
+        }
+        if !letters.is_empty() && !comes_before(letters[letters.len() - 1].0, letter) { sorted = false }
+        letters.push((letter, i.to_u32()))
+    }
+    for k in 0u64..10 {
+        if seconds[k] != 0 && seconds[k] != NO_UNICODE {
+            letters.push((SECOND_LETTERS[k].1, seconds[k] - 1))
+            sorted = false
+        }
+    }
+    if letters.is_empty() { return .None }
+    if !sorted {
+        // By character, a variant after the plain one, and then by glyph.
+        let keys: Vec<u64> = Vec.with_capacity(letters.len())
+        for (letter, glyph) in letters { keys.push((letter_rank(letter) << 32) | glyph.to_u64()) }
+        keys.sort()
+        for i in 0..keys.len() {
+            let rank = keys[i] >> 32
+            letters[i] = ((rank >> 1).to_u32() | (if rank & 1 == 1 { VARIANT } else { 0 }), keys[i].to_u32())
+        }
+    }
+    .Some(letters)
+}
+
+/// The order of the map. A character has at most 6 hexadecimal digits.
+priv fn letter_rank(letter: u32) -> u64 { ((letter & ~VARIANT).to_u64() << 1) | (letter >> 31).to_u64() }
+
+priv fn comes_before(a: u32, b: u32) -> bool { letter_rank(a) <= letter_rank(b) }
+
+priv fn note_second(name: [u8], glyph: u64, mut seconds: [u32; 10]) {
+    if name.len() < 2 || name.len() > 14 { return }
+    for k in 0u64..10 {
+        if same_bytes(name, SECOND_LETTERS[k].0) {
+            if seconds[k] == 0 { seconds[k] = glyph.to_u32() + 1 }
+            return
+        }
+    }
+}
+
+/// The character of a glyph's name by the rules of the Adobe Glyph List, 0 for none. `VARIANT` is set if more follows a dot.
+priv fn letter_of_name(name: [u8]) -> u32 {
+    if name.starts_with(b"uni") {
+        let value: u32 = 0
+        let i: u64 = 3
+        while i < 7 && i < name.len() {
+            let .Some(digit) = upper_hex(name[i]) else { break }
+            value = value * 16 + digit
+            i += 1
+        }
+        if i == 7 {
+            if i == name.len() { return value }
+            if name[i] == '.' { return value | VARIANT }
+        }
+    }
+    if name.starts_with(b"u") {
+        let value: u32 = 0
+        let i: u64 = 1
+        while i < 7 && i < name.len() {
+            let .Some(digit) = upper_hex(name[i]) else { break }
+            value = value * 16 + digit
+            i += 1
+        }
+        if i >= 5 {
+            if i == name.len() { return value }
+            if name[i] == '.' { return value | VARIANT }
+        }
+    }
+    let dot: u64 = name.len()
+    for i in 1..name.len() {
+        if name[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    let letter = listed_letter(name[0..dot])
+    if dot < name.len() { letter | VARIANT } else { letter }
+}
+
+priv fn upper_hex(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// Looks a name up in the Adobe Glyph List. 0 if it isn't there.
+priv fn listed_letter(name: [u8]) -> u32 {
+    if name.is_empty() || name[0] < 'A' || name[0] > 'z' { return 0 }
+    let list: [u8] = GLYPH_LIST
+    let first = (name[0] - 'A').to_u64()
+    let low = GLYPH_LIST_STARTS[first].to_u64()
+    let high = std.num.min(GLYPH_LIST_STARTS[first + 1].to_u64(), list.len())
+    while low < high {
+        // The line around the middle.
+        let start = (low + high) / 2
+        while start > low && list[start - 1] != '\n' { start -= 1 }
+        let i: u64 = 0
+        // A made up name may have an `=` or a new line in it.
+        while i < name.len() && list[start + i] == name[i] && name[i] != '=' && name[i] != '\n' { i += 1 }
+        let end = start + i
+        if i == name.len() && list[end] == '=' {
+            let value: u32 = 0
+            for k in 1u64..5 { value = value * 16 + upper_hex(list[end + k]).unwrap_or(0) }
+            return value
+        }
+        while end < high && list[end] != '\n' { end += 1 }
+        // `=` comes before every letter, as the end of a name should.
+        let after = if i == name.len() { false } else { list[start + i] == '=' || list[start + i] < name[i] }
+        if after { low = end + 1 } else { high = start }
+    }
+    0
+}
+
+/// FreeType's search. Where several glyphs have one character, the steps decide which is found, so they are the same here.
+priv fn glyph_of_letter(letters: Vec<(u32, u32)>, code: u32) -> u32 {
+    let low: i64 = 0
+    let high = letters.len().to_i64()
+    let mid = high >> 1
+    let found: u32 = 0
+    while low < high {
+        let (letter, glyph) = letters[mid.to_u64()]
+        if letter == code { return glyph }
+        let base = letter & ~VARIANT
+        if base == code { found = glyph }
+        if base < code {
+            low = mid + 1
+            // A guess: characters often follow each other.
+            mid += (code - base).to_i64()
+        } else {
+            high = mid
+        }
+        if mid >= high || mid < low { mid = low + ((high - low) >> 1) }
+    }
+    found
+}
+
+@inline
+priv fn be16(data: [u8], at: u64) -> Option<u32> {
+    if at >= data.len() || data.len() - at < 2 { return .None }
+    .Some((data[at].to_u32() << 8) | data[at + 1].to_u32())
+}
+
+@inline
+priv fn be32(data: [u8], at: u64) -> Option<u32> {
+    if at >= data.len() || data.len() - at < 4 { return .None }
+    .Some((data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32())
+}

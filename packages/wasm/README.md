@@ -1,6 +1,6 @@
 # bloodparse for the browser
 
-bloodparse as one WebAssembly module of 10.7 MB (4.1 MB compressed), PDFium included, with JavaScript around it. It has the
+bloodparse as one WebAssembly module of 12.1 MB (4.7 MB compressed), PDFium included, with JavaScript around it. It has the
 names and results of LiteParse's `@llamaindex/liteparse-wasm` 2.26.0, and runs in browsers, Node 20 and later, and other
 hosts with the same functions. It asks for nothing from the network but its own `bloodparse.wasm`, and documents stay on the
 machine unless your OCR engine sends them away.
@@ -55,6 +55,9 @@ A page the engine fails on keeps its own text. If all fail and one has hardly an
   model.
 - SVG files are refused with a message, as resvg, which draws them, isn't in the module. PNG, JPEG, GIF, BMP, TIFF and WebP
   files are read. Some pixels of JPEG pictures inside TIFF files differ by 1, as in the program.
+- `pdfReader` is new, and an experiment: `auto` reads PDFs with bloodparse's own reader where it can, and PDFium does the rest.
+  The default is `pdfium`. The `rotation` of slanted text can differ in its last digits between the two, as the C library that
+  PDFium has here rounds it otherwise than the program's.
 - The bytes of images and screenshots are a `Uint8Array`, not an array of numbers.
 - `docMeta.xmp` is there, and form fields that the document's own list leaves out are found, as in the program.
   LiteParse can do neither in WebAssembly.

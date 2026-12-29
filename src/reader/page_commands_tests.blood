@@ -1,0 +1,479 @@
+/// PDFium (chromium/8193) finds the same objects on pages with these commands, bit for bit.
+namespace bloodparse;
+
+/// The page's resources are object 2. `F` is a font of one-byte codes, `W` the same with two bytes.
+priv const COMMAND_OBJECTS: [str; 14] = [
+    "<</Type/Catalog>>"
+    "<</XObject<</A 3 0 R/B 4 0 R/L 5 0 R/I 6 0 R/D 7 0 R>>/ExtGState<</G<</ca .5/LW 3>>/H<</Font[8 0 R 9]>>>>/ColorSpace<</S 9 0 R/N[/DeviceRGB]/O 10 0 R/Q 11 0 R/U 12 0 R/V[/Separation/Ink/DeviceRGB<</FunctionType 2/N 2/Domain[0 1]/C0[0 0 0]>>]>>/Properties<</P<</MCID 7>>>>/Pattern<</T<</PatternType 1/PaintType 1>>>>/Shading<</R<</ShadingType 4>>>>>>"
+    "<</Subtype/Form/BBox[0 0 50 50]/Matrix[2 0 0 2 1 1]/Length 50>>stream\n1 0 0 rg 5 Ts BT /F 10 Tf 3 4 Td (ab) Tj ET q q q \nendstream"
+    "<</Subtype/Form/BBox[0 0 100 100]/Length 28>>stream\n/A Do 1 0 0 1 9 9 cm /A Do  \nendstream"
+    "<</Subtype/Form/BBox[0 0 9 9]/Length 5>>stream\n/L Do\nendstream"
+    "<</Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>stream\nx\nendstream"
+    "<</Subtype/Form/BBox[0 0 20 20]/Length 28>>stream\nEMC 1 2 3 4 re f /P BMC EMC \nendstream"
+    "<</Type/Font>>"
+    "[/Lab<</WhitePoint[1 1 1]>>]"
+    "[/Separation/Ink/DeviceCMYK<</FunctionType 3/Domain[0 1]/Bounds[.5]/Encode[0 1 1 0]/Functions[<</FunctionType 2/N 1/Domain[0 1]/C0[0 0 0 0]/C1[1 .5 0 .2]>><</FunctionType 2/N 1/Domain[0 1]/C0[0 0 0 0]/C1[0 1 .5 .2]>>]>>]"
+    "[/DeviceN[/One/Two]/DeviceRGB 13 0 R]"
+    "[/Separation/Ink/DeviceRGB 14 0 R]"
+    "<</FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]/Length 66>>stream\n{dup .5 gt {exch 2 mul exch} {pop dup} ifelse 2 copy add 3 1 roll}\nendstream"
+    "<</FunctionType 0/Domain[0 1]/Range[0 1 0 1 0 1]/Size[3]/BitsPerSample 4/Length 5>>stream\nabcde\nendstream"
+]
+
+/// Runs `commands` on a page of 200 by 200.
+priv fn drawn_by(commands: str) -> DrawnPage fails { Refusal } {
+    let f = file_of(COMMAND_OBJECTS)?
+    let fonts = DocumentFonts {}
+    let w = Drawing { operands: [Operand {}; 16], names: [KnownName {}; 64], resources: f.object(2)? }
+    w.page.view_box = RectF { left: 0.0, bottom: 0.0, right: 200.0, top: 200.0 }
+    w.form_box = w.page.view_box
+    w.page.forms.push(DrawnForm {})
+    w.page_resources = w.resources
+    w.marks.push(ContentMark {})
+    // in place of fonts of the file
+    for name in ["F", "W"] {
+        let font = small_font()
+        for i in 0..256 { font.codes[i].is_known = true }
+        if name == "W" {
+            font.two_bytes = true
+            for i in 0u32..256 {
+                font.places.push(i)
+                font.blocks.push(1)
+            }
+        }
+        fonts.fonts.push(move font)
+        w.draws_glyphs.push(false)
+        w.name = std.bytes.of_str(name)
+        let (slot, k) = w.name_slot(f, .Font)
+        w.know_name(slot, k, (fonts.fonts.len() - 1).to_u32())
+    }
+    w.run_commands(mut f, mut fonts, std.bytes.of_str(commands))?
+    w.page
+}
+
+priv fn matrix_seen(m: Matrix) -> str { "[${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f}]" }
+
+priv fn box_seen(b: RectF) -> str { "(${b.left} ${b.bottom} ${b.right} ${b.top})" }
+
+/// The codes of each run as letters, 0 as `~`, with the kerning between them, and where the run starts. `>` begins a form, `<` ends it.
+priv fn runs_seen(p: DrawnPage, form: u64) -> str {
+    let out = ""
+    for part in p.forms[form].parts {
+        if out != "" { out.push(" ") }
+        match part {
+            .Run(i) => {
+                let r = p.runs[i.to_u64()]
+                out.push("${r.matrix.e},${r.matrix.f}:")
+                for c in p.codes.view_of()[r.first.to_u64()..(r.first + r.count).to_u64()] {
+                    out.push_char(as_char(if c.code == 0 { '~' } else { c.code }))
+                    if c.kerning != 0.0 { out.push("{${c.kerning}}") }
+                }
+            }
+            .Form(i) => out.push(">${runs_seen(p, i.to_u64())}<")
+            .Path(_) => out.push("path")
+            .Image(_) => out.push("image")
+            .Shading(_) => out.push("shading")
+        }
+    }
+    out
+}
+
+/// What a path is: its fill, stroke and width, colours, clip, number of marked content, box and points.
+priv fn paths_seen(p: DrawnPage) -> str {
+    let out = ""
+    for d in p.paths.paths {
+        if out != "" { out.push(" | ") }
+        out.push("${d.fill_mode}")
+        if d.is_stroked { out.push(" s${d.line_width} ${color_seen(d.stroke)}") }
+        if d.fill_mode != 0 { out.push(" ${color_seen(d.fill)}") }
+        if d.mcid != -1 { out.push(" #${d.mcid}") }
+        for c in p.paths.clip_paths(d.clip) ?? [] { out.push(" clip${box_seen(points_box(c))}") }
+        out.push(" ${box_seen(d.bounds)}")
+        // the box says where a rectangle is
+        if d.count == 5 { continue }
+        for q in p.paths.points.view_of()[d.first.to_u64()..(d.first + d.count).to_u64()] {
+            out.push(" ${if q.kind == SEG_MOVE { "m" } else if q.kind == SEG_LINE { "l" } else { "c" }}${q.x},${q.y}")
+            if q.close { out.push("h") }
+        }
+    }
+    out
+}
+
+priv fn color_seen(c: DrawnColor) -> str {
+    match c {
+        .Rgba(x) => std.text.fmt_hex_u64_upper(x.to_u64(), 8)
+        .Unknown => "?"
+    }
+}
+
+test "text moves on by its advances, spaces and numbers" {
+    let texts: [(str, str); 6] = [
+        ("BT /F 10 Tf 5 7 Td (ab) Tj (c) Tj ET", "5.0,7.0:ab 15.0,7.0:c")
+        ("BT /F 10 Tf [10 (a) -200 30 (b) () 50 (c) 100] TJ (a) Tj ET", "-0.1,0.0:a{-170.0}b{50.0}c 15.099999,0.0:a")
+        ("BT /F 10 Tf [10 (a) -200 30 (b) 50 (c) 100] TJ (a) Tj ET", "-0.1,0.0:a{-170.0}b{50.0}c 14.099999,0.0:a")
+        ("BT /F 10 Tf [100 -50] TJ (a) Tj [() 100] TJ (a) Tj [] TJ () Tj (b) Tj ET", "-0.5,0.0:a 3.5,0.0:a 8.5,0.0:b")
+        ("BT /F 10 Tf 2 Tc 3 Tw (a b) Tj (c) Tj ET", "0.0,0.0:a b 21.5,0.0:c")
+        (
+            "BT /W 10 Tf (\\000a\\000b\\000) Tj <00610062> Tj 3 Tw <00200061> Tj (a) Tj ET",
+            "0.0,0.0:ab~ 10.0,0.0:ab 20.0,0.0: a 27.5,0.0:\u{6100}"
+        )
+    ]
+    for t in texts { assert runs_seen(drawn_by(t.0)?, 0) == t.1 }
+}
+
+test "lines" {
+    let texts: [(str, str); 3] = [
+        (
+            "BT /F 10 Tf 12 TL 5 100 Td (a) Tj T* (b) Tj (c) ' 1 2 (a b) \" 3 -5 TD (a) Tj T* (b) Tj ET",
+            "5.0,100.0:a 5.0,88.0:b 5.0,76.0:c 5.0,64.0:a b 8.0,59.0:a 8.0,54.0:b"
+        )
+        (
+            "BT /F 10 Tf 50 Tz 1 2 Td (ab) Tj 80 90 Tz (c) Tj 3 Ts (a) Tj ET (b) Tj BT (c) Tj ET",
+            "1.0,2.0:ab 6.0,2.0:c 8.0,5.0:a 10.5,5.0:b 0.0,3.0:c"
+        )
+        (
+            "2 0 0 3 10 20 cm BT /F 10 Tf 0 1 -1 0 5 6 Tm (ab) Tj 1 1 Td (c) Tj 1 0 0 1 4 4 cm (a) Tj ET",
+            "20.0,38.0:ab 18.0,41.0:c 26.0,65.0:a"
+        )
+    ]
+    for t in texts { assert runs_seen(drawn_by(t.0)?, 0) == t.1 }
+}
+
+test "states" {
+    let texts: [(str, str); 2] = [
+        ("q BT /F 10 Tf 1 1 Td (a) Tj Q (b) Tj Q Q (c) Tj ET", "1.0,1.0:a")
+        ("BT /F 10 Tf ET q 1 0 0 1 50 60 cm BT (a) Tj ET Q BT (b) Tj ET", "50.0,60.0:a 0.0,0.0:b")
+    ]
+    for t in texts { assert runs_seen(drawn_by(t.0)?, 0) == t.1 }
+}
+
+test "operands that are missing or too many" {
+    let texts: [(str, str); 4] = [
+        ("BT /F 10 Tf 5 Td (a) Tj 1 2 3 Td (b) Tj (a) 7 8 Td (c) Tj ET", "0.0,5.0:a 2.0,8.0:b 9.0,16.0:c")
+        (
+            "BT /F 10 Tf 1 2 foobar 3 Td (a) Tj 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 Td (b) Tj ET",
+            "0.0,3.0:a 1.0,20.0:b"
+        )
+        (
+            "BT /F 10 Tf 1 true Td (a) Tj 4 5 % 6 7 Td\nTd (b) Tj -.5 +3. Td (c) Tj 1.123456789012 --2 Td (a) Tj ET",
+            "1.0,0.0:a 5.0,5.0:b 4.5,8.0:c 5.623457,8.0:a"
+        )
+        ("(a) Tj BT /F 0 Tf (a) Tj /F -10 Tf (ab) Tj (c) Tj ET", "0.0,0.0:a 0.0,0.0:ab -10.0,0.0:c")
+    ]
+    for t in texts { assert runs_seen(drawn_by(t.0)?, 0) == t.1 }
+}
+
+test "forms" {
+    let texts: [(str, str); 3] = [
+        ("1 0 0 1 10 10 cm BT /F 10 Tf ET 7 Ts /A Do BT (c) Tj ET", ">7.0,19.0:ab< 10.0,17.0:c")
+        ("0.5 0 0 0.5 0 0 cm /B Do BT /F 10 Tf (a) Tj ET", ">>7.0,19.0:ab< >7.0,19.0:ab<< 0.0,0.0:a")
+        ("/Nothing Do /I Do 5 5 m 9 9 l S /D Do", "image path >path<")
+    ]
+    for t in texts { assert runs_seen(drawn_by(t.0)?, 0) == t.1 }
+}
+
+test "pictures among the commands" {
+    let texts: [(str, str); 2] = [
+        ("q 9 0 0 9 1 1 cm BI /W 4 /H 1 /BPC 8 /CS /G ID EI Q EI Q BT /F 10 Tf (a) Tj ET", "image 0.0,0.0:a")
+        ("BI /W 3 /H 1 /BPC 8 /CS /G /F /AHx ID 41 42 43> EI BT /F 10 Tf (a) Tj ET", "image 0.0,0.0:a")
+    ]
+    for t in texts { assert runs_seen(drawn_by(t.0)?, 0) == t.1 }
+}
+
+test "paths, clips and colours" {
+    let texts: [(str, str); 14] = [
+        ("10 10 m 20 10 l 20 20 l h f", "2 000000FF (10.0 10.0 20.0 20.0) m10.0,10.0 l20.0,10.0 l20.0,20.0 l10.0,10.0h")
+        ("10 10 20 30 re 3 w B", "2 s3.0 000000FF 000000FF (7.0 7.0 33.0 43.0)")
+        ("10 10 m S 10 10 m h S 1 J 10 10 m h S", "0 s1.0 000000FF (9.0 9.0 11.0 11.0) m10.0,10.0 l10.0,10.0h")
+        (
+            "1 2 3 4 re W n 0 0 100 100 re f 1 2 2 2 re f",
+            "2 000000FF clip(1.0 2.0 4.0 6.0) (0.0 0.0 100.0 100.0) | 2 000000FF (1.0 2.0 3.0 4.0)"
+        )
+        (
+            "0 0 90 90 re W n 10 10 20 20 re W n 15 15 40 40 re f q 0 0 5 5 re W* n Q 12 12 3 3 re f",
+            "2 000000FF clip(10.0 10.0 30.0 30.0) (15.0 15.0 55.0 55.0) | 2 000000FF (12.0 12.0 15.0 15.0)"
+        )
+        (
+            "10 0 0 10 5 5 cm 0 0 m 1 0 1 1 0 1 c 2 2 0 0 v 3 3 4 4 y b*",
+            "1 s1.0 000000FF 000000FF (-9.142136 -9.142136 55.0 45.0) m0.0,0.0 c1.0,0.0 c1.0,1.0 c0.0,1.0 c0.0,1.0 c2.0,2.0 c0.0,0.0 c3.0,3.0 c4.0,4.0 c4.0,4.0 l0.0,0.0h"
+        )
+        (
+            "5 5 m 7 l 8 8 l 9 9 m f 0 w 1 1 m 2 2 l S",
+            "2 000000FF (5.0 0.0 8.0 8.0) m5.0,5.0 l7.0,0.0 l8.0,8.0 | 0 s0.0 000000FF (0.5 0.5 2.5 2.5) m1.0,1.0 l2.0,2.0"
+        )
+        (
+            "1 0 0 rg 0 0 1 1 re f 0.5 g 0 1 0 RG 0 0 1 1 re B 0 0 0 1 k 0 0 1 1 re f 1 0 0 0 K /G gs 0 0 1 1 re B",
+            "2 FF0000FF (0.0 0.0 1.0 1.0) | 2 s1.0 00FF00FF 808080FF (-1.0 -1.0 2.0 2.0) | 2 231F20FF (0.0 0.0 1.0 1.0) | 2 s3.0 00AEEFFF 231F2080 (-3.0 -3.0 4.0 4.0)"
+        )
+        (
+            "/N cs 0 0 1 sc 0 0 1 1 re f /DeviceCMYK CS .1 .2 .3 .4 SC 0 0 1 1 re S 1 2 rg 0 0 1 1 re f 9 -9 .5 rg 0 0 1 1 re f",
+            "2 0000FFFF (0.0 0.0 1.0 1.0) | 0 s1.0 968776FF (-1.0 -1.0 2.0 2.0) | 2 0000FFFF (0.0 0.0 1.0 1.0) | 2 FF0080FF (0.0 0.0 1.0 1.0)"
+        )
+        (
+            "/S cs 50 0 0 sc 0 0 1 1 re f 0 g 0 0 1 1 re f /Pattern cs /T scn 0 0 1 1 re f",
+            "2 787677FF (0.0 0.0 1.0 1.0) | 2 000000FF (0.0 0.0 1.0 1.0) | 2 BFBFBFFF (0.0 0.0 1.0 1.0)"
+        )
+        (
+            "/O cs .2 sc 0 0 1 1 re f .7 scn 0 0 1 1 re f 1 .2 sc 0 0 1 1 re f 5 sc 0 0 1 1 re f",
+            "2 8BA9CFFF (0.0 0.0 1.0 1.0) | 2 D9777EFF (0.0 0.0 1.0 1.0) | 2 FFFFFFFF (0.0 0.0 1.0 1.0) | 2 FFFFFFFF (0.0 0.0 1.0 1.0)"
+        )
+        (
+            "/Q CS .2 .7 SC 0 0 1 1 re S .4 .3 SCN 0 0 1 1 re S 1 SC 0 0 1 1 re S",
+            "0 s1.0 FF66B3FF (-1.0 -1.0 2.0 2.0) | 0 s1.0 CC6666FF (-1.0 -1.0 2.0 2.0) | 0 s1.0 CC6666FF (-1.0 -1.0 2.0 2.0)"
+        )
+        (
+            "/U cs 0 sc 0 0 1 1 re f .3 sc 0 0 1 1 re f 1 sc 0 0 1 1 re f /V cs 1 sc 0 0 1 1 re f",
+            "2 661166FF (0.0 0.0 1.0 1.0) | 2 3D4447FF (0.0 0.0 1.0 1.0) | 2 664466FF (0.0 0.0 1.0 1.0) | 2 ? (0.0 0.0 1.0 1.0)"
+        )
+        (
+            "/P <</MCID 3>> BDC 0 0 1 1 re f /Q BMC 0 0 1 1 re f /P <</MCID 4>> BDC 0 0 1 1 re f EMC EMC EMC EMC 0 0 1 1 re f /P /P BDC 0 0 1 1 re f",
+            "2 000000FF #3 (0.0 0.0 1.0 1.0) | 2 000000FF #3 (0.0 0.0 1.0 1.0) | 2 000000FF #3 (0.0 0.0 1.0 1.0) | 2 000000FF (0.0 0.0 1.0 1.0) | 2 000000FF #7 (0.0 0.0 1.0 1.0)"
+        )
+    ]
+    for t in texts { assert paths_seen(drawn_by(t.0)?) == t.1 }
+}
+
+test "spaces of inks that don't fit together have no colour" {
+    let spaces = [
+        "[/Separation/None/DeviceRGB<</FunctionType 2/N 1/Domain[0 1]/C1[1 1 1]>>]"
+        "[/Separation/Ink/DeviceGray<</FunctionType 2/N 1/Domain[]>>]"
+        "[/Separation/Ink/DeviceGray 3 0 R]"
+        "[/Separation/Ink/DeviceGray 4 0 R]"
+        "[/Separation/Ink/DeviceGray<</FunctionType 3/Domain[0 1]/Functions[]/Bounds[]/Encode[]>>]"
+        "[/DeviceN[]/DeviceGray 5 0 R]"
+        "[/DeviceN[/A/B]/DeviceGray 5 0 R]"
+        "[/Separation/Ink/DeviceGray 6 0 R]"
+        "[/Separation/Ink/DeviceGray 7 0 R]"
+        "[/Separation]"
+        "9 0 R"
+    ]
+    for space in spaces {
+        let f = file_of([
+            space.clone()
+            "<</FunctionType 2>>"
+            "<</FunctionType 3/Domain[0 1]/Functions[3 0 R 3 0 R]/Bounds[.5]/Encode[0 1 0 1]>>"
+            "<</FunctionType 4/Domain[0 1]/Range[0 1]/Length 7>>stream\n{{} if}\nendstream"
+            "<</FunctionType 4/Domain[0 1]/Range[0 1]/Length 5>>stream\n{{{}}\nendstream"
+            "<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[4294967297]/BitsPerSample 8/Length 1>>stream\nx\nendstream"
+            "<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 8/Length 1>>stream\nx\nendstream"
+        ])?
+        let v = f.object(1)?
+        let found = f.ink_space(v, .Gray)?
+        if found is .Some(s) { assert "$space ${s.color([0.5])}" == "$space $UNKNOWN_COLOR" }
+    }
+}
+
+priv fn refusal_by(commands: str) -> Option<Refusal> {
+    match try drawn_by(commands) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "what isn't understood is refused, but only where it counts" {
+    let cases: [(str, Option<Refusal>); 18] = [
+        ("BT /F 10 Tf /a Tj ET", .Some(.Command))
+        ("BT /F 10 Tf true Tj ET", .Some(.Command))
+        ("[(a) [1]] TJ", .Some(.Command))
+        ("[(a) /b] TJ", .Some(.Command))
+        ("[(a", .Some(.Damaged))
+        // a font that isn't there, and one that a graphics state sets
+        ("BT /X 10 Tf ET", .None)
+        ("BT /X 10 Tf (a) Tj ET", .Some(.FontNotEmbedded))
+        ("BT /X 10 Tf () Tj /F 10 Tf (a) Tj ET", .None)
+        ("/H gs BT (a) Tj ET", .Some(.FontNotEmbedded))
+        ("/L Do", .Some(.Command))
+        ("/R sh", .Some(.Command))
+        ("/X sh /X gs /X Do /X cs /X scn", .None)
+        ("BI /F /DCT ID x EI", .Some(.Filter))
+        ("99999999 Tr", .Some(.Command))
+        ("99999999999999999999999 -.00000000000000000000000001 Td", .None)
+        ("<< /A", .Some(.Damaged))
+        ("Q Q EMC ET f W n h", .None)
+        ("", .None)
+    ]
+    for c in cases { assert "${c.0} ${refusal_by(c.0)}" == "${c.0} ${c.1}" }
+}
+
+test "odd numbers and counts do no harm" {
+    let _ = drawn_by("BT /F 340282350000000000000000000000000000000 Tf 340282350000000000000000000000000000000 0 0 340282350000000000000000000000000000000 0 0 Tm (ab) Tj ET")?
+    let _ = drawn_by("999999999999999999999999999999999999999999 0 0 1 1 1 cm 0 0 1 1 re W* 5 w S /I Do /A Do")?
+    assert refusal_by("-2147483648 2147483647 4294967296 -4294967297 re B 2147483648 J") == .Some(.Command)
+    assert refusal_by("q ".repeat(10_001)) == .Some(.TooLarge)
+    assert refusal_by("/P BMC ".repeat(10_001)) == .Some(.TooLarge)
+    assert refusal_by("q ".repeat(9_000)) == .None
+    assert refusal_by("[".repeat(100_000)) == .Some(.Command)
+    assert refusal_by("<<".repeat(100_000)) != .None
+}
+
+/// The page of a file with `resources` and `more` objects from 5 on, drawn by `commands`.
+priv fn drawn_with(commands: str, resources: str, more: [str]) -> DrawnPage fails { Refusal } {
+    let objects: Vec<str> = [
+        "<</Type/Catalog/Pages 2 0 R>>"
+        "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>"
+        "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<<$resources>>>>"
+        stream_of(commands)
+    ]
+    for o in more { objects.push(o.clone()) }
+    let r = OwnReader.open(pdf_of(objects), .None)?
+    draw_page(mut r.file, mut r.fonts, r.pages[0])?
+}
+
+/// The paths of such a page, or why it is refused.
+priv fn paths_with(commands: str, resources: str, more: [str]) -> str {
+    try { paths_seen(drawn_with(commands, resources, more)?) } catch { e => "$e" }
+}
+
+test "a graphics state sets 0 for what isn't a number, and nothing for what the file lacks" {
+    let cases: [(str, str); 12] = [
+        ("/LW 3/ca .5/CA .2", "2 s3.0 00000033 00000080")
+        ("/LW null/ca null/CA null", "2 s0.0 00000000 00000000")
+        ("/LW/x/ca/x/CA(x)", "2 s0.0 00000000 00000000")
+        ("/LW[3]/ca<<>>/CA true", "2 s0.0 00000000 00000000")
+        ("/LW 99 0 R/ca 99 0 R/CA 99 0 R", "2 s7.0 000000FF 000000FF")
+        ("/LW 5 0 R/ca 6 0 R", "2 s4.0 000000FF 00000000")
+        ("/Lw 3/cA .5", "2 s7.0 000000FF 000000FF")
+        // an object that is `null` can't be told from one that is damaged
+        ("/LW 7 0 R", "Refusal.Damaged")
+        // PDFium reads no more than four bytes of a key
+        ("/Fonts[5 0 R 1]", "Refusal.Command")
+        ("/LW#00 3", "Refusal.Command")
+        ("/LW 1/LW 2", "2 s2.0 000000FF 000000FF")
+        ("", "2 s7.0 000000FF 000000FF")
+    ]
+    for c in cases {
+        let got = paths_with("7 w /G gs 1 1 3 3 re B", "/ExtGState<</G<<${c.0}>>>>", ["4", "/x", "null"])
+        assert "${c.0} ${got.split(" (")[0]}" == "${c.0} ${c.1}"
+    }
+}
+
+test "a font that a graphics state sets has its size" {
+    for (size, x) in [("20", 20.0f32), ("null", 0.0), ("", 0.0), ("5 0 R", 30.0)] {
+        try {
+            let f = file_of(["<</ExtGState<</G<</Font[9 0 R $size]>>>>>>", "0", "0", "0", "30"])?
+            let w = Drawing { operands: [Operand {}; 16], names: [KnownName {}; 64], resources: f.object(1)? }
+            w.page.forms.push(DrawnForm {})
+            w.marks.push(ContentMark {})
+            w.name = std.bytes.of_str("G")
+            w.change_state(mut f)?
+            assert w.s.size == x && w.s.font >= FONT_TROUBLE
+        } catch { e => { assert "$size $e" == "" } }
+    }
+}
+
+test "of marked contents in each other the first with a number counts, whatever that is" {
+    let cases: [(str, str); 11] = [
+        ("/A <</MCID 3>> BDC", "#3")
+        ("/A <</MCID null>> BDC /B <</MCID 5>> BDC", "#0")
+        ("/A <</MCID -1>> BDC /B <</MCID 5>> BDC", "")
+        ("/A <<>> BDC /B <</MCID 5>> BDC", "#5")
+        ("/A <</MCID/x>> BDC", "#0")
+        ("/A <</MCID true>> BDC", "#1")
+        ("/A <</MCID 4294967295>> BDC /B <</MCID 5>> BDC", "")
+        ("/A /N BDC /B <</MCID 5>> BDC", "#0")
+        ("/A /M BDC /B <</MCID 5>> BDC", "")
+        ("/A /L BDC /B <</MCID 5>> BDC", "#0")
+        ("/A /X BDC /B <</MCID 5>> BDC", "#5")
+    ]
+    for c in cases {
+        let got = paths_with("${c.0} 1 1 3 3 re f", "/Properties<</N<</MCID null>>/M<</MCID -1>>/L<</MCID 99 0 R>>/X 99 0 R>>", [])
+        let want = if c.1 == "" { "" } else { " ${c.1}" }
+        assert "${c.0} $got" == "${c.0} 2 000000FF$want (1.0 1.0 4.0 4.0)"
+    }
+}
+
+test "a whole number from 2^31 on is none for scn" {
+    assert paths_with("3000000000 scn 1 1 3 3 re f", "", []) == "Refusal.Command"
+    assert paths_with("2147483520 scn 1 1 3 3 re f", "", []) == "2 FFFFFFFF (1.0 1.0 4.0 4.0)"
+    assert paths_with("3000000000 g 1 1 3 3 re f", "", []) == "2 FFFFFFFF (1.0 1.0 4.0 4.0)"
+}
+
+test "a plain colour space that the file says anew, even as null, isn't the plain one" {
+    let cases: [(str, bool); 5] = [("", true), ("/DefaultRGB 99 0 R", true), ("/DefaultGray/x", true), ("/DefaultRGB null", false), ("/DefaultRGB[/x]", false)]
+    for c in cases {
+        let got = paths_with("/DeviceRGB cs 1 0 0 sc 1 1 3 3 re f", "/ColorSpace<<${c.0}>>", [])
+        assert "${c.0} ${got.starts_with("2 FF0000FF")}" == "${c.0} ${c.1}"
+    }
+}
+
+test "a picture among the commands has the numbers of its colour space" {
+    // how many EI there have to be: the bytes of the three pixels are passed over first, and the last ends it
+    let cases: [(str, str); 16] = [
+        ("/CS/RGB", "4")
+        ("/CS/A", "4")
+        ("/CS/C", "5")
+        ("/CS/D", "2")
+        ("/CS[/I/RGB 1<00>]", "2")
+        // no such space makes it one bit
+        ("/CS/X", "1")
+        ("/CS/Y", "1")
+        ("", "1")
+        ("/CS null", "Refusal.Command")
+        ("/CS/N", "Refusal.Command")
+        // PDFium takes three for a space that isn't one
+        ("/CS/B", "Refusal.Command")
+        ("/CS/E", "Refusal.Command")
+        ("/CS/H", "Refusal.Command")
+        ("/CS/Fl", "Refusal.Command")
+        ("/CS[/I/A 1<00>]", "Refusal.Command")
+        ("/CS[/I/RGB]", "Refusal.Command")
+    ]
+    let spaces = "/A[/ICCBased 5 0 R]/B[/CalGray<<>>]/C/DeviceCMYK/D[/Indexed/DeviceRGB 0<00>]/E[/Indexed/DeviceRGB]/H/Pattern/N null/Y 99 0 R"
+    for c in cases {
+        let seen = "?"
+        for n in 0..7 {
+            let commands = "BI /W 3 /H 1 /BPC 8 ${c.0} ID ${std.text.repeat(" EI", n)} 0 0 1 1 re f"
+            match try drawn_with(commands, "/ColorSpace<<$spaces>>", ["<</N 3/Length 1>>\nstream\nx\nendstream"]) {
+                .Err(e) => seen = "$e"
+                .Ok(p) => {
+                    if p.paths.images.len() == 1 && p.paths.paths.len() == 1 { seen = "$n" }
+                    break
+                }
+            }
+        }
+        assert "${c.0} $seen" == "${c.0} ${c.1}"
+    }
+}
+
+test "a packed picture among the commands is refused where PDFium might not take it" {
+    let packed = std.compress.deflate.deflate_zlib(b"abcdef")
+    let empty = std.compress.deflate.deflate_zlib(b"")
+    let cases: [(str, Vec<u8>, str)] = [
+        ("/W 3/H 2/F/Fl", packed.clone(), "image ")
+        ("/W 3/H 2/BPC 8/CS/G/F/Fl/DP<</Predictor 15/Columns 2/Colors 1/BitsPerComponent 8>>", packed.clone(), "image ")
+        ("/W 3/H 2/F/Fl/DP<</Predictor 1>>", empty.clone(), "image ")
+        ("/W 3/H 2/F/Fl/DP<</Predictor 15>>", empty.clone(), "Refusal.Command")
+        ("/W 3/H 2/F/Fl/DP<</Colors -1>>", packed.clone(), "Refusal.Command")
+        ("/W 3/H 2/F/Fl/DecodeParms<</Columns 0>>", packed.clone(), "Refusal.Command")
+        ("/W 3/H 2/F/Fl/DP<</Columns 2000000000/Colors 32>>", packed.clone(), "Refusal.Command")
+        ("/W 3/H 2/F/Fl/DP<</Colors null>>", packed.clone(), "Refusal.Command")
+        // a short name counts here too
+        ("/W 3/H 2/F/Fl/DP<</BPC -1>>", packed.clone(), "Refusal.Command")
+        // a list of filters goes with a list of parameters, and one filter with its own
+        ("/W 3/H 2/F[/Fl]/DP<</Colors -1>>", packed.clone(), "image ")
+        ("/W 3/H 2/F/Fl/DP[<</Colors -1>>]", packed.clone(), "image ")
+        ("/W 3/H 2/F[/Fl]/DP[<</Colors -1>>]", packed.clone(), "Refusal.Command")
+        ("/W 3/H 2/F/AHx/DP<</Colors -1>>", b"41>".to_vec(), "image ")
+        // the size is worked out first
+        ("/W -1/H 2/F/Fl", packed.clone(), "Refusal.Command")
+        ("/W 100000/H 100000/BPC 8/CS/RGB/F/Fl", packed.clone(), "Refusal.TooLarge")
+        // PDFium knows no short names in a text
+        ("/W 3/H 2/F(Fl)", packed.clone(), "Refusal.Filter")
+        ("/W 3/H 2/BPC 8/CS/N/F/Fl", packed.clone(), "Refusal.TooLarge")
+    ]
+    let inks = "/ColorSpace<</N[/DeviceN[${std.text.repeat("/a ", 5000)}]/DeviceRGB null]>>"
+    for c in cases {
+        let commands: Vec<u8> = []
+        commands.push_bytes(std.bytes.of_str("BI ${c.0} ID "))
+        commands.push_bytes(c.1)
+        commands.push_bytes(b" EI")
+        let hex = ""
+        for b in commands { hex.push("${"0123456789abcdef"[(b / 16).to_u64()..][..1]}${"0123456789abcdef"[(b % 16).to_u64()..][..1]}") }
+        let r = OwnReader.open(pdf_of([
+            "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>"
+            "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<<$inks>>>>"
+            "<</Filter/ASCIIHexDecode/Length ${2 * commands.len()}>>\nstream\n$hex\nendstream"
+        ]), .None)?
+        let seen = try { runs_seen(draw_page(mut r.file, mut r.fonts, r.pages[0])?, 0) } catch { e => "$e" }
+        assert seen == c.2.trim()
+    }
+}

@@ -1,0 +1,246 @@
+/// The names of the fonts installed on this machine, read from the folders and in the way that PDFium does it. For a font
+/// that a PDF only names, PDFium may take one of them (core/fxge/cfx_folderfontinfo.cpp). Here they only serve to tell that
+/// it won't.
+namespace bloodparse;
+
+pub struct InstalledFonts {
+    /// The names of the faces, some with their PostScript names as well.
+    names: Vec<Vec<u8>> = []
+    /// The folders have been read, which is only done for a font that needs it.
+    was_read: bool = false
+    /// A font was refused because the folders haven't been read: with `read` and another try it may be found.
+    is_wanted: bool = false
+    /// Something was found that isn't understood, so there may be more.
+    is_unsure: bool = false
+    /// PDFium for the Mac chooses in another way.
+    like_mac: bool = is_on_mac()
+}
+
+priv fn is_on_mac() -> bool { std.os.target() is .MacOs }
+
+priv const MOST_FONT_FILES: u64 = 50_000
+priv const DEEPEST_FONT_FOLDER: u64 = 12
+priv const MOST_FONT_NAME_BYTES: u64 = 4_000_000
+/// As much of a file as is read at once. It mostly has the table of contents.
+priv const FONT_FILE_START: u64 = 1024
+
+/// For a place without files, such as a web page: there PDFium finds no fonts either.
+pub fn InstalledFonts.none() -> InstalledFonts { InstalledFonts { was_read: true } }
+
+/// Reads the folders, unless that has been done.
+pub fn InstalledFonts.read(mut f: InstalledFonts) needs { std.sys.Fs } {
+    if f.was_read { return }
+    f.is_wanted = false
+    let folders: Vec<str> = match std.os.target() {
+        .Linux | .Wasm => [
+            "/usr/share/fonts", "/usr/share/X11/fonts/Type1", "/usr/share/X11/fonts/TTF", "/usr/local/share/fonts"
+        ]
+        // PDFium doesn't know what ~ means either
+        .MacOs => ["~/Library/Fonts", "/Library/Fonts", "/System/Library/Fonts"]
+        .Windows => {
+            f.is_unsure = true
+            []
+        }
+    }
+    f.read_folders(folders)
+}
+
+fn InstalledFonts.read_folders(mut f: InstalledFonts, folders: Vec<str>) needs { std.sys.Fs } {
+    f.was_read = true
+    let files: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    for folder in folders { f.read_folder(folder, 0, mut files, mut buffer) }
+}
+
+/// Whether PDFium may take one of these for a font family: it holds the name, and no small letter follows.
+fn InstalledFonts.may_have(f: InstalledFonts, family: [u8]) -> bool {
+    if f.is_unsure || family.len() == 0 { return true }
+    for name in f.names {
+        let at = std.bytes.find(name, 0, name.len(), family)
+        if at >= name.len() { continue }
+        let after = at + family.len()
+        if after >= name.len() || name[after] < 'a' || name[after] > 'z' { return true }
+    }
+    false
+}
+
+/// Whether one has this name, but for spaces, hyphens, commas and capitals.
+fn InstalledFonts.has_similar(f: InstalledFonts, name: [u8]) -> bool {
+    if f.is_unsure { return true }
+    if f.names.is_empty() { return false }
+    let wanted = bare_font_name(name)
+    for n in f.names {
+        if bare_font_name(n) == wanted { return true }
+    }
+    false
+}
+
+fn InstalledFonts.has(f: InstalledFonts, name: [u8]) -> bool {
+    if f.is_unsure { return true }
+    for n in f.names {
+        if n == name { return true }
+    }
+    false
+}
+
+/// PDFium's `TT_NormalizeName`.
+priv fn bare_font_name(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    for b in name {
+        if b == ' ' || b == '-' || b == ',' { continue }
+        if b == '+' && !out.is_empty() { break }
+        out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out
+}
+
+priv fn InstalledFonts.read_folder(
+    mut f: InstalledFonts, folder: str, depth: u64, mut files: u64, mut buffer: std.bytes.Bytes
+) needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list_lossless(folder) catch {
+        std.sys.IoError { kind, .. } => {
+            // One that is missing or that nobody may read has no fonts for PDFium either
+            if !(kind is .NotFound | .Denied | .NotDir | .NotPermitted) { f.is_unsure = true }
+            return
+        }
+    }
+    if depth > DEEPEST_FONT_FOLDER || !listing.invalid.is_empty() {
+        f.is_unsure = true
+        return
+    }
+    for entry in listing.entries {
+        if f.is_unsure { return }
+        let path = "$folder/${entry.name}"
+        if !(entry.kind is .File) { f.read_folder(path, depth + 1, mut files, mut buffer) }
+        if entry.kind is .Dir || !is_font_file(entry.name) { continue }
+        files += 1
+        if files > MOST_FONT_FILES {
+            f.is_unsure = true
+            return
+        }
+        f.read_file(path, mut buffer) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound | .Denied | .NotPermitted | .IsDir) { f.is_unsure = true }
+            }
+        }
+    }
+}
+
+priv fn is_font_file(name: [u8]) -> bool {
+    if name.len() < 4 { return false }
+    let end = name[name.len() - 4..]
+    let last = end[3] | 32
+    end[0] == '.' && (end[1] | 32 == 't' && end[2] | 32 == 't' && (last == 'f' || last == 'c')
+        || end[1] | 32 == 'o' && end[2] | 32 == 't' && last == 'f')
+}
+
+priv fn InstalledFonts.read_file(mut f: InstalledFonts, path: str, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    buffer.clear()
+    let _ = std.sys.Fs.read_at(file, 0, FONT_FILE_START, mut buffer)?
+    if buffer.len() < 12 { return }
+    if !std.bytes.starts_with(buffer.view_of(), b"ttcf") { return f.read_face(file, 0, buffer.view_of())? }
+    let count = font_number(buffer.view_of(), 8, 4)
+    if count > 1000 {
+        f.is_unsure = true
+        return
+    }
+    let start = buffer.view_of().to_vec()
+    let places = file_part(file, start, 12, count * 4)?
+    if places.len() < count * 4 { return }
+    for i in 0..count { f.read_face(file, font_number(places, i * 4, 4), start)? }
+}
+
+/// `len` bytes of a file from `at` on, or those that there are. `start` is what has been read of it.
+priv fn file_part(file: std.os.Fd, start: [u8], at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at + len <= start.len() { return start[at..at + len].to_vec() }
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, at, len, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The names of the face whose table of contents is at `at`.
+priv fn InstalledFonts.read_face(mut f: InstalledFonts, file: std.os.Fd, at: u64, start: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = file_part(file, start, at, 12)?
+    if head.len() < 12 { return }
+    let count = font_number(head, 4, 2)
+    let tables = file_part(file, start, at + 12, count * 16)?
+    if tables.len() < count * 16 { return }
+    for i in 0..count {
+        if tables[i * 16..i * 16 + 4] != b"name" { continue }
+        let len = font_number(tables, i * 16 + 12, 4)
+        if len > MOST_FONT_NAME_BYTES {
+            f.is_unsure = true
+            return
+        }
+        let table = file_part(file, start, font_number(tables, i * 16 + 8, 4), len)?
+        if table.len() < len { return }
+        f.add_names(table)
+        return
+    }
+}
+
+priv fn InstalledFonts.add_names(mut f: InstalledFonts, table: [u8]) {
+    let name = name_in_table(table, 1)
+    if name.is_empty() { return }
+    let style = name_in_table(table, 2)
+    if style != b"Regular" {
+        name.push(' ')
+        for b in style { name.push(b) }
+    }
+    let is_ascii = true
+    for b in name {
+        if b >= 0x80 { is_ascii = false }
+    }
+    // Under a name in another script, PDFium also knows a font by its PostScript name
+    if !is_ascii { f.names.push(name_in_table(table, 6)) }
+    f.names.push(move name)
+}
+
+/// PDFium's `GetNameFromTT`: the first name of a kind for the Macintosh or Windows, as UTF-8 if it was in UTF-16.
+priv fn name_in_table(table: [u8], kind: u64) -> Vec<u8> {
+    if table.len() < 6 { return [] }
+    let count = font_number(table, 2, 2)
+    let texts = font_number(table, 4, 2)
+    if texts > table.len() || table.len() - 6 < count * 12 { return [] }
+    for i in 0..count {
+        let at = 6 + i * 12
+        if font_number(table, at + 6, 2) != kind { continue }
+        let platform = font_number(table, at, 2)
+        let encoding = font_number(table, at + 2, 2)
+        let is_utf16 = platform == 3 && encoding == 1
+        if !is_utf16 && !(platform == 1 && encoding == 0) { continue }
+        let from = texts + font_number(table, at + 10, 2)
+        let len = font_number(table, at + 8, 2)
+        if from + len > table.len() { return [] }
+        let text = table[from..from + len]
+        return if is_utf16 { utf8_of_utf16(text) } else { text.to_vec() }
+    }
+    []
+}
+
+priv fn utf8_of_utf16(text: [u8]) -> Vec<u8> {
+    if text.len() % 2 != 0 { return [] }
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = font_number(text, i, 2).to_u32()
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i < text.len() {
+            let next = font_number(text, i, 2).to_u32()
+            if next >= 0xDC00 && next < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (next - 0xDC00)
+                i += 2
+            }
+        }
+        out.push_char(as_char(c))
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn font_number(d: [u8], at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + len { n = n << 8 | d[i].to_u64() }
+    n
+}

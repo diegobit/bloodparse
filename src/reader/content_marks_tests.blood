@@ -1,0 +1,171 @@
+/// The expected texts and boxes are what PDFium (chromium/8193) gives for pages with this font and these marks.
+namespace bloodparse;
+
+/// A mark with this /ActualText and a dictionary of its own.
+priv fn mark_with(mut p: DrawnPage, outer: u32, text: [u8]) -> u32 fails { Refusal } {
+    let store = ValueStore {}
+    let at: u64 = 0
+    let source = std.bytes.of_str("<</ActualText<")
+    for b in text { source.append_copy(std.bytes.of_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2))) }
+    source.append_copy(b">>>")
+    let .Dict(dict) = read_pdf_value(source, mut at, mut store, false, 0)? else { fail Refusal.Damaged }
+    p.open_inline_mark(outer, store, dict)?
+}
+
+priv fn show_marked(mut p: DrawnPage, text: str, x: f32, y: f32, mark: u32) {
+    show_like(mut p, text, TextRun { mark, matrix: Matrix { e: x, f: y } })
+}
+
+test "a run reads as the text its mark says" {
+    let p = small_page()
+    let mark = mark_with(mut p, 0, b"xy z")?
+    show_marked(mut p, "ab", 10.0, 100.0, mark)
+    show_marked(mut p, "ca", 20.0, 100.0, mark)
+    show_marked(mut p, "b", 29.0, 100.0, p.mark_around(mark))
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "xy z_b"
+    assert boxes_seen(got, 0) == "10.2 99.9 12.575 107.0, 10.2 99.9 12.575 107.0, 10.0 100.0"
+    assert boxes_seen(got, 3) == "17.325 99.9 19.7 107.0, 17.325 99.9 19.7 107.0, 10.0 100.0"
+    assert boxes_seen(got, 4) == "10.0 100.0 10.0 100.0, 10.0 100.0 10.0 100.0, 10.0 100.0"
+    assert (got.chars[0].kind, got.chars[0].code, got.chars[0].object) == (CHAR_ACTUAL_TEXT, 0, 1)
+
+    let p = small_page()
+    show_marked(mut p, "ab", 10.0, 100.0, mark_with(mut p, 0, [0xFE, 0xFF, 0xFB, 0x01])?)
+    show_at(mut p, "ca", 10.0, 80.0)
+    let got = small_letters(mut p)?
+    assert text_seen(got) == "f'i'|ca"
+    assert boxes_seen(got, 2) == "10.0 100.0 10.0 100.0, 10.0 100.0 10.0 100.0, 10.0 100.0"
+
+    // a soft hyphen for the glyph of a hyphen, which PDFium puts into the line below
+    let p = small_page()
+    show_at(mut p, "ab", 10.0, 100.0)
+    show_marked(mut p, "-", 20.0, 100.0, mark_with(mut p, 0, [0xFE, 0xFF, 0, 0xAD])?)
+    show_at(mut p, "ca", 10.0, 80.0)
+    assert text_seen(small_letters(mut p)?) == "ab|~ca"
+}
+
+test "a mark whose text shows nothing" {
+    let p = small_page()
+    // an empty text leaves the glyphs, one of control characters takes them away
+    show_marked(mut p, "ab", 10.0, 100.0, mark_with(mut p, 0, [])?)
+    show_marked(mut p, "ca", 30.0, 100.0, mark_with(mut p, 0, [1])?)
+    assert text_seen(small_letters(mut p)?) == "ab"
+
+    // the inner dictionary has no text, and PDFium asks that one what to show
+    let p = small_page()
+    let outer = mark_with(mut p, 0, b"xy")?
+    let store = ValueStore {}
+    let at: u64 = 0
+    let .Dict(dict) = read_pdf_value(b"<</MCID 1>>", mut at, mut store, false, 0)? else { fail Refusal.Damaged }
+    show_marked(mut p, "a", 10.0, 100.0, p.add_mark(outer, 0, .Null, b"")?)
+    show_marked(mut p, "b", 15.0, 100.0, p.open_inline_mark(outer, store, dict)?)
+    show_at(mut p, "ca", 20.0, 100.0)
+    assert text_seen(small_letters(mut p)?) == "xy_ca"
+}
+
+test "a hyphen that a mark stands for has no width inside a word either" {
+    let p = small_page()
+    show_at(mut p, "ab", 10.0, 100.0)
+    show_marked(mut p, "c", 20.0, 100.0, mark_with(mut p, 0, b"-")?)
+    // the run that makes the hyphen one inside a word shows nothing itself
+    let outer = mark_with(mut p, 0, b"xy")?
+    let store = ValueStore {}
+    let at: u64 = 0
+    let dict = read_pdf_value(b"<</MCID 1>>", mut at, mut store, false, 0)?
+    let .Dict(inner) = dict else { fail Refusal.Damaged }
+    show_marked(mut p, "ca", 10.0, 80.0, p.open_inline_mark(outer, store, inner)?)
+    show_at(mut p, "bab", 20.0, 80.0)
+    let font = small_font()
+    // made-up characters have code 0 in the end, which can be a glyph's too
+    font.codes[0] = CodeFacts { unicode: 'q', width: 600, right: 600, top: 700 }
+    let got = page_letters(mut p, [font])?
+    assert text_seen(got) == "ab~|bab"
+    assert got.origins[2] == (20.0, 100.0)
+    for i in 3..5 { assert got.origins[i] == (20.0, 100.0) && got.chars[i].code == 0 }
+}
+
+/// A Type 3 font whose glyphs are 500 wide, with codes from 0 on.
+priv const SPACELESS_FONT: str = "<</Type/Font/Subtype/Type3/FontBBox[0 0 500 700]/FontMatrix[.001 0 0 .001 0 0]/FirstChar 0"
+
+test "a font without a space has code 0 for it" {
+    let glyphs = "/CharProcs<</a 3 0 R>>/Encoding<</Differences[0/a/a]>>/Widths[400 500]>>"
+    let f = file_of(["<</Type/Catalog>>", "$SPACELESS_FONT$glyphs", "<</Length 24>>stream\n500 0 0 0 500 700 d1 \nendstream"])?
+    let fonts = DocumentFonts.new()
+    let font = f.object(2)?
+    let at = fonts.open(mut f, font)?
+    assert fonts.own_space_width(at)? == 400
+}
+
+test "texts of marks that need PDFium are refused" {
+    // an alef, and an e with an accent of its own
+    let hard: [[u8]; 2] = [[0xFE, 0xFF, 0x05, 0xD0], [0xFE, 0xFF, 0, 0x65, 0x03, 0x01]]
+    for text in hard {
+        let p = small_page()
+        show_marked(mut p, "ab", 10.0, 100.0, mark_with(mut p, 0, text)?)
+        assert refusal_of(mut p, [small_font()]) == .Some(Refusal.TextOrder)
+    }
+    let p = small_page()
+    show_marked(mut p, "ab", 10.0, 100.0, 5)
+    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.Command)
+    let p = small_page()
+    p.mark_bytes = 999_999
+    assert (try mark_with(mut p, 0, b"ab")) is .Err(.TooLarge)
+}
+
+test "a space that stands for a thin one or a hyphen ends no word" {
+    let texts: [([u8], bool); 5] = [
+        (b" ", true), (b"", false), (b"-", false), ([0xFE, 0xFF, 0x20, 0x09], false), ([0xFE, 0xFF, 0, 0x20, 0, 0x20], true)
+    ]
+    for t in texts {
+        let p = small_page()
+        // it has a code but no width
+        show_marked(mut p, "z", 10.0, 100.0, mark_with(mut p, 0, t.0)?)
+        let _ = small_letters(mut p)?
+        assert (undrawn_spaces(p, Matrix {}).spaces.len() == 1) == t.1
+    }
+}
+
+/// A file with these objects, numbered from 1.
+priv fn file_of(objects: [str]) -> PdfFile fails { Refusal } {
+    let out = "%PDF-1.7\n"
+    let table = "xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        table.push("${"${out.len() + 10_000_000_000}"[1..]} 00000 n \n")
+        out.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let at = out.len()
+    out.push(table)
+    out.push("trailer\n<</Size ${objects.len() + 1}/Root 1 0 R>>\nstartxref\n$at\n%%EOF\n")
+    PdfFile.open(std.bytes.of_str(out))?
+}
+
+test "two names for one dictionary are one mark" {
+    let f = file_of(["<</Type/Catalog>>", "<</A 3 0 R/B 3 0 R/C 4 0 R/D<</ActualText(xy)>>>>", "<</ActualText(xy)>>", "<</ActualText(xy)>>"])?
+    let all = f.object(2)?
+    let texts: [([u8], str); 4] = [(b"A", "xy_ca"), (b"B", "xy_ca"), (b"C", "xyxyca"), (b"D", "xyxyca")]
+    for t in texts {
+        let p = small_page()
+        show_marked(mut p, "a", 10.0, 100.0, f.open_mark(mut p, 0, .Null, f.get(all, b"A")?)?)
+        show_marked(mut p, "b", 15.0, 100.0, f.open_mark(mut p, 0, .Null, f.get(all, t.0)?)?)
+        show_marked(mut p, "ca", 20.0, 100.0, f.open_mark(mut p, 0, .Null, .Null)?)
+        assert text_seen(small_letters(mut p)?) == t.1
+    }
+}
+
+test "empty dictionaries inside a text are told apart by their objects" {
+    let f = file_of(["<</Type/Catalog>>", "<</A 3 0 R/B 4 0 R/E<<>>/T<</ActualText(xy)>>>>", "<<>>", "<<>>"])?
+    let all = f.object(2)?
+    let p = small_page()
+    let text = f.open_mark(mut p, 0, .Null, f.get(all, b"T")?)?
+    let marks: Vec<u64> = []
+    for key in [b"A", b"B", b"A"] {
+        let raw = f.raw(all, key)
+        let dict = f.resolve(raw)?
+        let m = f.open_mark(mut p, text, raw, dict)?
+        marks.push(p.marks[m.to_u64() - 1].params)
+    }
+    assert marks[0] == marks[2] && marks[0] != marks[1]
+    // one that isn't an object of its own can't be told from others
+    let e = f.raw(all, b"E")
+    assert (try f.open_mark(mut p, text, e, e)) == .Err(.Command) && (try f.open_mark(mut p, 0, e, e)) is .Ok(_)
+}

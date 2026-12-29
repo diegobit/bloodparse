@@ -1,0 +1,568 @@
+/// Reads sfnt files: TrueType fonts, and the tables around a CFF font in an OpenType file.
+///
+/// Written from the OpenType specification. The fonts in PDFs are cut down and often lack tables that it asks for, so what
+/// is an error and what isn't is as in FreeType (src/sfnt and src/truetype). Without hints and scaling, a glyph's
+/// box is that of its points, moved so that its left side bearing is what `hmtx` says.
+namespace bloodparse;
+
+/// What the tables say of all glyphs.
+@derive(Copy)
+priv struct SfntMetrics {
+    units_per_em: u32 = 0
+    ascender: i32 = 0
+    descender: i32 = 0
+    left: i32 = 0
+    bottom: i32 = 0
+    right: i32 = 0
+    top: i32 = 0
+    /// The `hmtx` table, and how many advances it has.
+    table: u64 = 0
+    size: u64 = 0
+    advance_count: u32 = 0
+    /// The `post` table has names, or is of a version that should.
+    has_names: bool = false
+}
+
+priv struct TrueTypeGlyphs {
+    metrics: SfntMetrics = SfntMetrics {}
+    /// Where the places of glyphs are, how many, and whether they have 4 bytes, not 2.
+    places: u64 = 0
+    place_count: u64 = 0
+    long: bool = false
+    shapes: u64 = 0
+    shapes_size: u64 = 0
+    glyph_count: u32 = 0
+}
+
+@derive(Copy)
+priv struct SfntTable { tag: u32, start: u64, size: u64 }
+
+/// Parts of parts of a glyph, all in all.
+priv const MOST_GLYPH_PARTS: u32 = 5000
+/// How far from 0 the points of a part of a glyph may be.
+priv const MOST_PART_PLACE: i32 = 1 << 28
+priv const MOST_FONT_TABLES: u32 = 512
+/// The bytes of all names of a font, counted again for each glyph.
+priv const MOST_GLYPH_NAME_BYTES: u64 = 8_000_000
+
+/// The length of `fpgm` and `prep` in fonts whose glyphs are only right with their hints. FreeType treats them otherwise, and
+/// so does PDFium. It compares sums too; here the lengths are enough to leave a font to PDFium.
+priv const TRICKY_LENGTHS: [(u32, u32); 29] = [
+    (0x87C4, 0x1E1), (0x87A7, 0x758), (0xBC85, 0x45), (0x715F, 0x3BC), (0x7940, 0x5FF), (0x859B, 0x2CB), (0x7EE1, 0x41F),
+    (0x9063, 0x7E), (0x8998, 0x7E), (0xC06E, 0x82), (0x74AD, 0x37B), (0x8E2A, 0x7A), (0x676F, 0x3B8), (0xBEA2, 0x8),
+    (0x17C39, 0x8), (0xE5, 0x117C), (0xE5, 0xF6A), (0x19D, 0x2492), (0xE5, 0x1CAA), (0x19D, 0x1DE8), (0x1CB, 0x1F9A),
+    (0x141, 0x2280), (0x1F0, 0x1FCA), (0x166, 0x22B0), (0x19D, 0x22E0), (0x1C2, 0x1E18), (0x58AA, 0x35), (0x6A4E, 0x380),
+    (0x70A9, 0x25C)
+]
+priv const TRICKY_NAMES: [str; 15] = [
+    "cpop", "DFGirl-W6", "DFGothic-EB", "DFGyoSho-Lt", "DFHei", "DFHSGothic-W5", "DFHSMincho-W", "DFKaiSh", "DFKai-SB",
+    "DFMing", "DLC", "HuaTian", "MingLi", "MingMedium", "Ming(for"
+]
+
+/// Larger tables than usual, variations, other kinds of glyphs, and coloured pictures of them. PDFium's FreeType is built
+/// without `EBLC` and `bloc`, the plain pictures for small sizes.
+priv const UNREAD_TABLES: [str; 18] = [
+    "GLYF", "LOCA", "MAXP", "HHEA", "HMTX", "VHEA", "VMTX", "DMAP", "CFF2", "VARC", "hvgl", "fvar", "gvar", "sbix", "CBLC",
+    "CBDT", "bhed", "SING"
+]
+
+priv fn find_table(tables: Vec<SfntTable>, tag: [u8]) -> Option<SfntTable> {
+    let wanted = be32(tag, 0)?
+    for t in tables {
+        if t.tag == wanted && t.size > 0 { return .Some(t) }
+    }
+    .None
+}
+
+/// The tables that FreeType uses: those inside the file, the first of each name. `.None` for a font that it refuses, or
+/// one with tables of kinds that change what a glyph is.
+priv fn read_table_list(data: [u8], is_cff: bool) -> Option<Vec<SfntTable>> {
+    let tables: Vec<SfntTable> = []
+    let count = be16(data, 4)?
+    if data.len() < 12 || count > MOST_FONT_TABLES { return .None }
+    let has_head = false
+    for i in 0..count.to_u64() {
+        let rec = 12 + i * 16
+        if rec + 16 > data.len() {
+            if is_cff { return .None }
+            break
+        }
+        let tag = be32(data, rec)?
+        let start = be32(data, rec + 8)?.to_u64()
+        let size = be32(data, rec + 12)?.to_u64()
+        let name = data[rec..rec + 4]
+        if start > data.len() { continue }
+        if size > data.len() - start {
+            if name != b"hmtx" && name != b"vmtx" { continue }
+            size = (data.len() - start) & ~3u64
+        }
+        for other in UNREAD_TABLES {
+            if same_bytes(name, other) { return .None }
+        }
+        if name == b"head" {
+            if size < 54 && !is_cff { return .None }
+            has_head = true
+        }
+        let known = false
+        for t in tables {
+            if t.tag == tag { known = true }
+        }
+        if !known { tables.push(SfntTable { tag, start, size }) }
+    }
+    if tables.is_empty() || (!has_head && !is_cff) { .None } else { .Some(tables) }
+}
+
+priv fn read_sfnt_program(data: [u8]) -> Option<FontProgram> {
+    let is_cff = data[0] == 'O'
+    let tables = read_table_list(data, is_cff)?
+    let cff = find_table(tables, b"CFF ")
+    if is_cff && find_table(tables, b"head") is .None {
+        // As PDF files have it. FreeType doesn't look at a `cmap` table then.
+        return read_cff_program(data, cff?.start, .Some(SfntWrapper {}))
+    }
+    if !is_cff && !(cff is .None) { return .None }
+    let head = find_table(tables, b"head")?.start
+    if data.len() - head < 54 { return .None }
+    let metrics = SfntMetrics {
+        units_per_em: be16(data, head + 18)?
+        left: signed16(data, head + 36)?
+        bottom: signed16(data, head + 38)?
+        right: signed16(data, head + 40)?
+        top: signed16(data, head + 42)?
+    }
+    if metrics.units_per_em < 16 || metrics.units_per_em > 16384 { return .None }
+    let count: u32 = 0
+    if find_table(tables, b"maxp") is .Some(t) { count = be16(data, t.start + 4)? }
+    if looks_tricky(data, tables) { return .None }
+
+    let maps: Vec<CharMap> = []
+    if find_table(tables, b"cmap") is .Some(t) { maps = read_sfnt_maps(data, t.start, t.start + t.size)? }
+    let names: Vec<NameSource> = []
+    if find_table(tables, b"post") is .Some(t) {
+        if data.len() - t.start >= 32 {
+            let format = be32(data, t.start)?
+            if format == 0x00010000 || format == 0x00020000 || format == 0x00025000 {
+                metrics.has_names = true
+                names = read_post_names(data, t.start, t.start + t.size, count)
+            }
+        }
+    }
+    let hhea = find_table(tables, b"hhea")?.start
+    let hmtx = find_table(tables, b"hmtx")?
+    if data.len() - hhea < 36 { return .None }
+    if find_table(tables, b"vhea") is .Some(t) {
+        if data.len() - t.start < 36 { return .None }
+    }
+    metrics.table = hmtx.start
+    metrics.size = hmtx.size
+    metrics.advance_count = be16(data, hhea + 34)?
+    metrics.ascender = signed16(data, hhea + 4)?
+    metrics.descender = signed16(data, hhea + 6)?
+    if find_table(tables, b"OS/2") is .Some(t) { use_os2(data, t.start, mut metrics)? }
+
+    let p = FontProgram { is_truetype: true, glyph_count: count, names, has_glyph_names: metrics.has_names }
+    let has_unicode = false
+    for m in maps {
+        if m.encoding is .Unicode || m.encoding is .MsSymbol { has_unicode = true }
+    }
+    if is_cff {
+        if !has_unicode && metrics.has_names { return .None }
+        return read_cff_program(data, cff?.start, .Some(SfntWrapper { whole: true, metrics, maps }))
+    }
+    p.data = data.to_vec()
+    if !post_names_fit(p) { return .None }
+    p.maps = maps
+    if !has_unicode && metrics.has_names {
+        if letters_of_names(p, count.to_u64()) is .Some(letters) {
+            p.maps.push(CharMap { platform: 3, encoding_id: 1, encoding: .Unicode, codes: .Letters(letters) })
+        }
+    }
+    let glyf = find_table(tables, b"glyf")?
+    // A table can't be where the file starts. FreeType thinks that there is none then.
+    if glyf.start == 0 { return .None }
+    let loca = find_table(tables, b"loca")?
+    let long = be16(data, head + 50)? != 0
+    let width: u64 = if long { 4 } else { 2 }
+    let places = std.num.min(loca.size, 0x10000 * width) / width
+    let wanted = count.to_u64() + 1
+    if places < wanted {
+        // The table may really go on until the next one.
+        let room: Option<u64> = .None
+        for t in tables {
+            if t.start > loca.start {
+                let gap = t.start - loca.start
+                if room is .Some(known) { room = .Some(std.num.min(known, gap)) } else { room = .Some(gap) }
+            }
+        }
+        if wanted * width <= room.unwrap_or(data.len() - loca.start) {
+            places = wanted
+        } else {
+            count = if places > 0 { places.to_u32() - 1 } else { 0 }
+        }
+    }
+    if places * width > data.len() - loca.start { return .None }
+    p.glyph_count = count
+    p.names.truncate(std.num.min(count.to_u64(), p.names.len()))
+    index_names(mut p)
+    p.units_per_em = metrics.units_per_em
+    p.ascender = metrics.ascender
+    p.descender = metrics.descender
+    p.left = metrics.left
+    p.bottom = metrics.bottom
+    p.right = metrics.right
+    p.top = metrics.top
+    p.shapes = .TrueType(TrueTypeGlyphs {
+        metrics
+        places: loca.start
+        place_count: places
+        long
+        shapes: glyf.start
+        shapes_size: glyf.size
+        glyph_count: count
+    })
+    .Some(p)
+}
+
+/// Whether the names are of a size that is worth going through.
+priv fn post_names_fit(p: FontProgram) -> bool {
+    let sum: u64 = 0
+    for name in p.names {
+        if name is .Bytes(_, length) { sum += length.to_u64() }
+        if sum > MOST_GLYPH_NAME_BYTES { return false }
+    }
+    true
+}
+
+priv fn signed16(data: [u8], at: u64) -> Option<i32> { .Some(be16(data, at)?.to_i16().to_i32()) }
+
+/// The `OS/2` table has the ascender and descender if it says so, or if `hhea` has none.
+priv fn use_os2(data: [u8], start: u64, mut m: SfntMetrics) -> Option<()> {
+    let room = data.len() - start
+    if room < 78 { return .Some(()) }
+    let version = be16(data, start)?
+    let needed: u64 = 78
+    if version >= 1 { needed += 8 }
+    if version >= 2 { needed += 10 }
+    if version >= 5 { needed += 4 }
+    if room < needed || version == 0xFFFF { return .Some(()) }
+    let ascender = signed16(data, start + 68)?
+    let descender = signed16(data, start + 70)?
+    if be16(data, start + 62)? & 128 != 0 {
+        m.ascender = ascender
+        m.descender = descender
+    } else if m.ascender == 0 && m.descender == 0 {
+        if ascender != 0 || descender != 0 {
+            m.ascender = ascender
+            m.descender = descender
+        } else {
+            m.ascender = signed16(data, start + 74)?
+            m.descender = (-signed16(data, start + 76)?).to_i16().to_i32()
+        }
+    }
+    .Some(())
+}
+
+/// Whether FreeType might call the font tricky, by its name or by the lengths of its programs.
+priv fn looks_tricky(data: [u8], tables: Vec<SfntTable>) -> bool {
+    if find_table(tables, b"fpgm") is .Some(fpgm) {
+        if find_table(tables, b"prep") is .Some(prep) {
+            for (a, b) in TRICKY_LENGTHS {
+                if fpgm.size == a.to_u64() && prep.size == b.to_u64() { return true }
+            }
+        }
+    }
+    let .Some(name) = find_table(tables, b"name") else { return false }
+    let count = be16(data, name.start + 2).unwrap_or(0).to_u64()
+    let texts = name.start + be16(data, name.start + 4).unwrap_or(0).to_u64()
+    for i in 0..std.num.min(count, 2000) {
+        let rec = name.start + 6 + i * 12
+        let id = be16(data, rec + 6).unwrap_or(0xFFFF)
+        if id != 1 && id != 16 && id != 21 { continue }
+        let length = std.num.min(be16(data, rec + 8).unwrap_or(0).to_u64(), 200)
+        let start = texts + be16(data, rec + 10).unwrap_or(0).to_u64()
+        if start + length > data.len() { continue }
+        // Without the zeros that two bytes for a character have.
+        let text: Vec<u8> = []
+        for b in data[start..start + length] {
+            if b != 0 { text.push(b) }
+        }
+        let bytes: [u8] = text
+        for trick in TRICKY_NAMES {
+            let wanted: [u8] = trick
+            for at in 0..bytes.len() {
+                if bytes[at..bytes.len()].starts_with(wanted) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The left side bearing and advance of a glyph. Glyphs past the last advance have that one.
+priv fn glyph_metrics(m: SfntMetrics, data: [u8], glyph: u32) -> (i32, i32) {
+    if m.advance_count == 0 { return (0, 0) }
+    let own = glyph < m.advance_count
+    let at = (if own { glyph } else { m.advance_count - 1 }).to_u64() * 4
+    if at + (if own { 4u64 } else { 2 }) > m.size { return (0, 0) }
+    let advance = be16(data, m.table + at).unwrap_or(0).to_i32()
+    let bearing_at = if own { at + 2 } else { m.advance_count.to_u64() * 4 + (glyph - m.advance_count).to_u64() * 2 }
+    if bearing_at + 2 > m.size { return (0, advance) }
+    (signed16(data, m.table + bearing_at).unwrap_or(0), advance)
+}
+
+/// A glyph being put together.
+priv struct TrueTypePen {
+    points: Vec<GlyphPoint> = []
+    /// Where the glyph starts, and how far it goes.
+    origin: i32 = 0
+    advance: i32 = 0
+    /// The glyphs that this one is a part of.
+    inside: Vec<u32> = []
+    parts: u32 = 0
+    /// How many points and parts were gone through, those of parts in parts each time.
+    work: u64 = 0
+    unsure: bool = false
+}
+
+priv fn measure_truetype_glyph(data: [u8], g: TrueTypeGlyphs, glyph: u32, mut work: u64) -> GlyphMeasure {
+    if glyph >= g.glyph_count { return .Missing }
+    let p = TrueTypePen {}
+    let done = load_truetype_glyph(data, g, glyph, mut p)
+    work += p.work
+    if p.unsure { return .Unsure }
+    if done is .None { return .Missing }
+    let facts = box_of(p.points)
+    if !p.points.is_empty() {
+        facts.left = facts.left.wrapping_sub(p.origin)
+        facts.right = facts.right.wrapping_sub(p.origin)
+    }
+    facts.advance = p.advance
+    .Found(facts)
+}
+
+/// Where the data of a glyph is; empty for one that draws nothing.
+priv fn TrueTypeGlyphs.place(g: TrueTypeGlyphs, data: [u8], glyph: u32) -> (u64, u64) {
+    let i = glyph.to_u64()
+    if i >= g.place_count { return (0, 0) }
+    let start: u64 = 0
+    let end: u64 = 0
+    if g.long {
+        start = be32(data, g.places + i * 4).unwrap_or(0).to_u64()
+        end = if i + 1 < g.place_count { be32(data, g.places + i * 4 + 4).unwrap_or(0).to_u64() } else { start }
+    } else {
+        start = be16(data, g.places + i * 2).unwrap_or(0).to_u64() * 2
+        end = if i + 1 < g.place_count { be16(data, g.places + i * 2 + 2).unwrap_or(0).to_u64() * 2 } else { start }
+    }
+    if start > g.shapes_size { return (0, 0) }
+    if end > g.shapes_size {
+        if i + 2 != g.place_count { return (0, 0) }
+        end = g.shapes_size
+    }
+    if end < start { end = g.shapes_size }
+    (g.shapes + start, g.shapes + end)
+}
+
+/// Adds a glyph's points. `.None` if FreeType fails on it, or if it isn't known what it does (`unsure`).
+priv fn load_truetype_glyph(data: [u8], g: TrueTypeGlyphs, glyph: u32, mut p: TrueTypePen) -> Option<()> {
+    if glyph >= g.glyph_count || p.inside.len() > 100 { return .None }
+    p.parts += 1
+    p.work += 10
+    if p.parts > MOST_GLYPH_PARTS {
+        p.unsure = true
+        return .None
+    }
+    let (at, end) = g.place(data, glyph)
+    let (bearing, advance) = glyph_metrics(g.metrics, data, glyph)
+    p.advance = advance
+    p.origin = -bearing
+    if at == end { return .Some(()) }
+    if end - at < 10 { return .None }
+    let contours = signed16(data, at)?
+    if contours == 0 { return .Some(()) }
+    p.origin = signed16(data, at + 2)? - bearing
+    if contours < 0 {
+        let origin = p.origin
+        return load_truetype_parts(data, g, glyph, at + 10, end, origin, advance, mut p)
+    }
+    load_truetype_points(data, at + 10, end, contours.to_u64(), mut p)
+}
+
+priv fn load_truetype_points(data: [u8], start: u64, end: u64, contours: u64, mut p: TrueTypePen) -> Option<()> {
+    let at = start
+    // FreeType refuses that many
+    if contours >= 0xFFF || end - at < contours * 2 + 2 { return .None }
+    let count: u64 = 0
+    for i in 0..contours {
+        let last = be16(data, at + i * 2)?.to_u64()
+        if i > 0 && last < count { return .None }
+        count = last + 1
+    }
+    at += contours * 2
+    at += 2 + be16(data, at)?.to_u64()
+    if at > end { return .None }
+    let base = p.points.len()
+    if base + count + 4 > MOST_GLYPH_POINTS {
+        p.unsure = true
+        return .None
+    }
+    p.work += contours + count
+    let flags: Vec<u8> = Vec.with_capacity(count)
+    while flags.len() < count {
+        if at >= end { return .None }
+        let flag = data[at]
+        at += 1
+        flags.push(flag)
+        if flag & 8 != 0 {
+            if at >= end { return .None }
+            let more = data[at].to_u64()
+            at += 1
+            if flags.len() + more > count { return .None }
+            for _ in 0..more { flags.push(flag) }
+        }
+    }
+    let x: i32 = 0
+    for flag in flags {
+        if flag & 2 != 0 {
+            if at >= end { return .None }
+            let by = data[at].to_i32()
+            at += 1
+            x = x.wrapping_add(if flag & 16 != 0 { by } else { -by })
+        } else if flag & 16 == 0 {
+            if at + 2 > end { return .None }
+            x = x.wrapping_add(signed16(data, at)?)
+            at += 2
+        }
+        p.points.push(GlyphPoint { x, y: 0, on: flag & 1 != 0 })
+    }
+    let y: i32 = 0
+    for i in 0..count {
+        let flag = flags[i]
+        if flag & 4 != 0 {
+            if at >= end { return .None }
+            let by = data[at].to_i32()
+            at += 1
+            y = y.wrapping_add(if flag & 32 != 0 { by } else { -by })
+        } else if flag & 32 == 0 {
+            if at + 2 > end { return .None }
+            y = y.wrapping_add(signed16(data, at)?)
+            at += 2
+        }
+        p.points[base + i].y = y
+    }
+    .Some(())
+}
+
+/// Whether the points from `from` on are where 32 bits are enough for what is done to them. FreeType has 64.
+priv fn TrueTypePen.has_room(mut p: TrueTypePen, from: u64) -> bool {
+    for i in from..p.points.len() {
+        let q = p.points[i]
+        if q.x > MOST_PART_PLACE || q.x < -MOST_PART_PLACE || q.y > MOST_PART_PLACE || q.y < -MOST_PART_PLACE {
+            p.unsure = true
+            return false
+        }
+    }
+    true
+}
+
+/// One part of a glyph, before it is loaded.
+@derive(Copy)
+priv struct GlyphPart {
+    flags: u32 = 0
+    glyph: u32 = 0
+    first: i32 = 0
+    second: i32 = 0
+    xx: i32 = 0x10000
+    xy: i32 = 0
+    yx: i32 = 0
+    yy: i32 = 0x10000
+}
+
+/// A glyph that is made of others.
+priv fn load_truetype_parts(
+    data: [u8], g: TrueTypeGlyphs, glyph: u32, start: u64, end: u64, origin: i32, advance: i32, mut p: TrueTypePen
+) -> Option<()> {
+    for outer in p.inside {
+        if outer == glyph { return .None }
+    }
+    let parts: Vec<GlyphPart> = []
+    let at = start
+    loop {
+        if at + 4 > end { return .None }
+        let part = GlyphPart { flags: be16(data, at)?, glyph: be16(data, at + 2)? }
+        at += 4
+        let wide = part.flags & 1 != 0
+        let scales: u64 = if part.flags & 8 != 0 { 1 } else if part.flags & 0x40 != 0 { 2 } else if part.flags & 0x80 != 0 { 4 } else { 0 }
+        if at + (if wide { 4u64 } else { 2 }) + scales * 2 > end { return .None }
+        let is_offset = part.flags & 2 != 0
+        if wide {
+            part.first = if is_offset { signed16(data, at)? } else { be16(data, at)?.to_i32() }
+            part.second = if is_offset { signed16(data, at + 2)? } else { be16(data, at + 2)?.to_i32() }
+            at += 4
+        } else {
+            part.first = if is_offset { data[at].to_i8().to_i32() } else { data[at].to_i32() }
+            part.second = if is_offset { data[at + 1].to_i8().to_i32() } else { data[at + 1].to_i32() }
+            at += 2
+        }
+        if scales == 1 {
+            part.xx = signed16(data, at)? * 4
+            part.yy = part.xx
+        } else if scales == 2 {
+            part.xx = signed16(data, at)? * 4
+            part.yy = signed16(data, at + 2)? * 4
+        } else if scales == 4 {
+            part.xx = signed16(data, at)? * 4
+            part.yx = signed16(data, at + 2)? * 4
+            part.xy = signed16(data, at + 4)? * 4
+            part.yy = signed16(data, at + 6)? * 4
+        }
+        at += scales * 2
+        parts.push(part)
+        if part.flags & 0x20 == 0 { break }
+    }
+    // Where the numbers of points start that parts are fixed to.
+    let base = p.points.len()
+    p.inside.push(glyph)
+    p.origin = origin
+    p.advance = advance
+    for part in parts {
+        let (before_origin, before_advance) = (p.origin, p.advance)
+        let before = p.points.len()
+        load_truetype_glyph(data, g, part.glyph, mut p)?
+        if part.flags & 0x200 == 0 {
+            p.origin = before_origin
+            p.advance = before_advance
+        }
+        let now = p.points.len()
+        if now == before { continue }
+        p.work += now - before
+        if !p.has_room(before) { return .None }
+        let scaled = part.flags & 0xC8 != 0
+        if scaled {
+            for i in before..now {
+                let q = p.points[i]
+                p.points[i].x = fixed_times(q.x, part.xx).wrapping_add(fixed_times(q.y, part.xy))
+                p.points[i].y = fixed_times(q.x, part.yx).wrapping_add(fixed_times(q.y, part.yy))
+            }
+        }
+        let (x, y) = (part.first, part.second)
+        if part.flags & 2 == 0 {
+            let k = base + part.first.to_u64()
+            let l = before + part.second.to_u64()
+            if k >= before || l >= now { return .None }
+            x = p.points[k].x.wrapping_sub(p.points[l].x)
+            y = p.points[k].y.wrapping_sub(p.points[l].y)
+        } else if scaled && part.flags & 0x800 != 0 && (x != 0 || y != 0) {
+            // The offset is scaled too, in a way that hardly any font asks for.
+            p.unsure = true
+            return .None
+        }
+        if x != 0 || y != 0 {
+            for i in before..now {
+                p.points[i].x = p.points[i].x.wrapping_add(x)
+                p.points[i].y = p.points[i].y.wrapping_add(y)
+            }
+        }
+        if !p.has_room(before) { return .None }
+    }
+    p.inside.truncate(p.inside.len() - 1)
+    .Some(())
+}

@@ -1,0 +1,279 @@
+/// Whether our own PDF reader finds the same as PDFium besides the text: the pages' geometry, labels, links and tags, and the
+/// document's bookmarks.
+namespace bloodparse;
+
+/// What came of the comparison, and how long both sides took for each part.
+priv struct FactsTally {
+    lines: Vec<str> = []
+    differences: u64 = 0
+    /// How often our reader understood all that a page draws. Each page is asked twice.
+    own_drawn: u64 = 0
+    ours: Map<str, u64> = Map.new()
+    theirs: Map<str, u64> = Map.new()
+}
+
+priv fn FactsTally.compare(mut t: FactsTally, part: str, page: u64, ours: Result<str, Refusal>, theirs: str) {
+    match ours {
+        .Err(e) => t.lines.push("refused\t$part\t$page\t$e")
+        .Ok(o) => {
+            if o == theirs { return }
+            t.differences += 1
+            t.lines.push("differs\t$part\t$page\n  ours:   ${cut_fact(o, theirs)}\n  PDFium: ${cut_fact(theirs, o)}")
+        }
+    }
+}
+
+/// The part of `a` around where it begins to differ from `b`.
+priv fn cut_fact(a: str, b: str) -> str {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let same: u64 = 0
+    while same < x.len() && same < y.len() && x[same] == y[same] { same += 1 }
+    let from = if same > 80 { same - 80 } else { 0 }
+    std.text.from_utf8_lossy(x[from..std.num.min(x.len(), from + 260)])
+}
+
+priv fn FactsTally.spend(mut t: FactsTally, part: str, ours: u64, theirs: u64) {
+    t.ours.insert(part.clone(), (t.ours.lookup(part) ?? 0) + ours)
+    t.theirs.insert(part.clone(), (t.theirs.lookup(part) ?? 0) + theirs)
+}
+
+@derive(std.Json)
+priv struct GeometryFacts { numbers: Vec<f32>, whole: Vec<i32> }
+
+priv fn geometry_text(g: PageGeometry) -> str {
+    let (b, v) = (g.view_box, g.view)
+    let numbers: Vec<f32> = [b.left, b.top, b.right, b.bottom, g.width, g.height, g.unit, v.a, v.b, v.c, v.d, v.e, v.f, g.scale]
+    std.json.encode(GeometryFacts { numbers, whole: [g.rotation, g.size_x, g.size_y] })
+}
+
+priv fn rect_text(r: RectF) -> str { "${r.left} ${r.top} ${r.right} ${r.bottom}" }
+
+priv fn links_text(links: [PdfLink]) -> str {
+    let out = ""
+    for l in links { out.push("${rect_text(l.rect)} ${l.uri}\n") }
+    out
+}
+
+/// Where the page's objects of each piece of marked content stand, as struct_nodes.blood has it.
+priv fn boxes_by_content(page: PageH, view: Matrix) -> Map<i32, RectF> needs { Pdfium } {
+    let out: Map<i32, RectF> = Map.new()
+    for obj in page_objects(page) {
+        let id = Pdfium.object_mcid(obj)
+        if id < 0 { continue }
+        let .Some(r) = object_bounds(obj) else { continue }
+        let b = view.bounds(r)
+        let a = out.lookup(id) ?? b
+        out.insert(id, RectF { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) })
+    }
+    out
+}
+
+priv fn pdfium_info(doc: Doc, key: std.ffi.CStr) -> str needs { Pdfium } {
+    let none: Vec<u8> = []
+    let buf = Vec.filled(Pdfium.meta_text(doc, key, mut none), 0u8)
+    let _ = Pdfium.meta_text(doc, key, mut buf)
+    wide_text(buf)
+}
+
+fn compare_page_facts(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
+    let theirs = data.clone()
+    let opened = try OwnReader.open(move data, .None)
+    let r = match move opened {
+        .Ok(x) => x
+        .Err(e) => {
+            say_line("refused\topen\t0\t$e")?
+            return
+        }
+    }
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(theirs, .None) else {
+        say_line("differs\topen\t0\n  ours: ${r.pages.len()} pages\n  PDFium: nothing")?
+        return
+    }
+    defer keep(theirs)
+    defer Pdfium.close(doc)
+    let t = FactsTally {}
+    let count = Pdfium.page_count(doc)
+    if count.to_i64() != r.pages.len().to_i64() {
+        say_line("differs\tpages\t0\n  ours: ${r.pages.len()}\n  PDFium: $count")?
+        return
+    }
+    document_facts_differ(mut t, mut r, doc)
+    let labels = try r.file.page_labels()
+    let no_tags: Option<Refusal> = .None
+    let tags = match move (try r.file.tag_tree(r.pages.len())) {
+        .Ok(x) => x
+        .Err(e) => {
+            no_tags = .Some(e)
+            TagTree.empty()
+        }
+    }
+    for i in 0..r.pages.len() { page_facts_differ(mut t, mut r, doc, i, labels, mut tags, no_tags) }
+    for l in t.lines { say_line(l)? }
+    for part in ["info", "bookmarks", "label", "geometry", "links", "tags", "fields", "paths", "images", "complexity"] {
+        say_line("time\t$part\t${micros(t.ours.lookup(part) ?? 0)}\t${micros(t.theirs.lookup(part) ?? 0)}")?
+    }
+    say_line("pages\t${r.pages.len()}\tdifferences\t${t.differences}\tdrawn\t${t.own_drawn / 2}")?
+}
+
+priv fn micros(ns: u64) -> u64 { ns / 1000 }
+
+priv fn say_line(line: str) needs { std.sys.Stdio } fails { CommandError } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+}
+
+priv fn document_facts_differ(mut t: FactsTally, mut r: OwnReader, doc: Doc) needs { Pdfium, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let creator = try r.file.info_text(b"Creator")
+    let producer = try r.file.info_text(b"Producer")
+    let rtl = try r.file.reads_right_to_left()
+    let middle = std.sys.Clock.now()
+    let their_creator = pdfium_info(doc, c"Creator")
+    let their_producer = pdfium_info(doc, c"Producer")
+    let their_rtl = reads_right_to_left(doc)
+    t.spend("info", middle - start, std.sys.Clock.now() - middle)
+    t.compare("creator", 0, creator.map { move v => v ?? "" }, their_creator)
+    t.compare("producer", 0, producer.map { move v => v ?? "" }, their_producer)
+    t.compare("direction", 0, rtl.map { move v => "$v" }, "$their_rtl")
+    start = std.sys.Clock.now()
+    let marks = try r.file.bookmarks(PageNumbers.of(r.pages))
+    middle = std.sys.Clock.now()
+    let their_marks = read_bookmarks(doc)
+    t.spend("bookmarks", middle - start, std.sys.Clock.now() - middle)
+    t.compare("bookmarks", 0, marks.map { move v => std.json.encode(v) }, std.json.encode(their_marks))
+}
+
+priv fn page_facts_differ(mut t: FactsTally, mut r: OwnReader, doc: Doc, i: u64, labels: Result<PageLabels, Refusal>, mut tags: TagTree, no_tags: Option<Refusal>) needs { Pdfium, std.sys.Fs, GlyphShapes, std.sys.Clock } {
+    let .Some(page) = Pdfium.load_page(doc, i.to_i32()) else {
+        t.compare("load", i + 1, .Ok("a page"), "nothing")
+        return
+    }
+    defer Pdfium.close_page(page)
+    let p = r.pages[i]
+    let start = std.sys.Clock.now()
+    let view = try r.file.page_view(p, 0)
+    let middle = std.sys.Clock.now()
+    let g = read_geometry(page)
+    t.spend("geometry", middle - start, std.sys.Clock.now() - middle)
+    match view {
+        .Err(e) => t.compare("geometry", i + 1, .Err(e), "")
+        .Ok(v) => {
+            t.compare("geometry", i + 1, .Ok(geometry_text(v.geometry)), geometry_text(g))
+            // some boxes on the page and outside
+            for k in 0..6 {
+                let at = k.to_f32() * 97.31 - 120.0
+                let some = RectF { left: at, top: at * 1.7 + 33.3, right: at * 1.3 + 71.7, bottom: at * 0.9 }
+                t.compare("viewport", i + 1, .Ok(rect_text(v.to_viewport(some))), rect_text(to_viewport(page, g, some)))
+            }
+            start = std.sys.Clock.now()
+            let links = try r.file.page_links(p, v)
+            middle = std.sys.Clock.now()
+            let their_links = page_links(doc, page, g)
+            t.spend("links", middle - start, std.sys.Clock.now() - middle)
+            t.compare("links", i + 1, links.map { move l => links_text(l) }, links_text(their_links))
+        }
+    }
+
+    start = std.sys.Clock.now()
+    let label: Result<Option<str>, Refusal> = match labels {
+        .Ok(l) => try l.label(mut r.file, i)
+        .Err(e) => .Err(e)
+    }
+    middle = std.sys.Clock.now()
+    let their_label = read_page_label(doc, i.to_i32())
+    t.spend("label", middle - start, std.sys.Clock.now() - middle)
+    t.compare("label", i + 1, label.map { move l => l ?? "(none)" }, their_label ?? "(none)")
+
+    start = std.sys.Clock.now()
+    let fields = try r.file.check_fields(p)
+    middle = std.sys.Clock.now()
+    let their_fields = widget_text_rects(page, g).len()
+    t.spend("fields", middle - start, std.sys.Clock.now() - middle)
+    t.compare("fields", i + 1, fields.map { move _ => "0" }, "$their_fields")
+
+    let boxes = boxes_by_content(page, g.view)
+    if view is .Ok(v) {
+        let (drawn, letters) = t.drawn_page(mut r, page, i)
+        drawn_facts_differ(mut t, mut r, doc, page, i, drawn, letters, v)
+        let own_boxes = own_marked_boxes(drawn, v)
+        t.compare("boxes", i + 1, .Ok(boxes_text(own_boxes)), boxes_text(boxes))
+    }
+    start = std.sys.Clock.now()
+    let nodes: Result<Vec<StructNode>, Refusal> = if no_tags is .Some(e) { .Err(e) } else { try tags.page_nodes(mut r.file, p, boxes) }
+    middle = std.sys.Clock.now()
+    let their_nodes = page_struct_nodes(doc, ListedPage.of(page), g.view, false)
+    t.spend("tags", middle - start, std.sys.Clock.now() - middle)
+    t.compare("tags", i + 1, nodes.map { move n => std.json.encode(n) }, std.json.encode(their_nodes))
+}
+
+priv fn boxes_text(boxes: Map<i32, RectF>) -> str {
+    let all: Vec<(i32, str)> = []
+    for (id, b) in boxes.entries() { all.push((id, rect_text(b))) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out = ""
+    for a in all { out.push("${a.0}: ${a.1}\n") }
+    out
+}
+
+priv fn rules_text(rules: [TexRule]) -> str {
+    let out = ""
+    for r in rules { out.push("${r.x0} ${r.x1} ${r.y}\n") }
+    out
+}
+
+/// What the page draws as our reader finds it, or else as PDFium does, so that the rest can be compared still. The characters
+/// are PDFium's.
+priv fn FactsTally.drawn_page(mut t: FactsTally, mut r: OwnReader, page: PageH, i: u64) -> (DrawnPage, PageLetters) needs { Pdfium, std.sys.Fs } {
+    let (theirs, letters) = drawn_by_pdfium(page)
+    let .Ok(own) = try r.draw(i) else { return (move theirs, move letters) }
+    // the characters name the runs by their number
+    if own.runs.len() != theirs.runs.len() {
+        t.compare("runs", i + 1, .Ok("${own.runs.len()}"), "${theirs.runs.len()}")
+        return (move theirs, move letters)
+    }
+    t.own_drawn += 1
+    own.rotation = theirs.rotation
+    (move own, move letters)
+}
+
+/// What our reader makes of what the page draws, `p`.
+priv fn drawn_facts_differ(mut t: FactsTally, mut r: OwnReader, doc: Doc, page: PageH, i: u64, p: DrawnPage, letters: PageLetters, v: PageView) needs { Pdfium, std.sys.Fs, GlyphShapes, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let paths = try own_page_paths(p, v)
+    let middle = std.sys.Clock.now()
+    let their_paths = page_paths(ListedPage.of(page), v.geometry, false)
+    t.spend("paths", middle - start, std.sys.Clock.now() - middle)
+    match paths {
+        .Err(e) => t.compare("paths", i + 1, .Err(e), "")
+        .Ok(o) => {
+            t.compare("paths", i + 1, .Ok(std.json.encode(o.graphics)), std.json.encode(their_paths.graphics))
+            t.compare("rules", i + 1, .Ok(rules_text(o.rules)), rules_text(their_paths.rules))
+        }
+    }
+    start = std.sys.Clock.now()
+    let images = own_image_refs(p, v, letters.counts(), i + 1)
+    middle = std.sys.Clock.now()
+    let their_images = page_image_refs(ListedPage.of(page), v.geometry, i + 1)
+    t.spend("images", middle - start, std.sys.Clock.now() - middle)
+    t.compare("images", i + 1, .Ok(std.json.encode(images)), std.json.encode(their_images))
+    let turns = try own_upright_turns(p, letters)
+    t.compare("turns", i + 1, turns.map { move n => "$n" }, "${upright_turns(page)}")
+
+    // as a parse does it: the page may be turned, and is then loaded again
+    let extracted = try extract_page(doc, i.to_i32(), PageOptions {})
+    let .Ok(e) = extracted else { return }
+    if e.flattened { return }
+    let .Some(again) = Pdfium.load_page(doc, i.to_i32()) else { return }
+    defer Pdfium.close_page(again)
+    let (upright, its_letters) = t.drawn_page(mut r, again, i)
+    let from = r.pages[i]
+    let .Ok(view) = try r.file.page_view(from, e.page.auto_upright_turns) else { return }
+    t.compare("turned", i + 1, .Ok(geometry_text(view.geometry)), geometry_text(read_geometry(again)))
+    start = std.sys.Clock.now()
+    let own = try own_complexity(mut r.file, from, upright, view, its_letters.counts(), e.page)
+    middle = std.sys.Clock.now()
+    let theirs = complexity_of(again, e.page)
+    t.spend("complexity", middle - start, std.sys.Clock.now() - middle)
+    t.compare("complexity", i + 1, own.map { move c => std.json.encode(c) }, std.json.encode(theirs))
+}

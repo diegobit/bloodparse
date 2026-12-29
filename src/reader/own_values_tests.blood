@@ -1,0 +1,189 @@
+/// Values that aren't what they should be: `null`, objects that aren't there, streams and values of another kind, where PDFium has
+/// a rule for each. And long ones that a file names often. Both readers are asked, and have to agree unless ours refuses.
+namespace bloodparse;
+
+/// A file with a group of two pages and a third page of 200 by 100. `parts` are pairs of a mark and what stands there; the marks
+/// are `catalog`, `group`, `page`, `first`, `label`, `action`, `mark` and `more`, the last being an object of its own, number 14.
+priv fn odd_values_pdf(parts: [(str, str)]) -> Vec<u8> {
+    pdf_of([
+        "<</Type/Catalog/Pages 2 0 R/Outlines 7 0 R/PageLabels<</Nums[0 ${stands_at(parts, "label", "<</S/D/St 5>>")}]>>/MarkInfo<</Marked true>>/StructTreeRoot 10 0 R ${stands_at(parts, "catalog", "")}>>"
+        "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 3/MediaBox[0 0 200 100]/CropBox[0 0 50 50]>>"
+        "<</Type/Pages/Parent 2 0 R/Kids[5 0 R 6 0 R]${stands_at(parts, "group", "/Count 2")}>>"
+        "<</Type/Page/Parent 2 0 R/StructParents 0/Annots[<</Subtype/Link/Rect[1 2 30 40]/A 9 0 R>>]${stands_at(parts, "page", "")}>>"
+        "<</Type/Page/Parent 3 0 R ${stands_at(parts, "first", "")}>>"
+        "<</Type/Page/Parent 3 0 R>>"
+        "<</First 8 0 R>>"
+        "<</Title(One)/Dest[4 0 R/XYZ 1 2 0]/Next<</Title(Two)/A<</S/GoTo/D[6 0 R/Fit]${stands_at(parts, "mark", "")}>>>>>>"
+        "<</S/URI/URI(http://a.example/)${stands_at(parts, "action", "")}>>"
+        "<</Type/StructTreeRoot/K[11 0 R]/ParentTree<</Nums[0[12 0 R]]>>>>"
+        "<</S/Document/P 10 0 R/K[12 0 R]>>"
+        "<</S/P/P 11 0 R/Pg 4 0 R/K 0/Alt(A cat)>>"
+        "null"
+        stands_at(parts, "more", "null")
+    ])
+}
+
+priv fn stands_at(parts: [(str, str)], name: str, usual: str) -> str {
+    for p in parts {
+        if p.0 == name { return p.1.clone() }
+    }
+    usual.clone()
+}
+
+priv fn fact_text(size: RectF, turns: i32, links: [PdfLink], nodes: [StructNode], label: Option<str>) -> str {
+    let out = "${size.right}x${size.top}@$turns ${label ?? "-"}"
+    for l in links { out.push(" ${l.uri}") }
+    for n in nodes { out.push(" ${n.role}${n.alt_text ?? ""}") }
+    out
+}
+
+priv fn mark_text(marks: [Bookmark]) -> str {
+    let out = ""
+    for m in marks { out.push("${m.target.title}>${m.target.page_index} ") }
+    out
+}
+
+/// What our reader finds in the file, the page last, or why it refuses it.
+priv fn own_facts(data: Vec<u8>) -> str {
+    try {
+        let f = PdfFile.open(data.clone())?
+        let pages = f.pages()?
+        let out = mark_text(f.bookmarks(PageNumbers.of(pages))?)
+        let labels = f.page_labels()?
+        let tags = f.tag_tree(pages.len())?
+        for i in 0..pages.len() {
+            let view = f.page_view(pages[i], 0)?
+            f.check_fields(pages[i])?
+            let links = f.page_links(pages[i], view)?
+            let nodes = tags.page_nodes(mut f, pages[i], Map.new())?
+            out.push("| ${fact_text(view.geometry.view_box, view.geometry.rotation, links, nodes, labels.label(mut f, i)?)}")
+        }
+        out
+    } catch { e => "$e" }
+}
+
+priv fn pdfium_facts(data: Vec<u8>) -> str needs { Pdfium } {
+    defer keep(data)
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(data, .None) else { return "nothing" }
+    defer Pdfium.close(doc)
+    let out = mark_text(read_bookmarks(doc))
+    for i in 0..Pdfium.page_count(doc) {
+        let .Some(page) = Pdfium.load_page(doc, i) else { return "no page" }
+        defer Pdfium.close_page(page)
+        let g = read_geometry(page)
+        out.push("| ${fact_text(g.view_box, g.rotation, page_links(doc, page, g), page_struct_nodes(doc, ListedPage.of(page), g.view, false), read_page_label(doc, i))}")
+    }
+    out
+}
+
+/// What both find, "refused" if ours leaves the file to PDFium, or both if they differ.
+priv fn both_facts(parts: [(str, str)]) -> str needs { Pdfium } {
+    let data = odd_values_pdf(parts)
+    let (ours, its) = (own_facts(data), pdfium_facts(data))
+    if ours == its { ours } else if ours.starts_with("Refusal") { "refused" } else { "ours $ours, PDFium's $its" }
+}
+
+priv const USUAL: str = "One>2 Two>1 | 50.0x50.0@0 5| 50.0x50.0@0 6| 50.0x50.0@0 7 http://a.example/ Document PA cat"
+
+test "a file with nothing odd" {
+    provide { Pdfium } { assert both_facts([]) == USUAL }
+}
+
+test "a number that is there for null is 0, one that isn't there has its usual value" {
+    provide { Pdfium } {
+        assert both_facts([("label", "<</S/D/St null>>")]).contains("@0 0| ")
+        assert both_facts([("label", "<</S/D/St 99 0 R>>")]).contains("@0 0| ")
+        assert both_facts([("label", "<</S/D>>")]).contains("@0 1| ")
+        // 0 is the third page's own number for its tags
+        assert both_facts([("first", "/StructParents null")]).contains("@0 5 Document P")
+        assert !both_facts([("first", "")]).contains("@0 5 Document")
+        assert both_facts([("first", "/StructParents true")]) == USUAL
+    }
+}
+
+test "an action whose type is there for null is none" {
+    provide { Pdfium } {
+        for odd in ["/Type null", "/Type 99 0 R", "/Type(Action)"] {
+            assert both_facts([("action", odd.clone())]) == USUAL.replace(" http://a.example/", "")
+            assert both_facts([("mark", odd.clone())]) == USUAL.replace("Two>1 ", "")
+        }
+        assert both_facts([("action", "/Type/Action")]) == USUAL
+    }
+}
+
+test "a page takes from its group what it names an object for that isn't there" {
+    provide { Pdfium } {
+        assert both_facts([("page", "/CropBox 99 0 R")]) == USUAL
+        assert both_facts([("page", "/CropBox null")]).contains("200.0x100.0@0 7")
+        // an object that is null is an answer, which we don't tell from one in the wrong place
+        assert both_facts([("page", "/CropBox 13 0 R")]) == "refused"
+    }
+}
+
+test "a page with any kids is left to PDFium" {
+    provide { Pdfium } {
+        for odd in ["/Kids null", "/Kids 99 0 R", "/Kids 13 0 R", "/Kids 1"] { assert both_facts([("first", odd.clone())]) == "refused" }
+    }
+}
+
+test "bookmarks are left to PDFium where a group has a wrong count" {
+    provide { Pdfium } {
+        for odd in ["", "/Count null", "/Count 99 0 R", "/Count(2)", "/Count 0", "/Count 1", "/Count 3"] {
+            assert both_facts([("group", odd.clone())]) == "refused"
+        }
+        assert both_facts([("group", "/Count 2.0")]) == USUAL
+    }
+}
+
+test "a stream stands for its dictionary, but not everywhere" {
+    provide { Pdfium } {
+        let stream = "<</S/URI/URI(b)/Length 0>>\nstream\n\nendstream"
+        assert both_facts([("page", "/Annots[<</Subtype/Link/A 14 0 R>>]"), ("more", stream)]) == USUAL.replace("http://a.example/", "b")
+        assert both_facts([("page", "/Annots[14 0 R]"), ("more", "<</Subtype/Link/A 9 0 R/Length 0>>\nstream\n\nendstream")])
+            == USUAL.replace(" http://a.example/", "")
+        assert both_facts([("label", "14 0 R"), ("more", "<</P(p)/Length 0>>\nstream\n\nendstream")]).contains("@0 1| ")
+    }
+}
+
+/// An array that has `item` `count` times.
+priv fn often(item: str, count: u64) -> str { "[${item.repeat(count)}]" }
+
+test "a stream that isn't packed counts each time it is read" {
+    let look = "0 0 5 5 re f ".repeat(80_000)
+    let data = odd_values_pdf([("page", "/Annots ${often("<</Subtype/Widget/AP<</N 14 0 R>>>>", 1000)}"), ("more", stream_of(look))])
+    assert own_facts(data) == "Refusal.TooLarge"
+}
+
+test "a long text that is named often is copied only so many times" {
+    let long = "(${"a".repeat(2_000_000)})"
+    // the name that a field's state has
+    let field = "<</Subtype/Widget/V 14 0 R/AP<</N<</a 1 0 R>>>>>>"
+    assert own_facts(odd_values_pdf([("page", "/Annots ${often(field, 1000)}"), ("more", long.clone())])) == "Refusal.TooLarge"
+    // an address, for each of a link's lines
+    let link = "/Annots[<</Subtype/Link/A<</S/URI/URI 14 0 R>>/QuadPoints ${often("0 ", 800)}>>]"
+    assert own_facts(odd_values_pdf([("page", link), ("more", long.clone())])) == "Refusal.TooLarge"
+}
+
+test "a long page label is made for each page only if there is room" {
+    provide { Pdfium } {
+        // 40 MB of UTF-16 are too much for each of three pages, but 4 MB aren't
+        let label = ("label", "<</P 14 0 R>>")
+        assert own_facts(odd_values_pdf([label.clone(), ("more", "(${"a".repeat(20_000_000)})")])) == "Refusal.TooLarge"
+        assert both_facts([label, ("more", "(${"a".repeat(2_000_000)})")]).len() > 6_000_000
+    }
+}
+
+test "bookmarks that share a long title are too much when it was written often enough" {
+    let objects: Vec<str> = [
+        "<</Type/Catalog/Pages 2 0 R/Outlines 4 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R>>"
+        "<</First 6 0 R>>", "(${"a".repeat(2_000_000)})"
+    ]
+    for i in 0..40 { objects.push("<</Title 5 0 R/Dest[3 0 R]/Next ${i + 7} 0 R>>") }
+    assert own_facts(pdf_of(objects)) == "Refusal.TooLarge"
+}
+
+test "how long a text on each page may be" {
+    assert most_text_on_each(1, 4096) == 67_108_864 && most_text_on_each(0, 4096) == 67_108_864
+    assert most_text_on_each(5000, 4096) == 13_421 && most_text_on_each(1_000_000, 4096) == 4096
+}

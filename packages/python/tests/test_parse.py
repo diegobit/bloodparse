@@ -259,6 +259,23 @@ def test_excel_files_without_libreoffice(tmp_path):
         LiteParse(office_reader="excel")
 
 
+def test_the_reader_of_pdfs(pdfs):
+    def read(name, reader, **options):
+        parser = LiteParse(ocr_enabled=False, quiet=True, include_complexity=True, pdf_reader=reader, **options)
+        return parser.parse(pdfs / f"{name}.pdf")
+
+    # our own reader reads the first without PDFium, and leaves the page of the second to it
+    for name in ["diagonal_column", "sample"]:
+        assert read(name, "auto") == read(name, "pdfium")
+    assert read("diagonal_column", "blood") == read("diagonal_column", "pdfium")
+    with pytest.raises(ParseError, match="own PDF reader can't read page 1"):
+        read("sample", "blood")
+    with pytest.raises(ParseError, match="needs PDFium, so pdf_reader can't be blood"):
+        read("diagonal_column", "blood", extract_annotations=True)
+    with pytest.raises(ValueError):
+        LiteParse(pdf_reader="mupdf")
+
+
 def test_svg_files_show_other_files_only_when_allowed(pdfs, tmp_path):
     start = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">'
     svg = tmp_path / "linked.svg"

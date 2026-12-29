@@ -1,0 +1,292 @@
+/// What our own PDF reader hands from one of its steps to the next. PDFium isn't used here.
+///
+/// It reads a page only if it understands all of it. Whatever it doesn't know, and whatever goes over a limit, is a
+/// `Refusal`, and PDFium reads that page.
+namespace bloodparse;
+
+/// Why our reader leaves a file or a page to PDFium.
+@derive(Copy, Eq, Show, Hash)
+pub enum Refusal {
+    /// The file isn't built as it should be: its table of contents, an object or a stream.
+    Damaged
+    Encrypted
+    /// A stream packed in a way that isn't read here.
+    Filter
+    /// A limit was reached: size, depth or how often something is used.
+    TooLarge
+    /// A font of a kind that isn't read here.
+    FontKind
+    /// A font whose glyphs aren't in the file.
+    FontNotEmbedded
+    /// A font program, encoding or map that isn't understood.
+    FontProgram
+    /// A command, or something it needs, that isn't understood.
+    Command
+    /// Text whose place or order needs more than is done here, such as right-to-left text.
+    TextOrder
+    /// Something on the page besides its text that needs PDFium, such as a form field that shows text.
+    Extras
+    /// A colour in a colour space that isn't converted here.
+    Color
+}
+
+/// The place of a text value that stands for "no character".
+pub const NO_UNICODE: u32 = 0xFFFFFFFF
+
+/// What a font says of one character code. Sizes are in thousandths of the font's size.
+@derive(Copy, Eq)
+pub struct CodeFacts {
+    /// Its character, or `NO_UNICODE`.
+    unicode: u32 = NO_UNICODE
+    /// 0, or 1 more than the place in `ReaderFont.longer` of a text of several characters.
+    longer: u32 = 0
+    /// Its advance.
+    width: i32 = 0
+    /// The box of its glyph.
+    left: i32 = 0
+    bottom: i32 = 0
+    right: i32 = 0
+    top: i32 = 0
+    /// The rest has been looked up. That is only done for codes that a page shows (`DocumentFonts.see`).
+    is_known: bool = false
+}
+
+/// A font of the document, ready for use.
+pub struct ReaderFont {
+    /// Codes have two bytes, not one.
+    two_bytes: bool = false
+    /// 256 codes in order, or for a font with two bytes those that were seen, the first standing for all others.
+    codes: Vec<CodeFacts> = []
+    /// Only for a font with two bytes: the place of each code in `codes`, in blocks of 256 that `blocks` has the places of.
+    places: Vec<u32> = []
+    /// For each first byte, 0 or 1 more than the number of its block.
+    blocks: Vec<u32> = []
+    longer: Vec<Vec<u32>> = []
+    /// The code of the space, if it has one. Of several in a ToUnicode map, PDFium takes the last that the map names.
+    space: Option<u32> = .None
+    /// The line box of its characters, the font's box taken into account (as in PDFium's `GetLooseBounds`).
+    ascent: i32 = 0
+    descent: i32 = 0
+    /// It writes from top to bottom.
+    vertical: bool = false
+    /// How much work the sizes of its glyphs were (`FontProgram.measure_glyph`).
+    glyph_work: u64 = 0
+}
+
+/// What the font says of a code. One that hasn't been seen has no character and no size.
+@inline
+fn ReaderFont.facts(f: ReaderFont, code: u32) -> CodeFacts {
+    if !f.two_bytes {
+        return if code.to_u64() < f.codes.len() { f.codes[code.to_u64()] } else { CodeFacts {} }
+    }
+    if code > 0xFFFF { return CodeFacts {} }
+    let block = f.blocks[(code >> 8).to_u64()].to_u64()
+    if block == 0 { return CodeFacts {} }
+    f.codes[f.places[(block - 1) * 256 + (code & 0xFF).to_u64()].to_u64()]
+}
+
+/// Text that one command shows: PDFium's text object. Its codes are `first..first + count` of the page's.
+@derive(Copy)
+pub struct TextRun {
+    /// The place of its font among the document's.
+    font: u32 = 0
+    first: u32 = 0
+    count: u32 = 0
+    size: f32 = 0.0
+    char_space: f32 = 0.0
+    word_space: f32 = 0.0
+    /// The width of its strokes, for the modes that draw some.
+    line_width: f32 = 1.0
+    /// 0 to 7; 3 is invisible.
+    mode: i32 = 0
+    /// From the text's space to that of the page or form it is in, `e` and `f` being where it starts.
+    matrix: Matrix = Matrix {}
+    /// The form it is in, 0 for the page itself.
+    form: u32 = 0
+    /// Its box in the space of the page or form.
+    bounds: RectF = RectF {}
+    /// The clip it is under, 0 for none (`DrawnPaths.clip_paths`).
+    clip: u32 = 0
+    /// The number of the marked content it is in, -1 for none.
+    mcid: i32 = -1
+    /// The innermost marked content it is in: 0 for none, else 1 more than its place in `DrawnPage.marks`.
+    mark: u32 = 0
+    fill: DrawnColor = .Rgba(0xFF)
+    stroke: DrawnColor = .Rgba(0xFF)
+}
+
+/// A code of a run, with what a TJ command says between it and the next.
+@derive(Copy)
+pub struct ShownCode {
+    code: u32 = 0
+    /// In thousandths of the font's size, against the writing direction. 0 for the last code of a run.
+    kerning: f32 = 0.0
+    /// Where it starts, in the text's space.
+    x: f32 = 0.0
+}
+
+/// What the page or a form draws, in order: PDFium's page objects. A form has a list of its own. The numbers are places in
+/// `DrawnPage.runs` and `DrawnPage.forms`, and in the lists of `DrawnPaths`.
+@derive(Copy, Eq, Show)
+pub enum DrawnPart { Run(u32), Form(u32), Path(u32), Image(u32), Shading(u32) }
+
+/// A form as it is drawn once. The first of a page's list is the page itself.
+pub struct DrawnForm {
+    /// From its space to the page's, through all the forms around it.
+    matrix: Matrix = Matrix {}
+    parts: Vec<DrawnPart> = []
+    /// The form it is in, 0 for the page itself.
+    form: u32 = 0
+    /// From its space to that of the form or page it is in: PDFium's matrix of the form object.
+    own_matrix: Matrix = Matrix {}
+    /// Its box in the space of the form or page it is in, as are its clip and the number of its marked content.
+    bounds: RectF = RectF {}
+    clip: u32 = 0
+    mcid: i32 = -1
+}
+
+/// A colour with its opacity.
+@derive(Copy, Eq, Show)
+pub enum DrawnColor {
+    /// Red, green, blue and opacity, 8 bits each, the red highest.
+    Rgba(u32)
+    /// One in a colour space that isn't understood here.
+    Unknown
+}
+
+/// A path that is filled or stroked: PDFium's path object. One that only clips isn't here.
+@derive(Copy)
+pub struct DrawnPath {
+    /// Its points are `first..first + count` of `DrawnPaths.points`, in its own space.
+    first: u32 = 0
+    count: u32 = 0
+    /// As in PDFium: 0 isn't filled, 1 is by the even-odd rule, 2 by the winding rule.
+    fill_mode: i32 = 0
+    is_stroked: bool = false
+    /// The width of its stroke and both colours are there whether they are used or not.
+    line_width: f32 = 1.0
+    fill: DrawnColor = .Rgba(0xFF)
+    stroke: DrawnColor = .Rgba(0xFF)
+    /// From its space to that of the page or form it is in.
+    matrix: Matrix = Matrix {}
+    /// Its box in the space of the page or form, the stroke taken into account as in PDFium.
+    bounds: RectF = RectF {}
+    form: u32 = 0
+    clip: u32 = 0
+    mcid: i32 = -1
+}
+
+/// A picture: PDFium's image object.
+@derive(Copy)
+pub struct DrawnImage {
+    /// The stream of the file that holds it, or `Null` for one that stands among the commands.
+    stream: PdfValue = .Null
+    /// From the square between 0 and 1 to the page or form.
+    matrix: Matrix = Matrix {}
+    bounds: RectF = RectF {}
+    form: u32 = 0
+    clip: u32 = 0
+    mcid: i32 = -1
+}
+
+/// An area that `sh` fills with a shading.
+@derive(Copy)
+pub struct DrawnShading {
+    bounds: RectF = RectF {}
+    form: u32 = 0
+    clip: u32 = 0
+    mcid: i32 = -1
+}
+
+/// The state of clipping after a path was added to that of `before`.
+@derive(Copy)
+pub struct DrawnClip {
+    /// The state it adds to, 0 for none.
+    before: u32 = 0
+    /// Its points are `first..first + count` of `DrawnPaths.points`, in the space of the page or form.
+    first: u32 = 0
+    count: u32 = 0
+    /// How many paths it has with those before.
+    paths: u32 = 0
+}
+
+/// What a page draws besides text.
+pub struct DrawnPaths {
+    /// The points of all paths and clips.
+    points: Vec<Segment> = []
+    paths: Vec<DrawnPath> = []
+    images: Vec<DrawnImage> = []
+    shadings: Vec<DrawnShading> = []
+    /// The first stands for no clip.
+    clips: Vec<DrawnClip> = [DrawnClip {}]
+}
+
+/// The most points of a clip that `object_clip_paths` takes from PDFium too.
+priv const MOST_CLIP_POINTS: u32 = 1024
+
+/// The paths of a clip, in the order they were added: what `object_clip_paths` gives for the object that has it.
+pub fn DrawnPaths.clip_paths(d: DrawnPaths, clip: u32) -> Option<Vec<Vec<Segment>>> {
+    let c = d.clips[clip.to_u64()]
+    if c.paths > MOST_CLIP_POINTS { return .None }
+    let room = MOST_CLIP_POINTS
+    let out: Vec<Vec<Segment>> = []
+    while c.paths > 0 {
+        if c.count > room { return .None }
+        room -= c.count
+        out.push(d.points.view_of()[c.first.to_u64()..(c.first + c.count).to_u64()].to_vec())
+        c = d.clips[c.before.to_u64()]
+    }
+    out.reverse()
+    .Some(out)
+}
+
+/// Marked content that `BMC` or `BDC` begins, with what is around it (content_marks.blood).
+@derive(Copy)
+pub struct DrawnMark {
+    /// The one around it, as in `TextRun.mark`.
+    before: u32 = 0
+    /// How many there are, with this one.
+    depth: u32 = 0
+    /// Which dictionary it has, 0 for none. Two with the same one have the same number.
+    params: u64 = 0
+    /// The `/ActualText` of the innermost that has one: 0 for none, else 1 more than its place in `DrawnPage.actual_texts`.
+    text: u32 = 0
+    /// The innermost with a dictionary has that text. If not, PDFium shows nothing instead of the glyphs.
+    is_own: bool = false
+}
+
+/// What marked content says it stands for (`/ActualText`).
+pub struct ActualText {
+    chars: Vec<u32> = []
+    /// It is white space of an ordinary width.
+    is_blank: bool = false
+    /// It has a character to show. Without one the glyphs are left out.
+    is_shown: bool = false
+    /// It has letters from right to left or marks that combine, which PDFium's page is needed for.
+    is_hard: bool = false
+}
+
+/// The text of a page as its commands draw it.
+pub struct DrawnPage {
+    /// The visible part of the page, in its own units.
+    view_box: RectF = RectF {}
+    /// Quarter turns clockwise.
+    rotation: i32 = 0
+    /// The document says that it reads from right to left (`/Direction /R2L` of its viewer preferences).
+    right_to_left: bool = false
+    codes: Vec<ShownCode> = []
+    runs: Vec<TextRun> = []
+    forms: Vec<DrawnForm> = []
+    marks: Vec<DrawnMark> = []
+    actual_texts: Vec<ActualText> = []
+    /// How long those texts are together, in bytes of the file.
+    mark_bytes: u64 = 0
+    paths: DrawnPaths = DrawnPaths {}
+}
+
+/// The characters of a page as PDFium gives them. `RawChar.object` is 1 more than the place of the run in `DrawnPage.runs`.
+pub struct PageLetters {
+    chars: Vec<RawChar> = []
+    /// Where each stands on its baseline, in the page's units.
+    origins: Vec<(f32, f32)> = []
+}
