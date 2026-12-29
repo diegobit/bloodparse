@@ -20,19 +20,42 @@ pub fn is_solid_fill(rgba: [u8], width: u64, height: u64) -> bool {
     true
 }
 
+/// How many columns from `x` on have the colour of the pixel at (x, y) in all rows from `y` to before `bottom`, and
+/// aren't covered. Reading each row to the end of its colour would read a slanted shape again for each of its many
+/// rectangles. So this reads strips of columns, each at most one wider than all before it: about twice what it finds.
+priv fn width_of_color(rgba: [u8], width: u64, covered: [u64], x: u64, y: u64, bottom: u64) -> u64 {
+    let color = rgb_at(rgba, y * width + x)
+    let start = x + 1
+    loop {
+        let wanted = std.num.min(start + (start - x), width)
+        let end = start
+        // a column covered further down is covered in row `y` too
+        while end < wanted && covered[end] <= y { end += 1 }
+        for row in y..bottom {
+            let right = start
+            while right < end && rgb_at(rgba, row * width + right) == color { right += 1 }
+            end = right
+            if end == start { break }
+        }
+        if end < wanted || end == width { return end - x }
+        start = end
+    }
+}
+
 /// The blocks of one colour other than white, from the top. `page_width` and `page_height` are
 /// the page's size in points.
 pub fn find_solid_rects(rgba: [u8], width: u64, height: u64, page_width: f32, page_height: f32) -> Vec<ScreenshotRect> {
     let out: Vec<ScreenshotRect> = []
     if width == 0 || height == 0 || rgba.len() < width * height * 4 { return out }
-    let seen = Vec.filled(width * height, false)
+    // The row each column is part of a found rectangle up to. A rectangle covers its columns from its first row on,
+    // and that is never below the row being read, so one number a column tells it for all rows still to come.
+    let covered: Vec<u64> = Vec.filled(width, 0)
     let least = std.num.max(height / SMALLEST_SIDE, 2)
     for y in 0..height {
         for x in 0..width {
+            if covered[x] > y { continue }
             let at = y * width + x
-            if seen[at] { continue }
             let color = rgb_at(rgba, at)
-            seen[at] = true
             if color == WHITE { continue }
             let long_enough: u64 = 0
             if x + least - 1 < width && rgb_at(rgba, at + least - 1) == color { long_enough += 1 }
@@ -40,20 +63,11 @@ pub fn find_solid_rects(rgba: [u8], width: u64, height: u64, page_width: f32, pa
             if long_enough == 0 { continue }
 
             // as many rows down as start with the colour, as wide as the narrowest of them
-            let across = std.u64.MAX
-            let bottom = y
-            while bottom < height {
-                let row = bottom * width
-                if bottom != y && (seen[row + x] || rgb_at(rgba, row + x) != color) { break }
-                let right = x + 1
-                while right < width && !seen[row + right] && rgb_at(rgba, row + right) == color { right += 1 }
-                across = std.num.min(across, right - x)
-                bottom += 1
-            }
+            let bottom = y + 1
+            while bottom < height && rgb_at(rgba, bottom * width + x) == color { bottom += 1 }
+            let across = width_of_color(rgba, width, covered, x, y, bottom)
             let down = bottom - y
-            for r in y..bottom {
-                for c in x..x + across { seen[r * width + c] = true }
-            }
+            for c in x..x + across { covered[c] = bottom }
             let is_line = long_enough == 1
             let found = if is_line { down >= least || across >= least } else { down >= least && across >= least }
             if !found { continue }

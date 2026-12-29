@@ -127,6 +127,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] Blocks of one colour in a page's picture (`detect_screenshot_rects`, an option of the Node, Python and WebAssembly
+      packages that is off unless asked for) are found in time that grows with the number of pixels, also under a slanted
+      edge. A screenshot of a 960 x 540 pt slide with one large triangle took 621 ms at 150 dpi and takes 31, and of one
+      of 1920 x 1080 pt 5.5 s and 0.12 s. Ordinary pages take about as long as before
 - [x] The built-in OCR takes about half the processor time, with the same words, boxes and confidences to the last bit:
       Tesseract reads 12 lines of a page at once, as its weights don't fit in the processor's cache and were read again
       for each line (`scripts/tesseract_lines.patch`). Where there are fewer pages than workers, those left over help with

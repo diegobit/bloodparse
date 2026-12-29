@@ -34,3 +34,98 @@ test "a row of pixels is a line" {
     assert rects.len() == 1
     assert rects[0].is_line && rects[0].color == "ff000000" && rects[0].width == 6.0 && rects[0].height == 1.0
 }
+
+/// The same search done plainly: every pixel is marked when seen, and every row read to the end of its colour.
+priv fn plain_rects(picture: [u32], width: u64, height: u64) -> Vec<(u64, u64, u64, u64, u32, bool)> {
+    let out: Vec<(u64, u64, u64, u64, u32, bool)> = []
+    let seen = Vec.filled(width * height, false)
+    let least = std.num.max(height / 200, 2)
+    for y in 0..height {
+        for x in 0..width {
+            if seen[y * width + x] { continue }
+            let color = picture[y * width + x]
+            seen[y * width + x] = true
+            if color == 0xFFFFFF { continue }
+            let wide = x + least - 1 < width && picture[y * width + x + least - 1] == color
+            let tall = y + least - 1 < height && picture[(y + least - 1) * width + x] == color
+            if !wide && !tall { continue }
+            let across = width
+            let bottom = y
+            while bottom < height {
+                if bottom != y && (seen[bottom * width + x] || picture[bottom * width + x] != color) { break }
+                let row = bottom * width
+                let right = x + 1
+                while right < width && !seen[row + right] && picture[row + right] == color { right += 1 }
+                across = std.num.min(across, right - x)
+                bottom += 1
+            }
+            for r in y..bottom {
+                for c in x..x + across { seen[r * width + c] = true }
+            }
+            let is_line = wide != tall
+            let (long, high) = (across >= least, bottom - y >= least)
+            if (long && high) || (is_line && (long || high)) { out.push((x, y, across, bottom - y, color, is_line)) }
+        }
+    }
+    out
+}
+
+/// A number below `n` that looks random, the same in every run.
+priv fn pick_size(mut state: u64, n: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    (state >> 8) % n
+}
+
+/// A picture of up to 5 colours, one of them white, with blocks, slanted edges, lines and specks.
+priv fn random_picture(seed: u64) -> (Vec<u32>, u64, u64) {
+    let state = seed * 7919 + 1
+    let colors = [0xFFFFFFu32, 0u32, 0x112233u32, 0x112234u32, 0xFF0000u32]
+    let used = 1 + pick_size(mut state, 5)
+    // a tall one has to have more than 2 pixels in a side
+    let (width, height) = match pick_size(mut state, 8) {
+        0 => (1 + pick_size(mut state, 6), 590 + pick_size(mut state, 300)),
+        1 => (1u64, 1 + pick_size(mut state, 40)),
+        2 => (1 + pick_size(mut state, 40), 1u64),
+        _ => (1 + pick_size(mut state, 40), 1 + pick_size(mut state, 40)),
+    }
+    let picture = Vec.filled(width * height, colors[pick_size(mut state, used)])
+    for _ in 0..pick_size(mut state, 9) {
+        let color = colors[pick_size(mut state, used)]
+        let kind = pick_size(mut state, 4)
+        let (left, top, w, h) = (pick_size(mut state, width), pick_size(mut state, height), 1 + pick_size(mut state, width), 1 + pick_size(mut state, height))
+        let (rise, run, from) = (pick_size(mut state, 5), pick_size(mut state, 5), pick_size(mut state, width + height))
+        for y in 0..height {
+            for x in 0..width {
+                let inside = match kind {
+                    0 => x >= left && x < left + w && y >= top && y < top + h,
+                    1 => x * rise + y * run < from * 2,
+                    2 => x * rise + from >= y * run && x >= left,
+                    _ => pick_size(mut state, w + 1) == 0,
+                }
+                if inside { picture[y * width + x] = color }
+            }
+        }
+    }
+    (picture, width, height)
+}
+
+test "the rectangles are those of a plain search, in its order" {
+    for seed in 0..2000u64 {
+        let (picture, width, height) = random_picture(seed)
+        let rgba: Vec<u8> = []
+        for c in picture {
+            // the alpha doesn't count
+            for v in [c >> 16, (c >> 8) & 255, c & 255, c % 7] { rgba.push(v.to_u8()) }
+        }
+        // a page as large as its picture, so that points are pixels
+        let rects = find_solid_rects(rgba, width, height, width.to_f32(), height.to_f32())
+        let plain = plain_rects(picture, width, height)
+        assert rects.len() == plain.len()
+        for i in 0..rects.len() {
+            let (r, p) = (rects[i].clone(), plain[i])
+            assert r.x.round().to_u64() == p.0 && r.y.round().to_u64() == p.1
+            assert r.width.round().to_u64() == p.2 && r.height.round().to_u64() == p.3
+            assert r.color == argb_hex(p.4 >> 16, (p.4 >> 8) & 255, p.4 & 255, 255) && r.is_line == p.5
+        }
+    }
+}
