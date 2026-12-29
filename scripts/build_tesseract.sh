@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Builds Tesseract and Leptonica into vendor/tesseract, in the versions and with the settings LiteParse uses (those of
 # the Rust crate tesseract-rs 0.5.1), so that both read the same text. tesseract_lines.patch makes Tesseract read several
-# lines of a page at once, with the same results to the last bit. Needs Git, CMake and a C++17 compiler.
+# lines of a page at once, and tesseract_pictures.patch makes it go faster over the white of a page, both with the same
+# results to the last bit. Needs Git, CMake and a C++17 compiler.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD/vendor/tesseract"
 work="$PWD/vendor/tesseract-build"
-# a change to this script or the patch calls for another build
-key=$(cat scripts/build_tesseract.sh scripts/tesseract_lines.patch | cksum)
+# a change to this script or a patch calls for another build
+key=$(cat scripts/build_tesseract.sh scripts/tesseract_lines.patch scripts/tesseract_pictures.patch | cksum)
 [ "$(cat "$root/done" 2>/dev/null)" = "$key" ] && exit 0
 command -v cmake >/dev/null || { echo "CMake is needed to build Tesseract" >&2; exit 1; }
 rm -rf "$root" "$work" vendor/start # which has a copy that programs are linked with; scripts/setup.sh makes it again
@@ -20,7 +21,7 @@ fetch() {
 }
 fetch leptonica https://github.com/DanBloomberg/leptonica 1.87.0 13275a278eb55b5746e33f95fbf5a2c8f604b3ab
 fetch tesseract https://github.com/tesseract-ocr/tesseract 5.5.2 6e1d56a847e697de07b38619356550e5cf4e8633
-git -C "$work/tesseract" apply "$PWD/scripts/tesseract_lines.patch"
+git -C "$work/tesseract" apply "$PWD/scripts/tesseract_lines.patch" "$PWD/scripts/tesseract_pictures.patch"
 
 # without a number, make starts every compiler at once, which takes 20 GB
 jobs=$(getconf _NPROCESSORS_ONLN)

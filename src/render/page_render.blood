@@ -102,11 +102,31 @@ fn into_rgb(move b: PageBitmap) -> Vec<u8> {
     data
 }
 
+/// The places of every fourth byte, then of those after them, and so on.
+priv const EVERY_FOURTH: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+
+/// The brightness of four pixels, which have blue in the lowest byte. See `into_luma`.
+priv fn gray_of_four(v: simd<u32, 4>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0xFF)
+    let (blue, green, red) = (v & low, (v >> 8) & low, (v >> 16) & low)
+    (red * std.simd.u32x4.splat(77) + green * std.simd.u32x4.splat(150) + blue * std.simd.u32x4.splat(29)) >> 8
+}
+
 /// The pixels' brightness, weighted as in Rec. 601.
 fn into_luma(move b: PageBitmap) -> Vec<u8> {
     let data = move b.data
     let n = data.len() / 4
-    for i in 0..n {
+    // 16 pixels at a time. No byte is written over before it is read: 16 * i + 15 < 64 * i + 64
+    let blocks = n / 16
+    for i in 0..blocks {
+        let at = i * 64
+        let (first, second) = (gray_of_four(std.simd.u32x4.load(data, at)), gray_of_four(std.simd.u32x4.load(data, at + 16)))
+        let (third, fourth) = (gray_of_four(std.simd.u32x4.load(data, at + 32)), gray_of_four(std.simd.u32x4.load(data, at + 48)))
+        std.simd.u32x4.store(first | (second << 8) | (third << 16) | (fourth << 24), mut data, i * 16)
+        let mixed = std.simd.u8x16.load(data, i * 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(mixed, std.simd.u8x16.from_array(EVERY_FOURTH)), mut data, i * 16)
+    }
+    for i in blocks * 16..n {
         let (blue, green, red) = (data[i * 4].to_u32(), data[i * 4 + 1].to_u32(), data[i * 4 + 2].to_u32())
         data[i] = ((77 * red + 150 * green + 29 * blue) >> 8).to_u8()
     }

@@ -132,6 +132,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       for each line (`scripts/tesseract_lines.patch`). Where there are fewer pages than workers, those left over help with
       the lines. On 4 cores with AVX-512 and pages of 150 dpi, one scanned page went from 7.3 to 2.8 s, 6 pages from 6.2 to
       3.5 s and 25 from 34 to 18 s. Not for several languages at once, nor for language data other than "best"
+- [x] What the built-in OCR does with a whole page before it reads goes faster over the white of the page, with the same
+      words, boxes and confidences to the last bit (`scripts/tesseract_pictures.patch`): turning it into black and white,
+      looking for drawn lines and finding outlines. On 123 lecture slides at 150 dpi, whose own text is painted white
+      first, this took 39 ms of processor time a page and takes 9; reading what is left took 15 and takes 14. Scans full
+      of text gain next to nothing
 - [x] The built-in OCR loads its language data, 15 MB for English, once for each page that is read at the same time, and no
       longer for every page. That saves about 0.1 s of processor time a page, about half of it where there is little text to
       read, as on slides and most pages of born-digital reports. On 4 busy cores, in processor time: 123 slides of a lecture

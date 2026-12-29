@@ -1,0 +1,392 @@
+diff --git a/src/ccmain/thresholder.cpp b/src/ccmain/thresholder.cpp
+index 20c7364..48c9532 100644
+--- a/src/ccmain/thresholder.cpp
++++ b/src/ccmain/thresholder.cpp
+@@ -94,7 +94,12 @@ void ImageThresholder::SetImage(const unsigned char *imagedata, int width, int h
+     case 8:
+       // Greyscale just copies the bytes in the right order.
+       for (int y = 0; y < height; ++y, data += wpl, imagedata += bytes_per_line) {
+-        for (int x = 0; x < width; ++x) {
++        int x = 0;
++        for (; x + 4 <= width; x += 4) {
++          data[x / 4] = static_cast<l_uint32>(imagedata[x]) << 24 | imagedata[x + 1] << 16 |
++                        imagedata[x + 2] << 8 | imagedata[x + 3];
++        }
++        for (; x < width; ++x) {
+           SET_DATA_BYTE(data, x, imagedata[x]);
+         }
+       }
+@@ -397,6 +402,35 @@ void ImageThresholder::ThresholdRectToPix(Image src_pix, int num_channels, const
+   uint32_t *srcdata = pixGetData(src_pix);
+   pixSetXRes(*pix, pixGetXRes(src_pix));
+   pixSetYRes(*pix, pixGetYRes(src_pix));
++  if (num_channels == 1 && rect_left_ == 0) {
++    uint8_t is_black[kHistogramSize];
++    for (int pixel = 0; pixel < kHistogramSize; ++pixel) {
++      is_black[pixel] = hi_values[0] >= 0 && (pixel > thresholds[0]) == (hi_values[0] == 0);
++    }
++    for (int y = 0; y < rect_height_; ++y) {
++      const uint32_t *linedata = srcdata + (y + rect_top_) * src_wpl;
++      uint32_t *pixline = pixdata + y * wpl;
++      int x = 0;
++      for (; x + kPixelBlock <= rect_width_; x += kPixelBlock) {
++        const uint32_t *block = linedata + x / 4;
++        uint32_t word = 0;
++        if (IsOneValue(block)) {
++          word = is_black[block[0] & 0xff] ? 0xffffffff : 0;
++        } else {
++          for (int i = 0; i < kPixelBlock; ++i) {
++            word = word << 1 | is_black[GET_DATA_BYTE(block, i)];
++          }
++        }
++        pixline[x / 32] = word;
++      }
++      for (; x < rect_width_; ++x) {
++        if (is_black[GET_DATA_BYTE(linedata, x)]) {
++          SET_DATA_BIT(pixline, x);
++        }
++      }
++    }
++    return;
++  }
+   for (int y = 0; y < rect_height_; ++y) {
+     const uint32_t *linedata = srcdata + (y + rect_top_) * src_wpl;
+     uint32_t *pixline = pixdata + y * wpl;
+diff --git a/src/ccstruct/otsuthr.cpp b/src/ccstruct/otsuthr.cpp
+index e1a6ffe..be6febd 100644
+--- a/src/ccstruct/otsuthr.cpp
++++ b/src/ccstruct/otsuthr.cpp
+@@ -100,6 +100,24 @@ void HistogramRect(Image src_pix, int channel, int left, int top, int width, int
+   l_uint32 *srcdata = pixGetData(src_pix);
+   for (int y = top; y < bottom; ++y) {
+     const l_uint32 *linedata = srcdata + y * src_wpl;
++    if (num_channels == 1 && left == 0) {
++      // Most of a page is white, so count blocks of one value at once.
++      int x = 0;
++      for (; x + kPixelBlock <= width; x += kPixelBlock) {
++        const l_uint32 *block = linedata + x / 4;
++        if (IsOneValue(block)) {
++          histogram[block[0] & 0xff] += kPixelBlock;
++          continue;
++        }
++        for (int i = 0; i < kPixelBlock; ++i) {
++          ++histogram[GET_DATA_BYTE(block, i)];
++        }
++      }
++      for (; x < width; ++x) {
++        ++histogram[GET_DATA_BYTE(linedata, x)];
++      }
++      continue;
++    }
+     for (int x = 0; x < width; ++x) {
+       int pixel = GET_DATA_BYTE(linedata, (x + left) * num_channels + channel);
+       ++histogram[pixel];
+diff --git a/src/ccstruct/otsuthr.h b/src/ccstruct/otsuthr.h
+index e0d9110..d15f0db 100644
+--- a/src/ccstruct/otsuthr.h
++++ b/src/ccstruct/otsuthr.h
+@@ -21,7 +21,8 @@
+ 
+ #include "image.h"
+ 
+-#include <vector> // for std::vector
++#include <cstdint> // for uint32_t
++#include <vector>  // for std::vector
+ 
+ struct Pix;
+ 
+@@ -29,6 +30,19 @@ namespace tesseract {
+ 
+ const int kHistogramSize = 256; // The size of a histogram of pixel values.
+ 
++// Pixels of one byte that are looked at together: those of one word of a binary image.
++const int kPixelBlock = 32;
++
++// Whether the kPixelBlock pixels from block on all have the same value.
++inline bool IsOneValue(const uint32_t *block) {
++  const uint32_t value = (block[0] & 0xff) * 0x01010101u;
++  uint32_t differs = 0;
++  for (int i = 0; i < kPixelBlock / 4; ++i) {
++    differs |= block[i] ^ value;
++  }
++  return differs == 0;
++}
++
+ // Computes the Otsu threshold(s) for the given image rectangle, making one
+ // for each channel. Each channel is always one byte per pixel.
+ // Returns an array of threshold values and an array of hi_values, such
+diff --git a/src/textord/linefind.cpp b/src/textord/linefind.cpp
+index 19de583..4eed9f7 100644
+--- a/src/textord/linefind.cpp
++++ b/src/textord/linefind.cpp
+@@ -439,6 +439,91 @@ static Image FilterMusic(int resolution, Image pix_closed, Image pix_vline, Imag
+   return music_mask;
+ }
+ 
++// Keeps the pixels of a row that start a run of size black ones. The length that has
++// been looked at doubles each time.
++static void ErodeRow(uint32_t *row, int wpl, int size) {
++  for (int length = 1; length < size;) {
++    const int step = std::min(length, size - length);
++    const int words = step / 32, bits = step % 32;
++    for (int i = 0; i < wpl; ++i) {
++      uint64_t ahead = i + words < wpl ? static_cast<uint64_t>(row[i + words]) << 32 : 0;
++      if (i + words + 1 < wpl) {
++        ahead |= row[i + words + 1];
++      }
++      row[i] &= ahead << bits >> 32;
++    }
++    length += step;
++  }
++}
++
++// Makes the size - 1 pixels after each black one black too.
++static void DilateRow(uint32_t *row, int wpl, int size) {
++  for (int length = 1; length < size;) {
++    const int step = std::min(length, size - length);
++    const int words = step / 32, bits = step % 32;
++    for (int i = wpl - 1; i >= words; --i) {
++      uint64_t behind = row[i - words];
++      if (i > words) {
++        behind |= static_cast<uint64_t>(row[i - words - 1]) << 32;
++      }
++      row[i] |= behind >> bits;
++    }
++    length += step;
++  }
++}
++
++// Gives the same as pixOpenBrick: the pixels that are in a black box of hsize x vsize.
++// That one goes over the image twice for each pixel of hsize and of vsize.
++static Image OpenBrick(Image src_pix, int hsize, int vsize) {
++  if (src_pix == nullptr || hsize < 1 || vsize < 1) {
++    return pixOpenBrick(nullptr, src_pix, hsize, vsize);
++  }
++  Image pix = src_pix.copy();
++  pixSetPadBits(pix, 0); // Nothing outside is black.
++  const int wpl = pixGetWpl(pix);
++  const int height = pixGetHeight(pix);
++  uint32_t *data = pixGetData(pix);
++  const auto is_blank = [wpl](const uint32_t *row) {
++    return std::all_of(row, row + wpl, [](uint32_t word) { return word == 0; });
++  };
++  // First the pixel at the top left of each such box.
++  for (int y = 0; y < height; ++y) {
++    if (!is_blank(data + y * wpl)) {
++      ErodeRow(data + y * wpl, wpl, hsize);
++    }
++  }
++  for (int length = 1; length < vsize;) {
++    const int step = std::min(length, vsize - length);
++    for (int y = 0; y < height; ++y) {
++      uint32_t *row = data + y * wpl;
++      for (int i = 0; i < wpl; ++i) {
++        row[i] &= y + step < height ? row[i + step * wpl] : 0;
++      }
++    }
++    length += step;
++  }
++  if (pix.isZero()) {
++    return pix;
++  }
++  // Then the rest of the boxes.
++  for (int y = 0; y < height; ++y) {
++    if (!is_blank(data + y * wpl)) {
++      DilateRow(data + y * wpl, wpl, hsize);
++    }
++  }
++  for (int length = 1; length < vsize;) {
++    const int step = std::min(length, vsize - length);
++    for (int y = height - 1; y >= step; --y) {
++      uint32_t *row = data + y * wpl;
++      for (int i = 0; i < wpl; ++i) {
++        row[i] |= row[i - step * wpl];
++      }
++    }
++    length += step;
++  }
++  return pix;
++}
++
+ // Most of the heavy lifting of line finding. Given src_pix and its separate
+ // resolution, returns image masks:
+ // pix_vline           candidate vertical lines.
+@@ -455,6 +540,14 @@ static Image FilterMusic(int resolution, Image pix_closed, Image pix_vline, Imag
+ static void GetLineMasks(int resolution, Image src_pix, Image *pix_vline, Image *pix_non_vline,
+                          Image *pix_hline, Image *pix_non_hline, Image *pix_intersections,
+                          Image *pix_music_mask, Pixa *pixa_display) {
++  if (pixa_display == nullptr && src_pix.isZero()) {
++    // Nothing on the page, so no lines either.
++    *pix_vline = *pix_non_vline = *pix_hline = *pix_non_hline = *pix_intersections = nullptr;
++    if (pix_music_mask != nullptr) {
++      *pix_music_mask = nullptr;
++    }
++    return;
++  }
+   Image pix_closed = nullptr;
+   Image pix_hollow = nullptr;
+ 
+@@ -476,7 +569,7 @@ static void GetLineMasks(int resolution, Image src_pix, Image *pix_vline, Image
+   // Open up with a big box to detect solid areas, which can then be
+   // subtracted. This is very generous and will leave in even quite wide
+   // lines.
+-  Image pix_solid = pixOpenBrick(nullptr, pix_closed, max_line_width, max_line_width);
++  Image pix_solid = OpenBrick(pix_closed, max_line_width, max_line_width);
+   if (pixa_display != nullptr) {
+     pixaAddPix(pixa_display, pix_solid, L_CLONE);
+   }
+@@ -489,8 +582,8 @@ static void GetLineMasks(int resolution, Image src_pix, Image *pix_vline, Image
+   if (pixa_display != nullptr) {
+     pixaAddPix(pixa_display, pix_hollow, L_CLONE);
+   }
+-  *pix_vline = pixOpenBrick(nullptr, pix_hollow, 1, min_line_length);
+-  *pix_hline = pixOpenBrick(nullptr, pix_hollow, min_line_length, 1);
++  *pix_vline = OpenBrick(pix_hollow, 1, min_line_length);
++  *pix_hline = OpenBrick(pix_hollow, min_line_length, 1);
+ 
+   pix_hollow.destroy();
+ 
+diff --git a/src/textord/scanedg.cpp b/src/textord/scanedg.cpp
+index d416695..0224b3e 100644
+--- a/src/textord/scanedg.cpp
++++ b/src/textord/scanedg.cpp
+@@ -24,7 +24,8 @@
+ 
+ #include <allheaders.h>
+ 
+-#include <memory> // std::unique_ptr
++#include <algorithm> // std::all_of
++#include <memory>    // std::unique_ptr
+ 
+ namespace tesseract {
+ 
+@@ -84,11 +85,19 @@ void block_edges(Image t_pix,   // thresholded image
+   std::unique_ptr<uint8_t[]> bwline(new uint8_t[width]);
+ 
+   const uint8_t margin = WHITE_PIX;
++  // Whether no edge is in progress, so that white lines change nothing.
++  bool no_edges = true;
+ 
+   for (int y = tright.y() - 1; y >= bleft.y() - 1; y--) {
++    bool is_white = false;
+     if (y >= bleft.y() && y < tright.y()) {
+       // Get the binary pixels from the image.
+       l_uint32 *line = pixGetData(t_pix) + wpl * (height - 1 - y);
++      is_white = std::all_of(line, line + wpl, [](l_uint32 word) { return word == 0; });
++      if (is_white && no_edges) {
++        continue;
++      }
++      no_edges = false;
+       for (int x = 0; x < block_width; ++x) {
+         bwline[x] = GET_DATA_BIT(line, x + bleft.x()) ^ 1;
+       }
+@@ -98,6 +107,10 @@ void block_edges(Image t_pix,   // thresholded image
+     }
+     line_edges(bleft.x(), y, block_width, margin, bwline.get(), ptrline.get(), &free_cracks,
+                outline_it);
++    if (is_white) {
++      no_edges = std::all_of(ptrline.get(), ptrline.get() + block_width + 1,
++                             [](const CRACKEDGE *edge) { return edge == nullptr; });
++    }
+   }
+ 
+   free_crackedges(free_cracks); // really free them
+@@ -155,6 +168,15 @@ static void make_margins(   // get a line
+   }
+ }
+ 
++// Whether the next 8 pixels all have this colour, with no edge in progress.
++static inline bool IsUnchanged(const uint8_t *bwpos, int colour, CRACKEDGE *const *prevline) {
++  bool changed = false;
++  for (int i = 0; i < 8; ++i) {
++    changed |= (bwpos[i] != colour) | (prevline[i] != nullptr);
++  }
++  return !changed;
++}
++
+ /**********************************************************************
+  * line_edges
+  *
+@@ -181,6 +203,16 @@ static void line_edges(TDimension x,         // coord of line start
+ 
+   // do each pixel
+   for (; pos.x < xmax; pos.x++, prevline++) {
++    // Nothing happens where the colour stays that above, which is most of a page.
++    while (current == nullptr && prevcolour == uppercolour && pos.x + 8 <= xmax &&
++           IsUnchanged(bwpos, prevcolour, prevline)) {
++      pos.x += 8;
++      prevline += 8;
++      bwpos += 8;
++    }
++    if (pos.x >= xmax) {
++      break;
++    }
+     const int colour = *bwpos++; // current pixel
+     if (*prevline != nullptr) {
+       // changed above
+diff --git a/src/textord/textlineprojection.cpp b/src/textord/textlineprojection.cpp
+index 3242be0..5dc9d9b 100644
+--- a/src/textord/textlineprojection.cpp
++++ b/src/textord/textlineprojection.cpp
+@@ -25,6 +25,7 @@
+ #include "textlineprojection.h"
+ 
+ #include <algorithm>
++#include <cstring> // for memcpy
+ 
+ // Padding factor to use on definitely oriented blobs
+ const int kOrientedPadFactor = 8;
+@@ -56,6 +57,44 @@ TextlineProjection::~TextlineProjection() {
+   pix_.destroy();
+ }
+ 
++// Gives the same as pixBlockconv(pix, 1, 1), but leaves the rows out that have nothing
++// near them, which are most of a page. Leptonica treats the 2 rows at an edge in a way
++// of its own, so each part that it gets has more blank rows around it.
++static Image BlurInkedRows(Image pix) {
++  const int kMargin = 3;
++  const int height = pixGetHeight(pix);
++  const int wpl = pixGetWpl(pix);
++  const uint32_t *data = pixGetData(pix);
++  const auto is_blank = [data, wpl](int y) {
++    return std::all_of(data + y * wpl, data + (y + 1) * wpl, [](uint32_t word) { return word == 0; });
++  };
++  Image blurred = pixCreateTemplate(pix);
++  for (int y = 0; y < height;) {
++    if (is_blank(y)) {
++      ++y;
++      continue;
++    }
++    int end = y + 1;
++    for (int i = end; i < height && i < end + 2 * kMargin; ++i) {
++      if (!is_blank(i)) {
++        end = i + 1;
++      }
++    }
++    const int top = std::max(0, y - kMargin);
++    const int bottom = std::min(height, end + kMargin);
++    Box *box = boxCreate(0, top, pixGetWidth(pix), bottom - top);
++    Image part = pixClipRectangle(pix, box, nullptr);
++    Image blurred_part = pixBlockconv(part, 1, 1);
++    memcpy(pixGetData(blurred) + top * wpl, pixGetData(blurred_part),
++           sizeof(*data) * wpl * (bottom - top));
++    blurred_part.destroy();
++    part.destroy();
++    boxDestroy(&box);
++    y = end;
++  }
++  return blurred;
++}
++
+ // Build the projection profile given the input_block containing lists of
+ // blobs, a rotation to convert to image coords,
+ // and a full-resolution nontext_map, marking out areas to avoid.
+@@ -75,7 +114,7 @@ void TextlineProjection::ConstructProjection(TO_BLOCK *input_block, const FCOORD
+   pix_ = pixCreate(width, height, 8);
+   ProjectBlobs(&input_block->blobs, rotation, image_box, nontext_map);
+   ProjectBlobs(&input_block->large_blobs, rotation, image_box, nontext_map);
+-  Image final_pix = pixBlockconv(pix_, 1, 1);
++  Image final_pix = BlurInkedRows(pix_);
+   //  Pix* final_pix = pixBlockconv(pix_, 2, 2);
+   pix_.destroy();
+   pix_ = final_pix;
