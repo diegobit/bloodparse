@@ -565,8 +565,8 @@ class LiteParseConfig:
     office_reader: str = "auto"
     #: Read hidden sheets, rows and columns of Excel files too.
     include_hidden_cells: bool = False
-    #: What reads the text of PDFs: "pdfium", "auto" or "blood".
-    pdf_reader: str = "pdfium"
+    #: What reads the text of PDFs: "auto", "pdfium" or "blood".
+    pdf_reader: str = "auto"
 
 
 class ParseError(Exception):

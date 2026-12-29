@@ -24,8 +24,10 @@ pub struct OwnParts {
 
 /// Files larger than this are PDFium's, which reads only what it needs of a file.
 const MOST_OWN_BYTES: u64 = 1 << 30
-/// The same where PDFium may be used. Our reader holds the whole file in memory, and most of one so large is pictures.
+/// The same for bytes that are in memory anyway, where PDFium may be used.
 const MOST_SHARED_BYTES: u64 = 1 << 28
+/// The same for a file, which our reader has to hold in memory as a whole. PDFium reads only parts of it.
+const MOST_SHARED_FILE_BYTES: u64 = 8_000_000
 
 /// What a message says of a page that is refused.
 pub fn Refusal.message(r: Refusal) -> str {
@@ -44,8 +46,8 @@ pub fn Refusal.message(r: Refusal) -> str {
     }
 }
 
-/// Each has fonts and all else that it reads for itself, so more of them take more memory, also for a file made to do harm.
-const MOST_OWN_WORKERS: u64 = 8
+/// Each has fonts and all else that it reads for itself, so with more of them many files take more memory than with PDFium.
+const MOST_OWN_WORKERS: u64 = 2
 /// How many pages that follow each other a worker takes at a time.
 priv const PAGES_AT_A_TIME: u64 = 4
 
@@ -83,7 +85,7 @@ priv fn file_bytes(input: PdfInput, doc: OwnDocument) -> [u8] from { input, doc 
 
 /// Reads the pages with the numbers in `targets`, counted from 1, or the first `max_pages`, in as many tasks as `config` allows. `only_all`
 /// stops at the first that is left over. `f` was opened from `input`.
-fn OwnFile.read_parts(f: OwnFile, input: PdfInput, config: LiteParseConfig, targets: Option<Set<u32>>, max_pages: u64, only_all: bool) -> OwnParts needs { std.tasks.Tasks, std.sys.Fs } {
+fn OwnFile.read_parts(f: OwnFile, input: PdfInput, config: LiteParseConfig, targets: Option<Set<u32>>, max_pages: u64, only_all: bool) -> OwnParts needs { SystemAngle, std.tasks.Tasks, std.sys.Fs } {
     let doc = f.doc
     let data = file_bytes(input, f.doc)
     let total = doc.pages.len().to_u32()
@@ -121,7 +123,7 @@ fn OwnFile.read_parts(f: OwnFile, input: PdfInput, config: LiteParseConfig, targ
 
 /// What one worker reads. `next` is the first place that nobody has taken yet. What a page gives doesn't depend on who reads
 /// it, or after which others.
-priv fn read_some_pages(doc: OwnDocument, data: [u8], wanted: [u32], config: LiteParseConfig, only_all: bool, next: std.sync.Atomic<u64>, last: std.sync.Atomic<u64>) -> Vec<OwnRead> needs { std.sys.Fs } {
+priv fn read_some_pages(doc: OwnDocument, data: [u8], wanted: [u32], config: LiteParseConfig, only_all: bool, next: std.sync.Atomic<u64>, last: std.sync.Atomic<u64>) -> Vec<OwnRead> needs { SystemAngle, std.sys.Fs } {
     let options = PageOptions.from_config(config)
     let with_complexity = config.ocr_enabled || config.include_complexity
     let reader = doc.worker_over(data)

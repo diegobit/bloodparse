@@ -98,7 +98,7 @@ export LD_LIBRARY_PATH=vendor/lib    # not needed on a Mac
 
 | In | Read with |
 |:---|:---|
-| **PDF** | PDFium |
+| **PDF** | [Our own reader](docs/usage.md#more-options), and PDFium for the pages that it doesn't understand in full |
 | **Scans**, and pages without usable text | OCR: the built-in Tesseract, or [a server of yours](docs/usage.md#with-a-server) |
 | **PNG, JPEG, GIF, BMP, TIFF, WebP, SVG** | OCR, as a PDF of one page |
 | **Word** (.docx), **Excel** (.xlsx) and **PowerPoint** (.pptx) as Markdown or text | Nothing else: they are read [directly](docs/usage.md#office-files) |
@@ -162,7 +162,7 @@ Report a security problem [in private](SECURITY.md), not in an issue.
 ## Donors
 
 bloodparse is a port, and [LiteParse](https://github.com/run-llama/liteparse) by LlamaIndex did the hard thinking.
-[PDFium](https://pdfium.googlesource.com/pdfium/) reads the PDFs, [Tesseract](https://github.com/tesseract-ocr/tesseract)
+[PDFium](https://pdfium.googlesource.com/pdfium/) draws the PDFs and reads those that our own reader can't, [Tesseract](https://github.com/tesseract-ocr/tesseract)
 the scans, and [resvg](https://github.com/linebender/resvg) draws the SVG files. [NOTICE](NOTICE) credits everyone.
 
 Not affiliated with LlamaIndex or the Blood team. Licensed under [Apache-2.0](LICENSE).

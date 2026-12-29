@@ -54,7 +54,7 @@ fn answer_differences(mut r: OwnWorker, i: u64, drawn: DrawnPage, ours: PageLett
     let g = view.geometry
     let chars = ours.chars.clone()
     let its_chars = read_chars(text)
-    let own = r.fonts.own_letters(drawn, ours.clone(), g.view)?
+    let own = provide { SystemAngle.Of(system_angle_way()) } { r.fonts.own_letters(drawn, ours.clone(), g.view)? }
     own.image_rules = own_image_rules(drawn, view)
     own.under_picture = own_picture_covers_text(drawn, view)
     let a: LetterSource = .Own(move own)
@@ -85,7 +85,7 @@ fn answer_differences(mut r: OwnWorker, i: u64, drawn: DrawnPage, ours: PageLett
         if !x.is_generated() {
             c.same("matrix", "${a.matrix(k)}", "${b.matrix(k)}")
             // PDFium takes it from the C library, and some of these round its last digit wrongly
-            if !is_same_angle(a.angle(k), b.angle(k), 6.3) { c.same("angle", "${a.angle(k)}", "${b.angle(k)}") }
+            if a.angle(k).to_bits() != b.angle(k).to_bits() { c.same("angle", "${a.angle(k)}", "${b.angle(k)}") }
         }
         if a.code_place(k) is .Some(place) && !code_places.contains(x.code) {
             code_places.insert(x.code, place)
@@ -154,8 +154,7 @@ fn answer_differences(mut r: OwnWorker, i: u64, drawn: DrawnPage, ours: PageLett
     c.same("items", "${items.len()}", "${its_items.len()}")
     for k in 0..std.num.min(items.len(), its_items.len()) {
         c.index = k
-        let its_item = its_items[k].clone()
-        if is_same_angle(items[k].rotation, its_item.rotation, 360.0) { its_item.rotation = items[k].rotation }
+        let its_item: view TextItem = its_items[k]
         let (x, y) = item_parts(items[k], its_item)
         // equal ones end up with the same part
         c.same("item", x, y)
@@ -196,10 +195,6 @@ priv fn AnswerCheck.same_font(mut c: AnswerCheck, a: PdfFont, b: PdfFont) needs 
 priv fn clip_text(c: ObjectClips, object: u64) -> str {
     if c.bounds.lookup(object) is .Some(b) { "${b.left} ${b.bottom} ${b.right} ${b.top}" } else { "none" }
 }
-
-/// Whether two angles are the same but for their last digits, which depend on the C library that PDFium runs with. The signs of
-/// zeros have to be equal.
-priv fn is_same_angle(a: f32, b: f32, whole_turn: f32) -> bool { a.to_bits() == b.to_bits() || (a != b && (a - b).abs() <= whole_turn * 2e-7) }
 
 /// The first part of two items that differs, from the name of its field on.
 priv fn item_parts(a: TextItem, b: TextItem) -> (str, str) {

@@ -50,13 +50,13 @@ test_archive() {
 # whether the program in folder $1 loads the PDFium beside it
 own_library() {
   local folder loaded pdf
-  pdf=$root/fixtures/pdf/$(ls "$root/fixtures/pdf" | grep -m 1 'pdf$') # it is loaded once a PDF is read
+  pdf=$root/fixtures/pdf/$(ls "$root/fixtures/pdf" | grep -m 1 'pdf$') # it is loaded once it reads a PDF
   if [ "$(uname -s)" = Darwin ]; then
     folder=$(cd "$1" && pwd -P)
-    loaded=$(DYLD_PRINT_LIBRARIES=1 "$1/bloodparse" parse --no-ocr "$pdf" 2>&1 >/dev/null)
+    loaded=$(DYLD_PRINT_LIBRARIES=1 "$1/bloodparse" parse --no-ocr --pdf-reader pdfium "$pdf" 2>&1 >/dev/null)
     [[ $loaded == *"$folder/libpdfium.dylib"* ]]
   else
-    loaded=$(LD_DEBUG=files "$1/bloodparse" parse --no-ocr "$pdf" 2>&1 >/dev/null)
+    loaded=$(LD_DEBUG=files "$1/bloodparse" parse --no-ocr --pdf-reader pdfium "$pdf" 2>&1 >/dev/null)
     [[ $loaded == *"calling init: $1/libpdfium.so"* ]]
   fi || { echo "$1: loads another PDFium" >&2; return 1; }
 }

@@ -143,7 +143,7 @@ const OPTIONS: { [K in keyof Required<LiteParseConfig>]: [unknown, Check] } = {
   svgLinkedPictures: [false, bool],
   officeReader: ["auto", officeReader],
   includeHiddenCells: [false, bool],
-  pdfReader: ["pdfium", pdfReader],
+  pdfReader: ["auto", pdfReader],
 };
 
 /** `cropBox` as `crop_box`. */

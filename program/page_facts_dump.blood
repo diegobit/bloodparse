@@ -102,7 +102,8 @@ priv fn pdfium_info(doc: Doc, key: std.ffi.CStr) -> str needs { Pdfium } {
     let none: Vec<u8> = []
     let buf = Vec.filled(Pdfium.meta_text(doc, key, mut none), 0u8)
     let _ = Pdfium.meta_text(doc, key, mut buf)
-    wide_text(buf)
+    // only PDFium's own zero at the end, as zeros that the file has there count
+    if buf.len() >= 2 { utf16_text(buf[..buf.len() - 2]) } else { "" }
 }
 
 fn compare_page_facts(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
@@ -302,7 +303,7 @@ priv fn drawn_facts_differ(mut t: FactsTally, mut r: OwnWorker, doc: Doc, page: 
     let their_images = page_image_refs(ListedPage.of(page), v.geometry, i + 1)
     t.spend("images", middle - start, std.sys.Clock.now() - middle)
     t.compare("images", i + 1, .Ok(std.json.encode(images)), std.json.encode(their_images))
-    let turns = try own_upright_turns(p, letters)
+    let turns = provide { SystemAngle.Of(system_angle_way()) } { try own_upright_turns(p, letters) }
     t.compare("turns", i + 1, turns.map { move n => "$n" }, "${upright_turns(page)}")
 
     // as a parse does it: the page may be turned, and is then loaded again

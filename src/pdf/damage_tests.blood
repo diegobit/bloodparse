@@ -139,25 +139,29 @@ test "a damaged file that nothing is left of still fails" {
 
 test "batches of a damaged file have the warnings of their own pages" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
-        let data = cut_before(four_pages(), "9 0 obj")
-        let session = open_data_session(data, LiteParseConfig { quiet: true, ocr_enabled: false }, 2)?
-        assert session.total_pages == 4
-        let first = session.next_batch(.None)?.get()?
-        assert first.result.pages.len() == 2 && first.result.warnings.is_empty()
-        let second = session.next_batch(.None)?.get()?
-        assert second.result.pages.len() == 1 && second.result.warnings.len() == 2
-        assert session.next_batch(.None)?.is_none()
-        // what is about the whole document comes once
-        let lost = with_change(cut_before(four_pages(), "xref"), "<< /Type /Pages", "<< /Typo /Pag")
-        session = open_data_session(lost, LiteParseConfig { quiet: true, ocr_enabled: false }, 2)?
-        assert session.next_batch(.None)?.get()?.result.warnings.len() == 1
-        assert session.next_batch(.None)?.get()?.result.warnings.is_empty()
+        for reader in [PdfReader.Auto, PdfReader.Pdfium] {
+            let c = LiteParseConfig { quiet: true, ocr_enabled: false, pdf_reader: reader }
+            let data = cut_before(four_pages(), "9 0 obj")
+            let session = open_data_session(data, c, 2)?
+            assert session.total_pages == 4
+            let first = session.next_batch(.None)?.get()?
+            assert first.result.pages.len() == 2 && first.result.warnings.is_empty()
+            // the lost page isn't there as an empty one
+            let second = session.next_batch(.None)?.get()?
+            assert second.result.pages.len() == 1 && second.result.warnings.len() == 2
+            assert session.next_batch(.None)?.is_none()
+            // what is about the whole document comes once
+            let lost = with_change(cut_before(four_pages(), "xref"), "<< /Type /Pages", "<< /Typo /Pag")
+            session = open_data_session(lost, c, 2)?
+            assert session.next_batch(.None)?.get()?.result.warnings.len() == 1
+            assert session.next_batch(.None)?.get()?.result.warnings.is_empty()
+        }
     }
 }
 
 test "a rebuilt file is kept open between batches, not the damaged one" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
-        let c = LiteParseConfig { quiet: true, ocr_enabled: false }
+        let c = LiteParseConfig { quiet: true, ocr_enabled: false, pdf_reader: .Pdfium }
         let cut = cut_before(four_pages(), "9 0 obj")
         for (data, open) in [
             // nothing is left of page 4

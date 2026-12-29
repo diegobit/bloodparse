@@ -3,7 +3,7 @@
 
 pdfium.blood gives `unsigned long` and `size_t` as `u64`, their size on Linux and macOS. They are 32 bits wide in
 WebAssembly, where calling a function by other types than its own traps. So each function gets a wrapper with the types that
-Blood calls it by. hide_symbols.py takes the prefix `blood$` off later.
+Blood calls it by, also `atan2f` of the C library that PDFium uses. hide_symbols.py takes the prefix `blood$` off later.
 
 Usage: gen_shim.py src/pdf/pdfium.blood > shim.c
 """
@@ -22,7 +22,7 @@ def main():
     print("/* Written by wasm/gen_shim.py from pdfium.blood. */")
     print("typedef unsigned long long u64;\n")
     seen = set()
-    for args, result, name in re.findall(r"^    fn \w+\((.*?)\)(?: -> (.+?))? = \"((?:FPDF|FORM_)\w+)\";", source, re.M):
+    for args, result, name in re.findall(r"^    fn \w+\((.*?)\)(?: -> (.+?))? = \"((?:FPDF|FORM_)\w+|atan2f)\";", source, re.M):
         assert name not in seen, name
         seen.add(name)
         if name == "FPDF_SaveAsCopy":  # it calls back: see save_copy.c
@@ -62,7 +62,7 @@ def main():
         run = f'real_{name}({", ".join(call)});'
         body = " ".join(before + ([run] if ret == "void" else [f"{ret} r = {run}"]) + after + ([] if ret == "void" else ["return r;"]))
         print(f"{ret} wrap_{name}({head}) {{ {body} }}\n")
-    assert len(seen) == len(set(re.findall(r'= "((?:FPDF|FORM_)\w+)"', source))), "a declaration was not understood"
+    assert len(seen) == len(set(re.findall(r'= "((?:FPDF|FORM_)\w+|atan2f)"', source))), "a declaration was not understood"
 
 
 main()

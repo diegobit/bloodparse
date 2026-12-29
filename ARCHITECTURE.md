@@ -1,7 +1,7 @@
 # How bloodparse is built
 
-A parse is a chain of steps, each of which hands plain values to the next. PDFium reads PDFs, behind one layer, and
-[a reader of our own](#our-own-pdf-reader) can take its place for the text of most pages. Most files are ports: the comment at the top of each says what it does and which Rust file it comes from.
+A parse is a chain of steps, each of which hands plain values to the next. [A reader of our own](#our-own-pdf-reader)
+reads the text of most PDFs, and PDFium, behind one layer, the rest and all pictures of pages. Most files are ports: the comment at the top of each says what it does and which Rust file it comes from.
 
 The library is in `src`, and its package, which other Blood projects can use, is the whole repository.
 `program` has the command line program and
@@ -88,14 +88,16 @@ When you change this:
 - `DAMAGED_EXIT` in `program/commands.blood` is the exit code for a file that was read with warnings.
 
 ## Our own PDF reader
-`src/reader` reads a page's text without PDFium. It is an experiment: only `--pdf-reader auto` and `--pdf-reader blood` use it.
+`src/reader` reads a page's text without PDFium. `--pdf-reader auto`, the default, and `--pdf-reader blood` use it, and
+`--pdf-reader pdfium` doesn't. In WebAssembly `pdfium` stays the default for now.
 It gives exactly what PDFium gives, to the last bit of each number, and refuses a page that it doesn't understand in full. So
-nothing after it has to know which of the two read a page. There is one exception: with `--extract-text-metadata`, the last digits of
-`rotation` of slanted text can differ, natively and in WebAssembly, as the C library that PDFium uses rounds `atan2f` otherwise.
+nothing after it has to know which of the two read a page. PDFium takes the angle of slanted text from `atan2f` of the C library, and those round the last
+digit in different ways, which can change the order of the text. `system_angle.blood` finds out which way this machine's goes, by asking it for some angles, and
+does the same. If it is none of the known ways, as on a Mac, slanted text and text that runs to the left are left to PDFium.
 
 1. `own_parse.blood` goes through the pages that are asked for, and `own_reader.blood` reads one: an `OwnDocument` doesn't
    change once it is open, and each `OwnWorker` keeps what it reads to itself, so that a page gives the same whatever was read
-   before. So from 8 pages on, up to 8 workers read in tasks, 4 pages at a time. A `ParseSession` keeps the open
+   before. So from 8 pages on, two workers read in tasks, 4 pages at a time. More would be faster, but take more memory than PDFium. A `ParseSession` keeps the open
    file (`OwnFile`) for its next batch, unless the file was changed since. `pdf_file.blood` finds the objects by the file's table of contents and unpacks what it needs.
 2. `page_commands.blood` runs the commands of a page and notes what they draw: text with its font and place, paths and pictures.
    Nothing is painted.
@@ -110,7 +112,7 @@ nothing after it has to know which of the two read a page. There is one exceptio
 Whatever isn't understood is a `Refusal` (`reader_types.blood` lists the reasons), never a guess. A refusal costs only time, but a
 wrong result without notice is the worst that can happen here. Refused are:
 
-- the whole file, if it is damaged, encrypted in a way or with a password that PDFium doesn't open, or larger than 1 GB (with `auto` 256 MB, as our reader holds the file in memory), or if a database of glyph shapes is in use
+- the whole file, if it is damaged, encrypted in a way or with a password that PDFium doesn't open, or larger than 1 GB. As our reader holds the file in memory, `auto` doesn't even open one of more than 8 MB (`MOST_SHARED_FILE_BYTES`), or of more than 256 MB if its bytes are in memory anyway, or if a database of glyph shapes is in use
 - a page with vertical text, or with fonts that rely on ready-made maps for Chinese, Japanese and Korean
 - a page with a font that isn't in the file, if it isn't sure which font of PDFium or of this machine stands in for it
 - on a Mac, a page whose text would depend on whether Apple's CoreGraphics can open one of its Type 1 fonts, which can't be known here:
@@ -155,7 +157,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | The command line | `program/main.blood`, `program/commands.blood`, `program/arguments.blood`, `batch_output.blood`, `program/batch_jobs.blood` for `--jobs` |
 | Opening a PDF with PDFium | `pdf_input.blood`, `pdf_page.blood`, `page.blood`, `page_tree.blood`. `pdf_save.blood` and `acroform_repair.blood` make copies in memory of files that are encrypted or whose form is broken |
 | Our own PDF reader | `own_parse.blood` and `own_reader.blood` run it. `program/page_order_dump.blood` checks that the order of the pages doesn't matter. `pdf_file.blood` finds the objects and pages of a file, with `pdf_objects.blood` for values, `long_dictionaries.blood` for those with thousands of names, `pdf_streams.blood` for packed streams and `decryption.blood` for encrypted files, `page_commands.blood` runs a page's commands, with `page_forms.blood`, `inline_images.blood`, `inline_fax.blood`, `drawn_paths.blood`, `drawn_colors.blood`, and its table `cmyk_colors.blood`. `shadings.blood` says which shadings PDFium draws, and `mesh_shading.blood` how large those are whose colours lie on a mesh. `file_spaces.blood` has the colour spaces that a file describes, with `color_functions.blood` for inks and `icc_profiles.blood`, which makes sRGB of the colours of a profile as Little CMS does in PDFium. `document_fonts.blood` opens the fonts, and `reader_types.blood` has what goes from one to the next |
-| Text of our own PDF reader | `text_page.blood` puts the characters of a page in PDFium's order, with `letter_tables.blood` for what a letter is, the table `letter_ways.blood` for right-to-left text and `content_marks.blood` for what marked content says it stands for. `own_letters.blood` has what the layout asks about letters |
+| Text of our own PDF reader | `text_page.blood` puts the characters of a page in PDFium's order, with `letter_tables.blood` for what a letter is, the table `letter_ways.blood` for right-to-left text and `content_marks.blood` for what marked content says it stands for. `own_letters.blood` has what the layout asks about letters, and `system_angle.blood` gives angles as the C library does |
 | Fonts of our own PDF reader | `font_program.blood` reads a font that a PDF brings along, with `type1_program.blood`, `cff_program.blood`, `charstrings.blood`, `truetype_program.blood`, `sfnt_maps.blood` and the table `font_names.blood`. `simple_fonts.blood` has fonts with one byte per code, with `font_encodings.blood` and its table `encoding_tables.blood`, `two_byte_fonts.blood` those with two, with the lists of Chinese, Japanese and Korean characters in `asian_letters.blood`, and `type3_fonts.blood` those drawn by commands. `to_unicode.blood` reads their maps to characters. `font_values.blood` refuses a font with values of other kinds than they should be, which PDFium takes for something here and not there. `program/fonts_dump.blood` says what was found, and `program/font_answers.blood` whether PDFium answers the same |
 | What our reader finds besides text | `own_page.blood` says which of PDFium's calls a parse makes and what answers them here, with the page's place on screen and its form fields. `own_document.blood` has labels and the document's facts, `own_outline.blood` bookmarks, `own_links.blood` links, `own_tags.blood` the structure of tagged files, `own_drawn.blood` lines and pictures, `own_complexity.blood` whether a page needs OCR. `value_rules.blood` and `value_trees.blood` take values and lists as PDFium does. `program/page_facts_dump.blood` and `program/drawn_by_pdfium.blood` compare all that with PDFium |
 | Fonts that a PDF only names | `standard_font_use.blood` finds the font that PDFium takes instead. One that is installed on this machine, such as Arial, is found and read by `installed_fonts.blood`. One of PDFium's own is given by `built_in_font.blood` as if it were in the PDF, from the names, widths and boxes in `standard_fonts.blood`. Where it isn't sure which PDFium takes, the page is left to it |

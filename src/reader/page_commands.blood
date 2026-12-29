@@ -163,7 +163,12 @@ priv struct ContentMark {
     has_number: bool = false
     /// As in `TextRun.mark`.
     mark: u32 = 0
+    /// How many are open, this one included.
+    depth: u32 = 0
 }
+
+/// PDFium leaves some out when more are open, which happens where a program forgets to end them.
+priv const MOST_MARKS_IN_EACH_OTHER: u32 = 256
 
 /// What a graphics state of the file sets.
 @derive(Copy)
@@ -1246,8 +1251,8 @@ priv fn Drawing.add_mark(mut w: Drawing, mut f: PdfFile, raw: PdfValue, dict: Pd
 
 /// The outermost number of a marked content counts, as in PDFium.
 priv fn Drawing.push_mark(mut w: Drawing, outer: ContentMark, number: Option<i32>, mark: u32) fails { Refusal } {
-    if w.marks.len() >= DEEPEST_STATE || w.page.marks.len() >= MOST_CODES { fail .TooLarge }
-    let inner = ContentMark { mark, ..outer }
+    if outer.depth >= MOST_MARKS_IN_EACH_OTHER || w.marks.len() >= DEEPEST_STATE || w.page.marks.len() >= MOST_CODES { fail .TooLarge }
+    let inner = ContentMark { mark, depth: outer.depth + 1, ..outer }
     if number is .Some(n) && !outer.has_number {
         inner.mcid = n
         inner.has_number = true

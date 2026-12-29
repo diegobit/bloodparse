@@ -225,7 +225,7 @@ for (const name of ["jpeg_color.jpg", "gif_plain.gif", "svg_shapes.svg"]) {
 }
 
 test("the reader of PDFs", async () => {
-  assert.equal(new LiteParse().getConfig().pdfReader, "pdfium");
+  assert.equal(new LiteParse().getConfig().pdfReader, "auto");
   assert.throws(() => new LiteParse({ pdfReader: "mupdf" }), /^Error: invalid pdfReader: mupdf \(expected 'pdfium', 'auto', or 'blood'\)$/);
   const read = (pdfReader, name, options) => new LiteParse({ ...QUIET, includeComplexity: true, pdfReader, ...options }).parse(pdf(name));
   // our own reader reads the first without PDFium, and leaves the page of the second to it

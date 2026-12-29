@@ -6,11 +6,13 @@ namespace bloodparse;
 priv const MOST_SPAN_LETTERS: u64 = 1_000_000
 
 /// The letters of a page with the facts of their runs and fonts. `view` is that of the page as it is laid out.
-fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letters: PageLetters, view: Matrix) -> OwnLetters fails { Refusal } {
+fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letters: PageLetters, view: Matrix) -> OwnLetters needs { SystemAngle } fails { Refusal } {
     let out = OwnLetters { letters: move letters }
     // the place of each font of the document in `out.fonts`, once it has one
     let places: Vec<Option<u64>> = Vec.filled(d.fonts.len(), .None)
     out.runs.reserve(drawn.runs.len())
+    // the form of the run before and its direction, as most runs are of the same
+    let last_form: (Option<u64>, f32) = (.None, 0.0)
     for run in drawn.runs {
         // a white line behind white text is no underline, so a wrong colour could change more than itself
         if run.fill is .Unknown || run.stroke is .Unknown { fail .Color }
@@ -21,8 +23,9 @@ fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letter
             out.fonts.len() - 1
         }
         let form = drawn.forms[run.form.to_u64()].matrix
+        if last_form.0 != .Some(run.form.to_u64()) { last_form = (.Some(run.form.to_u64()), writing_angle(form)?) }
         let matrix = matrix_after(run.matrix, form)
-        out.runs.push(RunFacts { meta: run_meta(run, matrix, out.fonts[at], at, d.facts[f]), matrix, angle: writing_angle(matrix), form })
+        out.runs.push(RunFacts { meta: run_meta(run, matrix, out.fonts[at], at, d.facts[f]), matrix, angle: writing_angle(matrix)?, form, form_angle: last_form.1 })
     }
     d.find_widths(mut out, places)?
     d.look_up_glyphs(drawn, mut out, places)?
@@ -71,11 +74,11 @@ priv fn DocumentFonts.find_widths(mut d: DocumentFonts, mut out: OwnLetters, pla
     }
 }
 
-/// PDFium's `FPDFText_GetCharAngle`. Its last digit depends on the C library that PDFium runs with: some round it wrongly.
-priv fn writing_angle(m: Matrix) -> f32 {
+/// PDFium's `FPDFText_GetCharAngle`.
+fn writing_angle(m: Matrix) -> f32 needs { SystemAngle } fails { Refusal } {
     // the zero keeps its sign
     if m.c == 0.0 && m.a > 0.0 { return m.c }
-    let angle = std.f32.atan2(m.c, m.a)
+    let .Some(angle) = SystemAngle.atan2(m.c, m.a) else { fail .TextOrder }
     if angle < 0.0 { 2.0 * std.f32.PI + angle } else { angle }
 }
 

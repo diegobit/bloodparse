@@ -100,7 +100,7 @@ As in LiteParse, this engine is used once both are there, and so is the table mo
 that has the page's picture (`file`, a PNG) and `language`, and answers with JSON.
 `--ocr-server-header "Name: Value"`, `--ocr-language`, `--num-workers` and
 `--dpi` work as in LiteParse. A request that fails is sent up to 10 times, which can take over a minute.
-`--num-workers` also limits how many pages are laid out at once, and read at once with `--pdf-reader auto`, without OCR too.
+`--num-workers` also limits how many pages are laid out at once, and read at once by bloodparse's own reader (two at most), without OCR too.
 
 **Don't use an `https` server for documents that matter.** Such requests go through the TLS package that comes with
 Blood, whose authors call it unaudited and tell people not to use it in production. A flaw in it could let someone on
@@ -147,14 +147,15 @@ so read it first. A `.bin` file runs as it is. An `.onnx` file needs [ONNX Runti
 program runs what is in that file, so only name a model in a folder you trust. If the model can't be used, a warning says so and the tables are found without it.
 Without this option, the model of an installed ocria-nano is used.
 
-`--pdf-reader auto` reads PDFs with bloodparse's own reader instead of PDFium. It is new and an experiment, and PDFium stays the default.
-The output is meant to be the same: a page that our reader doesn't understand in full goes to PDFium. One thing can differ: with
-`--extract-text-metadata`, the last digits of `rotation` of slanted text, such as 11.0000515 for 11.000052. `--pdf-reader blood` reads no
-page with PDFium, and stops with an error that says which page or option needs it, and why. `parse`, `batch-parse` and `is-complex` have the option.
+The text of PDFs is read by bloodparse's own reader, which is `--pdf-reader auto`, the default. The output is meant to be the same
+as with PDFium: a page that our reader doesn't understand in full goes to PDFium. `--pdf-reader pdfium` reads every page with PDFium. If the two ever
+give something else, that is a bug, so please report it. `--pdf-reader blood` reads no page with PDFium, and stops with an error that says which page or option needs it, and why. `parse`, `batch-parse` and `is-complex` have the option.
 
 Some things still need PDFium: the pictures for OCR, screenshots and table models, and the options for form fields,
 annotations, image files and most other extras. With `auto`, PDFium does all that. `blood` refuses it, but for the pictures for OCR, which
-PDFium draws there too. Our reader holds the whole file in memory, up to 256 MB with `auto` and 1 GB with `blood`. PDFium doesn't. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
+PDFium draws there too. Our reader holds the whole file in memory, and PDFium doesn't. So `auto` leaves files of more than 8 MB to PDFium, or of more than 256 MB if
+their bytes are in memory anyway, as when they come from stdin. `blood` takes up to 1 GB. Most smaller files take less memory than with PDFium, but a few pages
+with very many characters or lines take more, up to 18 MB in our tests. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
 looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with vertical text.
 
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in

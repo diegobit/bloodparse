@@ -142,7 +142,8 @@ class LiteParse:
             preserve_very_small_text: Whether to preserve very small text
             password: Password for encrypted/protected documents
             quiet: Suppress progress output
-            num_workers: Number of concurrent OCR workers (default: CPU cores - 1)
+            num_workers: How many pages OCR reads, and the layout works on, at once
+                (default: CPU cores - 1). Our own PDF reader takes two at most
             extract_links: Render hyperlink annotations as ``[text](url)`` in
                 markdown output (default: True). Set False for plain anchor text.
             keep_headers_footers: Keep running headers/footers in markdown
@@ -226,12 +227,12 @@ class LiteParse:
                 ``"libreoffice"`` always does, as LiteParse. Default ``"auto"``.
             include_hidden_cells: Also read hidden sheets, rows and columns of
                 Excel files, hidden text of Word files, and hidden slides. Default False.
-            pdf_reader: What reads the text of PDFs, an experiment. ``"auto"``
+            pdf_reader: What reads the text of PDFs. ``"auto"``
                 uses bloodparse's own reader for the pages that it understands
                 in full, and PDFium for the others and for pictures of pages.
                 ``"blood"`` fails on what needs PDFium, but for the pictures
                 that OCR reads. The result is meant to be the same with each.
-                Default ``"pdfium"``.
+                Default ``"auto"``.
             pool_size: Route :meth:`parse` through a pool of this many
                 persistent worker processes instead of starting one each time.
                 Call :meth:`close` (or use ``with``) to shut workers down.

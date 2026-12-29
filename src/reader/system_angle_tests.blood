@@ -1,0 +1,55 @@
+namespace bloodparse;
+
+/// Whether the C library here is one whose way isn't known. Then our reader alone refuses slanted text.
+fn has_unknown_angles() -> bool needs { Pdfium } { system_angle_way() == .Unknown }
+
+test "one of the known ways gives the angles of the C library" {
+    provide { Pdfium } {
+        let way = system_angle_way()
+        if way == .Unknown {
+            // only Apple's, which never says more than pi, may be unknown
+            assert Pdfium.atan2(0.0, -1.0).to_bits() == 0x40490FDA
+            // upright text is still read, so its angle has to be the known one
+            assert Pdfium.atan2(1.0, 0.0).to_bits() == 0x3FC90FDB && Pdfium.atan2(-1.0, 0.0).to_bits() == 0xBFC90FDB
+            return
+        }
+        for i in 0..200000u32 {
+            let (y, x) = ((i % 1009).to_f32() / 1009.0 - 0.5, (i % 4001).to_f32() / 700.0 - 2.0)
+            assert Pdfium.atan2(y, x).to_bits() == way.atan2(y, x).to_bits()
+        }
+        let seed: u64 = 7
+        for _ in 0..300000u32 {
+            // any two numbers of all sizes, by their bits
+            seed = (seed * 48271) % 2147483647
+            let y = std.f32.from_bits(((seed ^ (seed << 13)) & 0xFFFFFFFF).to_u32())
+            seed = (seed * 48271) % 2147483647
+            let x = std.f32.from_bits(((seed ^ (seed << 13)) & 0xFFFFFFFF).to_u32())
+            if y.is_nan() || x.is_nan() || y.is_infinite() || x.is_infinite() { continue }
+            assert Pdfium.atan2(y, x).to_bits() == way.atan2(y, x).to_bits()
+        }
+        for y in [0.0f32, -0.0, 1.0, -1.0, 1e-30, -1e30, 3e-42, 0.4375, 2.4375] {
+            for x in [0.0f32, -0.0, 1.0, -1.0, 1e-30, -1e30, 3e-42, 1.0000001] {
+                assert Pdfium.atan2(y, x).to_bits() == way.atan2(y, x).to_bits()
+            }
+        }
+    }
+}
+
+test "the ways of the C libraries differ in the last digit" {
+    // as glibc 2.39 and musl give them
+    assert AngleWay.Fdlibm.atan2(0.264, 0.877).to_bits() == 0x3E95B531
+    assert AngleWay.Fdlibm.atan2(191551.34, -0.0050671324).to_bits() == 1070141402
+    assert AngleWay.Short.atan2(0.152, 0.762).to_bits() == 0x3E499DBA
+    // so upright that musl leaves the rest out
+    assert AngleWay.Short.atan2(-0.7, -6.239861072288022e-9).to_bits() == 0xBFC90FDB
+    assert AngleWay.Exact.atan2(0.264, 0.877).to_bits() == 0x3E95B532
+}
+
+test "an angle that can't be known is refused" {
+    provide { SystemAngle.Of(.Unknown) } {
+        assert SystemAngle.atan2(0.3, 0.7).is_none()
+        assert SystemAngle.atan2(1.0, 0.0) == .Some(std.f32.PI / 2.0) && SystemAngle.atan2(0.0, 2.0) == .Some(0.0)
+        assert SystemAngle.atan2(0.0, -2.0).is_none() && SystemAngle.atan2(-0.0, -0.0).is_none()
+    }
+    provide { SystemAngle.Of(.Fdlibm) } { assert SystemAngle.atan2(std.f32.NAN, 1.0).is_none() }
+}

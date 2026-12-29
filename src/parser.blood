@@ -212,7 +212,8 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
     let own_pages: Vec<ExtractedPage> = []
     let own_complexity: Vec<PageComplexity> = []
     let own_bookmarks: Vec<Bookmark> = []
-    let own = own_parts(input, repaired, config, for_model, targets, max_pages, mut open)?
+    // a page that is lost has nothing in the rebuilt file, and that isn't the same as an empty one
+    let own = own_parts(input, repaired || !lost.is_empty(), config, for_model, targets, max_pages, mut open)?
     if !open.keep_own && open.own.take() is .Some(.Ok(f)) { own_bookmarks = f.bookmarks }
     if move own is .Some(o) {
         if o.left.is_empty() {
@@ -556,7 +557,7 @@ priv fn ReadPages.add_own_pages(mut r: ReadPages, move pages: Vec<ExtractedPage>
 
 /// What our own reader finds, `.None` if the file is damaged or something is asked for that needs PDFium. That is an error if
 /// the configuration wants no other reader. What it opened stays in `open`.
-priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, targets: Option<Set<u32>>, max_pages: u64, mut open: OpenDocument) -> Option<OwnParts> needs { GlyphShapes, std.tasks.Tasks, std.sys.Fs } fails { ParseError } {
+priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, targets: Option<Set<u32>>, max_pages: u64, mut open: OpenDocument) -> Option<OwnParts> needs { Pdfium, GlyphShapes, std.tasks.Tasks, std.sys.Fs } fails { ParseError } {
     if config.pdf_reader == .Pdfium { return .None }
     let is_only = config.pdf_reader == .Blood
     let lacks = own_reader_lacks(PageOptions.from_config(config), config)
@@ -568,7 +569,8 @@ priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_
         if is_only { fail .Config("$what needs PDFium, so pdf_reader can't be blood") }
         return .None
     }
-    if input.len() > (if is_only { MOST_OWN_BYTES } else { MOST_SHARED_BYTES }) {
+    let most = if is_only { MOST_OWN_BYTES } else if input is .File(_) { MOST_SHARED_FILE_BYTES } else { MOST_SHARED_BYTES }
+    if input.len() > most {
         if is_only { fail .Other("bloodparse's own PDF reader can't read this file: it is larger than 1 GB") }
         return .None
     }
@@ -589,7 +591,7 @@ priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_
     }
     match open.own {
         .Some(.Ok(f)) => {
-            let parts = f.read_parts(input, config, targets, max_pages, is_only)
+            let parts = provide { SystemAngle.Of(system_angle_way()) } { f.read_parts(input, config, targets, max_pages, is_only) }
             if is_only && !parts.left.is_empty() {
                 let (number, why) = parts.left[0]
                 fail .Other("bloodparse's own PDF reader can't read page $number: ${why.message()}")

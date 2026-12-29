@@ -63,7 +63,7 @@ _DEFAULTS: Dict[str, Any] = {
     "svg_linked_pictures": False,
     "office_reader": "auto",
     "include_hidden_cells": False,
-    "pdf_reader": "pdfium",
+    "pdf_reader": "auto",
 }
 
 

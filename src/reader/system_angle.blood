@@ -1,0 +1,155 @@
+/// The angle of a direction, with the last digit that PDFium gives it. PDFium asks the C library of the computer, and most round
+/// some angles wrongly, each in its own way. The words of a page that is written in many directions are sorted by these angles, so
+/// the last digit can decide what stands on one line. Here are the ways that are known. A test at the start finds the one that
+/// the C library has, so that the tasks that read pages needn't call it. Where none fits, as on a Mac,
+/// slanted text is PDFium's, and text that runs to the left.
+namespace bloodparse;
+
+/// How `atan2f` is computed.
+@derive(Copy, Eq, Show)
+pub enum AngleWay {
+    /// Rounded rightly: glibc from 2.41 on.
+    Exact
+    /// Sun's fdlibm in 32 bits: glibc before that.
+    Fdlibm
+    /// The same with a shorter sum: musl, which the WebAssembly module has.
+    Short
+    Unknown
+}
+
+pub shareable service SystemAngle {
+    /// `atan2f(y, x)`, `.None` if it isn't known what the C library would give.
+    fn atan2(y: f32, x: f32) -> Option<f32>;
+}
+
+pub layer SystemAngle.Of(way: AngleWay): SystemAngle {
+    fn atan2(y: f32, x: f32) -> Option<f32> {
+        // upright or level text is the same in every way, but where it runs to the left: Apple's library gives a little less than pi
+        let is_sure = way != .Unknown || (x == 0.0 && y != 0.0) || (y == 0.0 && x > 0.0)
+        if !is_sure || y.is_nan() || x.is_nan() || y.is_infinite() || x.is_infinite() { return .None }
+        .Some(way.atan2(y, x))
+    }
+}
+
+/// The way that gives what the C library gives for angles all around.
+pub fn system_angle_way() -> AngleWay needs { Pdfium } {
+    let samples = angle_samples()
+    for way in [AngleWay.Fdlibm, .Exact, .Short] {
+        let same = samples.all { p => Pdfium.atan2(p.0, p.1).to_bits() == way.atan2(p.0, p.1).to_bits() }
+        if same { return way }
+    }
+    .Unknown
+}
+
+/// Directions of every size of angle, enough of them that no two ways agree on all.
+priv fn angle_samples() -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let seed: u32 = 1
+    for i in 0..600u32 {
+        // the generator of Park and Miller
+        seed = ((seed.to_u64() * 48271) % 2147483647).to_u32()
+        let y = (seed % 20001).to_f32() / 10000.0 - 1.0
+        seed = ((seed.to_u64() * 48271) % 2147483647).to_u32()
+        let x = (seed % 20001).to_f32() / 10000.0 - 1.0
+        // also nearly level and nearly upright ones
+        out.push(match i % 4 { 0 => (y * 0.01, x), 1 => (y, x * 0.01), _ => (y, x) })
+    }
+    // all but upright or level, where each has a limit from which the rest doesn't count
+    let small: f32 = 1.0
+    for i in 0..40u32 {
+        small *= 0.5
+        for k in 0..5u32 {
+            let part = small * (1.0 + (i * 5 + k).to_f32() / 200.0)
+            out.push((0.7, part))
+            out.push((-0.7, -part))
+            out.push((part, -0.7))
+            out.push((part, 0.7))
+        }
+    }
+    out.push((191551.34, -0.0050671324))
+    out.push((0.0, -1.0))
+    out.push((-0.0, -1.0))
+    out
+}
+
+fn AngleWay.atan2(way: AngleWay, y: f32, x: f32) -> f32 {
+    if way == .Exact || way == .Unknown { return std.f32.atan2(y, x) }
+    let is_left = x.to_bits() >> 31 == 1
+    let is_down = y.to_bits() >> 31 == 1
+    if x == 1.0 && way == .Fdlibm { return atan(way, y) }
+    if y == 0.0 { return if !is_left { y } else if is_down { -ANGLE_PI } else { ANGLE_PI } }
+    if x == 0.0 { return if is_down { -ANGLE_HALF_PI } else { ANGLE_HALF_PI } }
+    // how many times larger one is than the other, as a power of 2
+    let k = y.abs().to_bits().to_i32() - x.abs().to_bits().to_i32()
+    let far: i32 = 26 << 23
+    if way == .Fdlibm {
+        k = k >> 23
+        far = 60
+    }
+    if way == .Short && k > far { return if is_down { -ANGLE_HALF_PI } else { ANGLE_HALF_PI } }
+    let z: f32 = if k > far { ANGLE_HALF_PI } else if is_left && k < -far { 0.0 } else { atan(way, (y / x).abs()) }
+    match (is_left, is_down) {
+        (false, false) => z
+        (false, true) => -z
+        (true, false) => ANGLE_PI - (z - ANGLE_PI_REST)
+        (true, true) => (z - ANGLE_PI_REST) - ANGLE_PI
+    }
+}
+
+priv const ANGLE_PI: f32 = 3.1415927410
+priv const ANGLE_HALF_PI: f32 = 1.5707963705
+/// What pi has more than `ANGLE_PI`.
+priv const ANGLE_PI_REST: f32 = -8.7422776573e-08
+
+/// The arc tangents of 0.5, 1, 1.5 and infinity, and what they have more than that.
+priv const ATAN_HIGH: [f32; 4] = [4.6364760399e-01, 7.8539812565e-01, 9.8279368877e-01, 1.5707962513e+00]
+priv const ATAN_LOW: [f32; 4] = [5.0121582440e-09, 3.7748947079e-08, 3.4473217170e-08, 7.5497894159e-08]
+priv const LONG_SUM: [f32; 11] = [
+    3.3333334327e-01, -2.0000000298e-01, 1.4285714924e-01, -1.1111110449e-01, 9.0908870101e-02, -7.6918758452e-02
+    6.6610731184e-02, -5.8335702866e-02, 4.9768779427e-02, -3.6531571299e-02, 1.6285819933e-02
+]
+priv const SHORT_SUM: [f32; 5] = [3.3333328366e-01, -1.9999158382e-01, 1.4253635705e-01, -1.0648017377e-01, 6.1687607318e-02]
+
+/// `atanf`, step by step as fdlibm has it: another order of the sums rounds otherwise.
+priv fn atan(way: AngleWay, given: f32) -> f32 {
+    let is_long = way == .Fdlibm
+    let size = given.abs().to_bits()
+    if size >= (if is_long { 0x4C000000u32 } else { 0x4C800000 }) {
+        let most = if is_long { ATAN_HIGH[3] + ATAN_LOW[3] } else { ATAN_HIGH[3] }
+        return if given < 0.0 { -most } else { most }
+    }
+    if size < (if is_long { 0x31000000u32 } else { 0x39800000 }) { return given }
+    let part: Option<u64> = .None
+    let x = given
+    if size >= 0x3EE00000 {
+        let a = given.abs()
+        if size < 0x3F300000 {
+            part = .Some(0)
+            x = (2.0 * a - 1.0) / (2.0 + a)
+        } else if size < 0x3F980000 {
+            part = .Some(1)
+            x = (a - 1.0) / (a + 1.0)
+        } else if size < 0x401C0000 {
+            part = .Some(2)
+            x = (a - 1.5) / (1.0 + 1.5 * a)
+        } else {
+            part = .Some(3)
+            x = -1.0 / a
+        }
+    }
+    let z = x * x
+    let w = z * z
+    let (even, odd) = (0f32, 0f32)
+    if is_long {
+        let t = LONG_SUM
+        even = z * (t[0] + w * (t[2] + w * (t[4] + w * (t[6] + w * (t[8] + w * t[10])))))
+        odd = w * (t[1] + w * (t[3] + w * (t[5] + w * (t[7] + w * t[9]))))
+    } else {
+        let t = SHORT_SUM
+        even = z * (t[0] + w * (t[2] + w * t[4]))
+        odd = w * (t[1] + w * t[3])
+    }
+    let .Some(p) = part else { return x - x * (even + odd) }
+    let angle = ATAN_HIGH[p] - ((x * (even + odd) - ATAN_LOW[p]) - x)
+    if given < 0.0 { -angle } else { angle }
+}

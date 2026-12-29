@@ -412,12 +412,12 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
 - [ ] Less OCR for pages where only a few characters have no meaning, such as the apostrophes of one font. The whole page is read again for
       those: on arXiv 2005.14165, two such pages take 1.9 and 1.2 s by themselves, and most with a chart 0.2 s. Painting over the lines that are fine would
       do, if what is read of the others gets no worse
-- [ ] Our own PDF reader, in place of PDFium for the text (`--pdf-reader auto`, [ARCHITECTURE.md](ARCHITECTURE.md#our-own-pdf-reader)). An
-      experiment, and off by default. Of 34,505 pages from the tests of PDF programs, contracts and other collections, it read 33,970,
+- [ ] Our own PDF reader, in place of PDFium for the text (`--pdf-reader`, [ARCHITECTURE.md](ARCHITECTURE.md#our-own-pdf-reader)). On
+      by default (`auto`), but in WebAssembly. Of 34,505 pages from the tests of PDF programs, contracts and other collections, it read 33,970,
       with the same characters as PDFium on every one, and left the others to PDFium (`scripts/compare_readers.py`)
   - [x] Text, also from right to left, with the fonts in the file, those that PDFium has itself and those of the machine, links,
         bookmarks, tags, lines, places of pictures, colours with a profile, encrypted files, and whether a page needs OCR
-  - [x] Several pages at once, on all cores or `--num-workers`, from 8 pages on
+  - [x] Two pages at once, or one with `--num-workers 1`, from 8 pages on
   - [ ] Vertical text, ready-made maps for Chinese, Japanese and Korean
   - [ ] Form fields, annotations and the other extras, image files
   - [ ] Pictures of pages, for OCR and screenshots

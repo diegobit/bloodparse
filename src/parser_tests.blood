@@ -453,6 +453,7 @@ test "our own reader finds what PDFium finds" {
         for name in names {
             let data = fixture(name)?
             for c in move configs_for_readers() {
+                c.pdf_reader = .Pdfium
                 let expected = all_found(data, c)
                 c.pdf_reader = .Auto
                 // not in the message of a failure, as it is long
@@ -462,7 +463,7 @@ test "our own reader finds what PDFium finds" {
                 let own = all_found(data, c)
                 // whether an annotation shows text is only asked for the signals
                 let is_left = name == LEFT_TO_PDFIUM || (name == "annotation_text" && c.include_complexity)
-                let is_right = if is_left { own.starts_with(OWN_READER_REFUSES) } else { own == expected }
+                let is_right = if is_left { own.starts_with(OWN_READER_REFUSES) } else { own == expected || (has_unknown_angles() && own.starts_with(OWN_READER_REFUSES)) }
                 assert "$name $is_right" == "$name true"
             }
         }
@@ -474,13 +475,13 @@ test "with OCR on, our own reader finds what PDFium finds" {
         // the scan needs OCR, and the others don't
         for name in ["receipt_scan", "diagonal_column", "sample"] {
             let data = fixture(name)?
-            let c = LiteParseConfig { quiet: true, include_complexity: true }
+            let c = LiteParseConfig { quiet: true, include_complexity: true, pdf_reader: .Pdfium }
             let expected = all_found(data, c)
             c.pdf_reader = .Auto
             assert "$name ${all_found(data, c) == expected}" == "$name true"
             c.pdf_reader = .Blood
             let own = all_found(data, c)
-            assert "$name ${own == expected}" == "$name true"
+            assert "$name ${own == expected || (has_unknown_angles() && own.starts_with(OWN_READER_REFUSES))}" == "$name true"
         }
     }
 }
@@ -489,12 +490,14 @@ test "both readers give the same signals" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         for name in ["complexity/ocr_signals_1", "complexity/ocr_signals_2", "complexity/ocr_signals_3", "complexity/ocr_signals_4", "complexity/ocr_signals_5", "complexity/ocr_signals_6", "pdf/receipt_scan", "pdf/sample"] {
             let data = std.sys.Fs.read("fixtures/$name.pdf")?
-            let expected = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true })?, false)
+            let expected = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Pdfium })?, false)
             let own = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Auto })?, false)
             assert "$name ${own == expected}" == "$name true"
             // right-to-left text, and a colour with a profile
             if name == "complexity/ocr_signals_2" || name == "pdf/sample" { continue }
-            let alone = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Blood })?, false)
+            let read = try document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Blood })
+            if has_unknown_angles() && read is .Err(e) && e.message().contains(Refusal.TextOrder.message()) { continue }
+            let alone = format_complexity(read?, false)
             assert "$name ${alone == expected}" == "$name true"
         }
     }
@@ -513,7 +516,7 @@ test "clusters of marked content are left to PDFium, and other texts of it are n
         ]
         for c in cases {
             let data = one_page_pdf("Helvetica", c.0)
-            let expected = all_found(data, plain())
+            let expected = all_found(data, LiteParseConfig { pdf_reader: .Pdfium, ..plain() })
             assert "${c.0} ${all_found(data, LiteParseConfig { pdf_reader: .Auto, ..plain() }) == expected}" == "${c.0} true"
             let own = all_found(data, LiteParseConfig { pdf_reader: .Blood, ..plain() })
             assert "${c.0} ${own.starts_with(OWN_READER_REFUSES)}" == "${c.0} ${c.1}"
@@ -537,10 +540,10 @@ test "fonts that macOS numbered anew read the same with our own reader" {
             "<< /Type /FontDescriptor /FontName /ABCDEF+Tiny /Flags 4 /FontBBox [0 0 600 700] /ItalicAngle 0 /Ascent 700 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 8 0 R >>"
             "<< /Length ${program.len() + 1} /Filter /ASCIIHexDecode >>\nstream\n$program>\nendstream"
         ])
-        let expected = parse_bytes(data, plain())?
+        let expected = parse_bytes(data, LiteParseConfig { pdf_reader: .Pdfium, ..plain() })?
         assert expected.pages[0].text == "ffčř"
         for reader in [PdfReader.Auto, PdfReader.Blood] {
-            assert all_found(data, LiteParseConfig { pdf_reader: reader, ..plain() }) == all_found(data, plain())
+            assert all_found(data, LiteParseConfig { pdf_reader: reader, ..plain() }) == all_found(data, LiteParseConfig { pdf_reader: .Pdfium, ..plain() })
         }
     }
 }
@@ -565,7 +568,7 @@ test "with several workers our own reader finds the same, and names the first pa
         let data = pages_with_odd(41, [23, 40])
         let plain_pages = pages_with_odd(41, [])
         for format in [OutputFormat.Json, OutputFormat.Markdown] {
-            let c = LiteParseConfig { output_format: format, include_complexity: true, ..plain() }
+            let c = LiteParseConfig { output_format: format, include_complexity: true, pdf_reader: .Pdfium, ..plain() }
             let expected = all_found(data, c)
             let expected_plain = all_found(plain_pages, c)
             for workers in [1u64, 2, 3, 40] {
@@ -584,11 +587,46 @@ test "with several workers our own reader finds the same, and names the first pa
     }
 }
 
+test "more marks in each other than PDFium keeps are left to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown, PageDrawing.Unwatched } {
+        for (open, text) in [(255u64, "Said"), (256, "Some words")] {
+            let data = one_page_pdf("Helvetica", "${"/Artifact BMC ".repeat(open)}/Span << /ActualText (Said) >> BDC BT /F1 12 Tf 72 700 Td (Some words) Tj ET")
+            for reader in [PdfReader.Pdfium, PdfReader.Auto] {
+                assert std.text.trim(parse_bytes(data, LiteParseConfig { pdf_reader: reader, ..plain() })?.pages[0].text) == text
+            }
+            let own = all_found(data, LiteParseConfig { pdf_reader: .Blood, ..plain() })
+            assert own.starts_with(OWN_READER_REFUSES) == (open == 256)
+        }
+    }
+}
+
+/// Canon's scanners and WordPerfect write such names of programs.
+test "both readers keep zeros at the end of the document's facts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown, PageDrawing.Unwatched } {
+        let data = with_change(pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /D /P <4100> >>] >> >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            stream_of("BT /F1 12 Tf 72 700 Td (Some words) Tj ET")
+            "<< /Creator <4D616B657200> /Producer <00> >>"
+        ]), "/Root 1 0 R", "/Root 1 0 R /Info 6 0 R")
+        let expected = all_found(data, LiteParseConfig { pdf_reader: .Pdfium, ..plain() })
+        for reader in [PdfReader.Pdfium, PdfReader.Auto, PdfReader.Blood] {
+            let c = LiteParseConfig { pdf_reader: reader, ..plain() }
+            let r = parse_bytes(data, c)?
+            assert r.creator == .Some("Maker\u{0}") && r.producer == .Some("\u{0}")
+            assert r.pages[0].page_label == .Some("A\u{0}1")
+            assert all_found(data, c) == expected
+        }
+    }
+}
+
 /// The file is only in the memory of the test, where PDFium can't find it.
 test "a PDF with text needs no PDFium, also with OCR on" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
-        let data = fixture("diagonal_column")?
-        let c = LiteParseConfig { quiet: true, include_complexity: true }
+        let data = fixture("sample")?
+        let c = LiteParseConfig { quiet: true, include_complexity: true, pdf_reader: .Pdfium }
         let expected = format_json(parse_bytes(data, c)?, true)
         provide { std.sys.MemFs } {
             std.sys.Fs.write("only_in_memory.pdf", data)?

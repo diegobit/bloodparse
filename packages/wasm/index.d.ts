@@ -83,7 +83,7 @@ export interface LiteParseConfig {
   /** List each page's blocks: headings, paragraphs, tables and so on, with their boxes. Default false. */
   extractBlocks?: boolean | undefined;
   /**
-   * What reads the text of PDFs, an experiment. `auto` uses bloodparse's own reader for the pages that it understands in
+   * What reads the text of PDFs. `auto` uses bloodparse's own reader for the pages that it understands in
    * full, and PDFium for the others and for pictures of pages. `blood` fails on what needs PDFium, but for the pictures that
    * OCR reads. The result is meant to be the same with each. Default `pdfium`.
    */
