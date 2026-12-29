@@ -311,7 +311,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       fixed here. For 4 more pictures, JPEG inside TIFF, some pixels differ by 1. It runs in Chromium, on the page and in a
       worker (`scripts/check_wasm_browser.mjs`); other browsers were not tried. Left out: the engine ocria-nano with its
       table model, and SVG files. Small differences are listed in
-      [packages/wasm/README.md](packages/wasm/README.md). It isn't published
+      [packages/wasm/README.md](packages/wasm/README.md). It isn't published, and for a document over 1 MB
+      it asks for 128 MB of memory at once, as JavaScript looks for garbage each time it grows
 - [x] Faster plain text: characters, fonts and spaces are looked up less often, and what only Markdown, layout blocks and
       the reasons for OCR need is left out of a parse to plain text or JSON. On 11 PDFs (ten papers and Apple's 10-K of
       2024) plain text took 0.73 to 0.90 times as long as LiteParse, where it took 0.92 to 1.18 times before. For 57 of

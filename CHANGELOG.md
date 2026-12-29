@@ -58,6 +58,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
 
 ### Speed
+- The WebAssembly package reads documents that need much memory with up to a third less time in Node, and somewhat less in Chromium
 - On Linux the program starts about a millisecond sooner: PDFium is loaded only for files that need it. Small Office files take
   a bit more than half the time
 - On a Mac the program starts about 2 milliseconds sooner in the same way: small Office files take about 40% less time, and small PDFs

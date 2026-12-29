@@ -73,6 +73,13 @@ function encode(value) {
 }
 
 /**
+ * For a document over 1 MB the memory grows at once by this many pages of 64 KB: 128 MB. The module grows it by little as it
+ * needs more, and each time JavaScript looks for garbage. It would do that for each small document too if all began so.
+ */
+const FIRST_PAGES = 2048;
+const LARGE_DOCUMENT = 1e6;
+
+/**
  * One running copy of the module, with a memory of its own. Each parse has one, so that its memory is let go of after
  * it, a crash harms no other, and the same document always gives the same result: PDFium measures some text slightly
  * differently after it drew a page.
@@ -81,6 +88,8 @@ export class Instance {
   #exports;
   /** What the module gave during the request that is running. */
   #given = [];
+  /** It got its share for a large document. */
+  #hasGrown = false;
 
   static async start() {
     if (!compiled) throw new Error("the module isn't loaded: await init() first");
@@ -104,6 +113,14 @@ export class Instance {
 
   /** Carries out one request about `data`. Gives the answer, with the bytes of its pictures as `files`. */
   request(what, data) {
+    if (data.length > LARGE_DOCUMENT && !this.#hasGrown) {
+      this.#hasGrown = true;
+      try {
+        this.#exports.memory.grow(FIRST_PAGES);
+      } catch {
+        // where there isn't that much, it grows as needed
+      }
+    }
     const json = encode(withFloatBits(what));
     this.#given = [];
     try {
