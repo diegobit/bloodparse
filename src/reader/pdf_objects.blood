@@ -170,6 +170,13 @@ priv fn undotted_number(w: [u8], is_negative: bool) -> PdfValue {
     .Whole(if is_negative { -(sum.to_i64()) } else { sum.to_i64() })
 }
 
+/// Whether a long word is a whole number that doesn't fit 32 bits, wherever PDFium cuts it off.
+@cold
+priv fn is_huge_number(w: [u8]) -> bool {
+    let from: u64 = if w[0] == '-' || w[0] == '+' { 1 } else { 0 }
+    w[from] != '0' && !(w[from..].any { c => c < '0' || c > '9' })
+}
+
 /// The number as PDFium's `GetFloat`.
 fn PdfValue.as_float(v: PdfValue) -> Option<f32> {
     match v {
@@ -369,7 +376,8 @@ fn read_pdf_value(d: [u8], mut at: u64, mut s: ValueStore, refs: bool, depth: u6
     if PDF_BYTES[c] == 4 {
         let to = word_end(d, at)
         let w = d[at..to]
-        if to - at >= LONGEST_WORD { fail .Damaged }
+        // Macs write 309 digits for a box without bounds
+        if to - at >= LONGEST_WORD && !is_huge_number(w) { fail .Damaged }
         for b in w {
             if PDF_BYTES[b] != 4 { fail .Damaged }
         }

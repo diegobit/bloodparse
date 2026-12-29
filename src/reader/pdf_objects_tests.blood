@@ -59,6 +59,14 @@ test "numbers are PDFium's" {
     }
 }
 
+test "a whole number of any length is 0 if it is too large" {
+    let digits = "9".repeat(308)
+    for sign in ["", "-", "+"] { assert value_in("[$sign$digits 7]", true) == "[0 7]|" }
+    // PDFium cuts these off, and what is left could be another number
+    let zeros = "0".repeat(253)
+    for text in ["${zeros}123", "-${zeros}123", "$digits.5", "$digits-", "--$digits", "$digits 0 R"] { assert value_in(text, true) == "Refusal.Damaged" }
+}
+
 test "a number becomes an integer as in PDFium" {
     let cases: [(str, i32); 10] = [
         ("2147483647", 2147483647), ("2147483648", -2147483648), ("4294967295", -1), ("4294967296", 0), ("-2147483648", -2147483648)
@@ -80,8 +88,7 @@ test "what PDFium would have to guess is refused" {
     for text in ["", "  ", "(never ends", "(a\\", "<41", "[1 2", "<</A 1", "<</A 1>", "<<1 2>>", "<</A>>", ")", ">", "]", "}", "true1", "nil", "1a", "1#", "/A#zz1"] {
         assert value_in(text, true) == "Refusal.Damaged"
     }
-    let long = std.text.repeat("1", 300)
-    assert value_in(long, true) == "Refusal.Damaged" && value_in("/$long", true) == "Refusal.Damaged"
+    assert value_in("/${std.text.repeat("1", 300)}", true) == "Refusal.Damaged"
 }
 
 test "lists may only lie so deep in each other" {

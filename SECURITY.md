@@ -34,3 +34,11 @@ These aren't secrets, so an ordinary issue is fine for them:
 ## If you read files from strangers
 Run bloodparse in a container or another sandbox, one document at a time, with limits on time, memory and disk, without
 network access, and as a user that can read nothing else that matters.
+
+On Linux, this sets a limit of 60 seconds and about 5 GB for one file:
+
+```sh
+(ulimit -v 5000000; timeout 60 ./bp parse file.pdf)
+```
+
+It exits with an error code if the file goes over one of them.

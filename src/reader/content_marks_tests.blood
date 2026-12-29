@@ -115,6 +115,19 @@ test "texts of marks that need PDFium are refused" {
     assert (try mark_with(mut p, 0, b"ab")) is .Err(.TooLarge)
 }
 
+test "only letters and marks can be drawn by several objects together" {
+    // an alef and a combining accent can; a byte order mark, which some programs write for a gap, can't
+    let texts: [([u8], bool); 4] = [
+        ([0xFE, 0xFF, 0x05, 0xD0], true), ([0xFE, 0xFF, 0, 0x65, 0x03, 0x01], true), ([0xFE, 0xFF, 0, 0x08, 0xFE, 0xFF], false)
+        ([0xFE, 0xFF, 0, 0x65], false)
+    ]
+    for t in texts {
+        let p = small_page()
+        let _ = mark_with(mut p, 0, t.0)?
+        assert p.actual_texts[0].may_be_cluster == t.1
+    }
+}
+
 test "a right-to-left text of a mark goes with its glyphs" {
     let cases: [([u8], str, str); 3] = [
         ([0xFE, 0xFF, 0x05, 0xD0, 0x05, 0xD1, 0x05, 0xD2], "CBA", "A CBA ab"), ([0xFE, 0xFF, 0x05, 0xD0, 0, 0x20, 0x05, 0xD1], "abc", "A B A ab")

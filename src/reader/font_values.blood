@@ -7,7 +7,7 @@ namespace bloodparse;
 
 /// The kinds that a value may be of.
 @derive(Copy, Eq, Show)
-priv enum FontValueKind { Number, Name, Text, Dict, Stream, NameOrStream, NameOrDict, List, Numbers }
+priv enum FontValueKind { Number, NumberOrName, Name, Text, Dict, Stream, NameOrStream, NameOrDict, List, Numbers }
 
 /// Numbers beyond this are refused. Sums and products of those within it are far from the ends of 32 bits.
 priv const LARGEST_FONT_NUMBER: f32 = 16_777_216.0
@@ -25,7 +25,7 @@ priv const INNER_KEYS: [(str, FontValueKind); 7] = [
     ("DW", .Number), ("W", .List)
 ]
 priv const DESCRIPTOR_KEYS: [(str, FontValueKind); 12] = [
-    ("Flags", .Number), ("ItalicAngle", .Number), ("StemV", .Number), ("FontWeight", .Number), ("Ascent", .Number)
+    ("Flags", .Number), ("ItalicAngle", .Number), ("StemV", .Number), ("FontWeight", .NumberOrName), ("Ascent", .Number)
     ("Descent", .Number), ("CapHeight", .Number), ("MissingWidth", .Number), ("FontBBox", .Numbers), ("FontFile", .Stream)
     ("FontFile2", .Stream), ("FontFile3", .Stream)
 ]
@@ -71,6 +71,8 @@ priv fn PdfFile.check_font_entries(mut f: PdfFile, dict: PdfValue, keys: [(str, 
         let v = f.get(dict, key)?
         let is_right = match kind {
             .Number => is_font_number(v)
+            // some programs write /Regular or /Bold for a weight, which PDFium takes for 0, so for none
+            .NumberOrName => is_font_number(v) || v.is_name()
             .Name => v.is_name()
             .Text => v is .Text(_)
             .Dict => v.is_dict()

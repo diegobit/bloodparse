@@ -33,6 +33,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - A skill that teaches coding agents to read documents with bloodparse: `npx skills add doug-andrade/bloodparse`
 - macOS on Apple Silicon, next to Linux on x86-64. Text whose font isn't in the PDF can come out a little differently there, as
   in LiteParse
+- A text under `/ActualText` with a byte order mark inside keeps its own place and width, as in LiteParse, and isn't joined with its
+  neighbours
 
 ### Different from LiteParse
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
