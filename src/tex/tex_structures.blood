@@ -40,15 +40,18 @@ priv fn fold_glyphs(
         loose_top: std.f32.MAX, loose_bottom: std.f32.MIN, stand_in: true
     }
     let sources: Vec<u64> = []
+    let (first, last) = (std.u64.MAX, 0u64)
     for i in parts {
+        first = std.num.min(first, i)
+        last = std.num.max(last, i)
         let part = p.all[i]
         g.top = g.top.min(part.top)
         g.bottom = g.bottom.max(part.bottom)
         g.loose_top = g.loose_top.min(part.loose_top)
         g.loose_bottom = g.loose_bottom.max(part.loose_bottom)
-        for s in p.parts[i].sources { sources.push(s) }
+        push_sources(mut sources, p, i)
     }
-    live.retain { i => !(parts.any { x => x == i }) }
+    live.retain { i => i < first || i > last || !(parts.any { x => x == i }) }
     live.push(p.all.len())
     p.all.push(g)
     p.parts.push(TexPart { tex: tex.clone(), sources })
@@ -111,22 +114,28 @@ priv fn has_word(p: TexGlyphs, gs: [u64]) -> bool {
 }
 
 priv fn is_radical(p: TexGlyphs, i: u64) -> bool {
-    p.all[i].c == '√' || p.parts[i].tex == "SQRT" || p.parts[i].tex == r"\surd" || p.parts[i].tex == r"\surd "
+    let c = p.all[i].c
+    if c != 0 { return c == '√' }
+    p.parts[i].tex == "SQRT" || p.parts[i].tex == r"\surd" || p.parts[i].tex == r"\surd "
 }
 
 /// Folds the fractions, square roots and overlines the rules draw. Gives back the glyphs left.
 priv fn fold_rules(mut p: TexGlyphs, move live: Vec<u64>, rules: [TexRule], w: f32, h: f32) -> Vec<u64> {
     if live.is_empty() || rules.is_empty() { return live }
     let body = middle_size(p, live)
+    // no stand-in made below is a radical sign
+    let radicals = live.filter { i => is_radical(p, i) }
     let sorted = rules.to_vec()
     sorted.sort_by { a, b => total_cmp(a.width(), b.width()) }
     for r in sorted {
         // a rule that long parts what is above it from what is below. LiteParse takes every page to be 612 points wide,
         // which narrower ones still are, as a fraction can fill most of a slide
         if r.width() > 0.6 * w.max(612.0) { continue }
-        if fold_root(mut p, mut live, r, h) { continue }
-        let over = stacked_on(p, live, r, h, true)
+        if fold_root(mut p, mut live, radicals, r, h) { continue }
         let under = stacked_on(p, live, r, h, false)
+        // both a fraction and an overline need something below
+        if under.is_empty() { continue }
+        let over = stacked_on(p, live, r, h, true)
         if fold_fraction(mut p, mut live, r, over, under, body) { continue }
         fold_overline(mut p, mut live, r, under, body, h)
     }
@@ -134,18 +143,19 @@ priv fn fold_rules(mut p: TexGlyphs, move live: Vec<u64>, rules: [TexRule], w: f
 }
 
 /// Folds a radical sign whose top right meets the rule's left end, with what is under the rule.
-priv fn fold_root(mut p: TexGlyphs, mut live: Vec<u64>, r: TexRule, h: f32) -> bool {
+/// `radicals` holds the page's radical signs, also those folded already.
+priv fn fold_root(mut p: TexGlyphs, mut live: Vec<u64>, radicals: [u64], r: TexRule, h: f32) -> bool {
     let signs: Vec<u64> = []
-    for i in live {
+    for i in radicals {
         let g = p.all[i]
-        if is_radical(p, i) && (g.x1 - r.x0).abs() < 1.5 && (h - g.top - r.y).abs() < 0.35 * g.size + 1.5 { signs.push(i) }
+        if (g.x1 - r.x0).abs() < 1.5 && (h - g.top - r.y).abs() < 0.35 * g.size + 1.5 && live.contains(i) { signs.push(i) }
     }
     if signs.is_empty() { return false }
     let under: Vec<u64> = []
     for i in live {
         let g = p.all[i]
-        if signs.contains(i) || !(r.x0 - 0.5 <= tex_mid(g) && tex_mid(g) <= r.x1 + 0.5) { continue }
-        if h - g.top <= r.y + 0.6 && r.y - (h - g.top) < 1.6 * g.size { under.push(i) }
+        if !(r.x0 - 0.5 <= tex_mid(g) && tex_mid(g) <= r.x1 + 0.5) { continue }
+        if h - g.top <= r.y + 0.6 && r.y - (h - g.top) < 1.6 * g.size && !signs.contains(i) { under.push(i) }
     }
     if under.is_empty() { return false }
     let size = largest_size(p, under)
@@ -208,10 +218,10 @@ priv fn big_operator(p: TexGlyphs, i: u64) -> Option<str> {
         '∮' => return .Some(r"\oint")
         _ => return .None
     }
-    let tex = trimmed(to_chars(p.parts[i].tex))
+    let tex = trim_both(p.parts[i].tex)
     match tex {
-        r"\sum" | r"\prod" | r"\coprod" | r"\bigcup" | r"\bigcap" | r"\bigsqcup" | r"\bigoplus" | r"\bigotimes" => .Some(tex)
-        r"\bigvee" | r"\bigwedge" | r"\int" | r"\oint" => .Some(tex)
+        r"\sum" | r"\prod" | r"\coprod" | r"\bigcup" | r"\bigcap" | r"\bigsqcup" | r"\bigoplus" | r"\bigotimes" => .Some(tex.to_owned())
+        r"\bigvee" | r"\bigwedge" | r"\int" | r"\oint" => .Some(tex.to_owned())
         _ => .None
     }
 }
@@ -219,12 +229,10 @@ priv fn big_operator(p: TexGlyphs, i: u64) -> Option<str> {
 /// Folds the limits above and below big operators into them, before they would make lines of their
 /// own. Gives back the glyphs left.
 priv fn fold_limits(mut p: TexGlyphs, move live: Vec<u64>, h: f32) -> Vec<u64> {
-    if live.is_empty() { return live }
+    let operators = live.filter { i => big_operator(p, i).is_some() }
+    if operators.is_empty() { return live }
     let body = middle_size(p, live)
-    let operators: Vec<u64> = []
-    for i in live {
-        if big_operator(p, i).is_some() && (p.all[i].role == .Some(.Large) || p.all[i].size >= 0.9 * body) { operators.push(i) }
-    }
+    operators.retain { i => p.all[i].role == .Some(.Large) || p.all[i].size >= 0.9 * body }
     for at in operators {
         if !live.contains(at) { continue }
         let op = p.all[at]

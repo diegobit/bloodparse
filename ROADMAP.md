@@ -220,6 +220,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       unchanged. On one Mac (M2 Pro), without OCR, 11 PDFs took 5% less time as text and 8% less as Markdown, Apple's 10-K
       7 and 9%, 40 contracts 4 and 7%, and a large Excel file 8%. A one-page PDF gains 1%, and a scan nothing, as its time goes
       to Tesseract. The program is 1% smaller. Building it from nothing takes 63 s in place of 6
+- [x] Formulas are looked for only on lines with letters of a formula font, and sizes are counted, not sorted, with the output
+      unchanged: 7 to 22% fewer processor instructions for four papers to Markdown (counted before the letters of a page
+      went faster)
 - [x] What the chosen output doesn't show is no longer read, with the output unchanged: lines, pictures and the colours of text
       for plain text and JSON, unless an option or a formula needs them, and tags other than headings for Markdown. Each page's
       objects are listed once, not up to six times. Without OCR, in processor time as text (LiteParse / before / after): a
