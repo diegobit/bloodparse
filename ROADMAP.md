@@ -201,7 +201,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       output unchanged. On five digital documents of 71 to 849 pages, without OCR and on a busy machine, the median
       processor time fell by 6 to 11%, and by 20% for Apple's 10-K as text, which is
       partly noise: a second measurement gave 7% for it and 5 to 10% in all. The program is 0.6% larger, and building it from nothing took 268 s of processor time in place of 165. `blood build -o ./bp` stays as
-      it was, and so do programs for macOS, where this wasn't tried
+      it was
+- [x] The program in the packages for macOS is built with link-time optimization too, by Apple's own linker, with the output
+      unchanged. On one Mac (M2 Pro), without OCR, 11 PDFs took 5% less time as text and 8% less as Markdown, Apple's 10-K
+      7 and 9%, 40 contracts 4 and 7%, and a large Excel file 8%. A one-page PDF gains 1%, and a scan nothing, as its time goes
+      to Tesseract. The program is 1% smaller. Building it from nothing takes 63 s in place of 6
 - [x] What the chosen output doesn't show is no longer read, with the output unchanged: lines, pictures and the colours of text
       for plain text and JSON, unless an option or a formula needs them, and tags other than headings for Markdown. Each page's
       objects are listed once, not up to six times. Without OCR, in processor time as text (LiteParse / before / after): a

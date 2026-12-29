@@ -71,4 +71,5 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
   processor time where no page needs OCR: the first 400 pages of a manual of 5,364, one at a time, went from 31 to 5 seconds
 - `batch-parse --jobs N` reads several files at once. With 4 jobs on 4 free cores, folders took a third to half of the time, but
   scans with many pages hardly gain, as OCR already uses all cores
-- The program in the packages for Linux takes 5 to 10% less processor time on PDFs that have text, without OCR
+- The program in the packages for Linux takes 5 to 10% less processor time on PDFs that have text, without OCR, and the one for
+  macOS 4 to 9% less on all but very short ones

@@ -42,7 +42,7 @@ With a [LiteParse build](#build-liteparse) some also take PDFs or other files of
 | `accuracy.py --work DIR` | Scores words, reading order and tables on real pages with known answers, for `./bp` and any other program (`--tool`). `--worst ROW` lists the pages that lose most. [accuracy.md](accuracy.md) has the results, and `accuracy_test.py` tests the scoring |
 | `benchmark.py` | Measures speed, memory, size and build times against LiteParse and writes the table in [BENCHMARKS.md](../BENCHMARKS.md). Takes about 45 minutes, on an otherwise idle machine |
 | `readme_images.py` | Draws the README's pictures. Run it after the table in `BENCHMARKS.md` changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf` |
-| `build_release.sh` | Builds `./bp` to give to others: with link-time optimization on Linux, for which it needs lld. Takes longer than `blood build -o ./bp` |
+| `build_release.sh` | Builds `./bp` to give to others: with link-time optimization, for which it needs lld on Linux and nothing more on a Mac. Takes longer than `blood build -o ./bp` |
 | `build_packages.sh`, `test_packages.sh` | Build the Node and Python packages with `./bp` inside, and install and test them |
 | `test_blood_package.sh` | Builds and tests `packages/blood/sample`, a project that depends on this one through Git |
 | `build_wasm.sh`, `check_wasm_browser.mjs` | Build `packages/wasm` (needs clang, lld and llvm, and `scripts/setup.sh` or its short form `scripts/setup.sh --wasm` first), and try it in Chromium. `node --test packages/wasm/package.test.mjs` tests it |
@@ -73,7 +73,8 @@ in `scripts`, makes it again from a LiteParse build.
 | `wasm` | Digests of what its WebAssembly package gives | `--save` |
 | `fixed` | **Ours:** what `./bp` gives where a fix, or a table or reading order read better, listed in [DIFFERENCES.md](../DIFFERENCES.md), changes a saved result, for those inputs only. `table_model_pages.json.gz` has pages after layout. The checks that have `--save-fixed` use it in place of LiteParse's, `compare.py` for Markdown only | `--save-fixed`, by name |
 
-`compare_packages.py` runs `dump_package.py` and `dump_package.mjs`, which call one package each.
+`compare_packages.py` runs `dump_package.py` and `dump_package.mjs`, which call one package each. On a Mac it needs
+`scripts/without_mac_fonts.sh` in front too: with the fonts of the system, 10 more calls differ from LiteParse than on Linux.
 
 ## Build LiteParse
 Check out https://github.com/run-llama/liteparse at commit `4ba3c654a1177ed95095e466ad752c1296e0540b`. With the full paths of
