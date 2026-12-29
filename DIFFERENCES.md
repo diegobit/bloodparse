@@ -76,6 +76,8 @@ step of our own before that, for Markdown and `--extract-blocks`:
   No word is lost: a heading stays as it was where that isn't sure, or where a name would be cut or be over fewer columns. Lists of contents keep theirs.
 - When a line has as many names as the table has columns, each gets one, also where they stand close. Where the names below
   repeat, as in "2024 | 2023 | 2024 | 2023", each name above is over one round of them.
+- Names over names that repeat, such as "2024" and "2023" each over "Home | Abroad | Total", are over their group also where they
+  stand far from the middle of it.
 - The title of a part of the table, between the names and the numbers or on a line of its own further down, is a row of its own and
   no name of the column that it stands above. A column with nothing in it and no name of its own is left out.
 - The turned name of a group of rows left of a table is written as text right after it. LiteParse leaves it out.
@@ -120,6 +122,12 @@ A second round, for Markdown and `--extract-blocks`:
 - **Tables side by side** that were read as one are parted (`side_tables.blood`): where the same names repeat behind a gap at least
   1.3 times as wide as the others, or where drawn lines go over all of each table and none goes on between them. LiteParse needs an empty column
   between them.
+- **Tables are repaired** before their headings are read (`table_repairs.blood`): a row whose cells hold several lines of numbers
+  at the same heights becomes a row for each, numbers in one merged cell get the cells of the columns they stand in, and numbers
+  cut at the spaces between their thousands are whole again, unless they may be two columns of three digits. Names or numbers
+  right beside a table of numbers, a line for each row, become a column of it, or several. Labels and values
+  at the top of a form, such as "State: Texas Filing Company:", are lines of text, but not where two parties sign beside each
+  other. LiteParse's rules leave all of these as they found them.
 - **Charts** whose axis was read as a table, such as "80% | 60% | 40%" below each other, are written as lines of text.
 - **Links in cells** are written in Markdown, and as `<a>` in tables written as HTML (`cell_links.blood`). LiteParse drops them. In
   the layout blocks, cells are plain text still.

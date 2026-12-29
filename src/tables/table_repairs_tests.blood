@@ -1,0 +1,175 @@
+/// Tests of our own, for tables that are repaired after all were found.
+namespace bloodparse;
+
+/// A page being made: its pieces of text, 10 points high, and 5 points wide for each character.
+priv struct RepairPage { items: Vec<TextItem> = [], blocks: Vec<PositionedBlock> = [] }
+
+priv fn RepairPage.add(mut p: RepairPage, text: str, x: f32, y: f32) -> u64 {
+    p.items.push(TextItem { text: text.clone(), x, y, width: text.char_count().to_f32() * 5.0, height: 10.0 })
+    p.items.len() - 1
+}
+
+/// Adds a table with its first line at height `y`. A cell can have several lines, 12 points apart, and the columns are at `xs`.
+priv fn RepairPage.table(mut p: RepairPage, y: f32, xs: [f32], rows: [[str]]) {
+    let all: Vec<Vec<Cell>> = []
+    let used: Vec<u64> = []
+    let top = y
+    for r in rows {
+        let row: Vec<Cell> = []
+        let most: u64 = 1
+        for c in 0..r.len() {
+            let own: Vec<u64> = []
+            let lines = r[c].split("\n")
+            most = std.num.max(most, lines.len())
+            for l in 0..lines.len() { if !is_blank(lines[l]) { own.push(p.add(lines[l], xs[c], top + l.to_f32() * 12.0)) } }
+            used.append_copy(own)
+            row.push(Cell { text: r[c].replace("\n", " "), text_item_indices: own })
+        }
+        all.push(row)
+        top += most.to_f32() * 12.0
+    }
+    p.blocks.push(PositionedBlock { block: table_of(all, true), text_item_indices: used })
+}
+
+/// Adds a table of two years at height 100.
+priv fn RepairPage.years(mut p: RepairPage, xs: [f32]) { p.table(100.0, xs, [["2024", "2023"], ["1.9", "604"], ["2.1", "400"], ["0.7", "361"], ["2.7", "110"]]) }
+
+/// Adds a text with a line for each of `lines`, 12 points apart.
+priv fn RepairPage.lines(mut p: RepairPage, x: f32, y: f32, lines: [str]) {
+    let used: Vec<u64> = []
+    for l in 0..lines.len() { used.push(p.add(lines[l].clone(), x, y + l.to_f32() * 12.0)) }
+    p.blocks.push(PositionedBlock { block: .Paragraph { text: std.text.join(lines.to_vec(), " "), bold: false, italic: false }, text_item_indices: used })
+}
+
+/// The blocks after the repair: the rows of a table as "a | b", any other as its text.
+priv fn RepairPage.repaired(p: RepairPage) -> Vec<Vec<str>> {
+    repair_tables(p.blocks.clone(), p.items).map { b =>
+        match b.block {
+            .Paragraph { text, .. } => [text.clone()].to_vec()
+            _ => (plain_rows(b.block) ?? []).map { row => std.text.join(row_of_texts(row), " | ") }
+        }
+    }
+}
+
+test "rows of numbers in one row get a row each" {
+    let page = RepairPage {}
+    page.table(100.0, [0.0, 200.0, 260.0], [["Name", "2024", "2023"], ["Lowest fifth\nSecond fifth\nThird fifth", "3.0\n8.2\n14.0", "2.9\n8.0\n13.9"], ["Highest fifth", "52.2", "52.7"]])
+    assert page.repaired() == [["Name | 2024 | 2023", "Lowest fifth | 3.0 | 2.9", "Second fifth | 8.2 | 8.0", "Third fifth | 14.0 | 13.9", "Highest fifth | 52.2 | 52.7"]]
+}
+
+test "lines that say more than a number are no rows of numbers" {
+    let page = RepairPage {}
+    page.table(100.0, [0.0, 200.0, 300.0], [["Name", "2024", "2023"], ["Rent\nFood", "12 paid in May\n14 paid late", "13 paid in June\n15 not paid"]])
+    assert page.repaired()[0].len() == 2
+}
+
+test "a label of several lines beside one number, and errors below their numbers, stay in their row" {
+    let page = RepairPage {}
+    page.table(100.0, [0.0, 200.0, 260.0], [["Name", "2024", "2023"], ["Income of all\nhouseholds", "3.0", "2.9"], ["Size", "0.52\n(0.03)", "0.61\n(0.04)"]])
+    assert page.repaired() == [["Name | 2024 | 2023", "Income of all households | 3.0 | 2.9", "Size | 0.52 (0.03) | 0.61 (0.04)"]]
+    // three lines of numbers beside a label of two: whose the numbers are isn't clear
+    let wrapped = RepairPage {}
+    wrapped.table(100.0, [0.0, 200.0, 260.0], [["Name", "2024", "2023"], ["Income of all\nhouseholds", "3.0\n4.0\n5.0", "2.9\n3.9\n4.9"]])
+    assert wrapped.repaired()[0].len() == 2
+}
+
+test "a number cut at the spaces between its thousands is whole again" {
+    let page = RepairPage {}
+    page.table(100.0, [0.0, 190.0, 202.0, 219.0], [["Name", "", "", "2024"], ["Rent", "-26", "866", "050,00"], ["Food", "12", "140", "300,50"], ["Other", "10", "200", "000,00"]])
+    assert page.repaired() == [["Name | 2024", "Rent | -26 866 050,00", "Food | 12 140 300,50", "Other | 10 200 000,00"]]
+    // columns of their own are far apart
+    let apart = RepairPage {}
+    apart.table(100.0, [0.0, 190.0, 260.0], [["Name", "Men", "All"], ["May", "26", "866"], ["June", "12", "140"], ["July", "10", "200"]])
+    assert apart.repaired()[0][1] == "May | 26 | 866"
+}
+
+test "columns of three digits that stand close stay apart" {
+    let page = RepairPage {}
+    page.table(100.0, [0.0, 190.0, 208.0], [["Name", "", "All"], ["May", "183", "109"], ["June", "488", "283"], ["July", "638", "370"]])
+    assert page.repaired()[0][1] == "May | 183 | 109"
+    // with a name each they are columns, though the first has two digits
+    let named = RepairPage {}
+    named.table(100.0, [0.0, 190.0, 203.0], [["Name", "T", "S"], ["May", "83", "109"], ["June", "88", "283"], ["July", "38", "370"]])
+    assert named.repaired()[0][1] == "May | 83 | 109"
+    // decimals at the end show that all is one number
+    let whole = RepairPage {}
+    whole.table(100.0, [0.0, 190.0, 208.0, 226.0], [["Name", "", "", ""], ["Rent", "123", "456", "789,00"], ["Food", "223", "140", "300,50"], ["Other", "310", "200", "000,00"]])
+    assert whole.repaired()[0][1] == "Rent | 123 456 789,00"
+}
+
+test "names and numbers beside a table are a column of it" {
+    let page = RepairPage {}
+    page.lines(0.0, 112.0, ["Web", "Books", "News", "Code"])
+    page.years([80.0, 140.0])
+    assert page.repaired() == [[" | 2024 | 2023", "Web | 1.9 | 604", "Books | 2.1 | 400", "News | 0.7 | 361", "Code | 2.7 | 110"]]
+    let right = RepairPage {}
+    right.years([80.0, 140.0])
+    right.lines(200.0, 112.0, ["-3.6", "-1.7", "0.8", "2.2"])
+    assert right.repaired()[0][4] == "2.7 | 110 | 2.2"
+}
+
+test "numbers at the ends of bars beside a table are one column" {
+    let page = RepairPage {}
+    page.years([80.0, 140.0])
+    let texts = ["-3.6", "-1.7", "0.8", "2.2"]
+    for r in 0..4 { page.lines(200.0 + r.to_f32() * 40.0, 112.0 + r.to_f32() * 12.0, [texts[r].clone()]) }
+    assert page.repaired()[0][1] == "1.9 | 604 | -3.6"
+}
+
+test "two columns beside a table stay two, and a table of text gets none" {
+    let page = RepairPage {}
+    page.years([80.0, 140.0])
+    let first = page.items.len()
+    let texts = [["61.4 / 44.2", "59.7 / 43.9"], ["48.5 / 32.6", "43.6 / 29.1"], ["73.6 / 55.2", "- / -"], ["72.3 / 53.5", "76.0 / 59.5"]]
+    let said: Vec<str> = []
+    for r in 0..4 { for c in 0..2 {
+        let _ = page.add(texts[r][c], 200.0 + c.to_f32() * 80.0, 112.0 + r.to_f32() * 12.0)
+        said.push(texts[r][c].clone())
+    } }
+    page.blocks.push(PositionedBlock { block: .Paragraph { text: std.text.join(said, " "), bold: false, italic: false }, text_item_indices: Vec.from_fn(page.items.len() - first) { i => first + i } })
+    assert page.repaired()[0][1] == "1.9 | 604 | 61.4 / 44.2 | 59.7 / 43.9"
+    let text = RepairPage {}
+    text.table(100.0, [80.0, 200.0], [["Start from a dense model", "§4.1.5"], ["Penalize unequal assignment", "§4.1.6"], ["to experts", ""], ["Penalize large logits", "§4.1.7"], ["in the router", ""]])
+    text.lines(0.0, 100.0, ["Upcycling", "Balancing", "loss", "Router", "z-loss"])
+    assert text.repaired().len() == 2
+}
+
+test "running text beside a table, and names of only some rows, stay outside" {
+    let page = RepairPage {}
+    page.lines(0.0, 112.0, ["Web", "Books"])
+    page.years([80.0, 140.0])
+    assert page.repaired().len() == 2
+    let text = RepairPage {}
+    let line = "The table shows how much was paid in each of the years"
+    text.lines(0.0, 100.0, [line.clone(), line.clone(), line.clone(), line.clone(), line])
+    text.years([300.0, 360.0])
+    assert text.repaired().len() == 2
+}
+
+test "labels and values at the top of a form are text, but not where two sign beside each other" {
+    let page = RepairPage {}
+    page.table(100.0, [0.0, 60.0, 200.0], [["State:", "Texas", "Filing Company:"], ["TOI:", "Health", ""]])
+    assert page.repaired() == [["State: Texas Filing Company:"], ["TOI: Health"]]
+    let signed = RepairPage {}
+    signed.table(100.0, [0.0, 60.0, 200.0, 260.0], [["By:", "Jo Smith", "By:", "Al Jones"], ["Title:", "Director", "Title:", "President"]])
+    assert signed.repaired() == [["By: | Jo Smith | By: | Al Jones", "Title: | Director | Title: | President"]]
+    let asked = RepairPage {}
+    asked.table(100.0, [0.0, 100.0, 200.0, 240.0], [["Installed:", "Vendor:", "Yes", "No"], ["Tested:", "", "x", ""]])
+    assert asked.repaired()[0][0] == "Installed: | Vendor: | Yes | No"
+}
+
+test "numbers in one merged cell get the cells of their columns" {
+    let page = RepairPage {}
+    let rows: Vec<Vec<SpanCell>> = []
+    let texts = [["", "65", "70", "75"], ["A", "214", "173", "198"], ["B", "", "194", "227"]]
+    for r in 0..texts.len() {
+        let row: Vec<SpanCell> = []
+        for c in 0..4 { row.push(SpanCell { text: texts[r][c].clone(), text_item_indices: if texts[r][c].is_empty() { [] } else { [page.add(texts[r][c], c.to_f32() * 60.0, 100.0 + r.to_f32() * 12.0)].to_vec() } }) }
+        rows.push(row)
+    }
+    let used: Vec<u64> = []
+    for c in rows[2] { used.append_copy(c.text_item_indices) }
+    let merged = [rows[0].clone(), rows[1].clone(), [SpanCell { text: "B 194 227", colspan: 4, text_item_indices: used }].to_vec()].to_vec()
+    page.blocks.push(PositionedBlock { block: .MergedTable { rows: merged, header_rows: 1 } })
+    assert page.repaired() == [[" | 65 | 70 | 75", "A | 214 | 173 | 198", "B |  | 194 | 227"]]
+}

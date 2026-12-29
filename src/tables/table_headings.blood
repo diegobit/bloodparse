@@ -395,18 +395,23 @@ priv fn heading_runs(mut page: HeadingPage, place: HeadingPlace, lines: Vec<Vec<
             was_ruled = true
         } else { was_ruled = false }
         if out.is_empty() && each.is_none() { each = even_groups(page.words, lines[i], cols, high) }
+        let is_repeated = false
         let placed = placed_runs(mut page, lines[i], cols, place, below, named, has_name, next)
         if placed.is_none() && (each.is_none() || page.looks > MOST_HEADING_LOOKS) { break }
         let (runs, cost) = placed ?? ([], 0.0)
         runs = if each is .Some(own) { own } else if below.is_empty() && is_unit_of_all(page.words, runs, cols, high) {
             [NameRun { from: 1, to: n - 1, ..runs[0].clone() }].to_vec()
-        } else if !out.is_empty() && repeated_groups(page.words, runs, below, cols, high) is .Some(groups) { groups } else { spread_groups(runs, cols, named, high) }
+        } else if !out.is_empty() && repeated_groups(page.words, runs, below, cols, high) is .Some(groups) {
+            is_repeated = true
+            groups
+        } else { spread_groups(runs, cols, named, high) }
         let far = next - boxes[i].bottom
         let gap = std.f32.INFINITY
         for u in below { for r in runs { if u.from <= r.to && u.to >= r.from { gap = gap.min(u.box.top - r.box.bottom) } } }
         if gap == std.f32.INFINITY { gap = far }
         if !out.is_empty() {
-            if cost > 2.6 { break }
+            // over names that repeat, a line may stand far from the middle
+            if cost > 2.6 && !is_repeated { break }
             let is_tight = gap <= 0.6 * high || far < -0.2 * high
             let stub = below.find_index { u => u.from == 0 }
             if (runs.all { r => r.to == 0 }) {

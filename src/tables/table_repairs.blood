@@ -1,0 +1,417 @@
+/// Repairs tables after all of them were found, before their headings are read: parts rows of numbers that share the cells of one
+/// row, gives numbers in one merged cell a cell each, joins numbers that were cut at the spaces in them, takes in names and
+/// numbers that stand beside a table, and writes the labels and values at the top of a form as text.
+/// LiteParse has no such step.
+namespace bloodparse;
+
+/// The longest text that can be in a column beside a table, and the least rows such a table has.
+const MOST_SIDE_TEXT: u64 = 45
+const LEAST_SIDE_ROWS: u64 = 5
+/// The most rows of labels and values that are a form and no table.
+const MOST_FORM_ROWS: u64 = 6
+/// The most blocks of a page on which texts beside tables are looked for, as each table looks at all blocks.
+const MOST_BLOCKS_BESIDE: u64 = 400
+/// The widest space between two parts of one number, and the least between two columns beside a table, in heights of a line.
+const MOST_DIGIT_SPACE: f32 = 0.4
+const LEAST_SIDE_SPACE: f32 = 0.8
+
+/// The pieces of text at one height: the middle of the line, how high it is, and the pieces from the left.
+priv struct PieceLine { mid: f32, high: f32, items: Vec<u64> }
+
+/// The lines that the pieces of text `own` make, from the top. Empty pieces are left out.
+priv fn lines_of_pieces(own: Vec<u64>, items: Vec<TextItem>) -> Vec<PieceLine> {
+    let shown: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in own { if i < items.len() && !is_blank(items[i].text) && seen.insert(i) { shown.push(i) } }
+    shown.sort_by { a, b => total_cmp(items[a].y + items[a].height / 2.0, items[b].y + items[b].height / 2.0) }
+    let out: Vec<PieceLine> = []
+    for i in shown {
+        let (mid, high) = (items[i].y + items[i].height / 2.0, items[i].height)
+        if !out.is_empty() && mid - out[out.len() - 1].mid < 0.45 * high {
+            out[out.len() - 1].items.push(i)
+            continue
+        }
+        out.push(PieceLine { mid, high, items: [i] })
+    }
+    for l in mut out { l.items.sort_by { a, b => total_cmp(items[a].x, items[b].x) } }
+    out
+}
+
+priv fn text_of_pieces(line: PieceLine, items: Vec<TextItem>) -> str { std.text.join(line.items.map { i => trim_both(items[i].text).to_owned() }, " ") }
+
+/// Whether a piece of text is in several cells of a row.
+priv fn shares_items(row: Vec<Cell>) -> bool {
+    let seen: Set<u64> = Set.new()
+    for c in row {
+        let own: Set<u64> = Set.new()
+        for i in c.text_item_indices { own.insert(i) }
+        for i in own.items_view() { if !seen.insert(i) { return true } }
+    }
+    false
+}
+
+/// A cell parted at its lines, each at one of `heights`. `.None` if its text isn't that of its lines.
+priv fn cell_at_heights(cell: Cell, lines: Vec<PieceLine>, heights: Vec<f32>, near: f32, items: Vec<TextItem>) -> Option<Vec<Cell>> {
+    let out: Vec<Cell> = Vec.from_fn(heights.len()) { _ => Cell {} }
+    if lines.is_empty() { return .Some(out) }
+    let words = cell.text.split(" ").filter { w => !w.is_empty() }
+    let next: u64 = 0
+    for l in lines {
+        let .Some(at) = heights.find_index { h => (h - l.mid).abs() <= near } else { return .None }
+        if !out[at].text.is_empty() { return .None }
+        // dots that lead to the numbers are gone already
+        let count = (words_of(text_of_pieces(l, items)).filter { w => !is_dots(w) }).len()
+        if next + count > words.len() { return .None }
+        let text = std.text.join(words[next..next + count].to_vec(), " ")
+        next += count
+        // a mark around the whole cell would be cut
+        out[at] = Cell { text: if text.contains("<") || text.contains("*") || text.contains("~~") { without_marks_around(text) } else { text }, text_item_indices: l.items.clone(), header: cell.header }
+    }
+    if next == words.len() { .Some(out) } else { .None }
+}
+
+priv fn without_marks_around(text: str) -> str { without_tags(text.replace("*", "")) }
+
+/// Whether a text is a number with no word beside it but a short unit such as "bps".
+priv fn is_bare_number(text: str) -> bool { is_lone_value(text) && (to_chars(text).filter { c => is_alphabetic(c) }).len() <= 3 }
+
+/// The rows that one row holds, if two or more lines of numbers stand in its cells: a column has a number at each height, and all
+/// texts stand at these heights.
+priv fn parted_row(row: Vec<Cell>, items: Vec<TextItem>) -> Option<Vec<Vec<Cell>>> {
+    let lines = row.map { c => lines_of_pieces(c.text_item_indices, items) }
+    let most = lines.fold(0u64) { a, l => std.num.max(a, l.len()) }
+    if most < 2 || shares_items(row) { return .None }
+    let near = lines.fold(std.f32.INFINITY) { a, l => l.fold(a) { b, x => b.min(x.high) } } * 0.4
+    // the columns with a number in each line
+    let numbers = (Vec.from_fn(row.len()) { c => c }).filter { c =>
+        lines[c].len() == most && (lines[c].all { l => is_bare_number(text_of_pieces(l, items)) }) && lines[c].any { l => to_chars(text_of_pieces(l, items)).any { x => is_ascii_digit(x) } }
+    }
+    if numbers.is_empty() { return .None }
+    let is_whole = lines.all { l => l.is_empty() || l.len() == most }
+    if (lines.filter { l => !l.is_empty() }).len() < 2 || (!is_whole && numbers.len() < 2) { return .None }
+    let heights = lines[numbers[0]].map { l => l.mid }
+    if !is_whole {
+        // the errors below their numbers
+        if (numbers.all { c => lines[c][1..].to_vec().all { l =>
+            let text = text_of_pieces(l, items)
+            text.starts_with("(") || text.starts_with("[") || text.starts_with("±")
+        } }) { return .None }
+        // a label of several lines goes on beside the numbers
+        if (lines[0].len() > 1 && lines[0].len() < most) { return .None }
+    }
+    let cells: Vec<Vec<Cell>> = []
+    for c in 0..row.len() {
+        let .Some(own) = cell_at_heights(row[c], lines[c], heights, near, items) else { return .None }
+        cells.push(own)
+    }
+    .Some(Vec.from_fn(most) { r => Vec.from_fn(row.len()) { c => cells[c][r].clone() } })
+}
+
+/// The rows of a table with merged cells, where a line of numbers in one cell over three columns or more, each below or above the
+/// texts of a column of its own, has a cell for each. `.None` if there is no such cell.
+priv fn with_parted_spans(rows: Vec<Vec<SpanCell>>, items: Vec<TextItem>) -> Option<Vec<Vec<SpanCell>>> {
+    if (rows.any { row => row.any { c => c.rowspan != 1 || c.colspan == 0 } }) { return .None }
+    let count = rows.fold(0u64) { a, row => std.num.max(a, row.fold(0u64) { n, c => n + c.colspan.to_u64() }) }
+    // where the texts of each column are
+    let reach: Vec<(f32, f32)> = Vec.from_fn(count) { _ => (std.f32.INFINITY, -std.f32.INFINITY) }
+    for row in rows {
+        let at: u64 = 0
+        for c in row {
+            if c.colspan == 1 { for i in c.text_item_indices {
+                if i < items.len() && !is_blank(items[i].text) { reach[at] = (reach[at].0.min(items[i].x), reach[at].1.max(items[i].x + items[i].width)) }
+            } }
+            at += c.colspan.to_u64()
+        }
+    }
+    let is_changed = false
+    let out: Vec<Vec<SpanCell>> = []
+    for row in rows {
+        let at: u64 = 0
+        let cells: Vec<SpanCell> = []
+        for c in row {
+            let next = at + c.colspan.to_u64()
+            if c.colspan > 2 && numbers_by_column(c, reach, at, next, items) is .Some(own) {
+                cells.append_cloned(own)
+                is_changed = true
+            } else { cells.push(c.clone()) }
+            at = next
+        }
+        out.push(cells)
+    }
+    if is_changed { .Some(out) } else { .None }
+}
+
+/// The cells of the columns `from` to before `to` that the pieces of a merged cell belong in, if two or more are numbers.
+priv fn numbers_by_column(cell: SpanCell, reach: Vec<(f32, f32)>, from: u64, to: u64, items: Vec<TextItem>) -> Option<Vec<SpanCell>> {
+    let lines = lines_of_pieces(cell.text_item_indices, items)
+    if lines.len() != 1 || lines[0].items.len() < 3 || lines[0].items.len() > to - from { return .None }
+    if (lines[0].items.filter { i => is_lone_value(items[i].text) }).len() < 2 { return .None }
+    let out: Vec<SpanCell> = Vec.from_fn(to - from) { _ => SpanCell { text: "" } }
+    for i in lines[0].items {
+        let own = (Vec.from_fn(to - from) { c => from + c }).filter { c => reach[c].1.min(items[i].x + items[i].width) > reach[c].0.max(items[i].x) }
+        if own.len() != 1 || !out[own[0] - from].text.is_empty() { return .None }
+        out[own[0] - from] = SpanCell { text: escape_inline(trim_both(items[i].text).to_owned()), text_item_indices: [i] }
+    }
+    .Some(out)
+}
+
+/// Whether a text is the start of a number with spaces between its thousands, as "-26" or "-26 866" in "-26 866 050,00".
+priv fn starts_thousands(text: str) -> bool {
+    let cs = to_chars(text)
+    while !cs.is_empty() && (cs[0] == '-' || cs[0] == '(' || cs[0] == '+' || cs[0] == 0x2212 || cs[0] == 0x2013) { cs = cs[1..].to_vec() }
+    let parts = words_of(from_chars(cs))
+    !parts.is_empty() && parts.all({ p => to_chars(p).all { c => is_ascii_digit(c) } }) && to_chars(parts[0]).len() <= 3 && parts[1..].to_vec().all { p => to_chars(p).len() == 3 }
+}
+
+/// Whether a text is three digits that such a number goes on with, or several times three, and maybe its decimals.
+priv fn goes_on_thousands(text: str) -> bool {
+    let parts = words_of(text)
+    if parts.is_empty() || !(parts[..parts.len() - 1].to_vec().all { p => to_chars(p).len() == 3 && to_chars(p).all { c => is_ascii_digit(c) } }) { return false }
+    let cs = to_chars(parts[parts.len() - 1])
+    if cs.len() < 3 || !(cs[..3].to_vec().all { c => is_ascii_digit(c) }) { return false }
+    let rest = cs[3..].to_vec().filter { c => c != ')' && c != '%' }
+    rest.is_empty() || (rest.len() > 1 && (rest[0] == ',' || rest[0] == '.') && rest[1..].to_vec().all { c => is_ascii_digit(c) })
+}
+
+/// Whether two texts can only be one number: it starts with a sign or with one or two digits, or ends with decimals. Three digits
+/// and three more may as well be numbers of two columns.
+priv fn is_surely_one(start: str, end: str) -> bool {
+    let first = to_chars(words_of(start)[0])
+    let last = to_chars(end)
+    first.len() != 3 || !is_ascii_digit(first[0]) || last.contains(',') || last.contains('.')
+}
+
+/// Whether two columns are the parts of numbers that were cut at a space between their thousands.
+priv fn is_cut_at_thousands(rows: Vec<Vec<Cell>>, c: u64, items: Vec<TextItem>) -> bool {
+    let (count, sure) = (0u64, 0u64)
+    for r in rows {
+        let (a, b) = (without_marks_around(r[c].text), without_marks_around(r[c + 1].text))
+        if starts_thousands(a) && goes_on_thousands(b) {
+            let (p, q) = (lines_of_pieces(r[c].text_item_indices, items), lines_of_pieces(r[c + 1].text_item_indices, items))
+            if p.len() != 1 || q.len() != 1 { return false }
+            let last = p[0].items[p[0].items.len() - 1]
+            let first = q[0].items[0]
+            // one piece of text may be in both
+            if last != first && items[first].x - items[last].x - items[last].width > MOST_DIGIT_SPACE * p[0].high { return false }
+            count += 1
+            if is_surely_one(a, b) { sure += 1 }
+            continue
+        }
+        let has_digit = to_chars(a).any({ x => is_ascii_digit(x) }) || to_chars(b).any({ x => is_ascii_digit(x) })
+        if !has_digit {
+            // each column has a name
+            if !is_blank(a) && !is_blank(b) { return false }
+            continue
+        }
+        if !(is_blank(a) && (is_blank(b) || is_year_word(b) || starts_thousands(b) || goes_on_thousands(b))) { return false }
+    }
+    count >= 3 && sure > 0
+}
+
+/// The rows with the columns joined that numbers were cut into at the spaces between their thousands.
+priv fn with_whole_thousands(move rows: Vec<Vec<Cell>>, items: Vec<TextItem>) -> Vec<Vec<Cell>> {
+    let c: u64 = 0
+    while c + 1 < rows[0].len() {
+        if !is_cut_at_thousands(rows, c, items) {
+            c += 1
+            continue
+        }
+        for r in mut rows {
+            let more = r[c + 1].clone()
+            if !is_blank(more.text) { append_cell(mut r[c], more) }
+            let _ = r.try_remove(c + 1)
+        }
+        // the column before may be the start of these numbers
+        if c > 0 { c -= 1 }
+    }
+    rows
+}
+
+/// Whether the rows are the labels and values at the top of a form: each starts with a label such as "State:", and one has another
+/// label further on. Where a row has a label twice, two parties sign beside each other, and the columns say who is who.
+priv fn is_form_top(rows: Vec<Vec<Cell>>) -> bool {
+    rows.len() <= MOST_FORM_ROWS && rows[0].len() > 2 && (rows.all { r => without_marks_around(r[0].text).ends_with(":") })
+        && rows.any { r => r[1..].to_vec().any { c => without_marks_around(c.text).ends_with(":") } }
+        && (rows.all { r => r[1..].to_vec().all { c => is_blank(c.text) || !is_lone_value(c.text) } })
+        && !(rows.any { r => has_label_twice(r) || has_values_together(r) })
+}
+
+/// Whether two cells that follow each other are no labels, as below "Yes | No": these are columns.
+priv fn has_values_together(row: Vec<Cell>) -> bool {
+    let is_value = row.map { c => !is_blank(c.text) && !without_marks_around(c.text).ends_with(":") }
+    (Vec.from_fn(row.len() - 1) { k => k }).any { k => is_value[k] && is_value[k + 1] }
+}
+
+priv fn has_label_twice(row: Vec<Cell>) -> bool {
+    let labels: Vec<str> = []
+    for c in row { for w in words_of(without_marks_around(c.text)) {
+        if !w.ends_with(":") { continue }
+        if labels.contains(w) { return true }
+        labels.push(w.clone())
+    } }
+    false
+}
+
+/// Whether a line of these pieces has a wide space in it.
+priv fn has_wide_space(own: Vec<u64>, items: Vec<TextItem>) -> bool {
+    lines_of_pieces(own, items).any { l => (Vec.from_fn(l.items.len() - 1) { k => k + 1 }).any { k =>
+        let (a, b) = (l.items[k - 1], l.items[k])
+        items[b].x - items[a].x - items[a].width >= LEAST_SIDE_SPACE * l.high
+    } }
+}
+
+/// The pieces of each row by the columns that they stand in. They are one column, wherever each stands, unless most rows have a wide
+/// space. `.None` if these spaces make no columns with a text in all rows but one.
+priv fn by_side_columns(found: Vec<Vec<u64>>, items: Vec<TextItem>) -> Option<Vec<Vec<Vec<u64>>>> {
+    if (found.filter { own => has_wide_space(own, items) }).len() * 2 <= found.len() { return .Some([found.clone()]) }
+    let all: Vec<u64> = []
+    for own in found { all.append_copy(own) }
+    all.sort_by { a, b => total_cmp(items[a].x, items[b].x) }
+    let reach: Vec<(f32, f32)> = []
+    for i in all {
+        let (x, right) = (items[i].x, items[i].x + items[i].width)
+        if !reach.is_empty() && x - reach[reach.len() - 1].1 < LEAST_SIDE_SPACE * items[i].height {
+            reach[reach.len() - 1].1 = reach[reach.len() - 1].1.max(right)
+        } else { reach.push((x, right)) }
+    }
+    let out = reach.map { c => found.map { own => own.filter { i => items[i].x >= c.0 && items[i].x <= c.1 } } }
+    if out.len() < 2 || (out.any { c => (c.filter { own => own.is_empty() }).len() > 1 }) { .None } else { .Some(out) }
+}
+
+/// Whether a text is a number, or several as in "70 / 75". One behind a "§" says where to read on.
+priv fn has_only_numbers(text: str) -> bool {
+    let cs = to_chars(text)
+    is_lone_value(text) || (cs.any { x => is_ascii_digit(x) }) && !(cs.any { x => is_alphabetic(x) || x == 0xA7 })
+}
+
+/// Whether most rows have a number in one of their cells.
+priv fn has_numbers(rows: Vec<Vec<Cell>>) -> bool { (rows.filter { r => r.any { c => has_only_numbers(without_marks_around(c.text)) } }).len() * 2 > rows.len() }
+
+/// The columns of texts to the left or right of a table, with a line for most of its rows, taken out of `blocks`. All of these texts
+/// but a line at the ends stand beside the table.
+priv fn side_columns(table: u64, rows: Vec<Vec<Cell>>, blocks: Vec<PositionedBlock>, items: Vec<TextItem>, is_left: bool) -> Option<(Vec<Vec<Cell>>, Vec<(u64, Block)>)> {
+    let reach: Vec<(f32, f32)> = []
+    let (left, right) = (std.f32.INFINITY, -std.f32.INFINITY)
+    for r in rows {
+        let (top, bottom) = (std.f32.INFINITY, -std.f32.INFINITY)
+        for c in r { for i in c.text_item_indices {
+            if i >= items.len() || is_blank(items[i].text) { continue }
+            top = top.min(items[i].y)
+            bottom = bottom.max(items[i].y + items[i].height)
+            left = left.min(items[i].x)
+            right = right.max(items[i].x + items[i].width)
+        } }
+        if top > bottom { return .None }
+        reach.push((top, bottom))
+    }
+    let (first, last) = (reach[0].0, reach[reach.len() - 1].1)
+    let found: Vec<Vec<u64>> = Vec.from_fn(rows.len()) { _ => [] }
+    let texts: Vec<(u64, Block)> = []
+    let gap = std.f32.INFINITY
+    for b in 0..blocks.len() {
+        if b == table || !(blocks[b].block is .Paragraph { .. } || blocks[b].block is .Heading { .. }) { continue }
+        let lines = lines_of_pieces(blocks[b].text_item_indices, items)
+        let (count, others) = (0u64, 0u64)
+        for l in lines {
+            for i in l.items {
+                let mid = items[i].y + items[i].height / 2.0
+                let is_beside = mid >= first - 2.0 && mid <= last + 2.0 && (if is_left { items[i].x + items[i].width <= left } else { items[i].x >= right })
+                if !is_beside {
+                    others += 1
+                    continue
+                }
+                let .Some(r) = reach.find_index { x => mid >= x.0 - 1.0 && mid <= x.1 + 1.0 } else { return .None }
+                found[r].push(i)
+                gap = gap.min((if is_left { left - items[i].x - items[i].width } else { items[i].x - right }) / items[i].height)
+                count += 1
+            }
+        }
+        if count == 0 { continue }
+        if others > 1 + (count + others) / 8 { return .None }
+        texts.push((b, blocks[b].block.clone()))
+    }
+    if (found.filter { f => !f.is_empty() }).len() + 1 < rows.len() || gap > 8.0 { return .None }
+    let .Some(columns) = by_side_columns(found, items) else { return .None }
+    let cells: Vec<Vec<Cell>> = []
+    for column in columns {
+        let made: Vec<Cell> = []
+        for own in column {
+            let lines = lines_of_pieces(own, items)
+            let text = std.text.join(lines.map { l => text_of_pieces(l, items) }, " ")
+            if text.char_count() > MOST_SIDE_TEXT { return .None }
+            let taken: Vec<u64> = []
+            for l in lines { taken.append_copy(l.items) }
+            made.push(Cell { text: escape_inline(text), text_item_indices: taken })
+        }
+        cells.push(made)
+    }
+    // the texts are taken out from the left in each line, as their words follow each other
+    for own in found { for l in lines_of_pieces(own, items) { for i in l.items {
+        let is_out = false
+        for t in mut texts {
+            if is_out || !blocks[t.0].text_item_indices.contains(i) { continue }
+            let .Some(left) = block_without(t.1, trim_both(items[i].text)) else { continue }
+            t.1 = left
+            is_out = true
+        }
+        if !is_out { return .None }
+    } } }
+    .Some((cells, texts))
+}
+
+/// Repairs the tables of a page.
+pub fn repair_tables(move blocks: Vec<PositionedBlock>, items: Vec<TextItem>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    for b in mut blocks {
+        if b.block is .MergedTable { rows, header_rows } && with_parted_spans(rows, items) is .Some(parted) { b.block = .MergedTable { rows: parted, header_rows } }
+    }
+    for b in move blocks {
+        let .Some(old) = plain_rows(b.block) else {
+            out.push(b)
+            continue
+        }
+        if !(old.all { r => r.len() == old[0].len() }) {
+            out.push(b)
+            continue
+        }
+        let has_header = b.block is .Table { header: .Some(_), .. }
+        let rows: Vec<Vec<Cell>> = []
+        for r in old { if parted_row(r, items) is .Some(parts) { rows.append_cloned(parts) } else { rows.push(r.clone()) } }
+        rows = with_whole_thousands(rows, items)
+        if is_form_top(rows) {
+            for r in rows {
+                let used: Vec<u64> = []
+                for c in r { append_items(mut used, c.text_item_indices) }
+                let text = std.text.join(r.filter { c => !is_blank(c.text) }.map { c => c.text.clone() }, " ")
+                out.push(PositionedBlock { block: .Paragraph { text, bold: false, italic: false }, bbox: cells_bbox(with_boxes([r.clone()], items)), text_item_indices: used })
+            }
+            continue
+        }
+        if rows.len() == old.len() && rows[0].len() == old[0].len() {
+            out.push(b)
+            continue
+        }
+        out.push(PositionedBlock { block: table_of(rows, has_header), bbox: b.bbox, text_item_indices: b.text_item_indices.clone() })
+    }
+    if out.len() > MOST_BLOCKS_BESIDE { return out.filter { b => !is_empty_block(b.block) } }
+    for t in 0..out.len() {
+        for is_left in [true, false] {
+            let .Some(rows) = plain_rows(out[t].block) else { continue }
+            if rows.len() < LEAST_SIDE_ROWS || !(rows.all { r => r.len() == rows[0].len() }) { continue }
+            if !has_numbers(rows) { continue }
+            let .Some(side) = side_columns(t, rows, out, items, is_left) else { continue }
+            let has_header = out[t].block is .Table { header: .Some(_), .. }
+            for r in 0..rows.len() {
+                let beside = side.0.map { c => c[r].clone() }
+                if is_left {
+                    beside.append_cloned(rows[r])
+                    rows[r] = beside
+                } else { rows[r].append_move(beside) }
+            }
+            for x in side.1 { out[x.0].block = x.1.clone() }
+            for column in side.0 { for c in column { out[t].text_item_indices.append_copy(c.text_item_indices) } }
+            out[t].block = table_of(rows, has_header)
+        }
+    }
+    out.filter { b => !is_empty_block(b.block) }
+}

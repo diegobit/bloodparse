@@ -43,6 +43,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - In a table with a line after every row, the text between two lines is one row in Markdown, also with several lines of text
 - Tables of text without drawn lines, such as lists of people, terms or signatures side by side, are tables in Markdown more often
 - Names over several columns, and headings of several lines, are read whole more often in tables of numbers
+- Rows of numbers that shared one row get a row each in Markdown, and names or numbers right beside a table are a column of it
 - Cells of tables keep their links in Markdown, and charts are written as text instead of as tables
 - Columns of text are read one after the other more often, where LiteParse mixes their sentences: beside figures, under titles, on
   drawn backgrounds and on slides. Signature blocks side by side come one signer after the other
