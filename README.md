@@ -27,6 +27,10 @@ account and no cloud. It started as a port of LlamaIndex's [LiteParse](https://g
   <a href="CHANGELOG.md">changelog</a>
 </p>
 
+<!-- The launch film. GitHub plays it where a github.com/user-attachments link stands alone on its line, so the file isn't in the repository. -->
+
+https://github.com/user-attachments/assets/10ade54d-a52b-4061-9f88-801b06aa2b59
+
 ## quick start
 
 ```sh
