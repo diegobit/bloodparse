@@ -170,6 +170,7 @@ pub struct Tracking {
 
 pub fn find_tracking(chars: [RawChar]) -> Tracking {
     let t = Tracking { dropped: Set.new(), spacing: Map.new() }
+    let gaps: Vec<GlyphGap> = []
     let start: u64 = 0
     while start < chars.len() {
         let end = start
@@ -178,7 +179,7 @@ pub fn find_tracking(chars: [RawChar]) -> Tracking {
             if chars[end].unicode == 0x20 && chars[end].is_generated() { generated += 1 }
             end += 1
         }
-        if generated >= 3 { track_line(chars, start, end, mut t) }
+        if generated >= 3 { track_line(chars, start, end, mut gaps, mut t) }
         start = end + 1
     }
     t
@@ -191,8 +192,9 @@ const MIN_TRACKING: f32 = 0.1
 @derive(Copy)
 priv struct GlyphGap { gap: f32, space: Option<u64>, em: f32 }
 
-priv fn track_line(chars: [RawChar], start: u64, end: u64, mut t: Tracking) {
-    let gaps: Vec<GlyphGap> = []
+/// `gaps` is emptied first: all lines share its memory.
+priv fn track_line(chars: [RawChar], start: u64, end: u64, mut gaps: Vec<GlyphGap>, mut t: Tracking) {
+    gaps.clear()
     // The gaps without a space, and those of them that are too small for a line that is spaced out. In most lines that is
     // more than half, so the middle one, which counts below, is too small as well: then nothing is to be done. None of
     // them is NaN.

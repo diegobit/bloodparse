@@ -72,6 +72,27 @@ test "streams are unpacked to see whether they are sound" {
     }
 }
 
+test "zeros in a row are found wherever they start" {
+    for start in 0..70 {
+        let d = [65u8; 200]
+        for i in start..start + 64 { d[i] = 0 }
+        assert may_be_wiped(d, 0, 200) && wiped_place(d, 0, 200) == .Some(start)
+        // one fewer, and those outside of what is asked for, are none
+        d[start] = 65
+        assert wiped_place(d, 0, 200) == .None && wiped_place(d, 0, start + 40) == .None
+    }
+    assert !may_be_wiped([65u8; 200], 0, 200) && !may_be_wiped([0u8; 63], 0, 63)
+}
+
+test "spaces and comments are skipped" {
+    assert end("") == 0 && end("a") == 0 && end(" \n\t\r\0\u{c}a") == 6 && end("  ") == 2
+    assert end(" %b c\n %d\r5") == 10
+    // one that isn't held to its end is left, and an object may start right after the end of the file
+    assert end(" %b") == 1 && end("%%EOF7 0 obj") == 5
+}
+
+priv fn end(text: str) -> u64 { skip_space(std.bytes.of_str(text), 0) }
+
 /// Files made to take long or much memory end soon.
 test "files made to be hard" {
     provide { std.sys.Host } {

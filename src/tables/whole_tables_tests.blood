@@ -294,3 +294,45 @@ test "a page that asks for too much work stays as it was" {
     page.looks = MOST_WHOLE_LOOKS
     assert read_whole(mut page, box).is_none()
 }
+
+test "a cost to beat changes no rows that cost less, nor how much was tried" {
+    let found = read_as_one(terms_page())
+    assert found.is_some()
+    let .Some((page, r)) = found else { return }
+    let lines = pieces_of_words(page, r.words)
+    let t = text_levels(page.words, placed_pieces(page.words, lines, r.gutters, r.high, page.space), r.columns, r.high, [])
+    assert t.steps.len() > 1
+    for step in t.steps { for side in 0..3u64 {
+        page.looks = 0
+        let (cost, rows) = best_rows(mut page, t, side, step, .None)
+        let looks = page.looks
+        let (same, same_rows) = best_rows(mut page, t, side, step, .None, 0, cost + 0.01)
+        assert same == cost && same_rows == rows && page.looks == 2 * looks
+        // and nothing is found that isn't clearly less
+        for most in [cost, 0.5 * cost, 0.0] { assert !is_less(best_rows(mut page, t, side, step, .None, 0, most).0, most) }
+        assert page.looks == 5 * looks
+    } }
+}
+
+test "words read before in another box give the same reading and count again" {
+    let found = read_as_one(terms_page())
+    assert found.is_some()
+    let .Some((page, r)) = found else { return }
+    let looks = page.looks
+    assert page.seen.len() == 1
+    let more = read_whole(mut page, RectF { left: -5.0, top: 0.0, right: 612.0, bottom: 792.0 })
+    assert more.is_some()
+    let .Some(again) = more else { return }
+    assert again.cost == r.cost && again.words == r.words && page.looks == 2 * looks && page.seen.len() == 1
+    // a line drawn there may change it
+    page.rules.push(Rule { at: 100.0, from: 0.0, to: 612.0 })
+    let _ = read_whole(mut page, RectF { left: 0.0, top: 0.0, right: 612.0, bottom: 792.0 })
+    assert page.seen.len() == 2
+}
+
+test "a word that starts with a letter is no figure" {
+    for s in ["1,024.5%", "-", "(5)", "$12"] { assert is_plain_figure(s) }
+    for s in ["a1", "B2", "é1", "word", "", "()"] { assert !is_plain_figure(s) }
+    for s in ["YES", "n/a", "No"] { assert is_cell_value(s) }
+    assert !is_cell_value("note")
+}

@@ -309,3 +309,28 @@ test "peaks of line starts are those of a list of all buckets, however wide the 
     let far = start_peaks([0.0, 1.0, 9.0e11, 9.0e11], 0.0, 1.0e12)
     assert far.map { p => p.count } == [2, 2]
 }
+
+test "the density of text is the same whether summed at once or item by item" {
+    // over each other, over the edges and beside the region, and without a width
+    let places: [(f32, f32)] = [(50.0, 200.0), (51.3, 7.7), (-40.0, 95.0), (300.0, 400.0), (250.0, 0.0), (700.0, 20.0), (-90.0, 10.0), (120.5, -5.0)]
+    let items = Vec.from_fn(places.len()) { i => item_at("a text of some length".repeat(i + 1), places[i].0, 10.0 + 9.0 * i.to_f32(), places[i].1, 10.0) }
+    let texts = cut_texts(items)
+    for across in [false, true] {
+        let one_by_one: Vec<f32> = Vec.filled(200, 0.0)
+        for i in 0..items.len() {
+            let it: view TextItem = items[i].item
+            let from = if across { it.y } else { it.x }
+            add_density(mut one_by_one, from, from + (if across { it.height } else { it.width }).max(0.0), 20.0, 2.0, texts[i].chars.to_f32())
+        }
+        assert text_density(items, texts, all_of(items), across, 20.0, 2.0, 200) == one_by_one
+        // with more characters than sums are exact for, it goes item by item
+        let many = texts.map { t => CutText { chars: t.chars * 1000003, ..t } }
+        let large: Vec<f32> = Vec.filled(200, 0.0)
+        for i in 0..items.len() {
+            let it: view TextItem = items[i].item
+            let from = if across { it.y } else { it.x }
+            add_density(mut large, from, from + (if across { it.height } else { it.width }).max(0.0), 20.0, 2.0, many[i].chars.to_f32())
+        }
+        assert text_density(items, many, all_of(items), across, 20.0, 2.0, 200) == large
+    }
+}

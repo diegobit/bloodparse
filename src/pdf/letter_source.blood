@@ -13,9 +13,19 @@ pub struct RunFacts {
     form: Matrix = Matrix {}
 }
 
+/// What `LetterSource` is still asked of a letter once `take_chars` has given its `RawChar` away, which is much larger.
+@derive(Copy)
+pub struct LetterHead { object: u32, is_generated: bool, font_size: f32 }
+
+priv fn letter_head(c: RawChar) -> LetterHead {
+    LetterHead { object: c.object.to_u32(), is_generated: c.is_generated(), font_size: c.font_size }
+}
+
 /// A page's letters as our own reader has them. No PDFium page is needed for what is in here.
 pub struct OwnLetters {
     letters: PageLetters
+    /// Those of `letters.chars`, once these are taken.
+    heads: Vec<LetterHead> = []
     /// The place of each letter's code in `widths`.
     places: Vec<u32> = []
     widths: CodeWidths = CodeWidths {}
@@ -39,16 +49,26 @@ pub enum LetterSource {
     Own(OwnLetters)
 }
 
+/// Gives `letters.chars` away, so that a page's letters aren't in memory twice.
+fn OwnLetters.take_chars(mut o: OwnLetters) -> Vec<RawChar> {
+    o.heads = o.letters.chars.map { c => letter_head(c) }
+    std.mem.take(mut o.letters.chars)
+}
+
+fn OwnLetters.head(o: OwnLetters, i: u64) -> LetterHead {
+    if o.heads.is_empty() { letter_head(o.letters.chars[i]) } else { o.heads[i] }
+}
+
 /// The facts of a letter's run. A letter that belongs to none, or that PDFium would have made up, has none.
-priv fn OwnLetters.run_of(o: OwnLetters, i: u64) -> Option<u64> {
-    let c = o.letters.chars[i]
-    if c.object == 0 || c.is_generated() { .None } else { .Some(c.object - 1) }
+fn OwnLetters.run_of(o: OwnLetters, i: u64) -> Option<u64> {
+    let c = o.head(i)
+    if c.object == 0 || c.is_generated { .None } else { .Some(c.object.to_u64() - 1) }
 }
 
 /// Whether letter `i` is a space that PDFium made up within a run, which has the matrix of the run's form.
-priv fn OwnLetters.has_form_matrix(o: OwnLetters, i: u64) -> bool {
-    let c = o.letters.chars[i]
-    if c.is_generated() { return c.object != 0 }
+fn OwnLetters.has_form_matrix(o: OwnLetters, i: u64) -> bool {
+    let c = o.head(i)
+    if c.is_generated { return c.object != 0 }
     let (low, high) = (0u64, o.letters.turned_spaces.len())
     while low < high {
         let middle = (low + high) / 2
@@ -58,6 +78,7 @@ priv fn OwnLetters.has_form_matrix(o: OwnLetters, i: u64) -> bool {
 }
 
 /// Where letter `i` stands on its baseline, in the page's units.
+@inline(always)
 pub fn LetterSource.origin(s: LetterSource, i: u64) -> Option<(f32, f32)> needs { PdfiumText } {
     match s {
         .Pdfium(_, text) => PdfiumText.origin(text, i)
@@ -70,7 +91,7 @@ pub fn LetterSource.angle(s: LetterSource, i: u64) -> f32 needs { PdfiumText } {
     match s {
         .Pdfium(_, text) => PdfiumText.angle(text, i)
         .Own(o) => {
-            if o.has_form_matrix(i) { return writing_angle(o.runs[o.letters.chars[i].object - 1].form) }
+            if o.has_form_matrix(i) { return writing_angle(o.runs[o.head(i).object.to_u64() - 1].form) }
             if o.run_of(i) is .Some(r) { o.runs[r].angle } else { 0.0 }
         }
     }
@@ -80,9 +101,9 @@ pub fn LetterSource.matrix(s: LetterSource, i: u64) -> Option<Matrix> needs { Pd
     match s {
         .Pdfium(_, text) => PdfiumText.matrix(text, i)
         .Own(o) => {
-            let c = o.letters.chars[i]
-            if c.object == 0 { return .Some(Matrix {}) }
-            let run: view RunFacts = o.runs[c.object - 1]
+            let object = o.head(i).object.to_u64()
+            if object == 0 { return .Some(Matrix {}) }
+            let run: view RunFacts = o.runs[object - 1]
             .Some(if o.has_form_matrix(i) { run.form } else { run.matrix })
         }
     }
@@ -91,7 +112,7 @@ pub fn LetterSource.matrix(s: LetterSource, i: u64) -> Option<Matrix> needs { Pd
 pub fn LetterSource.font_size(s: LetterSource, i: u64) -> f32 needs { PdfiumText } {
     match s {
         .Pdfium(_, text) => PdfiumText.font_size(text, i)
-        .Own(o) => o.letters.chars[i].font_size
+        .Own(o) => o.head(i).font_size
     }
 }
 
@@ -122,6 +143,7 @@ pub fn LetterSource.font_of(s: LetterSource, mut t: FontTable, i: u64, object: u
 }
 
 /// The place of letter `i`'s code in the font table's `CodeWidths`, `.None` where PDFium has to be asked for widths.
+@inline(always)
 pub fn LetterSource.code_place(s: LetterSource, i: u64) -> Option<u32> { if s is .Own(o) { .Some(o.places[i]) } else { .None } }
 
 /// The clips of the page's text.

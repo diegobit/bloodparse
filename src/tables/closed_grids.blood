@@ -26,27 +26,97 @@ priv struct GridBox { top: u64, bottom: u64, left: u64, right: u64, words: Vec<u
 priv struct ClosedGrid { xs: Vec<f32>, ys: Vec<f32>, boxes: Vec<GridBox> }
 
 /// Joins the pieces of lines that go on with each other after `gap` at most. Unlike `merge_rules`, it leaves two apart that only lie at one height.
-priv fn joined_rules(rules: Vec<Rule>, gap: f32) -> Vec<Rule> {
-    let all = rules.filter { r => r.at.is_finite() && r.from.is_finite() && r.to.is_finite() }
-    all.sort_by { a, b => total_cmp(a.at, b.at) }
+priv fn joined_rules(rules: Vec<Rule>, gap: f32) -> Vec<Rule> { long_joined_rules(rules, gap, 4.0) }
+
+/// Those of the joined lines that are longer than `least`.
+priv fn long_joined_rules(rules: Vec<Rule>, gap: f32, least: f32) -> Vec<Rule> {
+    if (rules.all { r => is_finite_rule(r) }) { return joined_levels(rules, TABLE_GRID_CLUSTER_PT, gap, least) }
+    joined_levels(rules.filter { r => is_finite_rule(r) }, TABLE_GRID_CLUSTER_PT, gap, least)
+}
+
+priv fn is_finite_rule(r: Rule) -> bool { r.at.is_finite() && r.from.is_finite() && r.to.is_finite() }
+
+/// The lines longer than `least` that `rules` make when those within `near` of the first of them are at one height, and those there
+/// that go on after `gap` at most are one. They come by height, then from the left.
+priv fn joined_levels(rules: Vec<Rule>, near: f32, gap: f32, least: f32) -> Vec<Rule> {
+    let order: Vec<u64> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() { order.push(sort_key(rules[i].at, i)) }
+    sort_keys(mut order)
     let out: Vec<Rule> = []
-    let from: u64 = 0
-    for i in 1..=all.len() {
-        if i < all.len() && all[i].at - all[from].at <= TABLE_GRID_CLUSTER_PT { continue }
-        if from >= all.len() { break }
-        let near = all[from..i].to_vec()
-        near.sort_by { a, b => total_cmp(a.from, b.from) }
-        let last = near[0]
-        for k in 1..near.len() {
-            if near[k].from <= last.to + gap { last.to = last.to.max(near[k].to) } else {
-                out.push(last)
-                last = near[k]
+    let level: Vec<u64> = []
+    let i: u64 = 0
+    while i < order.len() {
+        let first = rules[place_in_key(order[i])]
+        let (from, to) = (first.from, first.to)
+        level.clear()
+        level.push(sort_key(first.from, i))
+        i += 1
+        while i < order.len() {
+            let r = rules[place_in_key(order[i])]
+            if !(r.at - first.at <= near) { break }
+            level.push(sort_key(r.from, i))
+            from = from.min(r.from)
+            to = to.max(r.to)
+            i += 1
+        }
+        // no line here is longer than all of them together
+        if to - from <= least { continue }
+        sort_keys(mut level)
+        let last = rules[place_in_key(order[place_in_key(level[0])])]
+        for k in 1..level.len() {
+            let r = rules[place_in_key(order[place_in_key(level[k])])]
+            if r.from <= last.to + gap { last.to = last.to.max(r.to) } else {
+                if last.to - last.from > least { out.push(last) }
+                last = r
             }
         }
-        out.push(last)
-        from = i
+        if last.to - last.from > least { out.push(last) }
     }
-    out.filter { r => r.to - r.from > 4.0 }
+    out
+}
+
+/// A number that sorts as `v` does by `total_cmp`, and among the same by the place `i`, as a stable sort leaves them.
+@inline
+priv fn sort_key(v: f32, i: u64) -> u64 { ((total_key(v).to_i64() + 0x80000000).to_u64() << 32) | i }
+
+@inline
+priv fn place_in_key(key: u64) -> u64 { key & 0xFFFFFFFF }
+
+/// So few keys are faster sorted by comparing them.
+const FEWEST_KEYS_BY_BYTE: u64 = 64
+
+/// Sorts numbers of `sort_key` that come by their places. It compares none: they are laid out by each byte of the value, from the lowest,
+/// which for the thousands of lines of a drawing takes far less.
+priv fn sort_keys(mut keys: Vec<u64>) {
+    let n = keys.len()
+    if n < FEWEST_KEYS_BY_BYTE { keys.sort(); return }
+    // how many keys have each value of each byte
+    let counts: Vec<u64> = Vec.filled(4 * 256, 0)
+    for k in keys {
+        counts[(k >> 32) & 255] += 1
+        counts[256 + ((k >> 40) & 255)] += 1
+        counts[512 + ((k >> 48) & 255)] += 1
+        counts[768 + (k >> 56)] += 1
+    }
+    let sorted: Vec<u64> = Vec.filled(n, 0)
+    for byte in 0..4u64 {
+        let (first, shift) = (byte * 256, 32 + byte * 8)
+        // all have the same
+        if counts[first + ((keys[0] >> shift) & 255)] == n { continue }
+        // from here on, where the next key with each value goes
+        let next: u64 = 0
+        for v in first..first + 256 {
+            let count = counts[v]
+            counts[v] = next
+            next += count
+        }
+        for k in keys {
+            let v = first + ((k >> shift) & 255)
+            sorted[counts[v]] = k
+            counts[v] += 1
+        }
+        std.mem.swap(mut keys, mut sorted)
+    }
 }
 
 /// The edges that lines at `places` make: those close together are one, and so are two with only a narrow gap without text
@@ -566,8 +636,9 @@ priv fn grid_table(grid: ClosedGrid, lines: Vec<Vec<BoxTextLine>>, words: Vec<Pa
 pub fn closed_grid_tables(across: Vec<Rule>, down: Vec<Rule>, words: Vec<PageWord>, width: f32, height: f32) -> Vec<NumberTable> {
     if across.len() < 2 || down.len() < 2 { return [] }
     let hs = joined_rules(across, GRID_BREAK_PT)
+    if hs.len() < 2 { return [] }
     let vs = joined_rules(down, GRID_BREAK_PT)
-    if hs.len() < 2 || vs.len() < 2 || hs.len() * vs.len() > MOST_GRID_CROSSINGS { return [] }
+    if vs.len() < 2 || hs.len() * vs.len() > MOST_GRID_CROSSINGS { return [] }
     let out: Vec<NumberTable> = []
     let looks: u64 = 0
     for group in move grid_components(hs, vs) {

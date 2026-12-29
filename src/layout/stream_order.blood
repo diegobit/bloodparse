@@ -41,13 +41,13 @@ priv struct StreamRun { left: f32, right: f32, top: f32, bottom: f32, letters: u
 priv struct TornRun { first: u64, last: u64 }
 
 /// The tree, with each part that tears a run of prose put in the order in which it was drawn.
-priv fn with_stream_order(items: Vec<ProjectedTextItem>, move root: Region, median_h: f32, figures: Vec<Rect>, grids: Vec<Rect>, page_height: f32) -> Region {
+priv fn with_stream_order(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, move root: Region, median_h: f32, figures: Vec<Rect>, grids: Vec<Rect>, page_height: f32) -> Region {
     let order: Vec<u64> = []
     collect_reading_order(items, root, mut order)
-    let tables = tables_by_rows(items, order, grids, median_h, page_height)
-    let torn = torn_runs(items, order, median_h, figures, tables)
+    let tables = tables_by_rows(items, texts, order, grids, median_h, page_height)
+    let torn = torn_runs(items, texts, order, median_h, figures, tables)
     if torn.is_empty() { return root }
-    mend_region(items, move root, torn, 0, median_h, tables).0
+    mend_region(items, texts, move root, torn, 0, median_h, tables).0
 }
 
 /// The items as they are read: leaf by leaf, and line by line in each.
@@ -69,13 +69,13 @@ priv fn collect_reading_order(items: Vec<ProjectedTextItem>, node: Region, mut o
 /// The runs of prose with text from beside them in between. Text that lies within the run's own width, such as a formula
 /// that was drawn later, tears nothing. Neither does a run inside a figure count,
 /// such as a form or a rate sheet with many boxes, or one that OCR read, as it wasn't drawn.
-priv fn torn_runs(items: Vec<ProjectedTextItem>, order: Vec<u64>, median_h: f32, figures: Vec<Rect>, tables: Vec<Rect> = []) -> Vec<TornRun> {
+priv fn torn_runs(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, order: Vec<u64>, median_h: f32, figures: Vec<Rect>, tables: Vec<Rect> = []) -> Vec<TornRun> {
     let place: Vec<u64> = Vec.filled(items.len(), 0)
     for k in 0..order.len() { place[order[k]] = k }
     let steps = order.len() * STREAM_STEPS_PER_ITEM
     let out: Vec<TornRun> = []
     let (all_beside, touching) = (0u64, 0u64)
-    let runs = stream_runs(items, order, median_h)
+    let runs = stream_runs(items, texts, order, median_h)
     if runs.len() > STREAM_MOST_RUNS { return [] }
     for run in runs {
         if !is_prose_run(run, median_h, STREAM_MIN_LETTERS) || is_ocr_item(items[run.lines[0].items[0]].item) || (figures.any { o => is_run_inside(run, o) }) || (tables.any { o => is_run_inside(run, o) }) { continue }
@@ -96,7 +96,7 @@ priv fn torn_runs(items: Vec<ProjectedTextItem>, order: Vec<u64>, median_h: f32,
             let it: view TextItem = items[order[k]].item
             let middle = it.x + it.width.max(0.0) * 0.5
             let is_beside = middle < run.left || middle > run.right
-            if goes_on_beside(run, it, median_h) { touching += run_letters(it.text) } else if is_beside { beside += run_letters(it.text) }
+            if goes_on_beside(run, it, median_h) { touching += texts[order[k]].letters } else if is_beside { beside += texts[order[k]].letters }
         }
         all_beside += beside
         let most = if run.letters < STREAM_SHORT_RUN { STREAM_MAX_FOREIGN_SHORT } else { STREAM_MAX_FOREIGN }
@@ -123,10 +123,10 @@ priv fn is_read_by_rows(t: TableGrid, is_frame: bool) -> bool {
 }
 
 /// The tables without a run of prose as high as a column of the page.
-priv fn tables_by_rows(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, tables: Vec<Rect>, median_h: f32, page_height: f32) -> Vec<Rect> {
+priv fn tables_by_rows(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs: Vec<u64>, tables: Vec<Rect>, median_h: f32, page_height: f32) -> Vec<Rect> {
     if tables.is_empty() || tables.len() > STREAM_MOST_TABLES { return [] }
     let least = if items[idxs[0]].item.of_scan { SCAN_MIN_LETTERS } else { STREAM_MIN_LETTERS }
-    let high = stream_runs(items, idxs, median_h)
+    let high = stream_runs(items, texts, idxs, median_h)
     high.retain { r => r.bottom - r.top > STREAM_CELL_PART * page_height && is_prose_run(r, median_h, least) }
     tables.filter { t => !(high.any { r => is_run_inside(r, t) }) }
 }
@@ -153,7 +153,7 @@ priv fn goes_on_beside(run: StreamRun, it: TextItem, median_h: f32) -> bool {
 
 /// Mends the smallest parts that hold a whole torn run. `start` is the place of the node's first item; also gives the
 /// place after its last.
-priv fn mend_region(items: Vec<ProjectedTextItem>, move node: Region, torn: Vec<TornRun>, start: u64, median_h: f32, tables: Vec<Rect>) -> (Region, u64) {
+priv fn mend_region(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, move node: Region, torn: Vec<TornRun>, start: u64, median_h: f32, tables: Vec<Rect>) -> (Region, u64) {
     let idxs: Vec<u64> = []
     collect_reading_order(items, node, mut idxs)
     let end = start + idxs.len()
@@ -161,7 +161,7 @@ priv fn mend_region(items: Vec<ProjectedTextItem>, move node: Region, torn: Vec<
     if here.is_empty() { return (move node, end) }
     let bbox = node.bbox
     match move node.kind {
-        .Leaf { .. } => (stream_region(items, idxs, bbox, median_h, tables), end)
+        .Leaf { .. } => (stream_region(items, texts, idxs, bbox, median_h, tables), end)
         .Split { axis, children } => {
             let in_children: u64 = 0
             let at = start
@@ -171,11 +171,11 @@ priv fn mend_region(items: Vec<ProjectedTextItem>, move node: Region, torn: Vec<
                 in_children += here.count { t => t.first >= at && t.last < at + own.len() }
                 at += own.len()
             }
-            if in_children < here.len() { return (stream_region(items, idxs, bbox, median_h, tables), end) }
+            if in_children < here.len() { return (stream_region(items, texts, idxs, bbox, median_h, tables), end) }
             let mended: Vec<Region> = []
             let from = start
             for c in move children {
-                let (part, next) = mend_region(items, move c, here, from, median_h, tables)
+                let (part, next) = mend_region(items, texts, move c, here, from, median_h, tables)
                 mended.push(move part)
                 from = next
             }
@@ -186,9 +186,9 @@ priv fn mend_region(items: Vec<ProjectedTextItem>, move node: Region, torn: Vec<
 
 /// The items as leaves in the order in which they were drawn. Runs that come from top to bottom stay together, and so
 /// do the cells of a table, which are no prose. A drawn table stays whole, where its first text was drawn.
-priv fn stream_region(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, tables: Vec<Rect>) -> Region {
+priv fn stream_region(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs: Vec<u64>, bbox: Rect, median_h: f32, tables: Vec<Rect>) -> Region {
     let of_scan = items[idxs[0]].item.of_scan
-    let runs = stream_runs(items, idxs, median_h)
+    let runs = stream_runs(items, texts, idxs, median_h)
     let parts: Vec<Vec<StreamRun>> = []
     let group: Vec<StreamRun> = []
     let above: Vec<StreamRun> = []
@@ -276,7 +276,7 @@ priv fn stream_places(items: Vec<ProjectedTextItem>, idxs: Vec<u64>) -> Vec<u64>
     places
 }
 
-/// The letters of a text, with Chinese, Japanese and Korean ones counted twice.
+/// The letters of a text, with Chinese, Japanese and Korean ones counted twice, as in `CutText.letters`.
 priv fn run_letters(text: str) -> u64 {
     let n: u64 = 0
     let bytes: [u8] = text
@@ -321,7 +321,7 @@ priv fn ends_row_from(x: f32, runs: Vec<StreamRun>, median_h: f32) -> bool {
 }
 
 /// The items in the order in which they were drawn, as runs of lines.
-priv fn stream_runs(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<StreamRun> {
+priv fn stream_runs(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs: Vec<u64>, median_h: f32) -> Vec<StreamRun> {
     let drawn = idxs.clone()
     let places = stream_places(items, idxs)
     // pieces of one item have the same place
@@ -332,7 +332,7 @@ priv fn stream_runs(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32
         let (left, top) = (it.x, it.y)
         let right = it.x + it.width.max(0.0)
         let bottom = it.y + it.height.clamp(0.0, ROW_HEIGHT_CAP)
-        let letters = run_letters(it.text)
+        let letters = texts[i].letters
         if !out.is_empty() {
             let r = out.len() - 1
             let l = out[r].lines.len() - 1

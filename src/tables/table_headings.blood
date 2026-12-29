@@ -787,9 +787,9 @@ priv fn heading_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>)
 /// The lines and the edges of boxes that show, across and down. Those drawn in pieces are whole.
 fn whole_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
     let (across, down) = page_rules(graphics)
-    across.sort_by { a, b => if a.at.round() == b.at.round() { total_cmp(a.from, b.from) } else { total_cmp(a.at, b.at) } }
     let out: Vec<Rule> = []
-    for r in across {
+    for i in order_by_rows(across) {
+        let r = across[i]
         if !out.is_empty() {
             let k = out.len() - 1
             if (out[k].at - r.at).abs() < 1.0 && r.from - out[k].to < 0.8 && r.from >= out[k].from {
@@ -800,6 +800,29 @@ fn whole_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
         out.push(r)
     }
     (out.filter { r => r.to - r.from > 4.0 }, down.filter { r => r.to - r.from > 4.0 })
+}
+
+/// The places of `rules` by where they lie, rounded, then by where they start, and as they come where both are the same.
+priv fn order_by_rows(rules: Vec<Rule>) -> Vec<u64> {
+    // adding 0 makes a rounded -0 one row with 0
+    let order: Vec<u64> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() { order.push(sort_key(rules[i].at.round() + 0.0, i)) }
+    sort_keys(mut order)
+    let row: Vec<u64> = []
+    let from: u64 = 0
+    while from < order.len() {
+        let end = from + 1
+        while end < order.len() && order[end] >> 32 == order[from] >> 32 { end += 1 }
+        row.clear()
+        for k in from..end {
+            let i = place_in_key(order[k])
+            row.push(sort_key(rules[i].from, i))
+        }
+        sort_keys(mut row)
+        for k in from..end { order[k] = place_in_key(row[k - from]) }
+        from = end
+    }
+    order
 }
 
 /// The tables of numbers among a page's blocks with their headings read anew. Words of a heading that stand in a text above the

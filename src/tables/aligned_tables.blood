@@ -2,8 +2,8 @@
 /// LiteParse has no such step: it finds these only where the layout kept their rows together.
 namespace bloodparse;
 
-/// A line of the page: its words from the left, and how high it is.
-priv struct WordLine { words: Vec<u64>, top: f32, bottom: f32 }
+/// A line of the page: its words from the left, how high it is, and where its last word ends.
+priv struct WordLine { words: Vec<u64>, top: f32, bottom: f32, right: f32 }
 
 /// Lines `from` to before `to` with white space between columns.
 priv struct AlignedRun { from: u64, to: u64, spaces: Vec<(f32, f32)> }
@@ -18,12 +18,13 @@ priv fn word_lines(page: NumberPage, gone: Vec<bool>) -> Vec<WordLine> {
         for p in row { for w in p.words { if !gone[w] { own.push(w) } } }
         if own.is_empty() { continue }
         sort_from_left(mut own, page.words)
-        let (top, bottom) = (std.f32.INFINITY, 0f32)
+        let (top, bottom, right) = (std.f32.INFINITY, 0f32, 0f32)
         for w in own {
             top = top.min(page.words[w].top)
             bottom = bottom.max(page.words[w].bottom)
+            right = right.max(page.words[w].right)
         }
-        out.push(WordLine { words: own, top, bottom })
+        out.push(WordLine { words: own, top, bottom, right })
     }
     out
 }
@@ -70,7 +71,7 @@ priv fn aligned_run(page: NumberPage, lines: Vec<WordLine>, from: u64) -> (Optio
         if k > from && lines[k].top - lines[k - 1].bottom > MOST_LINE_GAP * high { break }
         free = free_beside(free, page.words, lines[k].words, NARROWEST_SPACE * high)
         left = left.min(page.words[lines[k].words[0]].x)
-        for w in lines[k].words { right = right.max(page.words[w].right) }
+        right = right.max(lines[k].right)
         let least = least_space(k + 1 - from, high)
         let spaces = free.filter { f => f.0 >= left && f.1 <= right && f.1 - f.0 >= least }
         if spaces.is_empty() { break }

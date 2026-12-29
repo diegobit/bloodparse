@@ -603,3 +603,25 @@ test "words that come from the left stay as they are, also those at one place" {
     sort_from_left(mut own, all)
     assert (Vec.from_fn(299) { i => i }).all { i => all[own[i]].x <= all[own[i + 1]].x }
 }
+
+priv fn six_words(x: f32, right: f32) -> PagePiece { PagePiece { x, right, top: 0.0, bottom: 10.0, text: "", is_value: false, words: [0, 1, 2, 3, 4, 5] } }
+
+test "a page has a gutter unless more than a quarter of its rows run across the middle" {
+    let rows: Vec<Vec<PagePiece>> = Vec.from_fn(12) { _ => [six_words(50.0, 295.0), six_words(310.0, 560.0)] }
+    for _ in 0..4 { rows.push([six_words(50.0, 560.0)]) }
+    assert gutter_of([], rows, 612.0).is_some()
+    rows.push([six_words(50.0, 560.0)])
+    assert gutter_of([], rows, 612.0).is_none()
+}
+
+test "a table without an item of the tables found has no part in them" {
+    let cell = Cell { text: "12", text_item_indices: [7] }
+    let owners: Map<u64, Vec<u64>> = Map.new()
+    owners.insert(8, [0])
+    let own: Map<u64, Vec<u64>> = Map.new()
+    own.insert(7, [0])
+    for block in [Block.Table { header: .Some([cell.clone()]), rows: [] }, Block.Table { header: .None, rows: [[cell.clone()]] }] {
+        assert !has_owned_item(block, owners) && old_table(block, owners).parts.is_empty()
+        assert has_owned_item(block, own) && old_table(block, own).parts.len() == 1
+    }
+}

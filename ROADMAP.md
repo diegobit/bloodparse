@@ -217,6 +217,12 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       shares is looked up once, middle values are found without sorting, and most words need one look to tell that they are
       no number. With our own reader 7 to 14% fewer processor instructions for five documents to Markdown and 8 to 17%
       fewer to plain text; with PDFium 5 to 10% and 3 to 10% fewer for three of them
+- [x] Drawings, the check for damage, tables and layout take less work, with the output unchanged: the lines of a drawing are
+      put in order by sorting numbers, the check unpacks a sound stream the quicker way, long numbers of drawings are read
+      the quick way, and a table's readings that can't win are given up early. On 4 cores without OCR, the 11 PDFs of the
+      benchmark to Markdown in one run took 635 ms in place of 755 with `--pdf-reader auto` and 2.22 s in place of 2.31
+      without it. Peak memory stayed the same or fell by up to 1.4 MiB. Handing out the pages with the most text first was
+      tried and left out: no gain that could be measured, and 1.1 MiB more for Apple's 10-K
 - [x] Charts drawn with very many lines are read faster, with the output unchanged, as lines that are already joined to a
       figure aren't compared with each other again. A made-up page with 4,000 curves (196,000 lines) took 0.25 s of
       processor time instead of 9.2 s. Real papers gain where they have such charts: one with large network diagrams took

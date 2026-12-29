@@ -368,14 +368,21 @@ priv fn has_text_across(lines: Vec<Vec<ProjectedTextItem>>, x: f32, top: f32, bo
 /// Adds items without an edge to one that an item on the line above or below lies at, at most
 /// 4 points away.
 priv fn align_floating(mut anchors: Map<i32, Vec<Spot>>, lines: Vec<Vec<ProjectedTextItem>>, block: LineRange, kind: u64) {
-    let anchored: Set<Spot> = Set.new()
+    // the place of each line's first item among those of the block, and which of these have an edge
+    let starts: Vec<u64> = Vec.with_capacity(block.end - block.start)
+    let count: u64 = 0
+    for li in block.start..block.end {
+        starts.push(count)
+        count += lines[li].len()
+    }
+    let anchored = Vec.filled(count, false)
     for members in anchors.values_view() {
-        for m in members { let _ = anchored.insert(m) }
+        for m in members { anchored[starts[m.li - block.start] + m.bi] = true }
     }
     let additions: Vec<(i32, Spot)> = []
     for li in block.start..block.end {
         for bi in 0..lines[li].len() {
-            if lines[li][bi].rotated || anchored.contains(Spot { li, bi }) { continue }
+            if lines[li][bi].rotated || anchored[starts[li - block.start] + bi] { continue }
             let x = edge_x(lines[li][bi].item, kind)
             let best: Option<i32> = .None
             let best_diff: f32 = 5.0

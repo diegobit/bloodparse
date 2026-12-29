@@ -63,19 +63,22 @@ priv fn clear_strip(boxes: Vec<Rect>, from: f32, width: f32, median_h: f32) -> O
     // steps of a point, over a fifth of the width
     let origin = from + 0.4 * width
     let steps = (0.2 * width).min(2000.0).to_u64()
-    let covered: Vec<u64> = Vec.filled(steps + 1, 0)
+    // at each step, how many more boxes start than end, and from that how many cover it
+    let covered: Vec<i64> = Vec.filled(steps + 1, 0)
     for b in boxes {
         let first = (b.x - origin).floor().max(0.0)
         let end = (b.x + b.width.max(0.0) - origin).ceil().min(steps.to_f32())
         if !(end > first) { continue }
-        for k in first.to_u64()..end.to_u64() { covered[k] += 1 }
+        covered[first.to_u64()] += 1
+        covered[end.to_u64()] -= 1
     }
+    for k in 1..covered.len() { covered[k] += covered[k - 1] }
     let least = (TWIN_GUTTER * median_h).ceil().max(3.0).to_u64()
     let best: Option<(u64, u64)> = .None
     let k: u64 = 0
     while k < steps {
         let first = k
-        while k < steps && covered[k] <= TWIN_MAX_CROSSING { k += 1 }
+        while k < steps && covered[k] <= TWIN_MAX_CROSSING.to_i64() { k += 1 }
         if k - first >= least && !(best is .Some(b) && b.1 - b.0 >= k - first) { best = .Some((first, k)) }
         k += 1
     }

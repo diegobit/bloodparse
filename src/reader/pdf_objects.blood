@@ -210,7 +210,15 @@ fn ValueStore.bytes_of(s: ValueStore, v: PdfValue) -> [u8] from { s } {
     }
 }
 
-fn ValueStore.is_name(s: ValueStore, v: PdfValue, what: [u8]) -> bool { v.is_name() && std.bytes.eq(s.bytes_of(v), what) }
+/// Whether `v` is the name `what`. Names of one length mostly differ in their last byte, such as those of fonts.
+@inline
+fn ValueStore.is_name(s: ValueStore, v: PdfValue, what: [u8]) -> bool {
+    let .Name(p) = v else { return false }
+    let n = p.len.to_u64()
+    if n != what.len() { return false }
+    let from = p.from.to_u64()
+    n == 0 || (s.bytes[from + n - 1] == what[n - 1] && std.bytes.eq(s.bytes[from..from + n], what))
+}
 
 /// What a dictionary has for `key`, not looking behind a reference.
 fn ValueStore.entry(s: ValueStore, dict: ValueRange, key: [u8]) -> PdfValue {

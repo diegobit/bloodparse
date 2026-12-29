@@ -81,10 +81,10 @@ pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, 
     let bbox = root_bbox(items, all, page_width, page_height)
     let median_h = median_line_height(items, all)
     // the stored text of a scan is in order already
-    if items[all[0]].item.of_scan && rtl <= 2 * ltr && stream_runs(items, all, median_h).len() <= STREAM_MOST_RUNS { return stream_region(items, all, bbox, median_h, tables_by_rows(items, all, tables, median_h, page_height)) }
+    if items[all[0]].item.of_scan && rtl <= 2 * ltr && stream_runs(items, texts, all, median_h).len() <= STREAM_MOST_RUNS { return stream_region(items, texts, all, bbox, median_h, tables_by_rows(items, texts, all, tables, median_h, page_height)) }
     let by_y = sorted_by_y_x(items, all)
     let root = cut_region(items, texts, all, by_y, bbox, 0, false, false, median_h, obstacles, page_width > page_height)
-    if rtl > 2 * ltr { with_columns_rtl(root) } else { with_stream_order(items, move root, median_h, figures, tables, page_height) }
+    if rtl > 2 * ltr { with_columns_rtl(root) } else { with_stream_order(items, texts, move root, median_h, figures, tables, page_height) }
 }
 
 priv fn leaf_region(bbox: Rect, move item_indices: Vec<u64>) -> Region {
@@ -155,12 +155,44 @@ priv fn clipped(r: Rect, bbox: Rect) -> Option<(f32, f32, f32, f32)> {
 /// Wide enough that a broken page many miles long doesn't take all memory.
 priv fn bucket_size(length: f32) -> f32 { XY_BUCKET_PT.max(length / XY_MAX_BUCKETS) }
 
-/// Adds `weight` to every bucket that `from..to` touches.
-priv fn add_density(mut density: Vec<f32>, from: f32, to: f32, origin: f32, bucket: f32, weight: f32) {
+/// The buckets that `from..to` touches, of so many: the first, and the one after the last.
+priv fn buckets_of(from: f32, to: f32, origin: f32, bucket: f32, count: u64) -> (u64, u64) {
     let first = ((from - origin) / bucket).floor()
     let last = ((to - origin) / bucket).ceil().max(first + 1.0)
-    let b = first.max(0.0).to_u64()
-    let end = std.num.min(last.max(0.0).to_u64(), density.len())
+    (first.max(0.0).to_u64(), std.num.min(last.max(0.0).to_u64(), count))
+}
+
+/// Up to this sum, `f32` has every whole number, so the order of adding makes no difference.
+const MOST_EXACT_SUM: u64 = 16777216
+
+/// The characters of the items over each bucket.
+priv fn text_density(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs: Vec<u64>, across: bool, origin: f32, bucket: f32, count: u64) -> Vec<f32> {
+    let density: Vec<f32> = Vec.filled(count, 0.0)
+    let all: u64 = 0
+    for i in idxs { all += std.num.max(texts[i].chars, 1) }
+    let is_exact = all <= MOST_EXACT_SUM
+    for i in idxs {
+        let it: view TextItem = items[i].item
+        let from = if across { it.y } else { it.x }
+        let to = from + (if across { it.height } else { it.width }).max(0.0)
+        let weight = std.num.max(texts[i].chars, 1).to_f32()
+        if !is_exact {
+            add_density(mut density, from, to, origin, bucket, weight)
+            continue
+        }
+        // only what changes at each bucket, as most items lie over many
+        let (first, end) = buckets_of(from, to, origin, bucket, count)
+        if first >= end { continue }
+        density[first] += weight
+        if end < count { density[end] -= weight }
+    }
+    if is_exact { for b in 1..count { density[b] += density[b - 1] } }
+    density
+}
+
+/// Adds `weight` to every bucket that `from..to` touches.
+priv fn add_density(mut density: Vec<f32>, from: f32, to: f32, origin: f32, bucket: f32, weight: f32) {
+    let (b, end) = buckets_of(from, to, origin, bucket, density.len())
     while b < end {
         density[b] += weight
         b += 1
@@ -176,13 +208,7 @@ priv fn find_valley_cut(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs
     let length = if across { bbox.height } else { bbox.width }
     if length <= 0.0 { return .None }
     let bucket = bucket_size(length)
-    let density: Vec<f32> = Vec.filled(std.num.max((length / bucket).ceil().to_u64(), 1), 0.0)
-    for i in idxs {
-        let it: view TextItem = items[i].item
-        let from = if across { it.y } else { it.x }
-        let to = from + (if across { it.height } else { it.width }).max(0.0)
-        add_density(mut density, from, to, origin, bucket, std.num.max(texts[i].chars, 1).to_f32())
-    }
+    let density = text_density(items, texts, idxs, across, origin, bucket, std.num.max((length / bucket).ceil().to_u64(), 1))
     for ob in obstacles {
         let .Some((x0, y0, x1, y1)) = clipped(ob, bbox) else { continue }
         if across {

@@ -10,26 +10,29 @@ const MIN_SIDE_GAP: f32 = 8.0
 /// Parts each table whose names repeat behind a gap wider than its others, or whose drawn lines all stop at one.
 pub fn part_side_tables(move blocks: Vec<PositionedBlock>, page: ParsedPage) -> Vec<PositionedBlock> {
     let out: Vec<PositionedBlock> = []
+    // read once a table needs them
     let lines: Option<Vec<Rule>> = .None
     for b in move blocks {
         if !(b.block is .Table { rows, .. } && !rows.is_empty() && rows[0].len() >= 4) {
             out.push(b)
             continue
         }
-        if lines.is_none() { lines = .Some(whole_lines(page_rules(page.graphics.filter { g => !is_shade(g) }).0.clone())) }
-        if lines is .Some(l) { out.append_move(parted(b, page.text_items, l)) }
+        out.append_move(parted(b, page, mut lines))
     }
     out
 }
 
-priv fn parted(move b: PositionedBlock, items: Vec<TextItem>, lines: Vec<Rule>) -> Vec<PositionedBlock> {
+priv fn parted(move b: PositionedBlock, page: ParsedPage, mut lines: Option<Vec<Rule>>) -> Vec<PositionedBlock> {
     let .Table { header, rows } = b.block else { return [b] }
     let all = table_rows(header.clone(), rows.clone())
     let n = all[0].len()
     if all.len() < 3 || !(all.all { r => r.len() == n }) { return [b] }
-    let reach = column_ink(all, n, items)
+    let reach = column_ink(all, n, page.text_items)
     let cuts = repeat_cuts(all, reach)
-    if cuts.is_empty() { cuts = line_cuts(all, reach, lines, items) }
+    if cuts.is_empty() && has_side_gap(reach) {
+        if lines.is_none() { lines = .Some(whole_lines(page_rules(page.graphics.filter { g => !is_shade(g) }).0)) }
+        if lines is .Some(l) { cuts = line_cuts(all, reach, l, page.text_items) }
+    }
     if cuts.is_empty() { return [b] }
     cuts.push(n)
     let out: Vec<PositionedBlock> = []
@@ -123,23 +126,14 @@ priv fn is_first_name(rows: Vec<Vec<Cell>>, r: u64, g: u64) -> bool {
 priv fn is_shade(g: GraphicPrimitive) -> bool { g is .Rect { bbox, stroke: .None, .. } && bbox.height > 3.0 }
 
 /// The lines drawn across the page, where pieces that touch are one.
-priv fn whole_lines(move pieces: Vec<Rule>) -> Vec<Rule> {
-    pieces.sort_by { a, b => total_cmp(a.at, b.at) }
-    let out: Vec<Rule> = []
-    let i: u64 = 0
-    while i < pieces.len() {
-        let end = i + 1
-        while end < pieces.len() && pieces[end].at - pieces[i].at <= 1.5 { end += 1 }
-        let level = pieces.slice(i, end)
-        level.sort_by { a, b => total_cmp(a.from, b.from) }
-        let first = out.len()
-        for p in level {
-            let k = out.len()
-            if k > first && p.from <= out[k - 1].to + 2.0 { out[k - 1].to = out[k - 1].to.max(p.to) } else { out.push(Rule { at: p.at, from: p.from, to: p.to }) }
-        }
-        i = end
-    }
-    out
+priv fn whole_lines(pieces: Vec<Rule>) -> Vec<Rule> { joined_levels(pieces, 1.5, 2.0, -std.f32.INFINITY) }
+
+/// Whether `line_cuts` could part the columns at all: a gap is wide enough, and there is text in the first and the last column.
+priv fn has_side_gap(reach: Vec<Option<(f32, f32)>>) -> bool {
+    let n = reach.len()
+    if n < 4 || reach[0].is_none() || reach[n - 1].is_none() { return false }
+    for g in 2..n - 1 { if gap_before(reach, g) is .Some(gap) && !(gap < MIN_SIDE_GAP) { return true } }
+    false
 }
 
 /// The first column of the second table, where lines are drawn over all of each table and none goes on between them.

@@ -136,18 +136,38 @@ priv fn Window.rest(w: Window, at: u64) -> [u8] from { w } {
 /// Whether what is held reaches the end of the file.
 priv fn Window.is_last(w: Window) -> bool { w.base + w.data.len() >= w.size }
 
-fn is_pdf_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12 }
+/// What each byte is between the parts of a PDF: a space, a delimiter or, as most are, neither. `PDF_BYTES` is as PDFium
+/// takes them, which differs.
+priv const REGULAR: u8 = 0
+priv const SPACE: u8 = 1
+priv const DELIMITER: u8 = 2
+priv const BYTE_KINDS: [u8; 256] = byte_kinds()
 
-priv fn is_pdf_delimiter(b: u8) -> bool {
-    b == '/' || b == '<' || b == '>' || b == '[' || b == ']' || b == '(' || b == ')' || b == '%' || b == '{' || b == '}'
+priv fn byte_kinds() -> [u8; 256] {
+    let out = [REGULAR; 256]
+    for b in b"\x00\t\n\x0c\r " { out[b] = SPACE }
+    for b in b"/<>[]()%{}" { out[b] = DELIMITER }
+    out
 }
 
-priv fn is_pdf_regular(b: u8) -> bool { !is_pdf_space(b) && !is_pdf_delimiter(b) }
+fn is_pdf_space(b: u8) -> bool { BYTE_KINDS[b] == SPACE }
+
+priv fn is_pdf_delimiter(b: u8) -> bool { BYTE_KINDS[b] == DELIMITER }
+
+priv fn is_pdf_regular(b: u8) -> bool { BYTE_KINDS[b] == REGULAR }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
 /// The place after spaces and comments. A comment that `d` doesn't hold to its end is left.
+@inline(always)
 fn skip_space(d: [u8], from: u64) -> u64 {
+    let p = from
+    while p < d.len() && is_pdf_space(d[p]) { p += 1 }
+    if p < d.len() && d[p] == '%' { skip_comments(d, p) } else { p }
+}
+
+/// `skip_space` where a comment stands at `from`.
+priv fn skip_comments(d: [u8], from: u64) -> u64 {
     let p = from
     while p < d.len() {
         if is_pdf_space(d[p]) {
@@ -305,6 +325,7 @@ fn dict_parts(d: [u8], from: u64) -> Vec<DictPart> {
     out
 }
 
+@inline(always)
 fn is_text(d: [u8], from: u64, to: u64, what: [u8]) -> bool {
     to - from == what.len() && std.bytes.eq(d[from..to], what)
 }
@@ -396,10 +417,20 @@ priv fn read_value(d: [u8], from: u64) -> (ScanEnd, DictFacts) {
     }
 }
 
+/// Whether as many zeros as in `WIPED` may stand in a row from `from` to `to`: if they do, one is at each step as long as they.
+priv fn may_be_wiped(d: [u8], from: u64, to: u64) -> bool {
+    let p = from + WIPED.len() - 1
+    while p < to {
+        if d[p] == 0 { return true }
+        p += WIPED.len()
+    }
+    false
+}
+
 /// Where a part of the value from `from` to `to` was wiped. Zeros count as spaces, so what stood behind them, which may
 /// be the end of another object, looks like a part of it. A string may have zeros of its own.
 priv fn wiped_place(d: [u8], from: u64, to: u64) -> Option<u64> {
-    if std.bytes.find(d, from, to, WIPED) >= to { return .None }
+    if !may_be_wiped(d, from, to) || std.bytes.find(d, from, to, WIPED) >= to { return .None }
     let p = from
     while p < to {
         if d[p] == '(' {
@@ -447,6 +478,12 @@ priv fn is_sound_stream(d: [u8], is_whole: bool, mut left: u64, mut scratch: std
     out.clear()
     let most = std.num.min(left, LONGEST_UNPACKED)
     let options = std.compress.deflate.Options { max_out: most }
+    // almost every stream is sound, and this is the quicker way to see that; it says less about those that aren't
+    if (try std.compress.deflate.inflate_zlib_consumed_with_scratch_into(d, options, mut scratch, mut out)) is .Ok(_) {
+        left -= std.num.min(left, std.num.max(out.len(), d.len()))
+        return true
+    }
+    out.clear()
     let whole = try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(d, options, mut scratch, mut out)
     left -= std.num.min(left, std.num.max(out.len(), d.len()))
     // some programs end a stream with an empty block that isn't marked as the last
@@ -475,6 +512,7 @@ priv fn is_printable_byte(b: u8) -> bool { (b >= 32 && b < 127) || b == '\n' || 
 
 /// Whether a part of the text `d` was wiped. A font or a table of colours may well have such a part.
 priv fn has_wiped_text(d: [u8]) -> bool {
+    if !may_be_wiped(d, 0, d.len()) { return false }
     let start = d[..std.num.min(d.len(), 64)]
     if !(start.all { b => b == 0 || is_printable_byte(b) }) || (start.len() > 1 && start[0] == 0 && start[1] != 0) { return false }
     let from: u64 = 0

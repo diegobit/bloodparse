@@ -236,9 +236,15 @@ pub fn FontTable.of_object(mut t: FontTable, obj: ObjH) -> Option<u64> needs { P
 }
 
 /// The width of a glyph at `size`, 0 without a font. `width` is that in thousandths, where it is known.
+@inline
 pub fn FontTable.advance(mut t: FontTable, font: Option<u64>, code: u32, place: Option<u32>, size: f32) -> f32 needs { PdfiumText } {
     let .Some(at) = font else { return 0.0 }
     if place is .Some(k) { return t.code_widths.widths[at * t.code_widths.codes + k.to_u64()].to_f32() * size / 1000.0 }
+    pdfium_advance(mut t, at, code, size)
+}
+
+/// `FontTable.advance` where PDFium has to be asked, unless it was before.
+priv fn pdfium_advance(mut t: FontTable, at: u64, code: u32, size: f32) -> f32 needs { PdfiumText } {
     let .Pdfium(handle) = t.fonts[at].glyphs else { return 0.0 }
     if t.widths.is_empty() { t.widths = Vec.filled(KNOWN_WIDTHS, KnownWidth {}) }
     let place = (code.to_u64() ^ (at << 5)) & (KNOWN_WIDTHS - 1)

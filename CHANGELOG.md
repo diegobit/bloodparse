@@ -104,5 +104,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - PDF to Markdown takes a tenth to a third less processor time, with the same output
 - PDFs with text then need another 3 to 17% fewer processor instructions, to Markdown and to plain text, with the same output,
   counted on five of 16 to 121 pages
+- PDF to Markdown takes another 5 to 21% less processor time with `--pdf-reader auto`, and the 11 PDFs of the benchmark in one
+  run 635 ms in place of 755, with the same output. Pages with drawings of thousands of lines gain most
 - PDFs with text take 7 to 17% less processor time to plain text, measured on five of 71 to 849 pages, as most letters
   need fewer checks

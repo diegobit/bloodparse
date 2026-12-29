@@ -263,3 +263,72 @@ test "a missing number and one with its errors in TeX are lines of numbers" {
     assert is_tex_number("$$1.2_{-0.8}^{+1.1}$$") && !is_tex_number("$$x_{1}$$") && !is_tex_number("$$1.2$$")
     assert is_number_line([1], words) && !is_number_line([3], words)
 }
+
+/// Lines at few heights and of few lengths, so that many are the same or touch.
+priv fn drawn_pieces(n: u64, first: u64) -> Vec<Rule> {
+    let seed = first
+    Vec.from_fn(n) { _ =>
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        let (a, b, c) = ((seed >> 8) % 97, (seed >> 12) % 61, (seed >> 16) % 23)
+        let from = b.to_f32() * 3.7 - 20.0
+        Rule { at: a.to_f32() * 0.7 - 5.0, from, to: from + c.to_f32() }
+    }
+}
+
+/// What `joined_levels` gives, by sorting the lines themselves.
+priv fn levels_by_sorting(rules: Vec<Rule>, near: f32, gap: f32, least: f32) -> Vec<Rule> {
+    let all = rules.clone()
+    all.sort_by { a, b => total_cmp(a.at, b.at) }
+    let out: Vec<Rule> = []
+    let from: u64 = 0
+    for i in 1..=all.len() {
+        if i < all.len() && all[i].at - all[from].at <= near { continue }
+        if from >= all.len() { break }
+        let level = all[from..i].to_vec()
+        level.sort_by { a, b => total_cmp(a.from, b.from) }
+        let last = level[0]
+        for k in 1..level.len() {
+            if level[k].from <= last.to + gap { last.to = last.to.max(level[k].to) } else {
+                out.push(last)
+                last = level[k]
+            }
+        }
+        out.push(last)
+        from = i
+    }
+    out.filter { r => r.to - r.from > least }
+}
+
+priv fn rule_texts(rules: Vec<Rule>) -> Vec<str> { rules.map { r => "${r.at} ${r.from} ${r.to}" } }
+
+test "sorting numbers joins the lines that sorting the lines does" {
+    for n in [0u64, 1, 2, 7, 60, 900] {
+        for seed in 1..6u64 {
+            let rules = drawn_pieces(n, seed * 7919)
+            for least in [-std.f32.INFINITY, 4.0f32, 100.0] {
+                assert rule_texts(joined_levels(rules, 2.0, 3.0, least)) == rule_texts(levels_by_sorting(rules, 2.0, 3.0, least))
+            }
+            assert rule_texts(long_joined_rules(rules, 0.5, 20.0)) == rule_texts(levels_by_sorting(rules, 2.0, 0.5, 20.0))
+        }
+    }
+    // short pieces that make a long line, and one that ends nowhere, which is left out
+    let pieces = Vec.from_fn(60) { i => Rule { at: 50.0, from: i.to_f32() * 2.0, to: i.to_f32() * 2.0 + 1.5 } }
+    pieces.push(Rule { at: 50.0, from: 0.0, to: std.f32.INFINITY })
+    assert rule_texts(long_joined_rules(pieces, 1.0, 100.0)) == rule_texts([Rule { at: 50.0, from: 0.0, to: 119.5 }])
+}
+
+test "keys are sorted by all of their bytes, and stay as they come where these are the same" {
+    for n in [0u64, 63, 64, 65, 3000] {
+        for places in [1u64, 40, 1000000] {
+            let seed: u64 = 77
+            let keys = Vec.from_fn(n) { i =>
+                seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+                sort_key(((seed >> 5) % places).to_f32() * 0.013 - 300.0, i)
+            }
+            let sorted = keys.clone()
+            sorted.sort()
+            sort_keys(mut keys)
+            assert keys == sorted
+        }
+    }
+}

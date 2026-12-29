@@ -478,6 +478,9 @@ priv fn crosses_gutter(words: Vec<PageWord>, row: Vec<PagePiece>, x: f32) -> boo
 /// The middle of the space between two columns of text, if the page has these: lines of six words or more end left of it,
 /// others start right of it, and few run across.
 priv fn gutter_of(words: Vec<PageWord>, rows: Vec<Vec<PagePiece>>, width: f32) -> Option<f32> {
+    // most pages have one column, whose lines run across at every place that is tried
+    let wide = rows.count { row => row.any { p => p.x < 0.35 * width && p.right >= 0.65 * width } }
+    if wide * 4 > rows.len() { return .None }
     // where text ends on the left and starts on the right, for each long line
     let best: Option<f32> = .None
     let most: u64 = 0
@@ -485,7 +488,6 @@ priv fn gutter_of(words: Vec<PageWord>, rows: Vec<Vec<PagePiece>>, width: f32) -
     while x < 0.65 * width {
         let (across, left, right, mixed) = (0u64, 0u64, 0u64, 0u64)
         for row in rows {
-            // most pages have one column
             if across * 4 > rows.len() { break }
             if crosses_gutter(words, row, x) {
                 across += 1
@@ -534,7 +536,9 @@ priv fn pieces_of_row(words: Vec<PageWord>, row: Vec<u64>) -> Vec<PagePiece> {
     for k in 0..row.len() {
         let w: view PageWord = words[row[k]]
         let em = w.bottom - w.top
-        if (w.text == "$" || w.text == "€" || w.text == "£" || w.text == "¥") && k + 1 < row.len() && words[row[k + 1]].is_value && words[row[k + 1]].x - w.right < 7.0 * em {
+        // most words are no sign
+        let is_short = w.text.len() <= 3
+        if is_short && (w.text == "$" || w.text == "€" || w.text == "£" || w.text == "¥") && k + 1 < row.len() && words[row[k + 1]].is_value && words[row[k + 1]].x - w.right < 7.0 * em {
             sign = .Some(row[k])
             continue
         }
@@ -551,7 +555,7 @@ priv fn pieces_of_row(words: Vec<PageWord>, row: Vec<u64>) -> Vec<PagePiece> {
         if !out.is_empty() {
             let e = out.len() - 1
             let gap = w.x - out[e].right
-            let closes = w.text == "%" || w.text == ")" || w.text == ")%" || w.text == "%)"
+            let closes = is_short && (w.text == "%" || w.text == ")" || w.text == ")%" || w.text == "%)")
             // "30.2 (3.2)", "2.05 ± 0.5" and "24 ab" are one value
             let spread = out[e].is_value && gap < w.space && ((is_value && (w.text.starts_with("(") || out[e].text.ends_with("±") || out[e].text.ends_with("+/-"))) || w.text == "±" || w.text == "+/-" || (w.text.len() <= 3 && is_mark_word(to_chars(w.text))) || is_time_unit(w.text))
             // "1111 0000" and "9 .0%" too, from one piece of text
@@ -1352,9 +1356,21 @@ priv fn old_cells(block: Block) -> Vec<Vec<OldCell>> {
     }
 }
 
+/// Whether a cell of a table has any of the items in `owners`.
+priv fn has_owned_item(block: Block, owners: Map<u64, Vec<u64>>) -> bool {
+    match block {
+        .Table { header, rows } => (header is .Some(h) && h.any { c => c.text_item_indices.any { i => owners.contains(i) } }) || rows.any { row => row.any { c => c.text_item_indices.any { i => owners.contains(i) } } }
+        .MergedTable { rows, .. } => rows.any { row => row.any { c => c.text_item_indices.any { i => owners.contains(i) } } }
+        _ => false
+    }
+}
+
+/// A table as if none of its cells was in a table found here.
+priv fn unshared_table() -> OldTable { OldTable { parts: Map.new(), fill: 0.0, width: 0, names: (0, 0, false), is_merged: false, starts_with_value: false, numbers: 0, others: 0, all: 0, left: 0 } }
+
 /// Reads table `block`, where `owners` has the tables found here that have each item.
 priv fn old_table(block: Block, owners: Map<u64, Vec<u64>>) -> OldTable {
-    let out = OldTable { parts: Map.new(), fill: 0.0, width: 0, names: (0, 0, false), is_merged: false, starts_with_value: false, numbers: 0, others: 0, all: 0, left: 0 }
+    let out = unshared_table()
     if block is .Table { header: .Some(h), rows } {
         out.starts_with_value = h.any { c => is_lone_value(c.text) }
         // names of groups with a row of names below
@@ -1440,7 +1456,8 @@ pub fn better_tables(move found: Vec<NumberTable>, blocks: Vec<PositionedBlock>)
             owners.insert(i, own)
         }
     }
-    let old = blocks.map { b => old_table(b.block, owners) }
+    // only tables with parts are looked at below, and most have none of the items
+    let old = blocks.map { b => if has_owned_item(b.block, owners) { old_table(b.block, owners) } else { unshared_table() } }
     let near: Vec<Vec<u64>> = Vec.filled(found.len(), [])
     for b in 0..old.len() { for t in old[b].parts.keys() { near[t].push(b) } }
     let own = found.map { t => lone_count(t) }

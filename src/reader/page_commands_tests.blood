@@ -526,3 +526,47 @@ test "a packed picture among the commands is refused where PDFium might not take
         assert seen == c.2.trim()
     }
 }
+
+/// The bits of the number at the start of `text`, and how many bytes it has.
+priv fn number_seen(text: str) -> (u32, u64) fails { Refusal } {
+    let (x, to) = command_number(std.bytes.of_str(text), 0)?
+    (x.to_bits(), to)
+}
+
+/// The same without the quick way.
+priv fn odd_number_seen(text: str) -> (u32, u64) fails { Refusal } {
+    let (x, to) = odd_command_number(std.bytes.of_str(text), 0)?
+    (x.to_bits(), to)
+}
+
+test "the quick way to read a number gives the same bits as the other" {
+    let cases = [
+        "0", "-0", "+0", "-0.0", "-.0", ".", "-", "+", "-.", ".5", "-.5", "+5.", "5.", ".5.", "1-2", "1.-2", "--3", "+-1", "1..2", "1.2.3"
+        "164.529999", "4.0599976", "0.123456789012345", "-123.45678901234567", "9007199254740992.", "9007199254740993.", "9.007199254740993"
+        "16777215", "16777216", "16777217", "16777217.0", "-16777219.", "2147483648", "-2147483649", "4294967296", "99999999999999999999"
+        "0000000000000000000000005", "0.0000000000000000000000005", "18446744073709551616", "1844674407370955161.6", "18446744073709551617.5"
+        // right between two floats, and next to that
+        "1.000000059604644775390625", "8388608.5", "8388609.5", "-8388609.5", "8388609.50000001", "8388609.49999999", "4194304.25", "4194304.75"
+        "12a", "1.5a", "5 6", "1.5]", "1.5/A", "-7(", "3.25\n", "12%"
+    ]
+    for text in cases { assert "$text ${number_seen(text)?.0} ${number_seen(text)?.1}" == "$text ${odd_number_seen(text)?.0} ${odd_number_seen(text)?.1}" }
+    // made-up ones, also as many digits as the quick way doesn't take
+    let state: u64 = 88172645463325252
+    for _ in 0..20_000 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let whole = state >> 1 & 0xFFFFFFFF
+        let text = "${if state & 1 == 0 { "" } else { "-" }}${whole >> (state >> 40 & 31)}.${state >> (state >> 50 & 63)}"
+        assert "$text ${number_seen(text)?.0} ${number_seen(text)?.1}" == "$text ${odd_number_seen(text)?.0} ${odd_number_seen(text)?.1}"
+    }
+}
+
+test "a form's path takes nothing from the form before or the page" {
+    // the path that a form leaves open is gone, and the page's own goes on
+    let p = drawn_by("1 1 m 2 2 l /D Do /D Do 3 3 l S")?
+    let last = p.paths.paths[p.paths.paths.len() - 1]
+    let seen = ""
+    for q in p.paths.points.view_of()[last.first.to_u64()..(last.first + last.count).to_u64()] { seen.push(" ${q.x},${q.y}") }
+    assert seen == " 1.0,1.0 2.0,2.0 3.0,3.0"
+}

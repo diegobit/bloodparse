@@ -220,7 +220,7 @@ test "text drawn line by line across the page leaves the regions as they are" {
     assert std.text.join(before, "|").len() == std.text.join(read_order(items, 612.0, 792.0, []), "|").len()
     let all: Vec<u64> = []
     for i in 0..items.len() { all.push(i) }
-    assert torn_runs(items, all, 10.0, []).is_empty()
+    assert torn_runs(items, cut_texts(items), all, 10.0, []).is_empty()
 }
 
 test "two columns drawn one after the other but cut across are torn, unless they are in a figure" {
@@ -232,9 +232,9 @@ test "two columns drawn one after the other but cut across are torn, unless they
     for i in 0..items.len() { items[i].stream_index = i }
     // a line of one, then one of the other
     let across = Vec.from_fn(24) { k => k / 2 + (k % 2) * 12 }
-    assert torn_runs(items, across, 10.0, []).len() == 2
-    assert torn_runs(items, across, 10.0, [Rect { x: 40.0, y: 90.0, width: 530.0, height: 200.0 }]).is_empty()
-    assert torn_runs(items, Vec.from_fn(24) { k => k }, 10.0, []).is_empty()
+    assert torn_runs(items, cut_texts(items), across, 10.0, []).len() == 2
+    assert torn_runs(items, cut_texts(items), across, 10.0, [Rect { x: 40.0, y: 90.0, width: 530.0, height: 200.0 }]).is_empty()
+    assert torn_runs(items, cut_texts(items), Vec.from_fn(24) { k => k }, 10.0, []).is_empty()
 }
 
 test "a label or a list of exhibits tears nothing" {
@@ -244,10 +244,10 @@ test "a label or a list of exhibits tears nothing" {
     for i in 0..2u64 { items.push(item_at("InnerScope Hearing Inc. $i", 306.0, 100.0 + i.to_f32() * 12.0, 160.0, 10.0)) }
     for i in 0..items.len() { items[i].stream_index = i }
     let across: Vec<u64> = [0, 4, 1, 5, 2, 3]
-    assert torn_runs(items, across, 10.0, []).is_empty()
+    assert torn_runs(items, cut_texts(items), across, 10.0, []).is_empty()
     // twice as much text beside them does
     for i in 0..2u64 { items[4 + i].item.text = "InnerScope Hearing Technologies Incorporated by its authorized officer $i" }
-    assert torn_runs(items, across, 10.0, []).len() == 1
+    assert torn_runs(items, cut_texts(items), across, 10.0, []).len() == 1
 }
 
 test "labels set sideways tear nothing, however long they are" {
@@ -260,9 +260,9 @@ test "labels set sideways tear nothing, however long they are" {
     }
     for i in 0..items.len() { items[i].stream_index = i }
     let across: Vec<u64> = [0, 12, 1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 10, 11]
-    assert torn_runs(items, across, 10.0, []).is_empty()
+    assert torn_runs(items, cut_texts(items), across, 10.0, []).is_empty()
     for i in 12..14u64 { items[i].orig_rotation = 0.0 }
-    assert torn_runs(items, across, 10.0, []).len() == 1
+    assert torn_runs(items, cut_texts(items), across, 10.0, []).len() == 1
 }
 
 /// Two rows of a drawn table with long text in both cells, and a column of prose below it, drawn cell by cell.
@@ -284,11 +284,11 @@ test "a drawn table stays whole, whatever the order in which its cells were draw
     let all = all_of(items)
     // across the page, as the rules for tables need it
     let across = Vec.from_fn(20) { k => (k / 10) * 10 + (k % 10) / 2 + (k % 2) * 5 }
-    assert torn_runs(items, across, 10.0, []).len() == 4
-    assert torn_runs(items, across, 10.0, [], [table]).is_empty()
+    assert torn_runs(items, cut_texts(items), across, 10.0, []).len() == 4
+    assert torn_runs(items, cut_texts(items), across, 10.0, [], [table]).is_empty()
     // where the text around it is put in order, it is one part
-    assert leaf_items(stream_region(items, all, table, 10.0, [table])).len() == 2
-    assert leaf_items(stream_region(items, all, table, 10.0, [])).len() > 2
+    assert leaf_items(stream_region(items, cut_texts(items), all, table, 10.0, [table])).len() == 2
+    assert leaf_items(stream_region(items, cut_texts(items), all, table, 10.0, [])).len() > 2
 }
 
 priv fn grid_of(cols: u64, rows: u64) -> TableGrid {
@@ -298,9 +298,9 @@ priv fn grid_of(cols: u64, rows: u64) -> TableGrid {
 test "a grid around the columns of a page is no table to be read by rows" {
     let items = table_with_long_cells()
     let table = Rect { x: 45.0, y: 95.0, width: 510.0, height: 150.0 }
-    assert tables_by_rows(items, all_of(items), [table], 10.0, 792.0).len() == 1
+    assert tables_by_rows(items, cut_texts(items), all_of(items), [table], 10.0, 792.0).len() == 1
     // its cells are more than a third of a low page
-    assert tables_by_rows(items, all_of(items), [table], 10.0, 150.0).is_empty()
+    assert tables_by_rows(items, cut_texts(items), all_of(items), [table], 10.0, 150.0).is_empty()
     assert is_read_by_rows(grid_of(3, 3), false) && !is_read_by_rows(grid_of(2, 9), false)
     assert !is_read_by_rows(grid_of(3, 3), true) && is_read_by_rows(grid_of(4, 4), true)
     // lines of a drawing
@@ -337,7 +337,7 @@ test "a paragraph below a table doesn't take the last cell of its rows" {
     }
     for i in 0..3u64 { items.push(item_at("below$i of running text as in a book that goes on across the page", 50.0, 136.0 + i.to_f32() * 12.0, 480.0, 10.0)) }
     for i in 0..items.len() { items[i].stream_index = i }
-    let runs = stream_runs(items, all_of(items), 10.0)
+    let runs = stream_runs(items, cut_texts(items), all_of(items), 10.0)
     let last: view StreamRun = runs[runs.len() - 1]
     assert last.lines.len() == 3
 }

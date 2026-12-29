@@ -75,6 +75,8 @@ priv const LONGEST_TEXT: u64 = 32767
 /// PDFium draws forms no deeper in each other.
 priv const DEEPEST_FORM: u64 = 40
 priv const DEEPEST_STATE: u64 = 10_000
+/// Room for more points than this isn't kept for the next form.
+priv const MOST_SPARE_POINTS: u64 = 256
 /// The most that a page may have of each.
 priv const MOST_RUNS: u64 = 1_000_000
 priv const MOST_CODES: u64 = 4_000_000
@@ -205,6 +207,8 @@ struct Drawing {
     states: Vec<DrawState> = []
     marks: Vec<ContentMark> = []
     path: OpenPath = OpenPath {}
+    /// Room for the points of the next form's paths, empty.
+    spare_points: Vec<Segment> = []
     /// W has been seen since the last path was painted.
     is_clipping: bool = false
     /// Text in a mode that clips has been shown, and ET not been seen yet.
@@ -337,38 +341,46 @@ priv fn command_number(d: [u8], from: u64) -> (f32, u64) fails { Refusal } {
     if is_negative || d[i] == '+' { i += 1 }
     let first = i
     let sum: u64 = 0
-    let stop = std.num.min(d.len(), i + 17)
-    while i < stop {
+    // a sum of too many digits is wrong, and not used
+    while i < d.len() {
         let digit = d[i].wrapping_sub('0')
         if digit > 9 { break }
         sum = sum.wrapping_mul(10).wrapping_add(digit.to_u64())
         i += 1
     }
-    if i == first && (i >= d.len() || d[i] != '.') { return odd_command_number(d, from)? }
-    if i >= d.len() || PDF_BYTES[d[i]] & 3 != 0 {
+    let dot = i
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        while i < d.len() {
+            let digit = d[i].wrapping_sub('0')
+            if digit > 9 { break }
+            sum = sum.wrapping_mul(10).wrapping_add(digit.to_u64())
+            i += 1
+        }
+    }
+    let len = i - first
+    if len == 0 || len > MOST_NUMBER_BYTES || (i < d.len() && PDF_BYTES[d[i]] & 3 == 0) { return odd_command_number(d, from)? }
+    if i == dot {
         // a whole number has no negative zero
         if sum < 16_777_216 { return (if is_negative { 0.0 - sum.to_f32() } else { sum.to_f32() }, i) }
-        return odd_command_number(d, from)?
-    }
-    if d[i] != '.' || sum >= 16_777_216 { return odd_command_number(d, from)? }
-    i += 1
-    let dot = i
-    stop = std.num.min(d.len(), i + 9)
-    while i < stop {
-        let digit = d[i].wrapping_sub('0')
-        if digit > 9 { break }
-        sum = sum.wrapping_mul(10).wrapping_add(digit.to_u64())
-        i += 1
-    }
-    // both are exact, so the quotient is the nearest float
-    if (i >= d.len() || PDF_BYTES[d[i]] & 3 != 0) && sum < 16_777_216 && i - first > 1 {
-        let x = sum.to_f32() / TENTHS[i - dot]
-        return (if is_negative { -x } else { x }, i)
+    } else if len > 1 && sum <= MOST_EXACT {
+        // Both are exact, so the quotient is the nearest 64-bit float.
+        let x = sum.to_f64() / TENTHS[i - dot - 1]
+        // The 32-bit float nearest to that is also the one nearest to the number, unless it lies right between two.
+        if x.to_bits() & 0x1FFF_FFFF != 0x1000_0000 {
+            let y = x.to_f32()
+            return (if is_negative { -y } else { y }, i)
+        }
     }
     odd_command_number(d, from)?
 }
 
-priv const TENTHS: [f32; 10] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0]
+/// So many digits always fit 64 bits, and with a dot among them too.
+priv const MOST_NUMBER_BYTES: u64 = 19
+/// Up to 2^53 a 64-bit float has every whole number.
+priv const MOST_EXACT: u64 = 9_007_199_254_740_992
+/// Up to 10^22 they are exact.
+priv const TENTHS: [f64; 20] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19]
 
 @cold
 priv fn odd_command_number(d: [u8], from: u64) -> (f32, u64) fails { Refusal } {
@@ -1165,7 +1177,7 @@ priv fn Drawing.draw_form(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFon
     let outer_extent = w.extent
     let outer_box = w.form_box
     let outer_resources = w.resources
-    let outer_path = std.mem.replace(mut w.path, OpenPath {})
+    let outer_path = std.mem.replace(mut w.path, OpenPath { points: std.mem.take(mut w.spare_points) })
     let (was_clipping, had_clip_text) = (w.is_clipping, w.has_clip_text)
     let mark = w.marks[w.marks.len() - 1]
     let matrix = own_matrix.followed_by(w.page.forms[outer_form.to_u64()].matrix)
@@ -1210,7 +1222,11 @@ priv fn Drawing.draw_form(mut w: Drawing, mut f: PdfFile, mut fonts: DocumentFon
     w.extent = outer_extent
     w.form_box = outer_box
     w.resources = outer_resources
-    w.path = move outer_path
+    let own_path = std.mem.replace(mut w.path, move outer_path)
+    if own_path.points.cap() <= MOST_SPARE_POINTS {
+        own_path.points.clear()
+        w.spare_points = move own_path.points
+    }
     w.is_clipping = was_clipping
     w.has_clip_text = had_clip_text
     let bounds = own_matrix.moved_box(own_box)
