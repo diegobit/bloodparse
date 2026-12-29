@@ -42,6 +42,7 @@ With a [LiteParse build](#build-liteparse) some also take PDFs or other files of
 | `accuracy.py --work DIR` | Scores words, reading order and tables on real pages with known answers, for `./bp` and any other program (`--tool`). `--worst ROW` lists the pages that lose most. [accuracy.md](accuracy.md) has the results, and `accuracy_test.py` tests the scoring |
 | `benchmark.py` | Measures speed, memory, size and build times against LiteParse and writes the table in [BENCHMARKS.md](../BENCHMARKS.md). Takes about 45 minutes, on an otherwise idle machine |
 | `readme_images.py` | Draws the README's pictures. Run it after the table in `BENCHMARKS.md` changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf` |
+| `build_release.sh` | Builds `./bp` to give to others: with link-time optimization on Linux, for which it needs lld. Takes longer than `blood build -o ./bp` |
 | `build_packages.sh`, `test_packages.sh` | Build the Node and Python packages with `./bp` inside, and install and test them |
 | `test_blood_package.sh` | Builds and tests `packages/blood/sample`, a project that depends on this one through Git |
 | `build_wasm.sh`, `check_wasm_browser.mjs` | Build `packages/wasm` (needs clang, lld and llvm, and `scripts/setup.sh` or its short form `scripts/setup.sh --wasm` first), and try it in Chromium. `node --test packages/wasm/package.test.mjs` tests it |

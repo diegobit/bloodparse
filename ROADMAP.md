@@ -178,6 +178,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Finding what is underlined, struck through or linked compares only what is at the same height. Topographic maps, with
       thousands of drawn lines and texts on a page, took 3.4, 3.5 and 4.9 seconds of processor time and take 1.0, 1.0 and
       2.0; two with fewer lines gained about a third. Ordinary documents take as long as before
+- [x] The program in the packages for Linux is built with link-time optimization (`scripts/build_release.sh`), with the
+      output unchanged. On five digital documents of 71 to 849 pages, without OCR and on a busy machine, the median
+      processor time fell by 6 to 11%, and by 20% for Apple's 10-K as text, which is
+      partly noise: a second measurement gave 7% for it and 5 to 10% in all. The program is 0.6% larger, and building it from nothing took 268 s of processor time in place of 165. `blood build -o ./bp` stays as
+      it was, and so do programs for macOS, where this wasn't tried
 - [x] What the chosen output doesn't show is no longer read, with the output unchanged: lines, pictures and the colours of text
       for plain text and JSON, unless an option or a formula needs them, and tags other than headings for Markdown. Each page's
       objects are listed once, not up to six times. Without OCR, in processor time as text (LiteParse / before / after): a

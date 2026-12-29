@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Python wheel and the Node package into packages/dist, around ./bp as it is now: run `blood build -o ./bp` first.
+# Builds the Python wheel and the Node package into packages/dist, around ./bp as it is now: run
+# scripts/build_release.sh first, or `blood build -o ./bp` to try something out.
 # For the system it runs on: Linux on x86-64 or macOS on Apple Silicon. Publishes nothing. With "engine" it stops after
 # putting the program into both packages, which is enough to run their tests from the source tree.
 set -euo pipefail
@@ -9,7 +10,7 @@ case "$(uname -sm)" in
   "Darwin arm64") pdfium=libpdfium.dylib; patchelf= ;;
   *) echo "the packages are only built on Linux x86-64 and macOS arm64" >&2; exit 1 ;;
 esac
-[ -x bp ] || { echo "there is no ./bp: run blood build -o ./bp" >&2; exit 1; }
+[ -x bp ] || { echo "there is no ./bp: run scripts/build_release.sh" >&2; exit 1; }
 tools=vendor/.packaging # with a dot: Blood refuses the links of a venv elsewhere
 if [ "$(cat $tools/done 2>/dev/null)" != 1 ]; then
   rm -rf $tools

@@ -7,7 +7,7 @@ Rust bindings. They are for Linux on x86-64 with glibc, or for macOS on Apple Si
 the system it is made on. Neither is published anywhere.
 
 ```sh
-blood build -o ./bp
+scripts/build_release.sh     # makes ./bp; for a faster one on Linux, first apt-get install lld
 scripts/build_packages.sh    # a wheel and an npm tarball in packages/dist
 scripts/test_packages.sh     # installs both in new folders and runs their tests there
 ```
