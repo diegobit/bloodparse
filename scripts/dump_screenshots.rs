@@ -3,7 +3,7 @@
 //! rectangles, then each page as an OCR engine reads it at 300 dpi, with the specks taken off scans.
 //!
 //! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, add `sha2` to that crate's
-//! dev-dependencies if it isn't there, build it with CLAUDE.md's command plus
+//! dev-dependencies if it isn't there, build it with docs/checks.md's command plus
 //! `--example dump_screenshots`, and run it with `LD_LIBRARY_PATH=vendor/lib`.
 use liteparse::{LiteParse, LiteParseConfig, ocr::OcrImage, ocr_merge::OcrRenderOptions, stages, types::PdfInput};
 use sha2::{Digest, Sha256};

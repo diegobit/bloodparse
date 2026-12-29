@@ -1,3 +1,101 @@
-# Rules for coding agents
+# Working in this repo
 
-They are in [CLAUDE.md](CLAUDE.md), for every agent. [ARCHITECTURE.md](ARCHITECTURE.md) says what is where.
+bloodparse reads PDFs, Office files and pictures, and gives text, JSON and Markdown. It began as a port of LiteParse 2.26.0 (Rust)
+to Blood. **The goal is to be the best at it.** Most output equals LiteParse's, byte for byte, and the checks keep it so: a
+difference nobody meant is a bug. Differ on purpose where a test shows that ours is better.
+Doug (@doug-andrade) maintains it, and decides where this file says so.
+
+## Where to read
+- What each file does, and the steps of a parse: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Every check, what `fixtures` holds, and building LiteParse to compare with: [docs/checks.md](docs/checks.md)
+- What differs from LiteParse on purpose: [DIFFERENCES.md](DIFFERENCES.md). What is done and left: [ROADMAP.md](ROADMAP.md)
+- What users are told: [docs/usage.md](docs/usage.md), [packages/README.md](packages/README.md). For people who help:
+  [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## Workflow
+Run `scripts/setup.sh` once, then `export PATH="$HOME/.blood/bin:$PATH"`. `blood test` loads PDFium, so on Linux also run
+`sudo ldconfig "$PWD/vendor/lib"` once, or it stops with "libpdfium.so" not found.
+
+```sh
+blood check && blood test              # while you work
+blood build -o ./bp
+scripts/compare.py                     # text, JSON and Markdown against LiteParse's
+blood lint                             # before you finish; exits with 1 on unchanged code too, so look at what is new
+scripts/check_docs.py                  # after a change to the docs, or to which files there are
+```
+
+- On a Mac, put `scripts/without_mac_fonts.sh` in front of `blood test` and the checks.
+- A change that makes output differ from LiteParse's on purpose needs `scripts/accuracy.py` before and after, an entry in
+  `DIFFERENCES.md` and a test of its own.
+- Don't claim a speedup without a measured comparison, and don't edit the numbers in `BENCHMARKS.md` or the
+  pictures in `docs/images` by hand: scripts make them.
+- Change the docs in the same commit as what they describe: a new or moved source file has its place in `ARCHITECTURE.md`, a
+  script in `docs/checks.md`, a change that a user notices in `CHANGELOG.md`, and code, data or fonts of others in `NOTICE`.
+
+## Never
+- Edit anything in `fixtures` to make a check pass. Most of it is LiteParse's own output. `fixtures/fixed` has ours where it
+  differs on purpose: add to it only for an entry in `DIFFERENCES.md` that Doug has agreed to, after looking at each difference.
+- Add LlamaIndex's model weights (OCRia-nano), their config, their lists of characters or their output, or a command that
+  downloads them: they aren't open source. The checks make up models of their own. Files of the accuracy test sets stay out too.
+- Publish a package, tag a version or reserve a name without Doug's word.
+- Put links to private pages in commits or pull requests: no `Claude-Session` line, session or thread link, and no "Generated
+  with Claude Code". Keep the `Co-Authored-By` line in commits. A pull request opened from a cloud thread gets a footer with a
+  session link: send its description again with `gh api -X PATCH`, which makes that link a general one.
+
+## Blood
+- Pinned to 0.0.26 in `workspace.blood` and `scripts/setup.sh`. Don't bump it as part of other work.
+- It is newer than most training data, and changes often. Read `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` before writing
+  it, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
+
+## The library and the program
+- The folder itself is the library, which other projects fetch. `program` (the command line) and `wasm` are packages of the
+  workspace. All share the namespace `bloodparse`, so a name of `program` used in the library passes `blood check` here and
+  fails for others. Only `scripts/test_blood_package.sh` finds that: run it after a change to a `package.blood`,
+  `library.blood` or public names.
+- The library may not use `std.Unsafe`, `provide` a host layer or `Pdfium`, or have a `main`: Blood refuses that in a fetched
+  package. A `priv` name can't be used from `program` or `wasm`.
+- A new C function goes into `symbols` of the package that declares it, and a new callback into `allow_callbacks` in
+  `packages/blood` too.
+- A new option or result field also needs its place in `library_json.blood` and both packages (`_config.py`, `parser.py`,
+  `types.py`, `_results.py`; `types.ts`, `config.ts`, `convert.ts`).
+
+## PDFium safety
+- The ownership checker doesn't see C code holding a pointer. PDFium keeps pointing at the PDF bytes after
+  `FPDF_LoadMemDocument64`, so whatever opens a document from bytes holds them with `defer keep(input)`. Without it, pages came
+  back empty, once with exit code 0. Check PDFium's header for lifetimes on every new call.
+- Open a file on disk by its path (`PdfInput.File`), and don't read it whole for an ordinary parse.
+- Pair every open with a `defer` close, in order: text page, page, document.
+- PDFium isn't thread-safe. While OCR requests run in tasks, only the task that parses renders pages.
+- Keep PDFium's types out of the layout code, so that another reader could replace it.
+- What PDFium drew before changes later pictures a little. So the pictures for the table model are drawn when LiteParse draws
+  them, which during OCR is between those for OCR.
+- C calls only `write_file_block` in `pdf_save.blood`. Since it is there, waits in tests are real, also under
+  `Tasks.Deterministic`, so tests with retries set them to 0.
+
+## Files from strangers
+- Any document may be made to do harm. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
+  arithmetic that can't overflow, as Blood stops the program then.
+- Everything unpacked from an Office file is counted by `ZipPackage.spend`. What a file names once and uses often, such as a
+  link or a string, can fill memory from a few KB, so count what is written with `check_written` while it is made. Work that
+  grows with the square of the input needs a limit.
+- An Office file that our reader doesn't understand is `Unreadable`, and LibreOffice tries it. `--office-reader libreoffice` gives what
+  LiteParse gives. Our reader has no LiteParse to match: its tests and `ARCHITECTURE.md` say what it should do.
+- `scripts/build_resvg.sh` adds `bloodparse_block_linked_files`, which keeps SVG files from showing other files. Doug chose that.
+
+## Porting
+- Port behaviour, odd cases included, with the matching Rust unit tests. The comment at the top of a ported file names its Rust
+  source. The reference is https://github.com/run-llama/liteparse at commit 4ba3c654a1177ed95095e466ad752c1296e0540b.
+- `check_ported` in `parser.blood` refuses an option whose part isn't ported. Take it out there when the part lands.
+- `number_tables.blood` isn't ported: it finds tables of numbers on the whole page first, and `reads_better` decides whether they are
+  used. Score a change there also on pages it wasn't made on, and look at real contracts.
+- Text rules work on `Vec<u32>` characters, where the Rust counts bytes.
+- `tables.blood`, `bidi_tables.blood`, `file_signatures.blood` and `tessdata_files.blood` are written by scripts: edit those.
+- The versions and settings of Tesseract and resvg in `scripts` are LiteParse's. Others can change what is read.
+- `program/onnx_library.blood` finds ONNX Runtime's functions by their place in its table (API version 8). Check a new one
+  against `onnxruntime_c_api.h`. Tests use the layer `OnnxRuntime.Missing`.
+
+## WebAssembly
+- The module keeps nothing between calls: JavaScript holds the rest (`wasm/wasm.blood`, `outside_ocr.blood`). Tasks run at once
+  there, so nothing may wait for one that waits too.
+- `wasm/gen_shim.py` writes the wrapper of a new function in `pdfium.blood`, but one that calls back needs one by hand, as in
+  `wasm/save_copy.c`. A new C function from elsewhere has to be in `wasm/libc_stubs.c` or in Blood's own runtime.

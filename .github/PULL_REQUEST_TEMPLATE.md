@@ -4,7 +4,7 @@
 
 ## Compared with LiteParse
 
-<!-- Is the output still the same? If not, what differs, and is it in DIFFERENCES.md with a test? "Not affected" is fine. -->
+<!-- Is the output still the same? If not, what differs, why is it better, and is it in DIFFERENCES.md with a test? "Not affected" is fine. -->
 
 ## Checks
 

@@ -1,6 +1,6 @@
 //! Writes the PDF that LiteParse makes of each picture, for `scripts/compare_pictures.py`.
 //!
-//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout and build it with CLAUDE.md's command plus
+//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout and build it with docs/checks.md's command plus
 //! `--example dump_picture_pdf`. `dump_picture_pdf OUT_DIR PICTURE...` writes OUT_DIR/NAME.pdf for each picture, or
 //! OUT_DIR/NAME.error with the error's text.
 use liteparse::image_pdf::image_to_pdf;

@@ -100,8 +100,9 @@ WebAssembly. They aren't published yet, so you build them yourself. Other Blood 
 </picture>
 </p>
 
-Long documents are LiteParse's: it turns 121 pages into text or Markdown faster. bloodparse starts sooner, draws pages
-faster, and builds much faster. Program size and build times don't compare like with like, since LiteParse had parts that
+In these measurements long documents are LiteParse's: it turns 121 pages into text or Markdown faster. bloodparse starts sooner,
+draws pages faster, and builds much faster. They are of an older version; since then
+[plain text and OCR got faster](CHANGELOG.md#speed). Program size and build times don't compare like with like, since LiteParse had parts that
 the version measured here lacked. [BENCHMARKS.md](BENCHMARKS.md) has every row, how each was measured, and the script to
 run it again.
 
@@ -126,7 +127,7 @@ checked against them.
 
 ## Give blood
 
-Bug reports are welcome, above all a document that comes out differently than in LiteParse.
+Bug reports are welcome, above all a document that comes out wrong.
 [CONTRIBUTING.md](CONTRIBUTING.md) has how to build, check and send a change, and [CHANGELOG.md](CHANGELOG.md) what is new.
 Report a security problem [in private](SECURITY.md), not in an issue.
 

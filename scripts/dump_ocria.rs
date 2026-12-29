@@ -1,7 +1,7 @@
 //! Writes what LiteParse's OCR engine ocria-nano reads in pictures, as a line of JSON for each, for
 //! `scripts/compare_ocria.py`.
 //!
-//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout and build it with CLAUDE.md's command plus
+//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout and build it with docs/checks.md's command plus
 //! `--features ocria-nano --example dump_ocria`. Its arguments are pictures in the PPM or PGM format (P6 or P5, 8 bits),
 //! after `tiling` or `native` for the settings of that name. `LITEPARSE_MODEL_DIR` and `ORT_DYLIB_PATH` say where the
 //! models and ONNX Runtime are.

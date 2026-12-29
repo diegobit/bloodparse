@@ -1,6 +1,6 @@
 # bloodparse for the browser
 
-bloodparse as one WebAssembly module of 11.1 MB (4.4 MB compressed), PDFium included, with JavaScript around it. It has the
+bloodparse as one WebAssembly module of 10.7 MB (4.1 MB compressed), PDFium included, with JavaScript around it. It has the
 names and results of LiteParse's `@llamaindex/liteparse-wasm` 2.26.0, and runs in browsers, Node 20 and later, and other
 hosts with the same functions. It asks for nothing from the network but its own `bloodparse.wasm`, and documents stay on the
 machine unless your OCR engine sends them away.

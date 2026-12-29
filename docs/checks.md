@@ -1,0 +1,101 @@
+# The checks and the saved results
+
+Most checks compare `./bp` with what LiteParse 2.26.0 gave, saved in `fixtures`, so they need no LiteParse. Build `./bp` first
+(`blood build -o ./bp`). On a Mac, put `scripts/without_mac_fonts.sh` in front: the saved results were made without its fonts.
+[CONTRIBUTING.md](../CONTRIBUTING.md#before-you-send-it) says which to run before sending a change.
+
+## Against LiteParse
+`-v` shows what differs, where a check has it. Many read the state between two steps of a parse, from the hidden command
+`bp dump FILE` with the option shown.
+
+| Check | Compares | Saved in `fixtures/` |
+|:---|:---|:---|
+| `compare.py` | Text, JSON and Markdown, byte for byte. `--with LITEPARSE [PDF...]` compares with a LiteParse build instead | `expected`, `shapes`, `markdown` |
+| `compare_items.py` | Every text item and page field before layout (`dump`, `dump --markdown`) | `items` |
+| `compare_layout.py` | The pages after layout (`dump --layout`) | `layout` |
+| `compare_signals.py` | What the Markdown text rules say of each page and line (`dump --signals`) | `signals` |
+| `compare_text_tables.py` | Tables without drawn lines (`dump --text-tables`) | `text_tables` |
+| `compare_ruled_tables.py` | Tables with drawn lines (`dump --ruled-tables`) | `ruled_tables` |
+| `compare_blocks.py` | Layout blocks (`--extract-blocks`), also with OCR and table models | `blocks` |
+| `compare_extras.py` | The opt-in extras, image files and metadata (`dump --metadata`) | `extras` |
+| `compare_screenshots.py` | Pictures of pages (`bp screenshot`, `dump --screenshots`), as digests | `screenshots` |
+| `compare_complexity.py` | Which pages need OCR and why (`is-complex`, `--complexity`) | `complexity` |
+| `compare_ocr_merge.py` | Made-up OCR results merged into pages (`dump --ocr-merge`) | `ocr_merge` |
+| `compare_ocr.py` | Parses with an OCR server and what they send it. `ocr_stand_in.py` plays the server | `ocr` |
+| `compare_tesseract.py` | Parses with the built-in OCR | `tesseract` |
+| `compare_ocria.py` | The OCR engine ocria-nano, with made-up models (`dump PICTURE --ocria`) | `ocria` |
+| `compare_table_model.py` | Table models with made-up weights (`dump --table-model MODEL`) | `table_model` |
+| `compare_office.py` | How files other than PDFs are read. `office_stand_in.sh` plays LibreOffice | `office` |
+| `compare_pictures.py` | The PDFs made of picture files (`dump --picture-pdf`) | `pictures` |
+| `compare_wasm.mjs` | The WebAssembly package, with `node`. `--with DIR PDF...` compares with a build of LiteParse's | `wasm` |
+| `compare_packages.py` | The Node and Python packages, field by field. Always needs `--with LITEPARSE`: see [packages/README.md](../packages/README.md). Run it after a change to `packages`, `library_json.blood`, `serve.blood` or `parse_session.blood` | nothing |
+
+With a [LiteParse build](#build-liteparse) some also take PDFs or other files of yours: `--with LITEPARSE FILE...` for
+`compare_blocks.py`, `compare_ocr.py`, `compare_tesseract.py` and `compare_office.py`, which then needs the real LibreOffice, and
+`--with LITEPARSE DUMP FILE...` for `compare_screenshots.py`, `compare_table_model.py`, `compare_ocria.py` and
+`compare_pictures.py`, where `DUMP` is the example of LiteParse that the script names.
+
+## Of other things
+| Script | What it does |
+|:---|:---|
+| `accuracy.py --work DIR` | Scores words, reading order and tables on real pages with known answers, for `./bp` and any other program (`--tool`). `--worst ROW` lists the pages that lose most. [accuracy.md](accuracy.md) has the results, and `accuracy_test.py` tests the scoring |
+| `benchmark.py` | Measures speed, memory, size and build times against LiteParse and writes the table in [BENCHMARKS.md](../BENCHMARKS.md). Takes about 45 minutes, on an otherwise idle machine |
+| `readme_images.py` | Draws the README's pictures. Run it after the table in `BENCHMARKS.md` changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf` |
+| `build_packages.sh`, `test_packages.sh` | Build the Node and Python packages with `./bp` inside, and install and test them |
+| `test_blood_package.sh` | Builds and tests `packages/blood/sample`, a project that depends on this one through Git |
+| `build_wasm.sh`, `check_wasm_browser.mjs` | Build `packages/wasm` (needs clang, lld and llvm, and `scripts/setup.sh` or its short form `scripts/setup.sh --wasm` first), and try it in Chromium. `node --test packages/wasm/package.test.mjs` tests it |
+| `check_docs.py` | Finds links and names of files in the docs that lead nowhere, and files the docs don't mention |
+
+`blood test` leaves out one test on a Mac, as macOS allows no file names that aren't UTF-8.
+
+## What is in `fixtures`
+Nearly all of it is LiteParse's own output, so never edit it to make a check pass. Each check's `--save`, or the `dump_*.rs` file
+in `scripts`, makes it again from a LiteParse build.
+
+| Folder | What it holds | Made with |
+|:---|:---|:---|
+| `pdf` | PDFs from LiteParse's repository | |
+| `expected` | LiteParse's text, JSON and Markdown for them (`--no-ocr`) | LiteParse |
+| `items`, `layout` | What it reads before layout, and the pages after, gzipped | `dump_items.rs`, `dump_layout.rs` |
+| `signals` | What its Markdown text rules say | `dump_signals.rs` |
+| `text_tables`, `ruled_tables` | The tables it finds, each with a generated PDF of its own | `dump_text_tables.rs`, `dump_ruled_tables.rs` |
+| `markdown` | Its Markdown for `made_up_pages.pdf` there and the generated PDFs of the other checks | LiteParse |
+| `shapes` | Its output for fonts it doesn't trust, with a made-up glyph database | `dump_shapes.rs` |
+| `blocks`, `complexity`, `ocr`, `tesseract`, `office` | Its answers for the checks of those names, with generated files | `--save` |
+| `extras` | Extras, digests of images, and metadata for generated PDFs | `--save`, `dump_metadata.rs` |
+| `screenshots` | Digests of its pictures of pages | `--save`, `dump_screenshots.rs` |
+| `ocr_merge` | Made-up pages and OCR results with what it makes of them, and an invoice from its tests | `dump_ocr_merge.rs` |
+| `table_model` | What it makes of some PDFs with table models from `make_table_model.py` | `--save`, `dump_table_model.rs` |
+| `ocria` | What it reads with the models of `make_ocria_models.py` | `--save`, `dump_ocria.rs` |
+| `pictures` | Picture files from `make_pictures.py`, and what it makes of them | `--save`, `dump_picture_pdf.rs` |
+| `wasm` | Digests of what its WebAssembly package gives | `--save` |
+| `fixed` | **Ours:** what `./bp` gives where a fix or a table read better, listed in [DIFFERENCES.md](../DIFFERENCES.md), changes a saved result, for those inputs only. The checks that have `--save-fixed` use it in place of LiteParse's, `compare.py` for Markdown only | `--save-fixed`, by name |
+
+`compare_packages.py` runs `dump_package.py` and `dump_package.mjs`, which call one package each.
+
+## Build LiteParse
+Check out https://github.com/run-llama/liteparse at commit `4ba3c654a1177ed95095e466ad752c1296e0540b`. With the full paths of
+`vendor/lib` and `vendor/include` here:
+
+```sh
+export PDFIUM_LIB_PATH=.../vendor/lib PDFIUM_INCLUDE_PATH=.../vendor/include
+cargo build --release -p liteparse --no-default-features
+```
+
+Add `--features tesseract` for `compare_tesseract.py`, and `--features ocria-nano` for `compare_ocria.py`. Each `dump_*.rs` in
+`scripts` is an example to put into that checkout; the comment at its top says how to build it.
+
+## Files written by scripts
+Edit the script, not the file.
+
+| File | Script |
+|:---|:---|
+| `tables.blood` | `gen_tables.py`, which needs `rustc` |
+| `file_signatures.blood` | `gen_signatures.py` |
+| `bidi_tables.blood` | `gen_bidi_tables.py` |
+| `tessdata_files.blood` | `gen_tessdata_files.py` |
+
+`setup.sh` runs `build_tesseract.sh` and `build_resvg.sh`. The settings of the first are those of the crate tesseract-rs.
+`tesseract_lines.patch` makes Tesseract read several lines at once, with the same results, and bloodparse doesn't link against one
+built without it. The second pins resvg and two of its parts to LiteParse's versions, so change them together with the
+reference; `resvg_licenses.py` collects their licences.

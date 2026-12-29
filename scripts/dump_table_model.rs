@@ -2,7 +2,7 @@
 //! `scripts/compare_table_model.py`: what the model reads, the tables, classes and blocks it gives,
 //! and the page's lines after them.
 //!
-//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, build it with CLAUDE.md's
+//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, build it with docs/checks.md's
 //! command plus `--example dump_table_model`, and run it with `LD_LIBRARY_PATH=vendor/lib` on a PDF
 //! and a model.
 use liteparse::table_model::{features, load};

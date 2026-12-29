@@ -6,7 +6,7 @@ for the first time, see the [README](../README.md#quick-start).
 [Office files](#office-files) · [Pictures](#pictures) · [OCR](#ocr) · [More options](#more-options) · [On a Mac](#on-a-mac)
 
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
-`-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
+`-o FILE` and more (`./bp parse --help`).
 
 ## Office files
 Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`) are read straight from the file for
@@ -109,7 +109,8 @@ little is listed in [ROADMAP.md](../ROADMAP.md#small-differences-from-liteparse-
 ## More options
 
 Extras come with `--extract-annotations`, `--extract-form-fields`, `--extract-structure-tree`,
-`--extract-vector-graphics`, `--extract-xfa-packets` and `--extract-images --image-output-dir DIR`.
+`--extract-vector-graphics`, `--extract-xfa-packets`, `--extract-content-bounds`, `--extract-text-metadata` and
+`--extract-images --image-output-dir DIR`. `--complexity` adds what `is-complex` says of each page. All but the image files are in the JSON.
 
 `--extract-blocks`, with `--format json`, lists the blocks of each page: headings, paragraphs, list items, tables with a box for
 each cell, code, rules and figures. Each has its box and the places in `text_items` of the text it was read from. They are

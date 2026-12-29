@@ -1,7 +1,7 @@
 //! Writes LiteParse's pages after layout, as a line of JSON per page, for
 //! `scripts/compare_layout.py`: as for text without, as for Markdown with a second argument (any).
 //!
-//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, build it with CLAUDE.md's
+//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, build it with docs/checks.md's
 //! command plus `--example dump_layout`, and run it with `LD_LIBRARY_PATH=vendor/lib`.
 use liteparse::{config::LiteParseConfig, parser::LiteParse, stages, types::PdfInput};
 fn main() -> Result<(), Box<dyn std::error::Error>> {

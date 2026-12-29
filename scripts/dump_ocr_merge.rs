@@ -1,7 +1,7 @@
 //! Writes what LiteParse makes of merging OCR results into pages, for `scripts/compare_ocr_merge.py`. The cases
 //! come on stdin, as a line of JSON each: `pages`, `outcomes`, `fatal` and `words` (whether to give word boxes).
 //!
-//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout and build it with CLAUDE.md's command plus
+//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout and build it with docs/checks.md's command plus
 //! `--example dump_ocr_merge`.
 use liteparse::{config::ImageMode, stages, types::Page};
 use std::io::{BufRead, Write};

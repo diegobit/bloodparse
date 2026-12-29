@@ -50,30 +50,36 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 |:---|:---|
 | Types and options | `types.blood`, `config.blood`, `errors.blood` |
 | The command line | `program/main.blood`, `program/commands.blood`, `program/arguments.blood`, `batch_output.blood` |
+| Opening a PDF | `pdf_input.blood`, `pdf_page.blood`, `page.blood`, `page_tree.blood`. `pdf_save.blood` and `acroform_repair.blood` make copies in memory of files that are encrypted or whose form is broken |
 | PDFium's C functions | Declared in `pdfium.blood` and nowhere else. The files that read pages call them through its layer `Pdfium` |
-| Fonts and characters | `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood` |
+| Fonts and characters | `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood`, `geometry.blood` |
+| Links and underlines, bookmarks, tags of a PDF | `decorations.blood`, `outline.blood`, `struct_nodes.blood` |
+| Layout, besides the steps above | `rotation.blood`, `gutter.blood`, `figure_cluster.blood`, `projected_lines.blood`, `text_styles.blood` |
 | Math set by TeX | `tex_*.blood` |
 | Right-to-left text | `bidi.blood`, `run_order.blood`, `actual_text.blood`, `visual_order.blood` |
-| Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `document_metadata.blood` |
+| Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `vector_graphics.blood`, `structure_tree.blood`, `document_metadata.blood` |
 | Office files read directly | `word_*.blood`, `slide*.blood`, `chart_data.blood`, `office_math.blood`, `workbook.blood`, `sheet_*.blood`, `number_format.blood`, with `office_*.blood` and `zip_package.blood` |
-| Pictures of pages | `page_render.blood`, `screenshots.blood`, `png.blood` |
-| OCR engines | `ocr_tesseract.blood`, `ocr_server.blood`, `ocr_nano.blood` with `nano_*.blood` |
-| Markdown text | `inline.blood`, `paragraphs.blood`, `headings.blood`, `lists.blood`, `running_lines.blood`, `code_*.blood`, `typewritten.blood` |
-| Tables without drawn lines | `text_tables.blood`, `table_cells.blood`, `table_tracks.blood`, `table_merge.blood`, `cross_region.blood` |
+| Pictures of pages | `page_render.blood`, `screenshots.blood`, `solid_rects.blood`, `despeckle.blood`, `png.blood` |
+| Why a page needs OCR | `page_complexity.blood`, `garbled_text.blood`, `layout_complexity.blood` |
+| OCR engines | `ocr_tesseract.blood` with `tesseract.blood`, `ocr_server.blood` with `ocr_response.blood`, `ocr_nano.blood` with `nano_*.blood` |
+| What OCR read | `ocr_results.blood`, `ocr_deskew.blood`, `ocr_json.blood` |
+| Markdown text | `inline.blood`, `paragraphs.blood`, `headings.blood`, `lists.blood`, `running_lines.blood`, `horizontal_rules.blood`, `code_*.blood`, `typewritten.blood` |
+| Blocks of a page | `block_types.blood`, `block_passes.blood` |
+| Tables without drawn lines | `text_tables.blood`, `table_cells.blood`, `table_tracks.blood`, `table_merge.blood`, `table_runs.blood`, `description_lists.blood`, `cross_region.blood` |
 | Tables of numbers, on the whole page | `number_tables.blood`, which isn't from LiteParse. `page_blocks.blood` runs it before the rules for the other two |
-| Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `merged_cells.blood` |
-| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood` |
+| Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `table_grid.blood`, `merged_cells.blood` |
+| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood`, `table_decorations.blood` |
 | Layout blocks, `--extract-blocks` | `layout_blocks.blood`, and `model_text_blocks.blood` for those a table model finds |
-| The table model | `table_net*.blood`, `table_features.blood`, `table_units.blood`, `model_*.blood` |
+| The table model | `table_net*.blood`, `table_image_net.blood`, `table_pages.blood`, `table_features.blood`, `table_signals.blood`, `table_units.blood`, `table_groups.blood`, `drawn_rules.blood`, `grid_lattice.blood`, `matrices.blood`, `model_*.blood` |
 | ONNX Runtime | `onnx_runtime.blood` says what it does, `program/onnx_library.blood` loads and calls it |
-| Python and Node packages | `packages`, `program/serve.blood`, `library_json.blood`, `parse_session.blood` |
-| The WebAssembly package | `packages/wasm`, `wasm`, `outside_ocr.blood` |
+| Python and Node packages | `packages`, `program/serve.blood`, `program/caller_watch.blood`, `library_json.blood`, `parse_session.blood` |
+| The WebAssembly package | `packages/wasm`, `wasm/wasm.blood`, `outside_ocr.blood` |
 | Use from another Blood project | `library.blood`, with a guide and a sample in `packages/blood` |
 | Written by a script, never by hand | `tables.blood`, `bidi_tables.blood`, `file_signatures.blood`, `tessdata_files.blood` |
 
-`x_tests.blood` mostly has the tests of `x.blood`. Files that end in `_dump.blood`, mostly in
+`x_tests.blood` mostly has the tests of `x.blood`. `*_dump.blood` files, mostly in
 `program`, and `signals.blood`, print the state between
-two steps for the checks in `scripts`, which compare it with LiteParse's.
+two steps for the checks in `scripts`, which compare it with LiteParse's. [docs/checks.md](docs/checks.md) lists them.
 
 ## Rules that hold everywhere
 - **The same input gives the same output.** The checks compare byte for byte.
@@ -81,4 +87,4 @@ two steps for the checks in `scripts`, which compare it with LiteParse's.
 - **What reaches outside is a layer.** PDFium, Tesseract, ONNX Runtime, the network and the disk are passed in with `needs`, so
   tests can put something else in their place.
 
-[CLAUDE.md](CLAUDE.md) has the details: which check covers which step, and what PDFium asks of its callers.
+[AGENTS.md](AGENTS.md) has more: what PDFium asks of its callers, and how to handle files from strangers.

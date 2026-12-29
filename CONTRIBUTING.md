@@ -1,18 +1,20 @@
 # Contributing to bloodparse
 
-Thanks for helping, and be kind to each other here. bloodparse is a port of [LiteParse](https://github.com/run-llama/liteparse) to Blood, and aims for the
-same output, byte for byte. That decides most questions: LiteParse's behaviour is right, odd cases included, unless
-[DIFFERENCES.md](DIFFERENCES.md) says otherwise.
+Thanks for helping, and be kind to each other here. bloodparse is a port of [LiteParse](https://github.com/run-llama/liteparse) to Blood
+that aims to become better than it. Nearly all output is the same, byte for byte, and that decides most questions: LiteParse's
+behaviour is right, odd cases included, unless a test shows that something else is better.
+[DIFFERENCES.md](DIFFERENCES.md) lists where that is so.
 
 ## Report a problem
 [Open an issue](https://github.com/doug-andrade/bloodparse/issues/new/choose) with the command, what you got and what you
 expected. A small PDF that shows it helps most. **Issues are public, so never attach a private document**: make a page up
 that has the same problem. Security problems go [through SECURITY.md](SECURITY.md) instead.
 
-If LiteParse gives the same wrong result, please say so. It may be better reported there.
+If LiteParse gives the same wrong result, please say so. It can still be fixed here.
 
 ## Good things to work on
-- A document that comes out differently than in LiteParse 2.26.0
+- A document that comes out wrong, also if LiteParse gets it wrong too
+- What [docs/accuracy.md](docs/accuracy.md#where-bloodparse-loses) lists as weak
 - What [ROADMAP.md](ROADMAP.md) lists as left out or different
 - Trying it on real scans and photos, or on a Mac with another macOS than 27, and telling what happened
 
@@ -43,13 +45,13 @@ other work.
 
 ## Make a change
 [ARCHITECTURE.md](ARCHITECTURE.md) says how a parse works and which file does what.
-[CLAUDE.md](CLAUDE.md) is written for coding agents, but is the best guide for people too: what each check compares, what every
-folder in `fixtures` holds, and the rules for PDFium's memory. The most important ones:
+[docs/checks.md](docs/checks.md) says what each check compares and what every folder in `fixtures` holds. [AGENTS.md](AGENTS.md) is
+written for coding agents, but its rules, such as those for PDFium's memory, hold for everyone. The most important ones:
 
 - **Port behaviour together with its tests.** A ported file starts with a comment that names its Rust source file.
 - **Never edit `fixtures/expected` or other saved results of LiteParse to make a check pass.** They are the measure.
-- **A result that differs from LiteParse on purpose** needs a line in [DIFFERENCES.md](DIFFERENCES.md), a test of its own, and
-  the maintainer's agreement.
+- **A result that differs from LiteParse on purpose** needs an entry in [DIFFERENCES.md](DIFFERENCES.md), a test of its own, the
+  scores of `scripts/accuracy.py` before and after, and the maintainer's agreement.
 - **Never add LlamaIndex's model weights,** their settings, their lists of characters or anything made with them. Their licence
   isn't an open source one. The checks use made-up models.
 - **Add only files that may be passed on.** For a new fixture, say in the pull request where it comes from. Make one up if you
@@ -61,13 +63,14 @@ Run these, and say in the pull request which you ran:
 
 ```sh
 blood check
-blood lint        # look at what is new; a few warnings are known
+blood lint        # exits with 1 and prints about 50 findings on unchanged code too: look at what is new
 blood test
 blood build -o ./bp
 for check in scripts/compare_*.py; do
   [ "$check" = scripts/compare_packages.py ] || "$check" || echo "FAILED: $check"    # that one needs a LiteParse build
 done
 scripts/compare.py
+scripts/check_docs.py
 ```
 
 `.github/workflows/ci.yml` has the full list, with the checks of the Node, Python and WebAssembly packages. You need those only

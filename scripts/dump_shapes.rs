@@ -2,7 +2,7 @@
 //! LiteParse asks about in some PDFs. Each shape gets a character that depends only on its key, so
 //! the text is nonsense but the same for every program that finds the shape.
 //!
-//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, build it with CLAUDE.md's
+//! Copy it to `crates/liteparse/examples/` in a LiteParse checkout, build it with docs/checks.md's
 //! command plus `--example dump_shapes`, and run `dump_shapes OUT FILE...` with
 //! `LD_LIBRARY_PATH=vendor/lib`. Prints how many shapes each file asked about.
 use liteparse::{GlyphResolver, LiteParse, LiteParseConfig, types::PdfInput};

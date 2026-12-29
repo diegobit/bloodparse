@@ -5,8 +5,9 @@ LiteParse 2.26.0, at the commit this port follows. Lower is better, but for page
 `+20%` means that the loser took 20% more: time, memory or size. For times and memory it is the median over pairs of runs,
 one of each program, so it can differ by a few points from what the two medians shown give.
 
-Since the commit measured, main has also gained table models. They make the program larger (9.5 MiB) and were not measured
-further.
+The table was measured at the commit that it names, with Blood 0.0.25. Since then main has gained table models, layout blocks,
+pictures, a second OCR engine, a step of its own for tables of numbers and readers for Office files, which make the program larger, and plain text, OCR and more
+[got faster](CHANGELOG.md#speed). None of that is in these numbers.
 
 <!-- table: written by scripts/benchmark.py -->
 Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cores, Linux x86_64, 2026-12-28. Medians of 20 runs (OCR: 5; builds: 3 fresh, 5 incremental). bloodparse at 1cc8534, Blood 0.0.25, Rust 1.100.1. All 41 outputs compared were equal, byte for byte. bloodparse timed against itself differed by up to 2.9% in time and 0.2% in memory.
