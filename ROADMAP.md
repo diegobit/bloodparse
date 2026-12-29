@@ -308,8 +308,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       [packages/README.md](packages/README.md) has the smaller differences. Not published
 - [x] A test on real documents: the 510 contracts of CUAD (9,348 pages, almost all digital). Text, JSON, Markdown, with and
       without OCR, and the extras equalled LiteParse's on every one. Two faults that both had are fixed here since, see
-      [DIFFERENCES.md](DIFFERENCES.md): typed contracts shown as code, and clause numbers stuck to their titles. Real
-      paper scans and photos are still untested, but for 12 pages
+      [DIFFERENCES.md](DIFFERENCES.md): typed contracts shown as code, and clause numbers stuck to their titles. 98 old
+      scans were scored since, and are read badly ([docs/accuracy.md](docs/accuracy.md#scans)). Photos are hardly tested
 - [x] A library for other Blood projects, which depend on it from Git, as Blood has no central registry. The program and the
       WebAssembly module are packages of their own in the workspace (`program`, `wasm`), since Blood refuses their code in
       a package that is fetched. `scripts/test_blood_package.sh` builds a sample project against it. What Blood 0.0.26 can't do:
