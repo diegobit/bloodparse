@@ -42,8 +42,6 @@ priv const MASK_MARGIN: f32 = 1.0
 pub struct OcrRunOptions {
     dpi: f32
     language: str
-    /// The most pages read at once.
-    workers: u64
     /// Draw form fields as filled in, which runs the document's actions.
     render_form_fields: bool
     /// Go on without OCR for a page that can't be rendered, instead of stopping.
@@ -65,7 +63,6 @@ pub fn OcrRunOptions.from_config(c: LiteParseConfig, grayscale: bool) -> OcrRunO
     OcrRunOptions {
         dpi: c.effective_dpi()
         language: c.ocr_language.clone()
-        workers: std.num.max(c.num_workers, 1u64)
         render_form_fields: c.render_form_fields
         continue_on_page_error: c.continue_on_page_error
         clean_scans: c.ocr_despeckle_scans
@@ -194,7 +191,7 @@ pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, known: 
     options.keep_good_text = !OcrEngine.replaces_good_text()
     // every request and its duplicates hold a thread while they wait
     let most = std.tasks.Tasks.carrier_limit() / (2 + config.ocr_hedge_delays_ms.len())
-    let workers = std.num.max(std.num.min(options.workers, most), 1u64)
+    let workers = std.num.max(std.num.min(config.ocr_workers(std.tasks.Tasks.width()), most), 1u64)
     let at: u64 = 0
     run_ocr(workers) { can_send =>
         if can_send {

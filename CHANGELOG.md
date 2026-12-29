@@ -20,7 +20,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Excel files as Markdown and text without LibreOffice, in milliseconds: each sheet with its name, tables, links and comments, and
   numbers as Excel shows them. `--office-reader libreoffice` goes back to LibreOffice, and `--include-hidden` reads hidden cells
 - `--pdf-reader auto`, an experiment: bloodparse's own reader takes the place of PDFium for the pages that it understands in full, with the
-  same output. PDFium stays the default
+  same output, several pages at once. PDFium stays the default
 - Extras: annotations, form fields, the structure tree, vector graphics, XFA packets and image files
 - `--extract-blocks`: the headings, paragraphs, lists, tables and figures of each page, with their boxes
 - `--table-model`: tables found by a neural network in LiteParse's format. No weights come with it
@@ -73,6 +73,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Pages with little for the built-in OCR to read, such as slides, go through it faster: what Tesseract does before it
   reads took 39 ms of processor time a page and takes 9 on a set of slides, with the same words
 - Slides and reports in which the built-in OCR looks at many pages with little text take about half the time
+- Long PDFs to Markdown take up to a sixth less time on 4 cores, as several pages are laid out at once
 - A few pages of a long manual with thousands of bookmarks come up to 16 times sooner
 - PDFs with many drawn lines take less time as text and JSON, which no longer read what they don't show: 15 to 20% less for
   a report with charts and for a map, 5 to 10% for other files. Markdown gains 2 to 4%
@@ -87,3 +88,5 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - The program in the packages for Linux takes 5 to 10% less processor time on PDFs that have text, without OCR, and the one for
   macOS 4 to 9% less on all but very short ones
 - PDF to Markdown takes a tenth to a third less processor time, with the same output
+- PDFs with text take 7 to 17% less processor time to plain text, measured on five of 71 to 849 pages, as most letters
+  need fewer checks

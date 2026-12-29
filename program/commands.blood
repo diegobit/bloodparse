@@ -57,7 +57,7 @@ struct ParseCommand {
     password: Option<str>
     /// Suppress progress output
     @cli.Command(short: "q") quiet: bool
-    /// Number of concurrent OCR workers (default: CPU cores - 1)
+    /// Number of concurrent OCR workers (default: CPU cores - 1), and of pages laid out at once (default: CPU cores)
     num_workers: Option<u64>
     /// How to surface raster images in markdown output: off, placeholder or embed
     @cli.Command(default: "placeholder") image_mode: str = "placeholder"
@@ -139,7 +139,7 @@ struct BatchParseCommand {
     password: Option<str>
     /// Suppress progress output
     @cli.Command(short: "q") quiet: bool
-    /// Number of concurrent OCR workers (default: CPU cores - 1)
+    /// Number of concurrent OCR workers (default: CPU cores - 1), and of pages laid out at once (default: CPU cores)
     num_workers: Option<u64>
     /// Include per-page complexity signals, as `is-complex` prints them, in JSON output
     complexity: bool
@@ -632,10 +632,11 @@ fn hex_digest(data: [u8]) -> str {
     out
 }
 
-fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+fn run_is_complex(c: IsComplexCommand) -> u8 needs { Pdfium, Resvg, GlyphShapes, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
     let config = LiteParseConfig {
         max_pages: c.max_pages, target_pages: c.target_pages.clone(), password: c.password.clone(), quiet: c.quiet
         svg_linked_pictures: c.svg_linked_pictures, pdf_reader: pdf_reader(c.pdf_reader)?
+        num_workers: AS_MANY_WORKERS_AS_FIT
     }
     let pages = if c.file == "-" {
         let data = read_stdin()?

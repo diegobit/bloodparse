@@ -192,6 +192,56 @@ test "a file that is replaced or deleted between batches is not read on from the
     }
 }
 
+test "our own reader opens a file once for all batches, and gives what PDFium gives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let data = numbered_pages(Numbered {})
+        let with_pdfium = open_data_session(data, quiet(), 1)?
+        let expected = batches_opened_anew(mut with_pdfium)?
+        for reader in [PdfReader.Auto, PdfReader.Blood] {
+            let c = quiet()
+            c.pdf_reader = reader
+            let session = open_data_session(data, c, 1)?
+            assert batches_opened_anew(mut session)? == expected
+            let again = open_data_session(data, c, 1)?
+            let (kept, _) = kept_batches(mut again)?
+            assert kept == expected
+        }
+        // one that it can't read isn't opened again either
+        let c = quiet()
+        c.pdf_reader = .Auto
+        let session = open_data_session(numbered_pages(Numbered { fields: true }), c, 1)?
+        for i in 0..4u64 {
+            assert session.next_batch(.None)?.is_some()
+            assert session.own.is_some() == (i < 3)
+        }
+    }
+}
+
+test "our own reader doesn't read on in a file that was replaced or deleted between batches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
+        let path = std.path.join(dir, "a.pdf")
+        std.sys.Fs.write(path, numbered_pages(Numbered { word: "Old" }))?
+        let c = quiet()
+        c.pdf_reader = .Blood
+        let session = open_session(path, c, 1)?
+        assert session.next_batch(.None)?.get()?.result.pages[0].text.contains("Old 1")
+        assert session.own is .Some(.Ok(_))
+
+        let other = std.path.join(dir, "b.pdf")
+        std.sys.Fs.write(other, numbered_pages(Numbered { word: "New" }))?
+        std.sys.Fs.rename(other, path)?
+        assert session.next_batch(.None)?.get()?.result.pages[0].text.contains("New 2")
+        assert session.own.is_none()
+
+        std.sys.Fs.remove(path)?
+        assert (try session.next_batch(.None)).is_err()
+        std.sys.Fs.write(path, numbered_pages(Numbered { word: "Back" }))?
+        assert session.next_batch(.None)?.get()?.result.pages[0].text.contains("Back 3")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "pages of the caller are laid out" {
     let c = quiet()
     c.output_format = .Markdown

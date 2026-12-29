@@ -1,0 +1,26 @@
+namespace bloodparse;
+
+/// Two names with one CRC-32.
+priv const SAME_HASH: (str, str) = ("plumless", "buckeroo")
+
+test "a name of a long dictionary is found the same with an index and without" {
+    assert std.hash.crc32(std.bytes.of_str(SAME_HASH.0)) == std.hash.crc32(std.bytes.of_str(SAME_HASH.1))
+    let names = "/Twice 1 /${SAME_HASH.0} 2 /Nothing null /"
+    names.push("${SAME_HASH.1} 3 ")
+    for i in 0..3000u64 { names.push("/N$i $i ") }
+    names.push("/Twice 4")
+    let data = pdf_of(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>", "<< $names >>"])
+    let f = PdfFile.open(data, .None)?
+    let v = f.object(4)?
+    for time in 0..4u64 {
+        // the first is gone through, the second makes the index
+        assert f.look(v, b"Twice")? is .Whole(4)
+        assert f.long.indexes.len() == (if time == 0 { 0 } else { 1 })
+        if time == 0 { continue }
+        assert f.look(v, std.bytes.of_str(SAME_HASH.0))? is .Whole(2)
+        assert f.look(v, std.bytes.of_str(SAME_HASH.1))? is .Whole(3)
+        assert f.look(v, b"N0")? is .Whole(0) && f.look(v, b"N2999")? is .Whole(2999)
+        assert f.look(v, b"N3000")?.is_null() && f.look(v, b"")?.is_null()
+        assert f.has_key(v, b"Nothing")? && !f.has_key(v, b"None")?
+    }
+}

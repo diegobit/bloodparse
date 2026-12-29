@@ -100,6 +100,7 @@ pub struct PdfFile {
     /// The streams that didn't fit into what was left, by the numbers of their objects, with how much that was. They won't fit
     /// into less either, so this stays when all else is forgotten.
     priv misfits: Map<u32, u64> = Map.new()
+    long: LongDictionaries = LongDictionaries {}
     /// The forms that pages drew.
     kept: KeptForms = KeptForms {}
     /// The colour profiles that pages used.
@@ -204,6 +205,7 @@ fn PdfFile.start_anew(mut f: PdfFile) {
     f.objects.truncate(s.objects)
     for i in 0..f.object_streams.len() { let _ = f.opened.remove(f.object_streams[i].number) }
     f.object_streams.clear()
+    f.long = LongDictionaries {}
     f.kept = KeptForms {}
     // they are known by the place of their stream, which another gets now
     f.profiles = KeptProfiles {}
@@ -840,28 +842,18 @@ fn PdfFile.dict_of(f: PdfFile, v: PdfValue) -> ValueRange {
 /// What the dictionary or stream `v` has for `key`, not looking behind a reference.
 fn PdfFile.raw(f: PdfFile, v: PdfValue, key: [u8]) -> PdfValue { f.store.entry(f.dict_of(v), key) }
 
-/// The same for a dictionary that may be asked again and again: a long one is gone through each time, which counts as reading.
+/// The same for a dictionary that may be asked again and again: going through a long one counts as reading.
 fn PdfFile.look(mut f: PdfFile, v: PdfValue, key: [u8]) -> PdfValue fails { Refusal } {
-    f.count_look(v)?
-    f.raw(v, key)
+    let dict = f.dict_of(v)
+    if f.find_entry(dict, key)? is .Some(i) { f.store.values[dict.from.to_u64() + 2 * i + 1] } else { .Null }
 }
-
-/// Counts one search of the dictionary or stream `v`.
-fn PdfFile.count_look(mut f: PdfFile, v: PdfValue) fails { Refusal } {
-    let count = f.dict_of(v).count.to_u64()
-    if count > SHORT_DICTIONARY { f.count_read(count)? }
-}
-
-/// A dictionary with no more keys and values takes as long as the command that asks for it.
-priv const SHORT_DICTIONARY: u64 = 64
 
 /// What the dictionary or stream `v` has for `key`. `Null` if it has nothing.
 fn PdfFile.get(mut f: PdfFile, v: PdfValue, key: [u8]) -> PdfValue fails { Refusal } { f.resolve(f.look(v, key)?)? }
 
 /// PDFium's `KeyExist`: whether `v` has something for `key`, be it `null`.
 fn PdfFile.has_key(mut f: PdfFile, v: PdfValue, key: [u8]) -> bool fails { Refusal } {
-    f.count_look(v)?
-    f.store.has(f.dict_of(v), key)
+    f.find_entry(f.dict_of(v), key)?.is_some()
 }
 
 /// PDFium's `GetDirectObjectFor`: `None` if there is nothing for `key` or it leads to an object that the file lacks. A `null` is

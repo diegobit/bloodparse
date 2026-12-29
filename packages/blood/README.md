@@ -114,9 +114,9 @@ while session.next_batch(model)? is .Some(batch) { use(batch.result) }
 
 `LiteParseConfig` in [config.blood](../../src/config.blood) has every option with its default, `ParseResult` in
 [parser.blood](../../src/parser.blood) what comes back, `ParsedPage` in [types.blood](../../src/types.blood) what a page has, and
-`ParseError` in [errors.blood](../../src/errors.blood) what can fail. Set `num_workers` for OCR of several pages at once; it is 1 here,
-where the program uses the number of cores. Everything else that Blood shows under `bloodparse` is there for the parts of this
-library and can change at any time.
+`ParseError` in [errors.blood](../../src/errors.blood) what can fail. Set `num_workers` for OCR, layout and our own reader with
+several pages at once; it is 1 here, where the program uses the number of cores. Everything else that Blood shows under `bloodparse` is
+there for the parts of this library and can change at any time.
 
 Before version 1.0, a new version may also change what is listed here. New options, result fields and kinds of `ParseError` are
 to be expected, so end a `match` on an error with `_`, and make a `LiteParseConfig` by naming only what you set. Pin a tag or

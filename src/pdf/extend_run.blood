@@ -1,0 +1,284 @@
+/// A short way through the letters of a page. Most are plain ones that go on in the run of the one before, where the
+/// checks in extract.blood can say nothing but "add it".
+///
+/// All of it has to come out as `extract_pass` would have it. Wherever that isn't certain, `extend_run` stops, and
+/// `extract_pass` takes the letter.
+namespace bloodparse;
+
+/// In `FontDecoder.single`: PDFium's value stands, or the answer isn't one character.
+const KEEP: u32 = 1
+const LOOK: u32 = 2
+
+/// What a character is to `extend_run`.
+const NOT_PLAIN: u8 = 0
+const PLAIN_SPACE: u8 = 1
+/// An ASCII letter or digit, a letter past ASCII, a period, and other signs.
+const PLAIN_LETTER: u8 = 2
+const PLAIN_DIGIT: u8 = 3
+const PLAIN_ACCENTED: u8 = 4
+const PLAIN_DOT: u8 = 5
+const PLAIN_SIGN: u8 = 6
+/// Read otherwise before a small letter (`is_misread_ti`, `is_misread_ft`).
+const PLAIN_NINE: u8 = 7
+const PLAIN_ODD_SIGN: u8 = 8
+
+priv fn plain_class(c: u32) -> u8 {
+    if c < 0x80 {
+        let low = c | 0x20
+        if low >= 'a' && low <= 'z' { return PLAIN_LETTER }
+        if c == ' ' { return PLAIN_SPACE }
+        if c < ' ' || c == 0x7F { return NOT_PLAIN }
+        if c >= '0' && c <= '8' { return PLAIN_DIGIT }
+        if c == '.' { return PLAIN_DOT }
+        if c == '9' { return PLAIN_NINE }
+        return if c == ':' || c == '^' || c == '>' { PLAIN_ODD_SIGN } else { PLAIN_SIGN }
+    }
+    if c >= 0xC0 && c <= 0xFF && c != 0xD7 && c != 0xF7 { return PLAIN_ACCENTED }
+    if c == 0x2013 || c == 0x2014 || c == 0x2018 || c == 0x2019 || c == 0x201C || c == 0x201D { return PLAIN_SIGN }
+    NOT_PLAIN
+}
+
+/// What `decode` would say of a code it has seen: `KEEP`, a character, or `LOOK` where it has to be asked.
+priv fn known_reading(mut d: FontDecoder, code: u32) -> u32 {
+    if code >= 256 { return LOOK }
+    if d.single.is_empty() { d.single = Vec.filled(256, 0u32) }
+    let at = code.to_u64()
+    let found = d.single[at]
+    if found != 0 { return found }
+    let .Some(known) = d.known.lookup(code) else { return LOOK }
+    found = LOOK
+    if known is .Some(s) {
+        let cs = to_chars(s)
+        if cs.len() == 1 && cs[0] > LOOK { found = cs[0] }
+    } else {
+        found = KEEP
+    }
+    d.single[at] = found
+    found
+}
+
+/// `SegmentBuilder.avg_char_width`, from its parts.
+priv fn average_width(count: u64, text_width: f32, box: RectF, last_height: f32, font_size: f32) -> f32 {
+    let n = count.to_f32()
+    if text_width <= 0.0 { return (box.right - box.left) / n }
+    let em = last_height.max((box.bottom - box.top).abs())
+    let raw = text_width / n
+    if font_size > 0.0 && font_size <= 2.5 && em > font_size * 2.5 { raw * (em / font_size) } else { raw }
+}
+
+/// What `extend_run` needs to know of a run whose letters all stand on one baseline, level on the page as the PDF has
+/// it.
+@derive(Copy)
+pub struct LevelRun {
+    /// `RawChar.object` of its letters.
+    object: u64
+    /// Its font's place in the font table.
+    font: u64
+    /// The width of the font's space per em, 0 where unknown.
+    space_width: f32
+    /// The height of its type as drawn.
+    height: Option<f32>
+}
+
+/// The run that `cache.meta` is of, if `extend_run` can go through it. Its letters `before` and `i` show how it is
+/// written. Asked once a run, and again only while two letters in the same place don't tell.
+pub fn MetaCache.level_run(
+    mut cache: MetaCache, p: PageSource, before: u64, i: u64,
+) -> Option<LevelRun> needs { PdfiumText } {
+    if cache.level_object == cache.object { return cache.level }
+    let level: Option<LevelRun> = .None
+    if cache.meta.font is .Some(font) && !is_odd_font(cache.meta)
+        && p.from.matrix(i) is .Some(m) && m.b == 0.0 && m.c == 0.0 {
+        let .Some(a) = p.from.origin(before) else { return .None }
+        let .Some(b) = p.from.origin(i) else { return .None }
+        if a.0 == b.0 && a.1 == b.1 { return .None }
+        // The letters of a font written downwards stand below each other, though the matrix is level. With wide spacing
+        // these two may still stand at one height, so `extend_run` looks at each.
+        if a.1 == b.1 {
+            level = .Some(LevelRun {
+                object: cache.object
+                font
+                space_width: cache.meta.font_space_width ?? 0.0
+                height: if cache.meta.scale_y is .Some(scale) { .Some(cache.meta.font_size * scale) } else { .None }
+            })
+        }
+    }
+    cache.level_object = cache.object
+    cache.level = level
+    level
+}
+
+/// A font that may be of symbols, whose letters read as others, or whose line box `normalize_tall_font_box` may change.
+priv fn is_odd_font(m: ObjTextMeta) -> bool {
+    m.may_be_symbols || (if m.font_em_metrics is .Some(e) { !(e.0 - e.1 <= TALL_FONT_LINE_BOX_EM) } else { false })
+}
+
+/// Adds the letters from `from` on to `seg` for as long as they are plain, and gives the first that isn't. The one
+/// before `from` was added by `extract_pass`, is of the same run, and is no combining mark.
+priv fn extend_run(
+    p: PageSource, mut seg: SegmentBuilder, mut table: FontTable, mut spaces: SpaceLog, run: LevelRun, from: u64,
+) -> u64 needs { PdfiumText } {
+    if !seg.has_content || seg.pending_space || seg.last_object != run.object { return from }
+    if seg.frame != .Viewport || seg.dir_rtl is .Some(true) { return from }
+    let .Some(baseline) = seg.last_baseline else { return from }
+    let .Some(untrusted) = table.fonts[run.font].decoder.untrusted else { return from }
+    // `read_char` leaves out some letters of such a font
+    if table.fonts[run.font].decoder.renumbered { return from }
+    // In type much smaller or larger than what the item began with, any letter may start a script: `is_script_step`
+    // goes by the foot of the ink, and in "9j" only that of the "j" is elsewhere.
+    if p.options.split_scripts && seg.font_height is .Some(before) && run.height is .Some(here) {
+        if here < before * 0.78 || before < here * 0.78 { return from }
+    }
+    let v = p.geometry.view
+    let words = p.options.emit_word_boxes
+    let has_apart = !p.apart.is_empty()
+    let font_size = seg.font_size
+    let has_name = seg.font_name.is_some()
+    let run_em: Option<f32> = if seg.font_height is .Some(h) { .Some(h.abs()) } else { .None }
+    let box = RectF { left: seg.left, top: seg.top, right: seg.right, bottom: seg.bottom }
+    let strict = seg.last_strict
+    let loose = seg.last_loose
+    let (count, text_width, height) = (seg.char_count, seg.text_width, seg.last_height)
+    let last = seg.text[seg.text.len() - 1]
+    let after_alnum = is_ascii_alnum(last)
+    let content = !(last == '.' || last == ' ' || last == 0xB7 || last == 0x2022) || seg.has_non_dot_content()
+    let pending = false
+    // the line box of the glyph before, as PDFium has it, and what it adds to the run
+    let (raw_top, raw_bottom) = (std.f32.NAN, std.f32.NAN)
+    let (top, bottom) = (0f32, 0f32)
+    let (add_top, add_bottom) = (0f32, 0f32)
+    let normal = false
+    // the height that the missing-space threshold was last worked out for
+    let tried_em = std.f32.NAN
+    let i = from
+    let n = p.chars.len()
+    while i < n {
+        let raw: view RawChar = p.chars[i]
+        if raw.object != run.object || (has_apart && p.apart[i]) { break }
+        if raw.is_generated() {
+            if raw.unicode != ' ' { break }
+            pending = true
+            i += 1
+            continue
+        }
+        let c = raw.unicode
+        if raw.code == 0 { break }
+        let class = plain_class(c)
+        if raw.kind != 0 && raw.kind != CHAR_PIECE && !raw.is_unmapped() { break }
+        if untrusted || raw.is_unmapped() {
+            let known = known_reading(mut table.fonts[run.font].decoder, raw.code)
+            if known == LOOK || (known == KEEP && raw.is_unmapped()) { break }
+            if known != KEEP {
+                c = known
+                class = plain_class(c)
+                if class == PLAIN_NINE { class = PLAIN_DIGIT }
+                if class == PLAIN_ODD_SIGN { class = PLAIN_SIGN }
+            }
+        }
+        if class == PLAIN_SPACE {
+            pending = true
+            i += 1
+            continue
+        }
+        if class == NOT_PLAIN { break }
+        if class >= PLAIN_NINE {
+            if i + 1 < n && is_lowercase(p.chars[i + 1].unicode) { break }
+            class = if class == PLAIN_NINE { PLAIN_DIGIT } else { PLAIN_SIGN }
+        }
+        if c >= 0x80 { c = normalize_punct(c, p.options.preserve_punctuation) }
+
+        // off the line of the letter before, which needn't be that of the run's first two
+        if !(p.from.origin(i) is .Some(o) && v.d * o.1 + v.f == baseline) { break }
+        if raw.loose.top != raw_top || raw.loose.bottom != raw_bottom {
+            top = v.d * raw.loose.top + v.f
+            bottom = v.d * raw.loose.bottom + v.f
+            // no height, upside down, or off the run's line
+            if !(bottom - top >= 0.5) { break }
+            raw_top = raw.loose.top
+            raw_bottom = raw.loose.bottom
+            normal = false
+        }
+        if !(top < box.bottom + 2.0 && bottom > box.top - 2.0) { break }
+        let em = bottom - top
+        let left = v.a * raw.loose.left + v.e
+        let right = v.a * raw.loose.right + v.e
+        let ink = RectF {
+            left: v.a * raw.left.to_f32() + v.e
+            top: v.d * raw.top.to_f32() + v.f
+            right: v.a * raw.right.to_f32() + v.e
+            bottom: v.d * raw.bottom.to_f32() + v.f
+        }
+        if !(right >= left && ink.right >= ink.left && ink.bottom >= ink.top) || !(ink.top <= strict.bottom + 2.0) {
+            break
+        }
+        let gap = ink.left - strict.right
+        // a wide gap ends the run, and going back may be another line; see `line_step`
+        if !(gap < MAX_INLINE_GAP && gap >= -5.0) { break }
+        if gap < 0.0 && !(gap >= 0.0 - font_size.max((box.bottom - box.top).abs()) * 0.5 * 3.0) { break }
+        if !content { break }
+        if class == PLAIN_DOT && (pending || gap > average_width(count, text_width, box, height, font_size) * 2.0) {
+            break
+        }
+        let alnum = class == PLAIN_LETTER || class == PLAIN_DIGIT
+        let between = alnum && after_alnum
+        if pending {
+            if gap > average_width(count, text_width, box, height, font_size) * 2.2 { break }
+            let width = ink.left - loose.right
+            if !spaces.seeded && between && width > 0.0 && has_name && spaces_place(mut seg, mut spaces) is .Some(at) {
+                spaces.fonts.fonts[at].push(width / em)
+                tried_em = std.f32.NAN
+            }
+            if words { seg.break_word() }
+            seg.text.push(' ')
+            pending = false
+        } else {
+            let space_w = run.space_width * em
+            if between {
+                // no threshold is under these; see `space_recovery_threshold`
+                let least = if space_w > 0.0 { (0.12 * em).min(0.7 * space_w) } else { 0.12 * em }
+                if !((ink.left - loose.right).max(left - loose.right) <= least) { break }
+            }
+            if !spaces.tight && em != tried_em && has_name {
+                let place = spaces_place(mut seg, mut spaces)
+                if font_space_threshold(spaces.fonts, place, space_w, em).1 { spaces.tight = true }
+                tried_em = em
+            }
+        }
+
+        let tall = (ink.bottom - ink.top).abs()
+        let is_small = tall > 0.0 && em > 40.0 * tall
+        if !normal || is_small {
+            let (t, b) = if is_small { (ink.top, ink.bottom) } else { (top, bottom) }
+            let e = em_clamped_bounds(t, b, run_em, .Some(baseline))
+            add_top = e.0
+            add_bottom = e.1
+            normal = !is_small
+            box.top = box.top.min(add_top)
+            box.bottom = box.bottom.max(add_bottom)
+        }
+        if words { add_word_char(mut seg, c, RectF { left, top: add_top, right, bottom: add_bottom }) }
+        box.left = box.left.min(left)
+        box.right = box.right.max(right)
+        seg.text.push(c)
+        strict = ink
+        loose = RectF { left, top, right, bottom }
+        height = em
+        count += 1
+        text_width += table.advance(seg.font, raw.code, p.from.code_place(i), font_size)
+        if class == PLAIN_LETTER || class == PLAIN_ACCENTED { seg.dir_rtl = .Some(false) }
+        if seg.font_is_embedded && is_buggy_codepoint(raw.unicode) { seg.font_is_buggy = true }
+        after_alnum = alnum
+        i += 1
+    }
+    seg.left = box.left
+    seg.top = box.top
+    seg.right = box.right
+    seg.bottom = box.bottom
+    seg.last_strict = strict
+    seg.last_loose = loose
+    seg.last_height = height
+    seg.char_count = count
+    seg.text_width = text_width
+    if pending { seg.pending_space = true }
+    i
+}

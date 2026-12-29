@@ -6,34 +6,70 @@ namespace bloodparse;
 /// Between the pages of a document.
 const PAGE_BREAK: str = "\n\n-----\n\n"
 
+/// What the pages of a document say together, which the blocks of each depend on.
+priv struct DocumentRules {
+    body: f32
+    sizes: Vec<HeadingSize>
+    running: Set<str>
+}
+
+priv fn document_rules(mut pages: Vec<ParsedPage>, config: LiteParseConfig) -> DocumentRules {
+    mark_typed_text(mut pages)
+    let body = compute_body_size(pages)
+    DocumentRules {
+        body
+        sizes: build_heading_map(pages, body)
+        running: if config.keep_headers_footers { Set.new() } else { compute_header_footer_set(pages) }
+    }
+}
+
 /// Finds the blocks of each page once, for its Markdown if `markdown` is on, and for its list of blocks if the
 /// configuration asks for that. Answers the Markdown of the document.
 pub fn apply_layout(mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, config: LiteParseConfig, markdown: bool) -> str {
-    mark_typed_text(mut pages)
-    let body = compute_body_size(pages)
-    let sizes = build_heading_map(pages, body)
-    let running: Set<str> = if config.keep_headers_footers { Set.new() } else { compute_header_footer_set(pages) }
-    let texts: Vec<str> = []
-    for page in mut pages {
-        let options = BlockOptions {
-            sizes: sizes.clone()
-            running: running.clone()
-            chrome: page_chrome(page, body, config.keep_headers_footers)
-            outline: outline.filter { o => o.page_index >= 0 && o.page_index.to_u64() + 1 == page.page_number }
-            image_mode: config.image_mode
-        }
-        // finding the blocks takes the lines, which others may still read
-        let kept = if config.pages_unused && !config.extract_blocks { [] } else { page.projected_lines.clone() }
-        let blocks = page_blocks(mut page, options)
-        page.projected_lines = kept
-        // a page without any gives an empty list, as it was asked for
-        if config.extract_blocks { page.blocks = .Some(layout_blocks(page, blocks ?? [])) }
-        if !markdown { continue }
-        let text = page_markdown(page, blocks)
-        texts.push(text.clone())
-        page.markdown = text
+    let rules = document_rules(mut pages, config)
+    for page in mut pages { apply_page_layout(mut page, rules, outline, config, markdown) }
+    joined_markdown(pages, markdown)
+}
+
+/// The same with `workers` pages at once.
+fn apply_layout_with(workers: u64, mut pages: Vec<ParsedPage>, outline: Vec<OutlineTarget>, config: LiteParseConfig, markdown: bool) -> str needs { std.tasks.Tasks } {
+    let rules = document_rules(mut pages, config)
+    let count = pages.len()
+    let left = std.sync.Mutex.new(std.mem.take(mut pages))
+    pages = std.tasks.for_n_bounded(count, workers) { i =>
+        let page = left.with { mut all => std.mem.take(mut all[i]) }
+        apply_page_layout(mut page, rules, outline, config, markdown)
+        page
     }
-    std.text.join(texts, PAGE_BREAK)
+    let _ = std.sync.Mutex.into_inner(move left)
+    joined_markdown(pages, markdown)
+}
+
+priv fn apply_page_layout(mut page: ParsedPage, rules: DocumentRules, outline: Vec<OutlineTarget>, config: LiteParseConfig, markdown: bool) {
+    let options = BlockOptions {
+        sizes: rules.sizes.clone()
+        running: rules.running.clone()
+        chrome: page_chrome(page, rules.body, config.keep_headers_footers)
+        outline: outline.filter { o => o.page_index >= 0 && o.page_index.to_u64() + 1 == page.page_number }
+        image_mode: config.image_mode
+    }
+    // finding the blocks takes the lines, which others may still read
+    let kept = if config.pages_unused && !config.extract_blocks { [] } else { page.projected_lines.clone() }
+    let blocks = page_blocks(mut page, options)
+    page.projected_lines = kept
+    // a page without any gives an empty list, as it was asked for
+    if config.extract_blocks { page.blocks = .Some(layout_blocks(page, blocks ?? [])) }
+    if markdown { page.markdown = page_markdown(page, blocks) }
+}
+
+priv fn joined_markdown(pages: Vec<ParsedPage>, markdown: bool) -> str {
+    if !markdown { return "" }
+    let out = ""
+    for i in 0..pages.len() {
+        if i > 0 { out.push(PAGE_BREAK) }
+        out.push(pages[i].markdown)
+    }
+    out
 }
 
 /// The lines that look like running headers and footers on the page alone, and the line numbers in

@@ -1,12 +1,20 @@
 /// Reads the pages of a document with our own reader, so that PDFium has to open it only for the pages left over.
 namespace bloodparse;
 
+/// A document that was opened, with what each part of a parse needs of it. The parts of one parse can share it.
+pub struct OwnFile {
+    /// Without the bytes, if the `PdfInput` holds them.
+    priv doc: OwnDocument
+    creator: Option<str>
+    producer: Option<str>
+    bookmarks: Vec<Bookmark>
+}
+
 /// What our reader gives of a document.
 pub struct OwnParts {
     total_pages: u32
     creator: Option<str>
     producer: Option<str>
-    bookmarks: Vec<Bookmark>
     pages: Vec<ExtractedPage> = []
     /// Of `pages`, in their order, if OCR comes later or the configuration asks for it.
     complexity: Vec<PageComplexity> = []
@@ -16,6 +24,8 @@ pub struct OwnParts {
 
 /// Files larger than this are PDFium's, which reads only what it needs of a file.
 const MOST_OWN_BYTES: u64 = 1 << 30
+/// The same where PDFium may be used. Our reader holds the whole file in memory, and most of one so large is pictures.
+const MOST_SHARED_BYTES: u64 = 1 << 28
 
 /// What a message says of a page that is refused.
 pub fn Refusal.message(r: Refusal) -> str {
@@ -34,36 +44,105 @@ pub fn Refusal.message(r: Refusal) -> str {
     }
 }
 
-/// Reads the pages with `numbers`, counted from 1, or those that `config` chooses. `only_all` stops at the first that is left over.
-fn read_own_parts(move data: Vec<u8>, config: LiteParseConfig, targets: Option<Set<u32>>, max_pages: u64, only_all: bool) -> OwnParts needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
-    let doc = OwnDocument.open(move data, config.password)?
-    let reader = doc.worker()
-    let total = doc.pages.len().to_u32()
-    let out = OwnParts {
-        total_pages: total
-        creator: reader.file.info_text(b"Creator")?
-        producer: reader.file.info_text(b"Producer")?
-        // nobody will read them, and finding them can take long
-        bookmarks: if config.outline_unused && !config.extract_blocks { [] } else { reader.file.bookmarks(PageNumbers.of(doc.pages))? }
+/// Each has fonts and all else that it reads for itself, so more of them take more memory, also for a file made to do harm.
+const MOST_OWN_WORKERS: u64 = 8
+/// How many pages that follow each other a worker takes at a time.
+priv const PAGES_AT_A_TIME: u64 = 4
+
+/// A page's place among those wanted, and what became of it.
+priv struct OwnRead { at: u64, read: Result<(ExtractedPage, Option<PageComplexity>), Refusal> }
+
+/// Opens `input`, `.None` if it can't be read.
+fn OwnFile.open(input: PdfInput, config: LiteParseConfig) -> Option<OwnFile> needs { std.sys.Fs } fails { Refusal } {
+    let doc = match input {
+        .Bytes(data) => OwnDocument.open_held(data, config.password)?
+        .File(_) => {
+            let .Some(data) = input.read() else { return .None }
+            OwnDocument.open(move data, config.password)?
+        }
     }
-    let options = PageOptions.from_config(config)
-    let with_complexity = config.ocr_enabled || config.include_complexity
-    let count: u64 = 0
+    let creator: Option<str> = .None
+    let producer: Option<str> = .None
+    let bookmarks: Vec<Bookmark> = []
+    {
+        let reader = doc.worker_over(file_bytes(input, doc))
+        creator = reader.file.info_text(b"Creator")?
+        producer = reader.file.info_text(b"Producer")?
+        // nobody will read them, and finding them can take long
+        if !config.outline_unused || config.extract_blocks { bookmarks = reader.file.bookmarks(PageNumbers.of(doc.pages))? }
+    }
+    .Some(OwnFile { doc: move doc, creator, producer, bookmarks: move bookmarks })
+}
+
+priv fn file_bytes(input: PdfInput, doc: OwnDocument) -> [u8] from { input, doc } {
+    match input {
+        .Bytes(data) => data
+        .File(_) => doc.data
+    }
+}
+
+/// Reads the pages with the numbers in `targets`, counted from 1, or the first `max_pages`, in as many tasks as `config` allows. `only_all`
+/// stops at the first that is left over. `f` was opened from `input`.
+fn OwnFile.read_parts(f: OwnFile, input: PdfInput, config: LiteParseConfig, targets: Option<Set<u32>>, max_pages: u64, only_all: bool) -> OwnParts needs { std.tasks.Tasks, std.sys.Fs } {
+    let doc = f.doc
+    let data = file_bytes(input, f.doc)
+    let total = doc.pages.len().to_u32()
+    let out = OwnParts { total_pages: total, creator: f.creator.clone(), producer: f.producer.clone() }
+    let wanted: Vec<u32> = []
     for i in 0..total {
-        if count >= max_pages { break }
+        if wanted.len() >= max_pages { break }
         if targets is .Some(t) && !t.contains(i + 1) { continue }
-        count += 1
-        match (try reader.page(doc, i.to_u64(), options, with_complexity)) {
+        wanted.push(i)
+    }
+    let workers = std.num.min(config.layout_workers(wanted.len(), std.tasks.Tasks.width()), MOST_OWN_WORKERS)
+    let all: Vec<OwnRead> = []
+    let next = std.sync.Atomic<u64>.new(0)
+    // with `only_all`, nothing after this place is needed
+    let last = std.sync.Atomic<u64>.new(std.u64.MAX)
+    let read = std.tasks.for_n_bounded(workers, workers) { _ => read_some_pages(doc, data, wanted, config, only_all, next, last) }
+    for some in move read { all.append_move(some) }
+    all.sort_by { a, b => a.at.cmp(b.at) }
+    for r in move all {
+        let number = wanted[r.at] + 1
+        match move r.read {
             .Ok(read) => {
-                let (page, complexity) = read
+                let (page, complexity) = move read
                 out.pages.push(move page)
                 if complexity is .Some(c) { out.complexity.push(c) }
             }
             .Err(why) => {
-                out.left.push((i + 1, why))
+                out.left.push((number, why))
                 if only_all { break }
             }
         }
     }
     out
+}
+
+/// What one worker reads. `next` is the first place that nobody has taken yet. What a page gives doesn't depend on who reads
+/// it, or after which others.
+priv fn read_some_pages(doc: OwnDocument, data: [u8], wanted: [u32], config: LiteParseConfig, only_all: bool, next: std.sync.Atomic<u64>, last: std.sync.Atomic<u64>) -> Vec<OwnRead> needs { std.sys.Fs } {
+    let options = PageOptions.from_config(config)
+    let with_complexity = config.ocr_enabled || config.include_complexity
+    let reader = doc.worker_over(data)
+    let out: Vec<OwnRead> = []
+    loop {
+        let from = next.fetch_add(PAGES_AT_A_TIME, .Relaxed)
+        if from >= wanted.len() { return out }
+        for at in from..std.num.min(from + PAGES_AT_A_TIME, wanted.len()) {
+            if at > last.load(.Relaxed) { return out }
+            let read = try reader.page(doc, wanted[at].to_u64(), options, with_complexity)
+            if only_all && read.is_err() { lower_to(last, at) }
+            out.push(OwnRead { at, read })
+        }
+    }
+}
+
+priv fn lower_to(least: std.sync.Atomic<u64>, to: u64) {
+    let now = least.load(.Relaxed)
+    while to < now {
+        let (found, done) = least.compare_exchange(now, to, .Relaxed, .Relaxed)
+        if done { return }
+        now = found
+    }
 }

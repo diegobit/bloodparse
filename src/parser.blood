@@ -133,11 +133,14 @@ struct OpenDocument {
     keep: bool = false
     /// Already open. A part that reads pages closes it or leaves it here; whoever made this closes what is left.
     doc: Option<Doc> = .None
+    /// The next part has the same input and options, so what our own reader opened is left here for it.
+    keep_own: bool = false
+    /// What our own reader opened, or why it can't.
+    own: Option<Result<OwnFile, Refusal>> = .None
 }
 
 fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, health: OcrServerHealth, mut open: OpenDocument) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let config = config.with_installed_engine()
-    if config.num_workers == AS_MANY_WORKERS_AS_FIT { config.num_workers = default_num_workers(std.tasks.Tasks.width()) }
     let outside: Option<OutsideOcr> = .None
     if ocr_server(config) is .Some(s) {
         return provide { OcrEngine.Server(s.clone(), health) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
@@ -151,7 +154,7 @@ fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, r
         let dir = try { checked_nano_dir()? } catch { e => fail .Ocr(e.message) }
         return provide { OcrEngine.Nano(dir) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
     }
-    provide { OcrEngine.Tesseract(tessdata_dir(config), config.num_workers) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
+    provide { OcrEngine.Tesseract(tessdata_dir(config), config.ocr_workers(std.tasks.Tasks.width())) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
 }
 
 /// The same with the OCR engine that is in place, whichever the configuration names, or with `outside`.
@@ -193,7 +196,7 @@ priv struct ReadDocument {
 }
 
 /// Reads the pages `range` names, or those that the configuration chooses, but for those in `lost`.
-priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, range: Option<PageRange>, lost: Set<u32>, mut open: OpenDocument) -> ReadDocument needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, range: Option<PageRange>, lost: Set<u32>, mut open: OpenDocument) -> ReadDocument needs { Pdfium, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let start = std.sys.Clock.now()
     let targets = target_pages(config)?
     let max_pages = config.max_pages
@@ -205,7 +208,10 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
     }
     let own_pages: Vec<ExtractedPage> = []
     let own_complexity: Vec<PageComplexity> = []
-    if own_parts(input, repaired, config, for_model, targets, max_pages)? is .Some(o) {
+    let own_bookmarks: Vec<Bookmark> = []
+    let own = own_parts(input, repaired, config, for_model, targets, max_pages, mut open)?
+    if !open.keep_own && open.own.take() is .Some(.Ok(f)) { own_bookmarks = f.bookmarks }
+    if move own is .Some(o) {
         if o.left.is_empty() {
             let read = ReadPages {}
             read.add_own_pages(move o.pages, move o.complexity, config.include_complexity)
@@ -214,7 +220,7 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
             read.left_open = open.doc.take()
             return ReadDocument {
                 form_type: .None, creator: o.creator, producer: o.producer, doc_meta: .None, xfa_packets: .None
-                total_pages: o.total_pages, bookmarks: if range is .Some(r) { r.bookmarks.clone() } else { o.bookmarks }, read
+                total_pages: o.total_pages, bookmarks: if range is .Some(r) { r.bookmarks.clone() } else { own_bookmarks }, read
             }
         }
         own_pages = o.pages
@@ -313,23 +319,28 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
 
     let start_layout = std.sys.Clock.now()
     let wants_markdown = config.output_format == .Markdown
+    let cpus = std.tasks.Tasks.width()
+    let workers = config.layout_workers(pages.len(), cpus)
+    let styled = config.style_runs()
+    let with_signals = !inputs.is_empty()
+    // plain text, and JSON without blocks, show nothing of a page's lines and regions
+    let with_lines = styled || config.include_complexity || with_signals
+    let count = pages.len()
+    // each page is let go of once it is laid out
+    let left = std.sync.Mutex.new(move pages)
+    let laid_out = std.tasks.for_n_bounded(count, workers) { i =>
+        lay_out_page(left.with { mut all => std.mem.take(mut all[i]) }, styled, with_lines, with_signals)
+    }
+    let _ = std.sync.Mutex.into_inner(move left)
     let parsed: Vec<ParsedPage> = []
     let signals: Vec<ProjectionSignals> = []
-    let styled = config.style_runs()
-    // plain text, and JSON without blocks, show nothing of a page's lines and regions
-    let with_lines = styled || config.include_complexity || !inputs.is_empty()
-    for p in move pages {
-        if !with_lines {
-            parsed.push(project_text(move p))
-            continue
-        }
-        let (page, seen) = project_with_signals(move p, styled, !inputs.is_empty())
-        parsed.push(page)
-        signals.push(seen)
+    for l in move laid_out {
+        parsed.push(l.page)
+        if l.signals is .Some(s) { signals.push(s) }
     }
     if net is .Some(n) && !inputs.is_empty() {
         let start_model = std.sys.Clock.now()
-        let failure = run_table_model(n, mut parsed, inputs, signals, config.num_workers)
+        let failure = run_table_model(n, mut parsed, inputs, signals, config.ocr_workers(cpus))
         if failure is .Some(why) && !config.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX warning: the table model failed, first on $why") }
         log_time(config, "table model", std.sys.Clock.now() - start_model, " over ${inputs.len()} pages")
     }
@@ -339,7 +350,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let markdown = ""
     let images = read.images
     if wants_markdown || config.extract_blocks {
-        markdown = apply_layout(mut parsed, outline_on_pages(document.bookmarks, read.geometries), config, wants_markdown)
+        markdown = apply_layout_with(workers, mut parsed, outline_on_pages(document.bookmarks, read.geometries), config, wants_markdown)
         canonicalize_image_refs(mut parsed, mut markdown, images)
         log_time(config, "markdown", std.sys.Clock.now() - projected, "")
     }
@@ -366,9 +377,23 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     }
 }
 
+priv struct LaidOutPage {
+    page: ParsedPage
+    /// For the table model.
+    signals: Option<ProjectionSignals> = .None
+}
+
+/// All that is done with one page between reading it and what looks at the whole document. Any task may do it, so this uses
+/// no PDFium.
+priv fn lay_out_page(move page: Page, styled: bool, with_lines: bool, with_signals: bool) -> LaidOutPage {
+    if !with_lines { return LaidOutPage { page: project_text(move page) } }
+    let (laid_out, seen) = project_with_signals(move page, styled, with_signals)
+    LaidOutPage { page: laid_out, signals: if with_signals { .Some(seen) } else { .None } }
+}
+
 /// The signals that say which pages need OCR, and which have a difficult layout. Of the configuration, only what
 /// chooses pages, opens the document and filters its content counts.
-pub fn document_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+pub fn document_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let first = try read_complexity(input, false, config)
     if first is .Err(e) && rescued_input(input, e, config.password) is .Some(r) {
         let all = read_complexity(.Bytes(r.data), true, config)?
@@ -379,12 +404,13 @@ pub fn document_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<Page
 }
 
 /// `repaired` is whether `input` was made from a damaged file.
-priv fn read_complexity(input: PdfInput, repaired: bool, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn read_complexity(input: PdfInput, repaired: bool, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     let c = LiteParseConfig {
         include_complexity: true
         pdf_reader: config.pdf_reader
+        num_workers: config.num_workers
         max_pages: config.max_pages
         target_pages: config.target_pages.clone()
         password: config.password.clone()
@@ -398,7 +424,8 @@ priv fn read_complexity(input: PdfInput, repaired: bool, config: LiteParseConfig
     }
     let targets = target_pages(c)?
     let begin = std.sys.Clock.now()
-    let own = own_parts(input, repaired, c, false, targets, c.max_pages)?
+    let open = OpenDocument {}
+    let own = own_parts(input, repaired, c, false, targets, c.max_pages, mut open)?
     let took = std.sys.Clock.now() - begin
     let read = ReadPages {}
     if !(own is .Some(o) && o.left.is_empty()) {
@@ -427,12 +454,12 @@ priv fn read_complexity(input: PdfInput, repaired: bool, config: LiteParseConfig
 }
 
 /// The same for any file that a parse reads.
-pub fn file_complexity(path: str, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+pub fn file_complexity(path: str, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, Resvg, GlyphShapes, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     if is_pdf(path) { return document_complexity(.File(path.clone()), config)? }
     document_complexity(.Bytes(convert_file(path, config.password, config.svg_linked_pictures)?), config)?
 }
 
-pub fn data_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, Resvg, GlyphShapes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+pub fn data_complexity(data: [u8], config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, Resvg, GlyphShapes, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let name = name_of_data(data)
     if is_pdf(name) { return document_complexity(.Bytes(data), config)? }
     document_complexity(.Bytes(convert_data(data, name, config.password, config.svg_linked_pictures)?), config)?
@@ -513,8 +540,8 @@ priv fn ReadPages.add_own_pages(mut r: ReadPages, move pages: Vec<ExtractedPage>
 }
 
 /// What our own reader finds, `.None` if the file is damaged or something is asked for that needs PDFium. That is an error if
-/// the configuration wants no other reader.
-priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, targets: Option<Set<u32>>, max_pages: u64) -> Option<OwnParts> needs { Pdfium, GlyphShapes, std.sys.Fs } fails { ParseError } {
+/// the configuration wants no other reader. What it opened stays in `open`.
+priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, targets: Option<Set<u32>>, max_pages: u64, mut open: OpenDocument) -> Option<OwnParts> needs { GlyphShapes, std.tasks.Tasks, std.sys.Fs } fails { ParseError } {
     if config.pdf_reader == .Pdfium { return .None }
     let is_only = config.pdf_reader == .Blood
     let lacks = own_reader_lacks(PageOptions.from_config(config), config)
@@ -526,7 +553,7 @@ priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_
         if is_only { fail .Config("$what needs PDFium, so pdf_reader can't be blood") }
         return .None
     }
-    if input.len() > MOST_OWN_BYTES {
+    if input.len() > (if is_only { MOST_OWN_BYTES } else { MOST_SHARED_BYTES }) {
         if is_only { fail .Other("bloodparse's own PDF reader can't read this file: it is larger than 1 GB") }
         return .None
     }
@@ -534,23 +561,31 @@ priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_
         if is_only { fail .Other("bloodparse's own PDF reader can't read this file: ${Refusal.Damaged.message()}") }
         return .None
     }
-    let .Some(data) = input.read() else {
-        // as PDFium says it of a file that isn't there
-        if is_only { fail .Pdf(.FileNotFound) }
-        return .None
+    if open.own.is_none() {
+        open.own = match move (try OwnFile.open(input, config)) {
+            .Ok(.Some(f)) => .Some(.Ok(move f))
+            .Err(why) => .Some(.Err(why))
+            // as PDFium says it of a file that isn't there
+            .Ok(.None) => {
+                if is_only { fail .Pdf(.FileNotFound) }
+                return .None
+            }
+        }
     }
-    match move (try read_own_parts(move data, config, targets, max_pages, is_only)) {
-        .Ok(parts) => {
+    match open.own {
+        .Some(.Ok(f)) => {
+            let parts = f.read_parts(input, config, targets, max_pages, is_only)
             if is_only && !parts.left.is_empty() {
                 let (number, why) = parts.left[0]
                 fail .Other("bloodparse's own PDF reader can't read page $number: ${why.message()}")
             }
             .Some(move parts)
         }
-        .Err(why) => {
+        .Some(.Err(why)) => {
             if is_only { fail .Other("bloodparse's own PDF reader can't read this file: ${why.message()}") }
             .None
         }
+        .None => .None
     }
 }
 

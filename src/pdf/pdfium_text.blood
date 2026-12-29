@@ -1,0 +1,94 @@
+/// What joining a page's letters asks PDFium for. It is a service so that a page of our own reader, which has the answers
+/// already, is joined by the same code without PDFium: PDFium only works on one thread, and such pages are read on several.
+namespace bloodparse;
+
+pub service PdfiumText {
+    /// The page's characters, as `read_chars` gives them.
+    fn chars(text: TextH) -> Vec<RawChar>;
+    /// See `LetterSource.origin`, `angle`, `matrix` and `font_size`.
+    fn origin(text: TextH, i: u64) -> Option<(f32, f32)>;
+    fn angle(text: TextH, i: u64) -> f32;
+    fn matrix(text: TextH, i: u64) -> Option<Matrix>;
+    fn font_size(text: TextH, i: u64) -> f32;
+    fn font_info(text: TextH, i: u64) -> FontInfo;
+    fn font_of(mut t: FontTable, text: TextH, i: u64, object: u64) -> Option<u64>;
+    fn meta(mut fonts: FontTable, text: TextH, i: u64, object: u64, skip: SkippedMeta) -> ObjTextMeta;
+    fn has_unicode(font: FontH) -> bool;
+    fn encoding(font: FontH) -> str;
+    fn glyph_name(font: FontH, code: u32) -> Option<str>;
+    /// Negative without a glyph.
+    fn glyph_index(font: FontH, code: u32) -> i32;
+    fn glyph_chars(font: FontH) -> Option<Map<u32, u32>>;
+    fn glyph_outline(font: FontH, code: u32) -> Option<Vec<OutlinePoint>>;
+    fn width(font: FontH, code: u32, size: f32) -> Option<f32>;
+    fn clips(page: ListedPage) -> ObjectClips;
+    fn rtl_spans(page: ListedPage) -> Map<u64, Span>;
+    fn drawn_blanks(page: ListedPage) -> Vec<(f32, f32)>;
+    fn read_dropped_spaces(mut d: DroppedSpaces, page: ListedPage, view: Matrix) -> ();
+    /// The thin lines that the page's paths draw, and those that are stretched images.
+    fn path_rules(page: ListedPage, g: PageGeometry) -> Vec<TexRule>;
+    fn image_rules(page: ListedPage, page_h: f32) -> Vec<TexRule>;
+    fn is_under_picture(page: ListedPage, g: PageGeometry) -> bool;
+}
+
+pub layer PdfiumText.Live: PdfiumText needs { Pdfium } {
+    fn chars(text: TextH) -> Vec<RawChar> { read_chars(text) }
+    fn origin(text: TextH, i: u64) -> Option<(f32, f32)> {
+        let (x, y) = (0f64, 0f64)
+        if Pdfium.char_origin(text, i.to_i32(), mut x, mut y) != 0 { .Some((x.to_f32(), y.to_f32())) } else { .None }
+    }
+    fn angle(text: TextH, i: u64) -> f32 { Pdfium.char_angle(text, i.to_i32()) }
+    fn matrix(text: TextH, i: u64) -> Option<Matrix> {
+        let m = Matrix {}
+        if Pdfium.char_matrix(text, i.to_i32(), mut m) != 0 { .Some(m) } else { .None }
+    }
+    fn font_size(text: TextH, i: u64) -> f32 { Pdfium.char_font_size(text, i.to_i32()).to_f32() }
+    fn font_info(text: TextH, i: u64) -> FontInfo { read_font_info(text, i.to_i32()) }
+    fn font_of(mut t: FontTable, text: TextH, i: u64, object: u64) -> Option<u64> { t.of_char(text, i.to_i32(), object) }
+    fn meta(mut fonts: FontTable, text: TextH, i: u64, object: u64, skip: SkippedMeta) -> ObjTextMeta {
+        read_meta(mut fonts, text, i.to_i32(), object, skip)
+    }
+    fn has_unicode(font: FontH) -> bool { Pdfium.font_has_unicode(font) != 0 }
+    fn encoding(font: FontH) -> str { read_font_encoding(font) ?? "" }
+    fn glyph_name(font: FontH, code: u32) -> Option<str> { read_glyph_name(font, code) }
+    fn glyph_index(font: FontH, code: u32) -> i32 { Pdfium.font_glyph_index(font, code) }
+    fn glyph_chars(font: FontH) -> Option<Map<u32, u32>> { read_glyph_chars(font) }
+    fn glyph_outline(font: FontH, code: u32) -> Option<Vec<OutlinePoint>> { read_glyph_outline(font, code) }
+    fn width(font: FontH, code: u32, size: f32) -> Option<f32> { code_width(font, code, size) }
+    fn clips(page: ListedPage) -> ObjectClips { text_clips(page) }
+    fn rtl_spans(page: ListedPage) -> Map<u64, Span> { rtl_spans(page) }
+    fn drawn_blanks(page: ListedPage) -> Vec<(f32, f32)> { drawn_blanks(page) }
+    fn read_dropped_spaces(mut d: DroppedSpaces, page: ListedPage, view: Matrix) -> () { read_dropped_spaces(mut d, page, view) }
+    fn path_rules(page: ListedPage, g: PageGeometry) -> Vec<TexRule> { page_paths(page, g, true).rules }
+    fn image_rules(page: ListedPage, page_h: f32) -> Vec<TexRule> { image_rules(page, page_h) }
+    fn is_under_picture(page: ListedPage, g: PageGeometry) -> bool { is_under_picture(page, g) }
+}
+
+/// For letters of our own reader, which never ask. If they did, the answer would be wrong, so `asked` is set and the page is
+/// left to PDFium.
+pub layer PdfiumText.Nobody(asked: std.sync.Atomic<bool>): PdfiumText {
+    fn chars(_text: TextH) -> Vec<RawChar> { note_asked(asked); [] }
+    fn origin(_text: TextH, _i: u64) -> Option<(f32, f32)> { note_asked(asked); .None }
+    fn angle(_text: TextH, _i: u64) -> f32 { note_asked(asked); 0.0 }
+    fn matrix(_text: TextH, _i: u64) -> Option<Matrix> { note_asked(asked); .None }
+    fn font_size(_text: TextH, _i: u64) -> f32 { note_asked(asked); 0.0 }
+    fn font_info(_text: TextH, _i: u64) -> FontInfo { note_asked(asked); FontInfo { name: .None, flags: .None, weight: .None } }
+    fn font_of(mut _t: FontTable, _text: TextH, _i: u64, _object: u64) -> Option<u64> { note_asked(asked); .None }
+    fn meta(mut _fonts: FontTable, _text: TextH, _i: u64, _object: u64, _skip: SkippedMeta) -> ObjTextMeta { note_asked(asked); ObjTextMeta {} }
+    fn has_unicode(_font: FontH) -> bool { note_asked(asked); false }
+    fn encoding(_font: FontH) -> str { note_asked(asked); "" }
+    fn glyph_name(_font: FontH, _code: u32) -> Option<str> { note_asked(asked); .None }
+    fn glyph_index(_font: FontH, _code: u32) -> i32 { note_asked(asked); -1 }
+    fn glyph_chars(_font: FontH) -> Option<Map<u32, u32>> { note_asked(asked); .None }
+    fn glyph_outline(_font: FontH, _code: u32) -> Option<Vec<OutlinePoint>> { note_asked(asked); .None }
+    fn width(_font: FontH, _code: u32, _size: f32) -> Option<f32> { note_asked(asked); .None }
+    fn clips(_page: ListedPage) -> ObjectClips { note_asked(asked); ObjectClips {} }
+    fn rtl_spans(_page: ListedPage) -> Map<u64, Span> { note_asked(asked); Map.new() }
+    fn drawn_blanks(_page: ListedPage) -> Vec<(f32, f32)> { note_asked(asked); [] }
+    fn read_dropped_spaces(mut _d: DroppedSpaces, _page: ListedPage, _view: Matrix) -> () { note_asked(asked) }
+    fn path_rules(_page: ListedPage, _g: PageGeometry) -> Vec<TexRule> { note_asked(asked); [] }
+    fn image_rules(_page: ListedPage, _page_h: f32) -> Vec<TexRule> { note_asked(asked); [] }
+    fn is_under_picture(_page: ListedPage, _g: PageGeometry) -> bool { note_asked(asked); false }
+}
+
+priv fn note_asked(asked: std.sync.Atomic<bool>) { asked.store(true, .Relaxed) }

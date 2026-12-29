@@ -89,3 +89,22 @@ test "orientation corrections and backend names" {
     assert OcrBackend.from_name("Ocria_Nano")? == OcrBackend.OcriaNano
     assert (try OcrBackend.from_name("x")).is_err()
 }
+
+test "how many pages are worked on at once" {
+    let c = LiteParseConfig { num_workers: AS_MANY_WORKERS_AS_FIT }
+    // OCR leaves a core to the thread that draws the pages; that one helps with the layout
+    assert (c.ocr_workers(4), c.layout_workers(100, 4)) == (3, 4)
+    assert (c.ocr_workers(2), c.layout_workers(100, 2)) == (1, 2)
+    assert (c.ocr_workers(1), c.layout_workers(100, 1)) == (1, 1)
+    assert c.layout_workers(FEWEST_PAGES_FOR_TASKS - 1, 4) == 1
+    assert c.layout_workers(FEWEST_PAGES_FOR_TASKS, 4) == 4
+    // a number that the caller chose is kept to, but more tasks than cores are of no use
+    c.num_workers = 2
+    assert (c.ocr_workers(8), c.layout_workers(100, 8)) == (2, 2)
+    c.num_workers = 0
+    assert (c.ocr_workers(8), c.layout_workers(100, 8)) == (1, 1)
+    c.num_workers = 50
+    assert (c.ocr_workers(8), c.layout_workers(100, 8)) == (50, 8)
+    // a program that uses the library decides itself about its cores
+    assert LiteParseConfig {}.layout_workers(100, 8) == 1
+}

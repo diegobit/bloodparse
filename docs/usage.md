@@ -100,6 +100,7 @@ As in LiteParse, this engine is used once both are there, and so is the table mo
 that has the page's picture (`file`, a PNG) and `language`, and answers with JSON.
 `--ocr-server-header "Name: Value"`, `--ocr-language`, `--num-workers` and
 `--dpi` work as in LiteParse. A request that fails is sent up to 10 times, which can take over a minute.
+`--num-workers` also limits how many pages are laid out at once, and read at once with `--pdf-reader auto`, without OCR too.
 
 **Don't use an `https` server for documents that matter.** Such requests go through the TLS package that comes with
 Blood, whose authors call it unaudited and tell people not to use it in production. A flaw in it could let someone on
@@ -153,7 +154,7 @@ page with PDFium, and stops with an error that says which page or option needs i
 
 Some things still need PDFium: the pictures for OCR, screenshots and table models, and the options for form fields,
 annotations, image files and most other extras. With `auto`, PDFium does all that. `blood` refuses it, but for the pictures for OCR, which
-PDFium draws there too. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
+PDFium draws there too. Our reader holds the whole file in memory, up to 256 MB with `auto` and 1 GB with `blood`. PDFium doesn't. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
 looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with vertical text.
 
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in

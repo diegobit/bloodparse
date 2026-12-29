@@ -1,0 +1,78 @@
+/// Finds names in a dictionary with thousands of them, such as one that all pages of a file share, without going through all of
+/// it each time. A dictionary is asked by the place of its first value, so all is forgotten when values are.
+namespace bloodparse;
+
+/// The names of the long dictionaries that were asked more than once.
+@derive(Default)
+pub struct LongDictionaries {
+    /// By the place of a dictionary's first value: 0 if it was asked once, or 1 more than its place in `indexes`.
+    priv seen: Map<u32, u32> = Map.new()
+    priv indexes: Vec<Vec<HashedName>> = []
+}
+
+/// A name's hash, and the how manieth of the dictionary it is.
+@derive(Copy)
+priv struct HashedName { hash: u32, entry: u32 }
+
+/// Shorter ones are gone through.
+priv const FEWEST_INDEXED: u64 = 2048
+
+/// What making an index counts for, for each key and value, next to going through them once.
+priv const INDEX_WORK: u64 = 8
+
+/// The place in `dict` of the last entry named `key`, counted from 0, or `.None` if there is none. All that it does counts as reading.
+fn PdfFile.find_entry(mut f: PdfFile, dict: ValueRange, key: [u8]) -> Option<u64> fails { Refusal } {
+    let count = dict.count.to_u64()
+    if count >= FEWEST_INDEXED {
+        let place = f.long.seen.lookup(dict.from)
+        if place is .Some(0) {
+            f.count_read(count * INDEX_WORK)?
+            f.long.indexes.push(f.store.hashed_names(dict))
+            place = .Some(f.long.indexes.len().to_u32())
+            f.long.seen.insert(dict.from, f.long.indexes.len().to_u32())
+        }
+        if place is .Some(k) { return f.find_indexed(k.to_u64() - 1, dict, key)? }
+        f.long.seen.insert(dict.from, 0)
+    }
+    // a short one takes as long as the command that asks for it
+    if count > SHORT_DICTIONARY { f.count_read(count)? }
+    f.store.last_entry(dict, key)
+}
+
+priv const SHORT_DICTIONARY: u64 = 64
+
+/// Sorted by hash, and those with one hash as they stand in the dictionary.
+priv fn ValueStore.hashed_names(s: ValueStore, dict: ValueRange) -> Vec<HashedName> {
+    let out: Vec<HashedName> = []
+    for i in 0..dict.count / 2 {
+        let name = s.values[(dict.from + 2 * i).to_u64()]
+        out.push(HashedName { hash: std.hash.crc32(s.bytes_of(name)), entry: i })
+    }
+    out.sort_by { a, b => match a.hash.cmp(b.hash) { .Equal => a.entry.cmp(b.entry), other => other } }
+    out
+}
+
+priv fn PdfFile.find_indexed(mut f: PdfFile, index: u64, dict: ValueRange, key: [u8]) -> Option<u64> fails { Refusal } {
+    let hash = std.hash.crc32(key)
+    // the first name with a higher hash
+    let low: u64 = 0
+    let high = f.long.indexes[index].len()
+    while low < high {
+        let middle = (low + high) / 2
+        if f.long.indexes[index][middle].hash <= hash { low = middle + 1 } else { high = middle }
+    }
+    // a file may be made so that many names have one hash
+    let steps: u64 = 1
+    let found: Option<u64> = .None
+    while low > 0 && f.long.indexes[index][low - 1].hash == hash {
+        low -= 1
+        let entry = f.long.indexes[index][low].entry.to_u64()
+        if f.store.is_name(f.store.values[dict.from.to_u64() + 2 * entry], key) {
+            found = .Some(entry)
+            break
+        }
+        steps += 1
+    }
+    f.count_read(steps)?
+    found
+}

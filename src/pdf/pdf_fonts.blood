@@ -57,28 +57,30 @@ pub struct FontDecoder {
     /// From the embedded font's own character table: glyph number to character.
     glyph_chars: Option<Map<u32, u32>> = .None
     glyph_chars_read: bool = false
+    /// What `known` says of the codes below 256, for `known_reading`: 0 not asked yet, `KEEP`, `LOOK` or a character.
+    single: Vec<u32> = []
 }
 
 /// Whether the font has a map from its codes to Unicode.
-pub fn GlyphLookup.has_unicode(g: GlyphLookup) -> bool needs { Pdfium } {
+pub fn GlyphLookup.has_unicode(g: GlyphLookup) -> bool needs { PdfiumText } {
     match g {
-        .Pdfium(font) => Pdfium.font_has_unicode(font) != 0
+        .Pdfium(font) => PdfiumText.has_unicode(font)
         .Known(k) => k.has_unicode
     }
 }
 
 /// The name of the glyph at `code`.
-pub fn GlyphLookup.name(g: GlyphLookup, code: u32) -> Option<str> needs { Pdfium } {
+pub fn GlyphLookup.name(g: GlyphLookup, code: u32) -> Option<str> needs { PdfiumText } {
     match g {
-        .Pdfium(font) => read_glyph_name(font, code)
+        .Pdfium(font) => PdfiumText.glyph_name(font, code)
         .Known(k) => k.names.lookup(code)
     }
 }
 
 /// The name of the font's encoding, empty without one.
-fn GlyphLookup.encoding(g: GlyphLookup) -> str needs { Pdfium } {
+fn GlyphLookup.encoding(g: GlyphLookup) -> str needs { PdfiumText } {
     match g {
-        .Pdfium(font) => read_font_encoding(font) ?? ""
+        .Pdfium(font) => PdfiumText.encoding(font)
         .Known(k) => k.encoding.clone()
     }
 }
@@ -234,7 +236,7 @@ pub fn FontTable.of_object(mut t: FontTable, obj: ObjH) -> Option<u64> needs { P
 }
 
 /// The width of a glyph at `size`, 0 without a font. `width` is that in thousandths, where it is known.
-pub fn FontTable.advance(mut t: FontTable, font: Option<u64>, code: u32, place: Option<u32>, size: f32) -> f32 needs { Pdfium } {
+pub fn FontTable.advance(mut t: FontTable, font: Option<u64>, code: u32, place: Option<u32>, size: f32) -> f32 needs { PdfiumText } {
     let .Some(at) = font else { return 0.0 }
     if place is .Some(k) { return t.code_widths.widths[at * t.code_widths.codes + k.to_u64()].to_f32() * size / 1000.0 }
     let .Pdfium(handle) = t.fonts[at].glyphs else { return 0.0 }
@@ -242,7 +244,7 @@ pub fn FontTable.advance(mut t: FontTable, font: Option<u64>, code: u32, place: 
     let place = (code.to_u64() ^ (at << 5)) & (KNOWN_WIDTHS - 1)
     let known = t.widths[place]
     if known.font == at && known.code == code && known.size == size.to_bits() { return known.width }
-    let width = code_width(handle, code, size) ?? 0.0
+    let width = PdfiumText.width(handle, code, size) ?? 0.0
     t.widths[place] = KnownWidth { font: at, code, size: size.to_bits(), width }
     width
 }
@@ -265,7 +267,7 @@ fn is_odd_char(unicode: u32) -> bool {
 /// character table, or else its shape where `by_shape` allows that. `.None` to keep PDFium's value.
 ///
 /// `garbage` holds the fonts that `garbage_fonts` found.
-pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, by_shape: bool, ch: RawChar, unicode: u32) -> Option<str> needs { Pdfium, GlyphShapes } {
+pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, by_shape: bool, ch: RawChar, unicode: u32) -> Option<str> needs { PdfiumText, GlyphShapes } {
     let odd = is_odd_char(unicode)
     let at = font?
     let lies = t.fonts[at].buggy_name
@@ -299,11 +301,11 @@ pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, 
 /// Whether macOS made this font, as Preview does for each page it saves or prints: the glyphs that aren't in Mac Roman
 /// go to fonts of their own, numbered from 33 on, with their names. The map to Unicode it copies is that of the font
 /// before, so "ff" reads as "!" and Czech letters as signs.
-priv fn is_renumbered(g: GlyphLookup, kind: FontType) -> bool needs { Pdfium } {
+priv fn is_renumbered(g: GlyphLookup, kind: FontType) -> bool needs { PdfiumText } {
     let .Pdfium(font) = g else { return if g is .Known(k) { k.renumbered } else { false } }
-    if kind.is_composite() || !g.has_unicode() || !starts_new_numbers(read_glyph_name(font, 33)) { return false }
-    !is_numbered_from_one(Vec.from_fn(8) { k => read_glyph_name(font, 1 + k.to_u32()) })
-        && is_numbered_anew(Vec.from_fn(94) { k => read_glyph_name(font, 33 + k.to_u32()) })
+    if kind.is_composite() || !g.has_unicode() || !starts_new_numbers(PdfiumText.glyph_name(font, 33)) { return false }
+    !is_numbered_from_one(Vec.from_fn(8) { k => PdfiumText.glyph_name(font, 1 + k.to_u32()) })
+        && is_numbered_anew(Vec.from_fn(94) { k => PdfiumText.glyph_name(font, 33 + k.to_u32()) })
 }
 
 /// Whether the name of glyph 33 allows that a font is numbered anew, which most fonts are done with.
@@ -332,7 +334,7 @@ fn is_numbered_anew(names: [Option<str>]) -> bool {
     last > 0 && known * 2 > last - 33
 }
 
-priv fn recover_glyph(mut f: PdfFont, lies: bool, by_shape: bool, code: u32, unicode: u32) -> Option<str> needs { Pdfium, GlyphShapes } {
+priv fn recover_glyph(mut f: PdfFont, lies: bool, by_shape: bool, code: u32, unicode: u32) -> Option<str> needs { PdfiumText, GlyphShapes } {
     // the names of a font that lies about its encoding come from that encoding
     if !lies && f.glyphs.name(code) is .Some(name) && resolve_glyph_name(name) is .Some(s) {
         if (to_chars(s).all { c => !is_control(c) }) { return .Some(s.clone()) }
@@ -342,19 +344,19 @@ priv fn recover_glyph(mut f: PdfFont, lies: bool, by_shape: bool, code: u32, uni
     }
     let .Pdfium(font) = f.glyphs else { return .None }
     if !by_shape || !GlyphShapes.has_any() { return .None }
-    let s = GlyphShapes.text_of(read_glyph_outline(font, code)?)?
+    let s = GlyphShapes.text_of(PdfiumText.glyph_outline(font, code)?)?
     if s.is_empty() || (to_chars(s).any { c => is_control(c) }) { .None } else { .Some(s) }
 }
 
 /// The character that the embedded font's own table gives the glyph.
-priv fn char_in_font(mut f: PdfFont, code: u32, unicode: u32) -> Option<u32> needs { Pdfium } {
+priv fn char_in_font(mut f: PdfFont, code: u32, unicode: u32) -> Option<u32> needs { PdfiumText } {
     let u: u32 = 0
     match f.glyphs {
         .Pdfium(font) => {
-            let glyph = Pdfium.font_glyph_index(font, code)
+            let glyph = PdfiumText.glyph_index(font, code)
             if glyph < 0 { return .None }
             if !f.decoder.glyph_chars_read {
-                f.decoder.glyph_chars = read_glyph_chars(font)
+                f.decoder.glyph_chars = PdfiumText.glyph_chars(font)
                 f.decoder.glyph_chars_read = true
             }
             let .Some(chars) = f.decoder.glyph_chars else { return .None }

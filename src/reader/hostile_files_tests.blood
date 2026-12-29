@@ -96,13 +96,20 @@ priv fn drawn_late(commands: str, resources: str, more: [str]) -> str {
     } catch { e => "$e" }
 }
 
-test "a wide dictionary that is searched again and again is refused" {
+/// Two objects that are dictionaries with `count` names and more.
+priv fn wide_objects(count: u64) -> Vec<str> {
     let wide = ""
-    for i in 0..20_000 { wide.push("/K$i 0") }
-    let more = [
+    for i in 0..count { wide.push("/K$i 0") }
+    [
         "<<$wide/ShadingType 2/ColorSpace/DeviceGray/Function<</FunctionType 2/N 1/Domain[0 1]>>>>"
         "<<$wide/N 3/Length 1>>\nstream\nx\nendstream"
     ]
+}
+
+test "a wide dictionary that is searched again and again is refused, or has an index" {
+    // just too few for an index
+    let more = wide_objects(1_000)
+    let indexed = wide_objects(20_000)
     let cases: [(str, str); 4] = [
         ("/A /P BDC EMC ", "/Properties<</P 5 0 R>>")
         ("/P scn ", "/Pattern<</P 5 0 R>>")
@@ -110,7 +117,8 @@ test "a wide dictionary that is searched again and again is refused" {
         ("BI /W 1 /H 1 /CS /C ID x EI ", "/ColorSpace<</C[/ICCBased 6 0 R]>>")
     ]
     for c in cases { assert drawn_late(c.0, c.1, more) == "0 paths" }
-    for c in cases { assert "${c.0} ${drawn_late(std.text.repeat(c.0, 2_000), c.1, more)}" == "${c.0} Refusal.TooLarge" }
+    for c in cases { assert "${c.0} ${drawn_late(std.text.repeat(c.0, 20_000), c.1, more)}" == "${c.0} Refusal.TooLarge" }
+    for c in cases { assert "${c.0} ${drawn_late(std.text.repeat(c.0, 20_000), c.1, indexed)}" == "${c.0} 0 paths" }
     // more names than are kept
     let rest: [(str, str, str); 3] = [("ExtGState", " gs ", "5 0 R"), ("ColorSpace", " cs ", "[/ICCBased 6 0 R]"), ("Shading", " sh ", "5 0 R")]
     for c in rest {

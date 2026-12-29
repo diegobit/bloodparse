@@ -18,6 +18,8 @@ pub struct ExtractOptions {
     /// Keep curly quotes and dashes.
     preserve_punctuation: bool = false
     skip: SkippedMeta = SkippedMeta {}
+    /// Don't use `extend_run`, so that tests can compare.
+    letter_by_letter: bool = false
 }
 
 /// One step of reading a page that is not read in PDFium's order.
@@ -47,6 +49,10 @@ pub struct PageSource {
     coded: Set<u64>
     /// The order to read the page in, `.None` for PDFium's own.
     order: Option<Vec<Step>>
+    /// Whether plain letters may go through `extend_run`.
+    has_short_way: bool = false
+    /// The letters that may not: hidden, dropped, spaced out or with an accent over them. Empty where there are none.
+    apart: Vec<bool> = []
 }
 
 /// What a pass learns about the page's spaces.
@@ -68,9 +74,9 @@ priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
 /// The text items of a page, in the order they are drawn, then its formulas. `rules` are the thin
 /// lines its paths draw, such as fraction bars; without them they are read if a formula may need them. `overhang` gets the
 /// letters of formulas that reach out of their items' boxes.
-pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions, mut overhang: Vec<Rect>) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
+pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions, mut overhang: Vec<Rect>) -> Vec<TextItem> needs { PdfiumText, GlyphShapes } {
     let chars = match from {
-        .Pdfium(_, text) => read_chars(text)
+        .Pdfium(_, text) => PdfiumText.chars(text)
         .Own(o) => o.letters.chars.clone()
     }
     if chars.is_empty() { return [] }
@@ -123,9 +129,9 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
         source.order = actual.line_order(source.from, source.chars)
     }
     // PDFium turns Latin runs around in right-to-left lines
-    if (source.chars.any { c => is_rtl_char(c.unicode) }) && drawn_order(source.from, source.chars, source.order) is .Some(o) {
-        source.order = .Some(o.clone())
-    }
+    let has_rtl = source.chars.any { c => is_rtl_char(c.unicode) }
+    if has_rtl && drawn_order(source.from, source.chars, source.order) is .Some(o) { source.order = .Some(o.clone()) }
+    if !has_rtl { prepare_short_way(mut source) }
     let dropped = source.from.dropped_spaces()
     let spaces = SpaceLog {}
     let items = extract_pass(source, mut table, mut actual, mut dropped, mut spaces)
@@ -139,6 +145,20 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
     for f in formulas { items.push(f.to_item()) }
     if is_scan_text(source.chars) || source.from.is_under_picture(geometry) { for it in mut items { it.of_scan = true } }
     items
+}
+
+/// Sets `has_short_way` and `apart`, on a page without right-to-left letters.
+priv fn prepare_short_way(mut p: PageSource) {
+    let v = p.geometry.view
+    if p.options.letter_by_letter || p.options.text_metadata || p.right_to_left || p.order.is_some() { return }
+    if v.b != 0.0 || v.c != 0.0 { return }
+    p.has_short_way = true
+    if p.hidden.len() + p.tracking.dropped.len() + p.tracking.spacing.len() + p.accented.len() == 0 { return }
+    p.apart = Vec.filled(p.chars.len(), false)
+    for i in p.hidden.items_view() { p.apart[i] = true }
+    for i in p.tracking.dropped.items_view() { p.apart[i] = true }
+    for i in p.tracking.spacing.keys_view() { p.apart[i] = true }
+    for i in p.accented.keys_view() { p.apart[i] = true }
 }
 
 /// The fonts of icons among those with letters or digits as `styled_letter` reads them: some have no name or one that says so, others
@@ -170,16 +190,18 @@ priv fn is_icon_font_name(name: str) -> bool {
     ["awesome", "icon", "glyph", "material", "symbol", "dingbat"].any { w => low.contains(w) }
 }
 
-priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
+priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { PdfiumText, GlyphShapes } {
     let items: Vec<TextItem> = []
     let seg = SegmentBuilder.new(p.options.emit_word_boxes, p.options.text_metadata)
     let cache = MetaCache { skip: p.options.skip }
     let glyphs = GlyphOrder {}
     let steps = if p.order is .Some(o) { o.len() } else { p.chars.len() }
-    for step in 0..steps {
+    let step: u64 = 0
+    while step < steps {
         let i = step
+        step += 1
         if p.order is .Some(o) {
-            match o[step] {
+            match o[i] {
                 .Char(at) => i = at
                 .Space => { seg.mark_pending_space(false, ' '); continue }
                 .Break => { seg.flush(mut items); continue }
@@ -239,6 +261,11 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
             place_char(mut seg, mut items, mut dropped, mut spaces, p, mut table, ch, cache.meta, i)
         }
         seg.append_tail(read.tail)
+        // most of the letters that follow in the run go the short way
+        if p.has_short_way && raw.object != 0 && step < p.chars.len() && p.chars[step].object == raw.object
+            && !p.chars[step].is_generated() && !is_combining_mark(c) {
+            if cache.level_run(p, i, step) is .Some(run) { step = extend_run(p, mut seg, mut table, mut spaces, run, step) }
+        }
     }
     seg.flush(mut items)
     fix_reversed_runs(mut items, seg.reversed_items)
@@ -256,7 +283,7 @@ priv fn cluster_bounds(c: RectF, own: RectF, flat: bool) -> RectF {
 
 /// What character `i` reads as, `.None` when it is nothing. `unicode` is its value once the
 /// characters of its glyph are in order.
-priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: u64, unicode: u32) -> Option<ReadChar> needs { Pdfium, GlyphShapes } {
+priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: u64, unicode: u32) -> Option<ReadChar> needs { PdfiumText, GlyphShapes } {
     let raw = p.chars[i]
     if i > 0 && raw.left == p.chars[i - 1].left && shares_object_and_code(p.chars, i, i - 1) && p.fonts[i] is .Some(f) && table.fonts[f].decoder.renumbered && (table.fonts[f].decoder.known.lookup(raw.code) ?? .None).is_some() {
         // more letters of a glyph whose name has given its text
@@ -321,13 +348,13 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
     .Some(out)
 }
 
-priv fn start_run(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { Pdfium } {
+priv fn start_run(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { PdfiumText } {
     let size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
     seg.start(SegChar { advance: table.advance(meta.font, ch.code, ch.place, size), ..ch }, meta)
     seg.first_char = i
 }
 
-priv fn append_char(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar) needs { Pdfium } {
+priv fn append_char(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar) needs { PdfiumText } {
     seg.push_char(SegChar { advance: table.advance(seg.font, ch.code, ch.place, seg.font_size), ..ch })
 }
 
@@ -406,7 +433,7 @@ priv fn spaces_place(mut seg: SegmentBuilder, mut spaces: SpaceLog) -> Option<u6
 }
 
 /// Adds a character to the run, or ends the run and starts another with it.
-priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut dropped: DroppedSpaces, mut spaces: SpaceLog, p: PageSource, mut table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { Pdfium } {
+priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut dropped: DroppedSpaces, mut spaces: SpaceLog, p: PageSource, mut table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { PdfiumText } {
     let c = ch.c
     let y_overlap = ch.loose.top < seg.bottom + 2.0 && ch.loose.bottom > seg.top - 2.0
     let gap = seg.gap_to(ch.strict, c)
@@ -522,7 +549,7 @@ priv fn clause_marker(s: [u32]) -> ClauseMarker {
 }
 
 /// Whether the page draws a space between the run and `ch` that PDFium left out.
-priv fn is_space_dropped(seg: SegmentBuilder, mut dropped: DroppedSpaces, p: PageSource, ch: SegChar, gap: f32, em: f32) -> bool needs { Pdfium } {
+priv fn is_space_dropped(seg: SegmentBuilder, mut dropped: DroppedSpaces, p: PageSource, ch: SegChar, gap: f32, em: f32) -> bool needs { PdfiumText } {
     let .Some(b) = ch.baseline else { return false }
     if gap <= 0.0 || seg.last_object == ch.object || seg.last_object == 0 || ch.object == 0 { return false }
     if seg.rotation.abs() >= 1.0 || seg.dir_is_rtl(ch.c) { return false }

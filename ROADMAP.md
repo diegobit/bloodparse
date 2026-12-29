@@ -241,6 +241,18 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       processor time (LiteParse / before / after): Apple's 10-K 500 / 580 / 502 ms, the GPT-3 paper 422 / 529 / 409 ms, the
       BERT paper (16 pages) 162 / 205 / 158 ms, a contract (18) 68 / 58 / 48 ms, IRS Publication 17 2.26 / 3.60 / 2.34 s and
       the volume of the CFR 4.13 / 6.97 / 5.11 s, which still takes longer than with LiteParse
+- [x] Most letters of a PDF go on in the run of the one before, and are added to the text without the checks that can't
+      change anything there (`extend_run.blood`), with the output unchanged. In processor time, to plain text without
+      OCR: Apple's annual report (121 pages) 245 ms in place of 276, the GPT-3 paper (75) 215 in place of 233, a report
+      of the Federal Reserve (71) 197 in place of 237, IRS Publication 17 (142) 0.94 s in place of 1.02, and a volume of
+      the Code of Federal Regulations (849) 1.87 s in place of 2.23. Not on pages with right-to-left letters, nor for
+      slanted lines or with `--extract-text-metadata`
+- [x] Layout and Markdown of several pages at once, on all cores or `--num-workers`, from 8 pages on. PDFium still
+      reads the pages one after the other, which is most of the time, so this helps Markdown more than text. Without
+      OCR, on 4 cores of a busy machine, Apple's 10-K (121 pages) took 0.37 s as Markdown in place of 0.45 and 849
+      pages of US regulations 4.4 s in place of 5.1; as text both took about as long as before. It takes up to 6% more
+      processor time and about a third more memory for the text of very long files (107 to 146 MiB at 849 pages, where
+      LiteParse takes 199). One core gains and loses nothing
 
 ## LiteParse's own bugs
 - [x] Those noticed while porting are fixed; see [DIFFERENCES.md](DIFFERENCES.md). Three change results saved from
@@ -367,10 +379,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       those: on arXiv 2005.14165, two such pages take 1.9 and 1.2 s by themselves, and most with a chart 0.2 s. Painting over the lines that are fine would
       do, if what is read of the others gets no worse
 - [ ] Our own PDF reader, in place of PDFium for the text (`--pdf-reader auto`, [ARCHITECTURE.md](ARCHITECTURE.md#our-own-pdf-reader)). An
-      experiment, and off by default. Of 34,668 pages from the tests of PDF programs, contracts and other collections, it read 34,130,
+      experiment, and off by default. Of 34,668 pages from the tests of PDF programs, contracts and other collections, it read 34,126,
       with the same characters as PDFium on every one, and left the others to PDFium (`scripts/compare_readers.py`)
   - [x] Text, also from right to left, with the fonts in the file, those that PDFium has itself and those of the machine, links,
         bookmarks, tags, lines, places of pictures, colours with a profile, encrypted files, and whether a page needs OCR
+  - [x] Several pages at once, on all cores or `--num-workers`, from 8 pages on
   - [ ] Vertical text, ready-made maps for Chinese, Japanese and Korean
   - [ ] Form fields, annotations and the other extras, image files
   - [ ] Pictures of pages, for OCR and screenshots

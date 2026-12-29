@@ -1,0 +1,251 @@
+/// The short way of `extend_run` against reading letter by letter, on small PDFs made for each thing that it has to
+/// leave alone. Not from LiteParse's tests: it has no such way.
+namespace bloodparse;
+
+const PLAIN_FONT: str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+
+/// A page with `content`, whose font F1 is object 4. `more` starts with object 6.
+priv fn pdf_with(font: str, content: str, more: [str]) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        font.clone()
+        stream_of(content)
+    ].to_vec()
+    for m in more { objects.push(m.clone()) }
+    pdf_of(objects)
+}
+
+/// A font of two-byte codes that reads them as ASCII, but "z" as an alef. `encoding` is /Identity-H or /Identity-V.
+/// `places` says how wide its letters are and where they stand.
+priv fn pdf_with_wide_codes(encoding: str, content: str, places: str = "") -> Vec<u8> {
+    let map = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0020> <0079> <0020>\nendbfrange\n1 beginbfchar\n<007A> <05D0>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+    pdf_with("<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding $encoding /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>", content, [
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 $places /FontDescriptor 7 0 R >>"
+        "<< /Type /FontDescriptor /FontName /Arial /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>"
+        stream_of(map)
+    ])
+}
+
+priv fn wide_codes(text: str) -> str { "<${utf16_hex(text)}>" }
+
+/// The page's letters as our own reader would give them: with a number for each run, and what PDFium says of it.
+priv fn own_letters(page: PageH, text: TextH) -> OwnLetters needs { Pdfium, PdfiumText } {
+    let source = LetterSource.Pdfium(ListedPage.of(page), text)
+    let (table, cache) = (FontTable {}, MetaCache {})
+    let chars = read_chars(text)
+    let (runs, origins, places) = (Vec<RunFacts>.new(), Vec<(f32, f32)>.new(), Vec<u32>.new())
+    let codes: Vec<u32> = []
+    let last = 0u64
+    for i in 0..chars.len() {
+        let c = chars[i]
+        origins.push(source.origin(i) ?? (0.0, 0.0))
+        if c.object != 0 && c.object != last {
+            last = c.object
+            load_meta(mut cache, mut table, source, i, c.object)
+            runs.push(RunFacts { meta: cache.meta.clone(), matrix: source.matrix(i) ?? Matrix {}, angle: source.angle(i) })
+        }
+        let place = 0u64
+        while place < codes.len() && codes[place] != c.code { place += 1 }
+        if place == codes.len() { codes.push(c.code) }
+        places.push(place.to_u32())
+        if c.object != 0 { chars[i].object = runs.len() }
+    }
+    let widths = CodeWidths { codes: codes.len() }
+    for font in 0..table.fonts.len() {
+        for code in codes { widths.widths.push(table.advance(.Some(font), code, .None, 1000.0).round().to_i32()) }
+    }
+    OwnLetters { letters: PageLetters { chars, origins }, places, widths, runs, fonts: table.fonts.clone() }
+}
+
+/// The texts of the page's items, the same whether its letters are read one by one or not, whatever is asked for, and
+/// whoever read them.
+priv fn read_both_ways(data: Vec<u8>, split_scripts: bool) -> Vec<str> needs { Pdfium, PdfiumText, GlyphShapes } fails { ParseError } {
+    // PDFium keeps pointing at `data` until the document is closed
+    defer keep(data)
+    Pdfium.init()
+    let .Some(doc) = Pdfium.load(data, .None) else { fail .Pdf(.InvalidFormat) }
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(page)
+    let .Some(text) = Pdfium.load_text(page) else { fail .Pdf(.OperationFailed) }
+    defer Pdfium.close_text(text)
+    let g = read_geometry(page)
+    let out: Vec<str> = []
+    let overhang: Vec<Rect> = []
+    for emit_word_boxes in [false, true] {
+        for text_metadata in [false, true] {
+            let options = ExtractOptions { split_scripts, emit_word_boxes, text_metadata }
+            let long = ExtractOptions { letter_by_letter: true, ..options }
+            let items = page_text_items(.Pdfium(ListedPage.of(page), text), g, false, .Some([]), options, mut overhang)
+            assert std.json.encode(items) == std.json.encode(page_text_items(.Pdfium(ListedPage.of(page), text), g, false, .Some([]), long, mut overhang))
+            let own = page_text_items(.Own(own_letters(page, text)), g, false, .Some([]), options, mut overhang)
+            assert std.json.encode(own) == std.json.encode(page_text_items(.Own(own_letters(page, text)), g, false, .Some([]), long, mut overhang))
+            if !text_metadata { out = texts_of(items) }
+        }
+    }
+    out
+}
+
+/// How many letters of the page's first run the short way takes after the first; `.None` if it can't go through the run.
+priv fn letters_taken(data: Vec<u8>) -> Option<u64> needs { Pdfium, PdfiumText, GlyphShapes } {
+    defer keep(data)
+    Pdfium.init()
+    let doc = Pdfium.load(data, .None)?
+    defer Pdfium.close(doc)
+    let page = Pdfium.load_page(doc, 0)?
+    defer Pdfium.close_page(page)
+    let text = Pdfium.load_text(page)?
+    defer Pdfium.close_text(text)
+    let (table, cache, spaces) = (FontTable {}, MetaCache {}, SpaceLog {})
+    let chars = read_chars(text)
+    let raw = chars[0]
+    let from = LetterSource.Pdfium(ListedPage.of(page), text)
+    load_meta(mut cache, mut table, from, 0, raw.object)
+    let geometry = read_geometry(page)
+    let fonts = Vec.filled(chars.len(), cache.meta.font)
+    let _ = table.decode(cache.meta.font, Set.new(), true, raw, raw.unicode)
+    let (_, y) = from.origin(0)?
+    let ch = SegChar {
+        c: raw.unicode
+        loose: geometry.view.bounds(raw.loose)
+        strict: geometry.view.bounds(raw.ink())
+        baseline: .Some(geometry.view.apply(0.0, y).1)
+        unicode: raw.unicode
+        code: raw.code
+        object: raw.object
+        unmapped: false
+        advance: 0.0
+        rotation: 0.0
+    }
+    let seg = SegmentBuilder.new(false, false)
+    start_run(mut seg, mut table, ch, cache.meta, 0)
+    let p = PageSource {
+        from: move from
+        geometry
+        options: ExtractOptions {}
+        right_to_left: false
+        hidden: Set.new()
+        tracking: find_tracking(chars)
+        accented: Map.new()
+        icons: Set.new()
+        skip_invisible: false
+        garbage: Set.new()
+        coded: Set.new()
+        order: .None
+        chars
+        fonts
+        has_short_way: true
+    }
+    let run = cache.level_run(p, 0, 1)?
+    .Some(extend_run(p, mut seg, mut table, mut spaces, run, 1) - 1)
+}
+
+test "plain letters and spaces of a run go the short way" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let data = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td (Plain words, 95 of them \\(or so\\): caf\\351.) Tj ET", [])
+        assert letters_taken(data) == .Some(37)
+        assert read_both_ways(data, false)? == ["Plain words, 95 of them (or so): café."]
+        // the size in the matrix, as TeX sets it
+        let tex = pdf_with(PLAIN_FONT, "BT /F1 1 Tf 12 0 0 12 72 700 Tm [(A) 250 (VATAR) -300 (word)] TJ ET", [])
+        assert read_both_ways(tex, false)? == ["AVATAR word"]
+        // a font that says nothing about its codes, so that each glyph's name counts
+        let unsure = pdf_with("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /fi /a /quoteright /Q] >> >>", "BT /F1 10 Tf 50 700 Td (BABCDDDone) Tj ET", [])
+        assert read_both_ways(unsure, false)? == ["afia'QQQone"]
+    }
+}
+
+/// The angle that PDFium gives is 0 here, but each letter stands higher than the one before.
+test "a line that climbs with upright letters is read letter by letter" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let data = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 1 .12 0 1 50 500 Tm (abcdefghijklmnopqrstuvwxyzabcdefgh) Tj ET", [])
+        assert letters_taken(data) == .None
+        assert read_both_ways(data, false)?.len() == 1
+    }
+}
+
+test "letters of a font written downwards are read one by one" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let across = pdf_with_wide_codes("/Identity-H", "BT /F1 10 Tf 50 700 Td ${wide_codes("across")} Tj ET")
+        assert letters_taken(across) == .Some(5)
+        let down = pdf_with_wide_codes("/Identity-V", "BT /F1 10 Tf 50 700 Td ${wide_codes("down")} Tj ET")
+        assert letters_taken(down) == .None
+        let _ = read_both_ways(down, false)?
+        // the first two letters stand at one height, as the spacing takes back the step down, and a number moves the third
+        let spaced = pdf_with_wide_codes("/Identity-V", "BT /F1 1 Tf 1 Tc 72 700 Td [${wide_codes("To.")} -700 ${wide_codes("We")}] TJ ET")
+        assert read_both_ways(spaced, false)?.len() == 2
+        // Here all stand in one place, but the "a" lower. The "e" after it is back at the height of the first two, which
+        // isn't that of the letter before.
+        let around = pdf_with_wide_codes("/Identity-V", "BT /F1 10 Tf 100 700 Td ${wide_codes("oiaen")} Tj ET", "/DW2 [0 0] /W2 [97 97 0 300 300] /W [111 [300]]")
+        assert read_both_ways(around, false)?.contains("en")
+    }
+}
+
+/// The gap in "ab cd" counts only once the page's own narrow spaces are known, and it is the letters after it that show
+/// that the page has to be read again.
+test "narrow spaces on the short way have the page read again" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let line = ""
+        for _ in 0..12 { line.push("(ab)( )60(cd)") }
+        let data = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td (ab) Tj 1 0 0 1 62.62 700 Tm (cd) Tj 0 -20 Td [$line] TJ ET", [])
+        assert read_both_ways(data, false)?.contains("ab cd")
+    }
+}
+
+/// `is_script_step` goes by the foot of the ink. That of "9" is where the word's is, and only the star ends higher.
+test "a script may start at the second letter of its run" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let data = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td (nesterase) Tj /F1 7 Tf (9*) Tj ET", [])
+        assert read_both_ways(data, true)? == ["nesterase9", "*"]
+        assert read_both_ways(data, false)? == ["nesterase9*"]
+    }
+}
+
+test "a 9 that stands for ti is read as before" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let data = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td (na9onal 1990s) Tj ET", [])
+        assert letters_taken(data) == .Some(1)
+        assert read_both_ways(data, false)? == ["national 1990s"]
+    }
+}
+
+test "dot leaders end items on the short way too" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let data = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td (Total . . . . . 330,100) Tj 0 -20 Td (.....after) Tj 0 -20 Td [(Total) -1200 (.) -1200 (.) -1200 (12)] TJ ET", [])
+        let texts = read_both_ways(data, false)?
+        assert texts.contains("Total") && texts.contains("330,100") && texts.contains("after")
+    }
+}
+
+test "wide gaps, steps back and wide spaces end items on the short way too" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let gaps = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td [(left) -2000 (right)] TJ 0 -20 Td [(first) 6000 (second)] TJ 0 -20 Td 10 Tw (one two) Tj 0 -20 Td 0 Tw [(mark) -2000 (*)] TJ 0 -30 Td /F1 20 Tf 12 Tw (big type) Tj ET", [])
+        let texts = read_both_ways(gaps, false)?
+        for t in ["left", "right", "first", "second", "one", "two", "mark", "*", "big", "type"] { assert texts.contains(t) }
+        // a gap just wide enough for a space that nobody drew, and one that isn't
+        assert read_both_ways(pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td [(two) -240 (words)] TJ ET", []), false)? == ["two words"]
+        assert read_both_ways(pdf_with(PLAIN_FONT, "BT /F1 10 Tf 50 700 Td [(one) -80 (word)] TJ ET", []), false)? == ["oneword"]
+    }
+}
+
+test "clipped and spaced out letters are kept off the short way" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let clipped = pdf_with(PLAIN_FONT, "q 0 690 80 30 re W n BT /F1 10 Tf 50 700 Td (shown and hidden) Tj ET Q", [])
+        assert !(read_both_ways(clipped, false)?.any { t => t.contains("hidden") })
+        let spaced = pdf_with(PLAIN_FONT, "BT /F1 10 Tf 5 Tc 50 700 Td (TELEPHONE NUMBER) Tj ET", [])
+        assert !read_both_ways(spaced, false)?.is_empty()
+    }
+}
+
+test "pages with right-to-left letters, symbols, and turned type are read as before" {
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let _ = read_both_ways(pdf_with_wide_codes("/Identity-H", "BT /F1 10 Tf 50 700 Td ${wide_codes("abc zzz def")} Tj ET"), false)?
+        let signs = pdf_with("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>", "BT /F1 10 Tf 50 700 Td (4abc 9n) Tj ET", [])
+        assert letters_taken(signs) == .None
+        let _ = read_both_ways(signs, false)?
+        for m in ["-1 0 0 -1", "0 1 -1 0", "1 0 0 -1", "-1 0 0 1"] {
+            let _ = read_both_ways(pdf_with(PLAIN_FONT, "BT /F1 10 Tf $m 300 400 Tm (Turned words) Tj ET", []), false)?
+        }
+    }
+}

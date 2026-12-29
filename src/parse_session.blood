@@ -22,6 +22,8 @@ pub struct ParseSession {
     file: Option<std.sys.Stat>
     /// What `is_sound` in outline.blood says of `input`, once it was asked.
     is_sound: Option<bool>
+    /// What our own reader opened, or why it can't, for the batches to come.
+    priv own: Option<Result<OwnFile, Refusal>> = .None
 }
 
 pub struct ParseBatch {
@@ -199,7 +201,20 @@ priv fn ParseSession.read_batch(mut s: ParseSession, net: Option<TableNet>, mut 
     let first = s.next_page
     let left = (s.page_limit - first).to_u64()
     let last = first + std.num.min(s.batch_size - 1, left).to_u32()
-    let result = parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone(), damage: s.damage.within(first, last) }), OcrServerHealth.new(), mut open)?
+    // a file that was changed since is opened anew, as PDFium does it
+    let is_same = match s.input() {
+        .Bytes(_) => true
+        .File(path) => {
+            let now = file_state(path)
+            now.is_some() && now == s.file
+        }
+    }
+    open.keep_own = is_same && last < s.page_limit
+    open.own = if is_same { s.own.take() } else { .None }
+    s.own = .None
+    let result = try parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone(), damage: s.damage.within(first, last) }), OcrServerHealth.new(), mut open)
+    s.own = open.own.take()
+    let result = result?
     // a batch that failed is tried again by the next call, as in LiteParse
     s.next_page = last + 1
     .Some(ParseBatch { start_page: first, end_page: last, result })

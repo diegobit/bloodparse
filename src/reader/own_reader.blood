@@ -11,7 +11,8 @@ namespace bloodparse;
 
 /// An open document.
 pub struct OwnDocument {
-    priv data: Vec<u8>
+    /// Empty if someone else holds the bytes.
+    data: Vec<u8>
     priv opened: OpenedFile
     pages: Vec<FilePage>
     priv labels: Result<PageLabels, Refusal>
@@ -30,8 +31,15 @@ pub struct OwnWorker {
 }
 
 pub fn OwnDocument.open(move data: Vec<u8>, password: Option<str>) -> OwnDocument fails { Refusal } {
+    let d = OwnDocument.open_held(data, password)?
+    d.data = move data
+    d
+}
+
+/// The same for bytes that the caller holds, and gives again to `worker_over`.
+fn OwnDocument.open_held(data: [u8], password: Option<str>) -> OwnDocument fails { Refusal } {
     let (opened, pages, labels, right_to_left) = open_own_file(data, password)?
-    OwnDocument { data: move data, opened: move opened, pages: move pages, labels: move labels, right_to_left }
+    OwnDocument { data: [], opened: move opened, pages: move pages, labels: move labels, right_to_left }
 }
 
 priv fn open_own_file(data: [u8], password: Option<str>) -> (OpenedFile, Vec<FilePage>, Result<PageLabels, Refusal>, Result<bool, Refusal>) fails { Refusal } {
@@ -46,7 +54,12 @@ priv fn open_own_file(data: [u8], password: Option<str>) -> (OpenedFile, Vec<Fil
 }
 
 pub fn OwnDocument.worker(d: OwnDocument) -> OwnWorker from { d } {
-    OwnWorker { file: d.opened.worker(d.data), pages: d.pages }
+    d.worker_over(d.data)
+}
+
+/// The same for a document of `open_held`, which `data` has to be the bytes of.
+fn OwnDocument.worker_over(d: OwnDocument, data: [u8]) -> OwnWorker from { d, data } {
+    OwnWorker { file: d.opened.worker(data), pages: d.pages }
 }
 
 /// Makes sure that the next page has at least half of what a page may use.
@@ -112,7 +125,7 @@ fn OwnWorker.drawn_letters(mut w: OwnWorker, doc: OwnDocument, index: u64) -> (D
 
 /// Page `index`, counted from 0, of `doc`, which the worker is of, as `extract_page_with` gives it. `with_complexity` also
 /// judges whether it needs OCR.
-fn OwnWorker.page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
+fn OwnWorker.page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { std.sys.Fs } fails { Refusal } {
     if index >= w.pages.len() { fail .Damaged }
     w.begin_page()
     loop {
@@ -122,7 +135,7 @@ fn OwnWorker.page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageO
 }
 
 /// Reads a page once. `extract_page_with` says what each step is for.
-priv fn OwnWorker.read_page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
+priv fn OwnWorker.read_page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { std.sys.Fs } fails { Refusal } {
     let from = w.pages[index]
     w.file.check_fields(from)?
     let (drawn, letters) = w.read_letters(doc, index)?
@@ -162,7 +175,10 @@ priv fn OwnWorker.read_page(mut w: OwnWorker, doc: OwnDocument, index: u64, opti
     own.image_rules = own_image_rules(drawn, view)
     own.under_picture = own_picture_covers_text(drawn, view)
     let overhang: Vec<Rect> = []
-    let items = page_text_items(.Own(move own), g, doc.right_to_left?, .Some(paths.rules), text, mut overhang)
+    let right_to_left = doc.right_to_left?
+    let asked = std.sync.Atomic.new(false)
+    let items = own_text_items(move own, g, right_to_left, move paths.rules, text, mut overhang, asked)
+    if asked.load(.Relaxed) { fail .Extras }
     finish_items(mut items, links, graphics, extra_words)
 
     let label: Option<str> = match doc.labels {
@@ -184,4 +200,11 @@ priv fn OwnWorker.read_page(mut w: OwnWorker, doc: OwnDocument, index: u64, opti
     let complexity: Option<PageComplexity> = .None
     if with_complexity { complexity = .Some(own_complexity(mut w.file, from, drawn, view, counts, page)?) }
     (ExtractedPage { page, flattened: false, geometry: g }, complexity)
+}
+
+/// `page_text_items` without PDFium. `asked` is set if something was still asked of it.
+priv fn own_text_items(move own: OwnLetters, g: PageGeometry, right_to_left: bool, move rules: Vec<TexRule>, options: ExtractOptions, mut overhang: Vec<Rect>, asked: std.sync.Atomic<bool>) -> Vec<TextItem> {
+    provide { PdfiumText.Nobody(asked), GlyphShapes.Unknown } {
+        page_text_items(.Own(move own), g, right_to_left, .Some(rules), options, mut overhang)
+    }
 }
