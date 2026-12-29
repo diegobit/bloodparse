@@ -47,6 +47,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
   by Preview on a Mac. The line beside a large first letter is no longer lost
 - The hidden text of a scan is kept if it looks as good as what OCR reads, says the same, and none
   of it is blacked out or covered in the picture
+- Scans with stored text, such as old newspapers, dictionaries and directories, are read in the order in which that text was
+  stored (Markdown), so close columns and lines that lie askew are no longer mixed, and justified lines aren't taken for tables
 - Fewer paragraphs, footnotes and last lines of references are taken for running headers and footers and lost
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
 

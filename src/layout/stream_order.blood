@@ -9,6 +9,8 @@ namespace bloodparse;
 /// The least lines of a run of prose, letters in a line on average, and median width in line heights.
 const STREAM_MIN_LINES: u64 = 3
 const STREAM_MIN_LETTERS: u64 = 20
+/// The same letters for two runs side by side in a scan, and for one within drawn lines.
+const SCAN_MIN_LETTERS: u64 = 10
 const STREAM_MIN_WIDTH: f32 = 8.0
 /// The steps of the search for torn runs, for each item of the page.
 const STREAM_STEPS_PER_ITEM: u64 = 64
@@ -76,7 +78,7 @@ priv fn torn_runs(items: Vec<ProjectedTextItem>, order: Vec<u64>, median_h: f32,
     let runs = stream_runs(items, order, median_h)
     if runs.len() > STREAM_MOST_RUNS { return [] }
     for run in runs {
-        if !is_prose_run(run, median_h) || is_ocr_item(items[run.lines[0].items[0]].item) || (figures.any { o => is_run_inside(run, o) }) || (tables.any { o => is_run_inside(run, o) }) { continue }
+        if !is_prose_run(run, median_h, STREAM_MIN_LETTERS) || is_ocr_item(items[run.lines[0].items[0]].item) || (figures.any { o => is_run_inside(run, o) }) || (tables.any { o => is_run_inside(run, o) }) { continue }
         let (first, last) = (std.u64.MAX, 0u64)
         for line in run.lines {
             for i in line.items {
@@ -123,8 +125,9 @@ priv fn is_read_by_rows(t: TableGrid, is_frame: bool) -> bool {
 /// The tables without a run of prose as high as a column of the page.
 priv fn tables_by_rows(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, tables: Vec<Rect>, median_h: f32, page_height: f32) -> Vec<Rect> {
     if tables.is_empty() || tables.len() > STREAM_MOST_TABLES { return [] }
+    let least = if items[idxs[0]].item.of_scan { SCAN_MIN_LETTERS } else { STREAM_MIN_LETTERS }
     let high = stream_runs(items, idxs, median_h)
-    high.retain { r => r.bottom - r.top > STREAM_CELL_PART * page_height && is_prose_run(r, median_h) }
+    high.retain { r => r.bottom - r.top > STREAM_CELL_PART * page_height && is_prose_run(r, median_h, least) }
     tables.filter { t => !(high.any { r => is_run_inside(r, t) }) }
 }
 
@@ -184,9 +187,12 @@ priv fn mend_region(items: Vec<ProjectedTextItem>, move node: Region, torn: Vec<
 /// The items as leaves in the order in which they were drawn. Runs that come from top to bottom stay together, and so
 /// do the cells of a table, which are no prose. A drawn table stays whole, where its first text was drawn.
 priv fn stream_region(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, tables: Vec<Rect>) -> Region {
+    let of_scan = items[idxs[0]].item.of_scan
     let runs = stream_runs(items, idxs, median_h)
     let parts: Vec<Vec<StreamRun>> = []
     let group: Vec<StreamRun> = []
+    let above: Vec<StreamRun> = []
+    let top = std.f32.INFINITY
     let placed: Vec<bool> = Vec.filled(tables.len(), false)
     let inside = runs.map { r => tables.find_index { t => is_run_inside(r, t) } }
     for n in 0..runs.len() {
@@ -198,15 +204,40 @@ priv fn stream_region(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect,
             let whole: Vec<StreamRun> = []
             for m in n..runs.len() { if inside[m] == inside[n] { whole.push(runs[m].clone()) } }
             parts.push(whole)
+            top = top.min(run.top)
             continue
         }
-        let prose = is_prose_run(run, median_h)
-        let apart = group.any { g => run.top < g.bottom - 0.5 * median_h && (prose || run.bottom < g.top + 0.5 * median_h || is_prose_run(g, median_h)) }
+        // a stamp or a heading that was stored last
+        if of_scan && run.bottom < top + 0.5 * median_h && top.is_finite() {
+            top = run.top
+            above.push(run)
+            continue
+        }
+        top = top.min(run.top)
+        let apart = group.any { g => run.top < g.bottom - 0.5 * median_h && (run.bottom < g.top + 0.5 * median_h && !(of_scan && are_cells(run, g, median_h)) || are_columns(run, g, median_h, of_scan)) }
         if apart { parts.push(std.mem.take(mut group)) }
         group.push(run)
     }
     if !group.is_empty() { parts.push(group.clone()) }
-    Region { bbox, kind: RegionKind.Split { axis: .Horizontal, children: parts.map { p => runs_leaf(p) } } }
+    let children: Vec<Region> = []
+    above.reverse()
+    for run in above { children.push(runs_leaf([run.clone()])) }
+    for p in parts { children.push(runs_leaf(p)) }
+    Region { bbox, kind: RegionKind.Split { axis: .Horizontal, children } }
+}
+
+/// Whether two runs, one of which stands higher than the other and beside it, are parts of a table, as neither is prose:
+/// its first column may be stored before the heading of the others.
+priv fn are_cells(a: StreamRun, b: StreamRun, median_h: f32) -> bool {
+    (a.left >= b.right || a.right <= b.left)
+        && !is_prose_run(a, median_h, SCAN_MIN_LETTERS) && !is_prose_run(b, median_h, SCAN_MIN_LETTERS)
+}
+
+/// Whether two runs beside each other are columns of text, and not of a table. In a scan two of short lines are, such as
+/// those of a dictionary.
+priv fn are_columns(a: StreamRun, b: StreamRun, median_h: f32, of_scan: bool) -> bool {
+    if of_scan { return is_prose_run(a, median_h, SCAN_MIN_LETTERS) && is_prose_run(b, median_h, SCAN_MIN_LETTERS) }
+    is_prose_run(a, median_h, STREAM_MIN_LETTERS) || is_prose_run(b, median_h, STREAM_MIN_LETTERS)
 }
 
 priv fn runs_leaf(runs: Vec<StreamRun>) -> Region {
@@ -252,8 +283,8 @@ priv fn run_letters(text: str) -> u64 {
 }
 
 /// The median line decides about the width, so that headings and last lines may be short.
-priv fn is_prose_run(run: StreamRun, median_h: f32) -> bool {
-    if run.lines.len() < STREAM_MIN_LINES || run.letters < STREAM_MIN_LETTERS * run.lines.len() { return false }
+priv fn is_prose_run(run: StreamRun, median_h: f32, least: u64) -> bool {
+    if run.lines.len() < STREAM_MIN_LINES || run.letters < least * run.lines.len() { return false }
     let widths = run.lines.map { l => l.right - l.left }
     widths.sort_by { a, b => total_cmp(a, b) }
     widths[widths.len() / 2] >= STREAM_MIN_WIDTH * median_h
@@ -282,7 +313,7 @@ priv fn stream_runs(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32
             // marks above and below the line are smaller, and lie half beside it
             let shared = bottom.min(out[r].lines[l].bottom) - top.max(p_top)
             let same_line = (top - p_top).abs() < 0.5 * median_h || shared > 0.4 * (bottom - top).min(p_height)
-            let goes_on = same_line && left >= p_right - 0.5 * median_h && left - p_right < STREAM_LINE_GAP * median_h
+            let goes_on = same_line && left >= p_right - 0.5 * median_h && (it.of_scan || left - p_right < STREAM_LINE_GAP * median_h)
             let below = !same_line && top > p_top && top - p_top < STREAM_LINE_GAP * median_h + (p_height - median_h).max(0.0)
                 && right.min(p_right) > left.max(p_left)
             if goes_on {

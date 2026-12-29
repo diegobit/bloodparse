@@ -136,6 +136,14 @@ JSON, Markdown and `--extract-blocks` unless one is named:
   were drawn in a row and text from beside them came in between (`stream_order.blood`). A label or two aren't enough, and few short
   lines need more of it. Text in a figure or a drawn table, from OCR, or set sideways has no say. A drawn table stays whole when
   the text around it is put in this order, unless its cells hold columns of the page.
+- **The stored text of a scan is read as it was stored** (Markdown, layout blocks), line by line and column by column
+  (`scan_text.blood`), so columns that stand close and lines that lie askew aren't mixed. That is text of which nine tenths are
+  invisible, or that a picture of the whole page covers. Text side by side is taken for a table's if one of its columns has few
+  letters. A space of up to two line heights is one between words, not between cells, unless lines near it have one at the same
+  place. The places alone decide, as in LiteParse, if there are fewer than ten lines, if OCR has added some, if the text
+  reads from right to left, if the stored lines go across two columns, or if more than a fifth of them don't follow the one
+  before in their column. Not solved: spaces that line up by chance can still make a table of justified lines, and a table with
+  close columns and a wrapped line under each row can lose its first and last rows.
 - **A justified line with wide spaces** stays one line (Markdown, layout blocks) if it is exactly as wide as two whole lines near
   it (`loose_lines.blood`), but not beside dots that lead to a number. LiteParse takes its pieces for cells.
 - **Running text over drawn lines is no table** (Markdown, layout blocks) if its words lie across the edges of the columns in at

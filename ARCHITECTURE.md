@@ -153,6 +153,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Links and underlines, bookmarks, tags of a PDF | `decorations.blood`, `outline.blood`, `struct_nodes.blood` |
 | Layout, besides the steps above | `rotation.blood`, `gutter.blood`, `figure_cluster.blood`, `projected_lines.blood`, `text_styles.blood` |
 | Cuts that LiteParse doesn't have | `prose_gutter.blood` (columns of prose in a part of a region), `signatures.blood` (signature blocks side by side), `panels.blood` (panels of a slide). `xy_cut.blood` tries them. At its end, `stream_order.blood` puts columns that the cuts tore in the order in which the page draws them. Their tests are in `reading_order_tests.blood` |
+| The stored text of scans | `scan_text.blood`, ours, keeps the lines that were stored together. `xy_cut.blood` then takes the order from `stream_order.blood` instead of cutting the page |
 | Lines with wide spaces | `loose_lines.blood`, ours, joins the pieces of a justified line |
 | Math set by TeX | `tex_*.blood` |
 | Right-to-left text | `bidi.blood`, `run_order.blood`, `actual_text.blood`, `visual_order.blood` |

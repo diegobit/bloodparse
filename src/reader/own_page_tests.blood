@@ -300,3 +300,19 @@ test "a large ascent is rounded as PDFium rounds it" {
     let meta = run_meta(TextRun { size: 1000.0 }, Matrix {}, font, 0, FontFacts { type_ascent: 60_000_000, type_descent: -207 })
     assert meta.font_ascent == .Some(60_000_004.0) && meta.font_descent == .Some(-207.0)
 }
+
+test "a picture of the whole page over all text is seen as with PDFium" {
+    let view = page_view_of(RectF { left: 0.0, top: 100.0, right: 200.0, bottom: 0.0 }, 0, 1.0)
+    let p = DrawnPage { view_box: RectF { left: 0.0, top: 100.0, right: 200.0, bottom: 0.0 } }
+    p.paths.images = [
+        DrawnImage { bounds: RectF { left: 0.0, top: 100.0, right: 200.0, bottom: 0.0 } }
+        DrawnImage { bounds: RectF { left: 0.0, top: 100.0, right: 100.0, bottom: 0.0 } }
+    ]
+    p.forms = [DrawnForm { parts: [.Run(0), .Image(0)] }]
+    assert own_picture_covers_text(p, view)
+    // text on top of it, or a picture of half the page
+    p.forms = [DrawnForm { parts: [.Image(0), .Run(0)] }]
+    assert !own_picture_covers_text(p, view)
+    p.forms = [DrawnForm { parts: [.Run(0), .Image(1)] }]
+    assert !own_picture_covers_text(p, view)
+}

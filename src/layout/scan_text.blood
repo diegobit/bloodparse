@@ -1,0 +1,183 @@
+/// The stored text of a scan, which text recognition found before and which lies invisibly over or under the picture. It
+/// was stored line by line and column by column, as whoever read the page then knew them. LiteParse goes by the places
+/// alone, as for all text, and mixes lines that lie askew and columns that stand close.
+namespace bloodparse;
+
+/// Fewer lines say too little about the order in which they were stored.
+const SCAN_LEAST_LINES: u64 = 10
+/// How much of the lower of two boxes has to lie beside the other for both to be on one line.
+const SCAN_LINE_SHARED: f32 = 0.4
+/// Two columns were read across as if they were one where this many lines, and one of so many, have a gap at the same
+/// place, which is between these in line heights and has this many letters on both sides.
+const SCAN_ACROSS_LINES: u64 = 5
+const SCAN_ACROSS_PART: u64 = 3
+const SCAN_ACROSS_LEAST: f32 = 0.8
+const SCAN_ACROSS_GAP: f32 = 8.0
+const SCAN_ACROSS_LETTERS: u64 = 12
+/// A space up to this many line heights is one between words, as justified lines have, unless this many of the lines
+/// around it, so many above and below, have one at the same place. Lines with more pieces are left as they are.
+const SCAN_WORD_GAP: f32 = 2.0
+const SCAN_SAME_GAPS: u64 = 2
+const SCAN_LINES_AROUND: u64 = 2
+const SCAN_MOST_PIECES: u64 = 50
+/// The stored order is wrong if more than one step of so many is.
+const SCAN_OUT_OF_ORDER_PART: u64 = 5
+
+/// Whether a scan's stored lines can be trusted, which are then put on one level each, so that a page that lies askew is
+/// read by its own lines. If not, its items are marked as ordinary text.
+priv fn level_scan_lines(mut items: Vec<ProjectedTextItem>) {
+    if !(items.any { p => p.item.of_scan }) { return }
+    let lines = scan_lines(items)
+    // what OCR has added stands at the end, wherever it is on the page
+    if !(items.all { p => p.item.of_scan }) || lines.len() < SCAN_LEAST_LINES || is_rtl_items(items) || reads_across(items, lines) || is_out_of_order(items, lines) {
+        for p in mut items { p.item.of_scan = false }
+        return
+    }
+    let spaces = word_spaces(items, lines)
+    for l in lines {
+        if l.1 - l.0 < 2 { continue }
+        // text recognition gives some words boxes that reach up into the line above
+        let (feet, heights): (Vec<f32>, Vec<f32>) = ([], [])
+        for i in l.0..l.1 {
+            feet.push(items[i].item.y + items[i].item.height)
+            heights.push(items[i].item.height)
+        }
+        let h = scan_middle(heights)
+        let y = scan_middle(feet) - h
+        for i in l.0..l.1 {
+            items[i].item.y = y
+            items[i].item.height = h
+        }
+    }
+    // a piece that reaches to the next one is joined with it
+    for i in spaces { items[i].item.width = items[i + 1].item.x - items[i].item.x }
+}
+
+/// The items after which a wide space is only one between words, so that justified lines don't make a table.
+priv fn word_spaces(items: Vec<ProjectedTextItem>, lines: Vec<(u64, u64)>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for n in 0..lines.len() {
+        let l = lines[n]
+        if l.1 - l.0 > SCAN_MOST_PIECES { continue }
+        for i in l.0 + 1..l.1 {
+            let (from, to) = (items[i - 1].item.x + items[i - 1].item.width, items[i].item.x)
+            if to <= from || to - from > SCAN_WORD_GAP * items[i].item.height { continue }
+            if !are_words(items[i - 1].item.text, items[i].item.text) { continue }
+            let same: u64 = 0
+            for k in n.saturating_sub(SCAN_LINES_AROUND)..std.num.min(n + SCAN_LINES_AROUND + 1, lines.len()) {
+                if k != n && has_gap_at(items, lines[k], from, to) { same += 1 }
+            }
+            if same < SCAN_SAME_GAPS { found.push(i - 1) }
+        }
+    }
+    found
+}
+
+/// Dots that lead to a page number are no words, and two numbers are two cells.
+priv fn are_words(a: str, b: str) -> bool {
+    has_letter_or_digit(a) && has_letter_or_digit(b) && !(is_table_number(a) && is_table_number(b))
+}
+
+priv fn has_gap_at(items: Vec<ProjectedTextItem>, line: (u64, u64), from: f32, to: f32) -> bool {
+    if line.1 - line.0 > SCAN_MOST_PIECES { return false }
+    for i in line.0 + 1..line.1 {
+        if items[i - 1].item.x + items[i - 1].item.width < to && items[i].item.x > from { return true }
+    }
+    false
+}
+
+/// The items that were stored as one line each, as ranges.
+priv fn scan_lines(items: Vec<ProjectedTextItem>) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < items.len() {
+        let end = start + 1
+        while end < items.len() && goes_on_scan_line(items[end - 1].item, items[end].item) { end += 1 }
+        lines.push((start, end))
+        start = end
+    }
+    lines
+}
+
+/// Whether the stored lines go across two columns of text.
+priv fn reads_across(items: Vec<ProjectedTextItem>, lines: Vec<(u64, u64)>) -> bool {
+    let gaps: Vec<(f32, f32)> = []
+    for l in lines {
+        // the widest gap of the line
+        let (at, widest) = (0u64, 0f32)
+        let letters: u64 = 0
+        for i in l.0..l.1 {
+            letters += run_letters(items[i].item.text)
+            if i == l.0 { continue }
+            let gap = items[i].item.x - items[i - 1].item.x - items[i - 1].item.width
+            if gap > widest {
+                at = i
+                widest = gap
+            }
+        }
+        let h = items[at].item.height
+        if widest < SCAN_ACROSS_LEAST * h || widest > SCAN_ACROSS_GAP * h { continue }
+        let left: u64 = 0
+        for i in l.0..at { left += run_letters(items[i].item.text) }
+        if left < SCAN_ACROSS_LETTERS || letters - left < SCAN_ACROSS_LETTERS { continue }
+        gaps.push((items[at].item.x - widest, items[at].item.x))
+    }
+    if gaps.len() < SCAN_ACROSS_LINES { return false }
+    let middle = scan_middle(gaps.map { g => (g.0 + g.1) * 0.5 })
+    let same = gaps.count { g => g.0 <= middle && middle <= g.1 }
+    same >= SCAN_ACROSS_LINES && same * SCAN_ACROSS_PART >= lines.len()
+}
+
+/// Whether too many lines that were stored right after another one of the same column don't follow it on the page: they
+/// stand above it, or other lines stand between. In real scans that is one in fourteen at most, but for a few.
+priv fn is_out_of_order(items: Vec<ProjectedTextItem>, lines: Vec<(u64, u64)>) -> bool {
+    let boxes: Vec<Rect> = []
+    let by_place: Vec<u64> = []
+    for n in 0..lines.len() {
+        let l = lines[n]
+        let r = item_box(items[l.0].item)
+        for i in l.0 + 1..l.1 { r = r.union(item_box(items[i].item)) }
+        boxes.push(r)
+        by_place.push(n)
+    }
+    by_place.sort_by { a, b => total_cmp(line_middle(boxes[a]), line_middle(boxes[b])) }
+    let (steps, out) = (0u64, 0u64)
+    for n in 1..boxes.len() {
+        let (a, b) = (boxes[n - 1], boxes[n])
+        if !are_over(a, b) { continue }
+        steps += 1
+        let half = 0.5 * a.height.min(b.height)
+        if line_middle(b) < line_middle(a) + half {
+            out += 1
+            continue
+        }
+        let at = by_place.view_of().partition_point { k => line_middle(boxes[k]) <= line_middle(a) + half }
+        for k in at..std.num.min(at + SCAN_MOST_PIECES, by_place.len()) {
+            let c = boxes[by_place[k]]
+            if line_middle(c) >= line_middle(b) - half { break }
+            if are_over(a, c) && are_over(c, b) {
+                out += 1
+                break
+            }
+        }
+    }
+    out * SCAN_OUT_OF_ORDER_PART > steps
+}
+
+priv fn line_middle(r: Rect) -> f32 { r.y + r.height * 0.5 }
+
+/// Whether two boxes share half of the narrower one's width.
+priv fn are_over(a: Rect, b: Rect) -> bool {
+    (a.x + a.width).min(b.x + b.width) - a.x.max(b.x) >= 0.5 * a.width.min(b.width)
+}
+
+priv fn goes_on_scan_line(a: TextItem, b: TextItem) -> bool {
+    if !a.of_scan || !b.of_scan || canonical_rotation(a.rotation) != 0 || canonical_rotation(b.rotation) != 0 { return false }
+    let shared = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y)
+    b.x >= a.x + a.width - 0.5 * a.height && shared > SCAN_LINE_SHARED * a.height.min(b.height)
+}
+
+priv fn scan_middle(move values: Vec<f32>) -> f32 {
+    values.sort_by { a, b => total_cmp(a, b) }
+    values[(values.len() - 1) / 2]
+}

@@ -108,7 +108,7 @@ priv fn native_gap(a: ProjectedTextItem, b: ProjectedTextItem) -> Option<f32> {
 /// Whether `cur` carries straight on from `prev`.
 priv fn is_touching(prev: ProjectedTextItem, cur: ProjectedTextItem, use_native_gaps: bool) -> bool {
     // a script run stays apart until the scripts are flagged
-    if prev.item.script_geom.is_some() || cur.item.script_geom.is_some() { return false }
+    if is_other_run(prev, cur) || prev.item.script_geom.is_some() || cur.item.script_geom.is_some() { return false }
     if !((cur.item.y - prev.item.y).abs() <= 0.1 && (cur.item.height - prev.item.height).abs() <= 0.1) { return false }
     let gap = cur.item.x - (prev.item.x + prev.item.width)
     let max_gap: f32 = 0.1
@@ -134,6 +134,7 @@ priv fn append_item(mut prev: ProjectedTextItem, move next: ProjectedTextItem, s
     if !prev.item.text.ends_with(" ") { prev.item.text.push(sep) }
     prev.item.text.push(next.item.text)
     prev.item.followed_by_space = next.item.followed_by_space
+    prev.stream_end = next.stream_end
     let box = original_box(prev).union(original_box(next))
     prev.orig_x = box.x
     prev.orig_y = box.y
@@ -276,9 +277,14 @@ priv fn join_line_words(move line: Vec<ProjectedTextItem>, use_native_gaps: bool
     out
 }
 
+/// Whether a scan's stored text goes on elsewhere after `prev`: text recognition knew the columns, however close they are.
+priv fn is_other_run(prev: ProjectedTextItem, cur: ProjectedTextItem) -> bool {
+    prev.item.of_scan && cur.item.of_scan && cur.stream_index != prev.stream_end + 1
+}
+
 /// What to put between `prev` and `cur` to join them, `.None` to keep them apart.
 priv fn word_join(prev: ProjectedTextItem, cur: ProjectedTextItem, use_native_gaps: bool) -> Option<str> {
-    if !((cur.item.y - prev.item.y).abs() <= 1.5) { return .None }
+    if is_other_run(prev, cur) || !((cur.item.y - prev.item.y).abs() <= 1.5) { return .None }
     let gap = cur.item.x - prev.item.x - prev.item.width
     if is_decimal_tail(prev.item, cur.item, gap) { return .Some("") }
     if is_table_number(prev.item.text) && is_table_number(cur.item.text) { return .None }
