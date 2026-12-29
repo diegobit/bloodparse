@@ -1,0 +1,375 @@
+/// The styles and the numbering of a Word document: what a paragraph or a piece of text looks like where the document
+/// itself doesn't say so, and the number or bullet in front of a paragraph.
+namespace bloodparse;
+
+/// How text looks, as far as it is said. What isn't comes from the style.
+@derive(Copy, Eq)
+struct RunLook {
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    strike: Option<bool> = .None
+    hidden: Option<bool> = .None
+    /// 0 for the line itself, 1 for raised, 2 for lowered.
+    script: Option<u8> = .None
+}
+
+@derive(Copy, Eq)
+struct ParagraphLook {
+    /// The level of a heading, from 1 on, or 10 for text that is none.
+    outline: Option<u32> = .None
+    /// 0 for no list at all.
+    list: Option<u64> = .None
+    level: Option<u64> = .None
+    quote: bool = false
+    code: bool = false
+    /// How much deeper its lists are than their levels say: "List Bullet 2" is a list of its own.
+    deeper: u64 = 0
+}
+
+struct DocStyle {
+    name: str
+    based_on: str
+    /// The style that text of this paragraph style has, or the look of a character style.
+    run: RunLook
+    paragraph: ParagraphLook
+}
+
+struct DocStyles {
+    all: Vec<DocStyle> = []
+    places: Map<str, u64> = Map.new()
+    /// The paragraph style of those that name none.
+    usual: Option<u64> = .None
+}
+
+fn RunLook.over(a: RunLook, b: RunLook) -> RunLook {
+    RunLook {
+        bold: if a.bold.is_some() { a.bold } else { b.bold }
+        italic: if a.italic.is_some() { a.italic } else { b.italic }
+        strike: if a.strike.is_some() { a.strike } else { b.strike }
+        hidden: if a.hidden.is_some() { a.hidden } else { b.hidden }
+        script: if a.script.is_some() { a.script } else { b.script }
+    }
+}
+
+fn ParagraphLook.over(a: ParagraphLook, b: ParagraphLook) -> ParagraphLook {
+    ParagraphLook {
+        outline: if a.outline.is_some() { a.outline } else { b.outline }
+        list: if a.list.is_some() { a.list } else { b.list }
+        level: if a.level.is_some() { a.level } else { b.level }
+        quote: a.quote || b.quote
+        code: a.code || b.code
+        deeper: std.num.max(a.deeper, b.deeper)
+    }
+}
+
+/// Whether an element such as `<b/>` switches something on, which it does unless it says otherwise.
+fn XmlScan.switches_on(x: XmlScan, s: [u8]) -> bool {
+    let .Some(v) = x.attribute(s, "val") else { return true }
+    !(v == b"0" || v == b"false" || v == b"off" || v == b"none")
+}
+
+/// Takes what the element that just started says about the look of text. Another one is left alone.
+fn RunLook.take(mut r: RunLook, s: [u8], x: XmlScan) {
+    if x.is(s, "b") { r.bold = .Some(x.switches_on(s)) }
+    else if x.is(s, "i") { r.italic = .Some(x.switches_on(s)) }
+    else if x.is(s, "strike") || x.is(s, "dstrike") { r.strike = .Some(x.switches_on(s)) }
+    else if x.is(s, "vanish") { r.hidden = .Some(x.switches_on(s)) }
+    else if x.is(s, "vertAlign") {
+        let v = x.attribute(s, "val") ?? b""
+        r.script = .Some(if v == b"superscript" { 1 } else if v == b"subscript" { 2 } else { 0 })
+    }
+}
+
+/// The same for a paragraph.
+fn ParagraphLook.take(mut p: ParagraphLook, s: [u8], x: XmlScan) {
+    if x.is(s, "outlineLvl") { if x.number_of(s, "val") is .Some(n) { p.outline = .Some(if n < 9 { n.to_u32() + 1 } else { 10 }) } }
+    else if x.is(s, "numId") { p.list = x.number_of(s, "val") }
+    else if x.is(s, "ilvl") { p.level = x.number_of(s, "val") }
+}
+
+/// What the name of a built-in style says. They are English in every language of Word.
+priv fn ParagraphLook.take_name(mut p: ParagraphLook, name: str) {
+    let n = name.lower()
+    if n.len() == 9 && n.starts_with("heading ") && n.byte(8) >= '1' && n.byte(8) <= '9' {
+        if p.outline.is_none() { p.outline = .Some((n.byte(8) - '0').to_u32()) }
+    } else if n == "title" { if p.outline.is_none() { p.outline = .Some(1) } }
+    else if n == "quote" || n == "intense quote" || n == "block text" { p.quote = true }
+    else if (n.starts_with("list bullet ") || n.starts_with("list number ")) && n.len() == 13 && n.byte(12) >= '2' && n.byte(12) <= '5' { p.deeper = (n.byte(12) - '1').to_u64() }
+    else if n == "html preformatted" || n == "source code" || n == "code" || n == "macro" || n == "preformatted text" { p.code = true }
+}
+
+fn read_word_styles(s: [u8]) -> DocStyles fails { OfficeError } {
+    let out = DocStyles {}
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if !x.is(s, "style") {
+                    // default looks, and what Word shows in its menus
+                    if x.is(s, "docDefaults") || x.is(s, "latentStyles") { x.skip(s) }
+                    continue
+                }
+                let kind = x.attribute(s, "type") ?? b"paragraph"
+                if kind == b"table" {
+                    x.skip(s)
+                    continue
+                }
+                let id = x.text_of(s, "styleId")
+                let usual = kind == b"paragraph" && x.is_on(s, "default")
+                let style = DocStyle { name: "", based_on: "", run: RunLook {}, paragraph: ParagraphLook {} }
+                let depth: u64 = 1
+                while depth > 0 {
+                    match x.next(s) {
+                        .Start => {
+                            depth += 1
+                            if x.is(s, "name") { style.name = x.text_of(s, "val") }
+                            else if x.is(s, "basedOn") { style.based_on = x.text_of(s, "val") }
+                            else {
+                                style.run.take(s, x)
+                                style.paragraph.take(s, x)
+                            }
+                        }
+                        .End => depth -= 1
+                        .Text => {}
+                        .Done => break
+                    }
+                }
+                style.paragraph.take_name(style.name)
+                if usual { out.usual = .Some(out.all.len()) }
+                out.places.insert(id, out.all.len())
+                out.all.push(style)
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    out.fill_in()
+    out
+}
+
+/// Gives each style what those have that it is based on.
+priv fn DocStyles.fill_in(mut w: DocStyles) {
+    let own: Vec<(RunLook, ParagraphLook, Option<u64>)> = []
+    for a in w.all { own.push((a.run, a.paragraph, w.places.lookup(a.based_on))) }
+    for i in 0..w.all.len() {
+        let next = own[i].2
+        let steps: u64 = 0
+        // some files have styles based on each other in a circle
+        while next is .Some(k) && steps < 20 {
+            w.all[i].run = w.all[i].run.over(own[k].0)
+            w.all[i].paragraph = w.all[i].paragraph.over(own[k].1)
+            next = own[k].2
+            steps += 1
+        }
+    }
+}
+
+priv struct ListLevel {
+    start: u64 = 0
+    /// Such as "decimal" or "bullet".
+    format: str = "decimal"
+    /// Such as "%1.%2", with the numbers of the levels.
+    text: str = ""
+    /// The level that starts this one anew, or 0 for none. Any higher one does if it isn't said.
+    restart: Option<u64> = .None
+    /// All numbers in digits.
+    legal: bool = false
+}
+
+priv struct ListShape {
+    levels: Vec<ListLevel>
+    /// The style that has the levels, if they aren't here.
+    style: str = ""
+    /// The number each level has reached, or nothing if it starts anew.
+    reached: Vec<Option<u64>>
+}
+
+priv struct WordList {
+    shape: u64
+    /// Levels of its own.
+    own: Vec<(u64, ListLevel)> = []
+    /// Levels that start at another number the first time the list is used.
+    starts: Vec<(u64, u64)> = []
+    used: Vec<u64> = []
+}
+
+struct WordNumbering {
+    shapes: Vec<ListShape> = []
+    lists: Vec<WordList> = []
+    /// Where each list is, by its number in the file.
+    list_places: Map<u64, u64> = Map.new()
+}
+
+/// The highest number that a list may start at.
+priv const MOST_START: u64 = 1_000_000_000
+
+/// What stands in front of a paragraph of a list.
+struct ListMark {
+    /// Empty for a bullet.
+    label: str
+    /// The label is a number with a point or a bracket after it, as lists in Markdown have.
+    plain: bool
+}
+
+priv const LIST_LEVELS: u64 = 9
+/// Word itself makes far fewer kinds of lists, and each takes room for all its levels.
+priv const MOST_LIST_SHAPES: u64 = 50_000
+
+priv fn empty_shape() -> ListShape {
+    let levels: Vec<ListLevel> = []
+    for _ in 0..LIST_LEVELS { levels.push(ListLevel { format: "none" }) }
+    ListShape { levels, reached: Vec.filled(LIST_LEVELS, .None) }
+}
+
+/// Reads the `lvl` element that just started.
+priv fn read_list_level(s: [u8], mut x: XmlScan) -> ListLevel {
+    let out = ListLevel {}
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                depth += 1
+                if x.is(s, "start") { out.start = std.num.min(x.number_of(s, "val") ?? 0, MOST_START) }
+                else if x.is(s, "numFmt") { out.format = x.text_of(s, "val") }
+                else if x.is(s, "lvlText") {
+                    let t = x.text_of(s, "val")
+                    // no real one is longer, and it would be written before each paragraph
+                    out.text = t[..t.floor_char_boundary(std.num.min(t.len(), 200))].clone()
+                }
+                else if x.is(s, "lvlRestart") { out.restart = x.number_of(s, "val") }
+                else if x.is(s, "isLgl") { out.legal = x.switches_on(s) }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    out
+}
+
+fn read_word_numbering(s: [u8], styles: DocStyles) -> WordNumbering fails { OfficeError } {
+    let out = WordNumbering {}
+    let places: Map<u64, u64> = Map.new()
+    let shape: Option<u64> = .None
+    let list: Option<u64> = .None
+    let level: u64 = 0
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "abstractNum") {
+                    if out.shapes.len() == MOST_LIST_SHAPES { fail .TooLarge("the document has more than $MOST_LIST_SHAPES kinds of lists") }
+                    if x.number_of(s, "abstractNumId") is .Some(id) { places.insert(id, out.shapes.len()) }
+                    shape = .Some(out.shapes.len())
+                    out.shapes.push(empty_shape())
+                } else if x.is(s, "num") {
+                    shape = .None
+                    list = x.number_of(s, "numId")
+                } else if x.is(s, "abstractNumId") {
+                    if list is .Some(id) && x.number_of(s, "val") is .Some(a) && places.lookup(a) is .Some(k) {
+                        out.list_places.insert(id, out.lists.len())
+                        out.lists.push(WordList { shape: k })
+                    }
+                } else if x.is(s, "numStyleLink") {
+                    if shape is .Some(k) { out.shapes[k].style = x.text_of(s, "val") }
+                } else if x.is(s, "lvlOverride") { level = x.number_of(s, "ilvl") ?? LIST_LEVELS }
+                else if x.is(s, "startOverride") {
+                    if list is .Some(id) && x.number_of(s, "val") is .Some(n) && out.list_places.lookup(id) is .Some(at) && level < LIST_LEVELS {
+                        out.lists[at].starts.push((level, std.num.min(n, MOST_START)))
+                    }
+                } else if x.is(s, "lvl") {
+                    let at = x.number_of(s, "ilvl") ?? LIST_LEVELS
+                    let l = read_list_level(s, mut x)
+                    if at >= LIST_LEVELS { continue }
+                    if shape is .Some(k) { out.shapes[k].levels[at] = l }
+                    else if list is .Some(id) && out.list_places.lookup(id) is .Some(i) { if out.lists[i].own.len() < 2 * LIST_LEVELS { out.lists[i].own.push((at, l)) } }
+                }
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    // a shape that only names a style has the levels of that style's list
+    for k in 0..out.shapes.len() {
+        if out.shapes[k].style.is_empty() { continue }
+        let .Some(at) = styles.places.lookup(out.shapes[k].style) else { continue }
+        let .Some(id) = styles.all[at].paragraph.list else { continue }
+        let .Some(l) = out.list_places.lookup(id) else { continue }
+        let levels = out.shapes[out.lists[l].shape].levels.clone()
+        out.shapes[k].levels = levels
+    }
+    out
+}
+
+/// Counts the next paragraph of a list, and gives its number or bullet.
+fn WordNumbering.next_mark(mut w: WordNumbering, id: u64, level: u64) -> Option<ListMark> {
+    let at = w.list_places.lookup(id)?
+    if level >= LIST_LEVELS { return .None }
+    let shape = w.lists[at].shape
+    let starts_anew: Option<u64> = .None
+    if !w.lists[at].used.contains(level) {
+        w.lists[at].used.push(level)
+        for (l, n) in w.lists[at].starts { if l == level { starts_anew = .Some(n) } }
+    }
+    let shown: Vec<ListLevel> = w.shapes[shape].levels.clone()
+    for (l, own) in w.lists[at].own { shown[l] = own.clone() }
+    let reached: Vec<Option<u64>> = w.shapes[shape].reached.clone()
+    reached[level] = .Some(if starts_anew is .Some(n) { n } else if reached[level] is .Some(n) { n + 1 } else { shown[level].start })
+    for k in 0..level { if reached[k].is_none() { reached[k] = .Some(shown[k].start) } }
+    for k in level + 1..LIST_LEVELS { if shown[k].restart is .Some(r) && (r == 0 || level + 1 > r) {} else { reached[k] = .None } }
+    w.shapes[shape].reached = reached.clone()
+    let own: view ListLevel = shown[level]
+    if own.format == "bullet" { return .Some(ListMark { label: "", plain: false }) }
+    let text = own.text.clone()
+    let label = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 1 < text.len() && text.byte(i + 1) >= '1' && text.byte(i + 1) <= '9' {
+            let k = (text.byte(i + 1) - '1').to_u64()
+            if k <= level { label.push(number_as(reached[k] ?? 0, if own.legal { "decimal" } else { shown[k].format.clone() })) }
+            i += 2
+            continue
+        }
+        let n = character_len(c)
+        label.push(text[i..std.num.min(i + n, text.len())])
+        i += n
+    }
+    label = label.trim().clone()
+    if label.is_empty() { return .None }
+    let digits: u64 = 0
+    while digits < label.len() && label.byte(digits) >= '0' && label.byte(digits) <= '9' { digits += 1 }
+    let plain = digits > 0 && digits < 10 && digits + 1 == label.len() && (label.byte(digits) == '.' || label.byte(digits) == ')')
+    .Some(ListMark { label, plain })
+}
+
+/// A number as Word writes it in this format. Those of other scripts are written in digits.
+fn number_as(n: u64, format: str) -> str {
+    if format == "none" { return "" }
+    if format == "decimalZero" { return if n < 10 { "0$n" } else { "$n" } }
+    if format == "lowerRoman" || format == "upperRoman" {
+        if n == 0 || n >= 4000 { return "$n" }
+        let out = ""
+        let left = n
+        for (value, sign) in [(1000u64, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] {
+            while left >= value {
+                out.push(sign)
+                left -= value
+            }
+        }
+        return if format == "upperRoman" { out.upper() } else { out }
+    }
+    if format == "lowerLetter" || format == "upperLetter" {
+        // after z come aa, bb and so on
+        if n == 0 || n > 780 { return "$n" }
+        let c = ((n - 1) % 26).to_u32() + (if format == "upperLetter" { 'A' } else { 'a' })
+        return std.text.repeat(from_chars([c]), (n - 1) / 26 + 1)
+    }
+    if format == "ordinal" {
+        let end = if n % 100 >= 11 && n % 100 <= 13 { "th" } else if n % 10 == 1 { "st" } else if n % 10 == 2 { "nd" } else if n % 10 == 3 { "rd" } else { "th" }
+        return "$n$end"
+    }
+    "$n"
+}

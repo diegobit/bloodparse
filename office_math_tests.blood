@@ -1,0 +1,41 @@
+/// Equations made up here, in the form in which Word saves them.
+namespace bloodparse;
+
+priv fn math_of(inner: str, latex: bool) -> str {
+    let s = std.bytes.of_str("<m:oMath>$inner</m:oMath>")
+    let x = XmlScan {}
+    let _ = x.next_element(s)
+    read_office_math(s, mut x, latex)
+}
+
+priv fn math_text(t: str) -> str { "<m:r><m:t>$t</m:t></m:r>" }
+priv fn math_e(t: str) -> str { "<m:e>${math_text(t)}</m:e>" }
+
+test "parts of equations" {
+    assert math_of("<m:sSup>${math_e("x")}<m:sup>${math_text("2")}</m:sup></m:sSup>${math_text("+1")}", true) == "x^{2}+1"
+    assert math_of("<m:sSubSup>${math_e("ab")}<m:sub>${math_text("i")}</m:sub><m:sup>${math_text("n+1")}</m:sup></m:sSubSup>", true) == "{ab}_{i}^{n+1}"
+    assert math_of("<m:sSup>${math_e("x")}<m:sup>${math_text("n+1")}</m:sup></m:sSup>", false) == "x^(n+1)"
+    assert math_of("<m:rad><m:radPr><m:degHide m:val='1'/></m:radPr><m:deg/>${math_e("y")}</m:rad>", true) == "\\sqrt{y}"
+    assert math_of("<m:rad><m:deg>${math_text("3")}</m:deg>${math_e("y")}</m:rad>", true) == "\\sqrt[3]{y}"
+    assert math_of("<m:nary><m:naryPr><m:chr m:val='∑'/></m:naryPr><m:sub>${math_text("i=1")}</m:sub><m:sup>${math_text("n")}</m:sup>${math_e("i")}</m:nary>", true) == "\\sum_{i=1}^{n} i"
+    assert math_of("<m:d>${math_e("a")}${math_e("b")}</m:d>", true) == "(a|b)"
+    assert math_of("<m:d><m:dPr><m:begChr m:val='{'/><m:endChr m:val=''/></m:dPr>${math_e("a")}</m:d>", true) == "\\left\\{ a \\right."
+    assert math_of("<m:m><m:mr>${math_e("1")}${math_e("0")}</m:mr><m:mr>${math_e("0")}${math_e("1")}</m:mr></m:m>", true) == "\\begin{matrix} 1 & 0 \\\\ 0 & 1 \\end{matrix}"
+    assert math_of("<m:acc><m:accPr><m:chr m:val='\u{304}'/></m:accPr>${math_e("x")}</m:acc>", true) == "\\bar{x}"
+}
+
+test "letters and signs of equations" {
+    assert math_of(math_text("αx≤5%"), true) == "\\alpha x\\leq 5\\%"
+    assert math_of("<m:func><m:fName><m:r><m:rPr><m:sty m:val='p'/></m:rPr><m:t>sin</m:t></m:r></m:fName>${math_e("x")}</m:func>", true) == "\\sin x"
+    assert math_of("<m:r><m:rPr><m:nor/></m:rPr><m:t>if {a}</m:t></m:r>", true) == "\\text{if \\{a\\}}"
+    assert math_of(math_text("A&amp;B"), true) == "A\\&B" && math_of(math_text("A&amp;B"), false) == "A&B"
+    assert math_of("<m:r><m:rPr><m:nor/></m:rPr><m:t>a_1 &amp; 5%</m:t></m:r>", true) == "\\text{a\\_1 \\& 5\\%}"
+    assert math_of("<m:eqArr>${math_e("x&amp;=1")}${math_e("y&amp;=2")}</m:eqArr>", true) == "\\begin{aligned} x&=1 \\\\ y&=2 \\end{aligned}"
+}
+
+test "an equation can't ask for any amount of text" {
+    let sign = "y".repeat(100_000)
+    assert math_of("<m:d><m:dPr><m:sepChr m:val='$sign'/></m:dPr>${math_e("1").repeat(1000)}</m:d>", true).len() < 2000
+    let deep = math_of("${"<m:sSup><m:e>".repeat(20_000)}${math_text("1")}${"</m:e></m:sSup>".repeat(20_000)}", true)
+    assert deep.len() < 1000
+}

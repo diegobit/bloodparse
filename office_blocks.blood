@@ -1,0 +1,213 @@
+/// Writes what the readers of Word and PowerPoint files find, as Markdown or plain text: paragraphs, headings, items of
+/// lists and tables, one after the other.
+namespace bloodparse;
+
+/// A longer paragraph is text, whatever its style.
+priv const MOST_CODE_LINE: u64 = 300
+
+@derive(Copy, Eq)
+enum BlockKind { Nothing, Block, Item, Code, Quote }
+
+/// What is written so far, of the document or of a table's cell.
+struct OfficeOut {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// All of it comes into one cell of a table.
+    cell: bool = false
+    last: BlockKind = .Nothing
+    /// The levels of the list that is written, and how far text in them is indented.
+    lists: Vec<(u64, u64)> = []
+}
+
+/// Gets ready for a block of this kind: ends code, and leaves an empty line where Markdown needs one.
+fn OfficeOut.begin(mut o: OfficeOut, kind: BlockKind) {
+    if o.cell {
+        if !o.text.is_empty() && kind != .Nothing { o.text.push_byte('\n') }
+        return
+    }
+    if o.last == .Code && kind != .Code { o.text.push_str("```\n") }
+    if kind != .Item { o.lists.clear() }
+    if kind != .Nothing && o.last != .Nothing && !(o.last == kind && (kind == .Item || kind == .Code)) {
+        o.text.push_str(if kind == .Quote && o.last == .Quote { ">\n" } else { "\n" })
+    }
+    if kind == .Code && o.last != .Code { o.text.push_str("```\n") }
+    o.last = if kind == .Nothing && !o.text.is_empty() { .Block } else { kind }
+}
+
+/// Adds blocks that were written apart.
+fn append_blocks(mut out: OfficeOut, more: OfficeOut) {
+    if more.text.is_empty() { return }
+    out.begin(.Block)
+    out.text.push_bytes(more.text)
+}
+
+/// Writes `line` as a paragraph with this look, as an item of a list if it has a mark, and clears it.
+fn OfficeOut.write_line(mut out: OfficeOut, mut line: OfficeLine, links: [str], look: ParagraphLook, mark: Option<ListMark>, markdown: bool) fails { OfficeError } {
+    if line.is_blank() {
+        line.clear()
+        return
+    }
+    // most paragraphs are plain text
+    if markdown && mark.is_none() && !look.code && !look.quote && (look.outline ?? 10) == 10 && line.ready_text() is .Some(at) {
+        out.begin(.Block)
+        out.text.push_bytes(line.text.view_of()[at.0..at.1])
+        if !out.cell { out.text.push_byte('\n') }
+        line.clear()
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    let code = look.code && !out.cell && line.text.len() <= MOST_CODE_LINE
+    if !markdown || code {
+        let (a, b) = span_in_spaces(line.text, 0)
+        // the first line of code may be indented
+        text.push_bytes(line.text.view_of()[(if code { 0 } else { a })..b])
+    } else {
+        line.push_markdown(mut text, links)?
+        text = without_wide_gaps(text)
+    }
+    line.clear()
+    let label = if mark is .Some(m) { m.label.clone() } else { "" }
+    if out.cell {
+        out.begin(.Block)
+        if mark.is_some() { out.text.push_str(if label.is_empty() { if markdown { "- " } else { "• " } } else { "$label " }) }
+        out.text.push_bytes(text)
+        return
+    }
+    if look.outline is .Some(n) && n < 10 {
+        out.begin(.Block)
+        if markdown { out.text.push_str("${std.text.repeat("#", std.num.min(n.to_u64(), 6))} ") }
+        if !label.is_empty() { out.text.push_str("$label ") }
+        for c in text.view_of() { out.text.push_byte(if c == '\n' || c == '\t' { ' ' } else { c }) }
+        out.text.push_byte('\n')
+        return
+    }
+    if mark is .Some(m) {
+        out.begin(.Item)
+        let level = (look.level ?? 0) + look.deeper
+        while !out.lists.is_empty() && out.lists[out.lists.len() - 1].0 >= level { let _ = try out.lists.pop() }
+        let indent = if out.lists.is_empty() { 0u64 } else { out.lists[out.lists.len() - 1].1 }
+        let front = if !markdown { if label.is_empty() { "• " } else { "$label " } } else if m.plain { "$label " } else if label.is_empty() { "- " } else { "- ${escape_inline(label)} " }
+        // text of an item starts below the text of the one around it
+        let width = indent + (if !markdown || !m.plain { 2u64 } else { front.len() })
+        out.lists.push((level, width))
+        out.text.push_str("${std.text.repeat(" ", indent)}$front")
+        let below = std.text.repeat(" ", width)
+        let lines: u64 = 0
+        for c in text.view_of() { if c == '\n' { lines += 1 } }
+        check_written(lines * width)?
+        if markdown && (m.plain || label.is_empty()) { push_guarded_lines(mut out.text, text, below) }
+        else { out.text.push_str(std.text.from_utf8_lossy(text).replace("\n", if markdown { "  \n$below" } else { "\n$below" })) }
+        out.text.push_byte('\n')
+        return
+    }
+    // whole articles are pasted in such a style too
+    if markdown && code {
+        out.begin(.Code)
+        // three of them would end the code
+        out.text.push_str(std.text.from_utf8_lossy(text).replace("```", "` ` `"))
+    } else if markdown && look.quote {
+        out.begin(.Quote)
+        out.text.push_str("> ")
+        push_guarded_lines(mut out.text, text, "> ")
+    } else {
+        out.begin(.Block)
+        if markdown { push_guarded_lines(mut out.text, text, "") } else { out.text.push_bytes(text) }
+    }
+    out.text.push_byte('\n')
+}
+
+/// Several spaces in a row show as one in Markdown.
+priv fn without_wide_gaps(move t: std.bytes.Bytes) -> std.bytes.Bytes {
+    let wide = false
+    let b = t.view_of()
+    for i in 1..b.len() { if b[i] == ' ' && b[i - 1] == ' ' { wide = true } }
+    if !wide { return t }
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() { if b[i] != ' ' || i == 0 || b[i - 1] != ' ' { out.push_byte(b[i]) } }
+    out
+}
+
+@derive(Copy)
+struct OfficeCell { row: u64, column: u64, from: u64, to: u64 }
+
+/// Writes a table without its empty rows and columns.
+fn push_office_table(mut out: OfficeOut, cells: [OfficeCell], text: std.bytes.Bytes, markdown: bool) {
+    if cells.is_empty() { return }
+    let last: u64 = 0
+    let rows: u64 = 0
+    for i in 0..cells.len() {
+        last = std.num.max(last, cells[i].column)
+        if i == 0 || cells[i].row != cells[i - 1].row { rows += 1 }
+    }
+    let used: Vec<bool> = Vec.filled(last + 1, false)
+    for c in cells { used[c.column] = true }
+    let place: Vec<u64> = Vec.filled(last + 1, 0)
+    let width: u64 = 0
+    for k in 0..used.len() {
+        place[k] = width
+        if used[k] { width += 1 }
+    }
+    // rows that each start further to the right would fill memory
+    let sparse = is_sparse(rows * width, cells.len())
+    out.begin(.Block)
+    let i: u64 = 0
+    let first = true
+    while i < cells.len() {
+        let row = cells[i].row
+        let at: u64 = 0
+        if !first && out.cell { out.text.push_byte('\n') }
+        if markdown && !out.cell { out.text.push_byte('|') }
+        while i < cells.len() && cells[i].row == row {
+            let c = cells[i]
+            let to = if sparse { at } else { place[c.column] }
+            while at < to {
+                out.text.push_str(if out.cell { " | " } else if markdown { "  |" } else { "\t" })
+                at += 1
+            }
+            let t = text.view_of()[c.from..c.to]
+            if out.cell {
+                if at > 0 && sparse { out.text.push_str(" | ") }
+                for b in t { out.text.push_byte(if b == '\n' { ' ' } else { b }) }
+            } else if markdown {
+                out.text.push_byte(' ')
+                push_table_cell(mut out.text, t)
+                out.text.push_str(" |")
+                at += 1
+            } else {
+                for b in t { out.text.push_byte(if b == '\n' || b == '\t' { ' ' } else { b }) }
+            }
+            i += 1
+            if (out.cell || !markdown) && i < cells.len() && cells[i].row == row {
+                out.text.push_str(if out.cell { " | " } else { "\t" })
+                at += 1
+            }
+        }
+        if out.cell {
+            first = false
+            continue
+        }
+        if markdown { while !sparse && at < width {
+            out.text.push_str("  |")
+            at += 1
+        } }
+        out.text.push_byte('\n')
+        if first && markdown {
+            out.text.push_byte('|')
+            for _ in 0..std.num.max(width, 1) { out.text.push_str("---|") }
+            out.text.push_byte('\n')
+        }
+        first = false
+    }
+}
+
+/// Adds Markdown as the text of a table's cell.
+priv fn push_table_cell(mut out: std.bytes.Bytes, t: [u8]) {
+    let from: u64 = 0
+    for i in 0..t.len() {
+        if t[i] != '|' && t[i] != '\n' && t[i] != '\t' { continue }
+        out.push_bytes(t[from..i])
+        from = i + 1
+        out.push_str(if t[i] == '|' { "\\|" } else if t[i] == '\n' { "<br>" } else { " " })
+    }
+    out.push_bytes(t[from..])
+}
+

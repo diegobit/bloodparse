@@ -51,16 +51,24 @@ fn parse_office(data: [u8], c: LiteParseConfig) -> Option<ParseResult> needs { s
         for n in document.notes { std.sys.Stdio.eprintln("$LOG_PREFIX note: $n") }
         std.sys.Stdio.eprintln("$LOG_PREFIX total: ${millis(std.sys.Clock.now() - start)}ms")
     }
-    .Some(office_result(move document, options.markdown))
+    .Some(office_result(move document, options.markdown, c.pages_unused))
 }
 
 /// Each sheet as a page, without a size, as it has none.
-priv fn office_result(move document: OfficeDocument, markdown: bool) -> ParseResult {
-    let whole = if markdown { std.text.join(document.pages.map { p => p.content.clone() }, "\n") } else { "" }
+priv fn office_result(move document: OfficeDocument, markdown: bool, pages_unused: bool) -> ParseResult {
+    let whole = ""
     let pages: Vec<ParsedPage> = []
+    let last = document.pages.len()
     for p in move document.pages {
         let number = pages.len() + 1
         let content = p.content
+        if markdown {
+            if number == 1 && last == 1 && pages_unused { whole = std.mem.take(mut content) } else {
+                if number > 1 { whole.push("\n") }
+                whole.push(content)
+            }
+        }
+        if pages_unused { content = "" }
         pages.push(ParsedPage {
             page_number: number, page_label: p.label, page_width: 0.0, page_height: 0.0
             markdown: if markdown { content.clone() } else { "" }, text: content, text_items: []

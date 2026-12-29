@@ -1,0 +1,41 @@
+/// Styles and numbers of Word documents, made up here.
+namespace bloodparse;
+
+test "numbers of lists as Word writes them" {
+    assert number_as(1994, "upperRoman") == "MCMXCIV" && number_as(4, "lowerRoman") == "iv" && number_as(4000, "lowerRoman") == "4000"
+    assert number_as(1, "lowerLetter") == "a" && number_as(26, "upperLetter") == "Z" && number_as(28, "lowerLetter") == "bb" && number_as(0, "lowerLetter") == "0"
+    assert number_as(7, "decimalZero") == "07" && number_as(12, "decimalZero") == "12" && number_as(5, "none") == ""
+    assert number_as(1, "ordinal") == "1st" && number_as(12, "ordinal") == "12th" && number_as(23, "ordinal") == "23rd" && number_as(3, "aiueo") == "3"
+}
+
+priv fn labels(numbering: str, steps: [(u64, u64)]) -> str {
+    let r: Result<WordNumbering, OfficeError> = try read_word_numbering(std.bytes.of_str("<numbering>$numbering</numbering>"), DocStyles {})
+    let .Ok(w) = r else { return "unreadable" }
+    let out: Vec<str> = []
+    for (list, level) in steps { out.push(if w.next_mark(list, level) is .Some(m) { m.label.clone() } else { "none" }) }
+    std.text.join(out, " ")
+}
+
+test "lists count" {
+    let level = "<lvl ilvl='0'><start val='1'/><numFmt val='upperRoman'/><lvlText val='%1.'/></lvl><lvl ilvl='1'><start val='1'/><numFmt val='decimal'/><lvlText val='%1.%2'/></lvl>"
+    let shape = "<abstractNum abstractNumId='0'>$level</abstractNum>"
+    let list = "<num numId='1'><abstractNumId val='0'/></num>"
+    assert labels("$shape$list", [(1, 0), (1, 1), (1, 1), (1, 0), (1, 1)]) == "I. I.1 I.2 II. II.1"
+    // a second list of the same kind goes on, unless it says where to start
+    assert labels("$shape$list<num numId='2'><abstractNumId val='0'/></num>", [(1, 0), (2, 0)]) == "I. II."
+    assert labels("$shape$list<num numId='2'><abstractNumId val='0'/><lvlOverride ilvl='0'><startOverride val='1'/></lvlOverride></num>", [(1, 0), (2, 0), (2, 0)]) == "I. I. II."
+    // numbers of all levels in digits
+    assert labels("${shape.replace("<lvlText val='%1.%2'/>", "<isLgl/><lvlText val='%1.%2'/>")}$list", [(1, 0), (1, 1)]) == "I. 1.1"
+    // the second level goes on through the whole list
+    assert labels("${shape.replace("<lvlText val='%1.%2'/>", "<lvlRestart val='0'/><lvlText val='%2'/>")}$list", [(1, 1), (1, 0), (1, 1)]) == "1 II. 2"
+    assert labels(list, [(1, 0)]) == "none" && labels("$shape$list", [(9, 0), (1, 9)]) == "none none"
+    // the highest number there is
+    assert labels("${shape.replace("<start val='1'/>", "<start val='999999999999999999'/>")}$list", [(1, 0), (1, 0)]) == "1000000000. 1000000001."
+    assert labels("<abstractNum/>".repeat(50_001), []) == "unreadable" && labels("<num><abstractNumId val='", []) == "unreadable"
+}
+
+test "styles based on each other in a circle" {
+    let s = "<styles><style type='paragraph' styleId='a'><name val='a'/><basedOn val='b'/></style><style type='paragraph' styleId='b'><name val='heading 3'/><basedOn val='a'/><rPr><i/></rPr></style></styles>"
+    let r: Result<DocStyles, OfficeError> = try read_word_styles(std.bytes.of_str(s))
+    assert r is .Ok(w) && w.all[0].paragraph.outline == .Some(3) && w.all[0].run.italic == .Some(true) && w.all[0].run.bold.is_none()
+}

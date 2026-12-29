@@ -208,7 +208,7 @@ test "merged cells that lie over each other end" {
     assert sheet_markdown("${made_rows(lines)}<mergeCells>${std.text.from_utf8_lossy(merges)}</mergeCells>") == "a\n"
 }
 
-priv fn is_unreadable(d: [u8]) -> bool {
+fn is_unreadable(d: [u8]) -> bool {
     let r: Result<OfficeDocument, OfficeError> = try read_office(d, OfficeOptions {})
     r is .Err(.Unreadable(_))
 }
@@ -322,4 +322,13 @@ test "places" {
     assert cell_place(b"A1") == .Some((1, 1)) && cell_place(b"XFD1048576") == .Some((1048576, 16384)) && cell_place(b"bc12") == .Some((12, 55))
     for bad in ["", "A", "1", "A0", "XFE1", "A1048577", "AAAA1", "A1B", "A99999999999999999999"] { assert cell_place(bad).is_none() }
     assert cell_range(b"A1:B2") == .Some(CellRange { top: 1, left: 1, bottom: 2, right: 2 }) && cell_range(b"B2:A1").is_none()
+}
+
+test "many sheets, and long names of parts, don't fill memory" {
+    let entry = "<sheet name='a' r:id='s1'/>"
+    let many = "$BOOK_START${std.text.repeat(entry, 100_001)}</sheets></workbook>"
+    assert read_made(made_workbook("", [("xl/workbook.xml", many)]), OfficeOptions {}) == "the file has more than 100000 sheets"
+    let long = "<Relationships><Relationship Id='s1' Type='x/worksheet' Target='${std.text.repeat("y", 1_000_000)}'/></Relationships>"
+    let book = "$BOOK_START${std.text.repeat(entry, 50_000)}</sheets></workbook>"
+    assert read_made(made_workbook("", [("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", long)]), OfficeOptions {}) == "a sheet is missing in the file"
 }

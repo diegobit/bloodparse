@@ -93,9 +93,9 @@ struct ParseCommand {
     extract_vector_graphics: bool
     /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
     svg_linked_pictures: bool
-    /// What reads Excel files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
+    /// What reads Word and Excel files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
     @cli.Command(default: "auto") office_reader: str = "auto"
-    /// Also read hidden sheets, rows and columns of Excel files
+    /// Also read hidden sheets, rows and columns of Excel files, and hidden text of Word files
     include_hidden: bool
 }
 
@@ -161,9 +161,9 @@ struct BatchParseCommand {
     extract_content_bounds: bool
     /// Let SVG files show pictures out of other files on this computer. Only for SVG files you trust
     svg_linked_pictures: bool
-    /// What reads Excel files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
+    /// What reads Word and Excel files: auto (directly for text and markdown, LibreOffice for all else), direct or libreoffice
     @cli.Command(default: "auto") office_reader: str = "auto"
-    /// Also read hidden sheets, rows and columns of Excel files
+    /// Also read hidden sheets, rows and columns of Excel files, and hidden text of Word files
     include_hidden: bool
 }
 
@@ -311,6 +311,7 @@ fn ParseCommand.config(c: ParseCommand, workers: u64) -> LiteParseConfig fails {
     LiteParseConfig {
         output_format: format
         outline_unused: format == .Text
+        pages_unused: format == .Markdown
         image_mode: image_mode(c.image_mode)?
         ocr_language: c.ocr_language.clone()
         ocr_enabled: !c.no_ocr
@@ -355,6 +356,7 @@ fn BatchParseCommand.config(c: BatchParseCommand, workers: u64) -> LiteParseConf
     LiteParseConfig {
         output_format: format
         outline_unused: format == .Text
+        pages_unused: format == .Markdown
         ocr_language: c.ocr_language.clone()
         ocr_enabled: !c.no_ocr
         ocr_server_url: c.ocr_server_url.clone()
@@ -420,7 +422,7 @@ fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntim
         try { parse_file(c.file, config)? } catch { e => fail failed(e) }
     }
     warn_page_errors(result, "")
-    let out = format_result(result, config)
+    let out = format_result(move result, config)
     if c.output is .Some(path) {
         write_file(path, out)?
         if !c.quiet { std.sys.Stdio.eprintln("$LOG_PREFIX wrote output to $path") }
@@ -439,11 +441,11 @@ priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { CommandError } {
     std.bytes.Bytes.into_vec(move data)
 }
 
-fn format_result(result: ParseResult, config: LiteParseConfig) -> str {
+fn format_result(move result: ParseResult, config: LiteParseConfig) -> str {
     match config.output_format {
         .Json => format_json(result, config.extract_text_metadata)
         .Text => format_text(result.pages)
-        .Markdown => result.markdown.clone()
+        .Markdown => result.markdown
     }
 }
 
@@ -500,7 +502,7 @@ fn run_batch(c: BatchParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxR
         match (try parse_file_with(files[i], config, net)) {
             .Ok(result) => {
                 warn_page_errors(result, files[i])
-                write_file(outputs[i], format_result(result, config))?
+                write_file(outputs[i], format_result(move result, config))?
                 if !c.quiet {
                     std.sys.Stdio.eprintln("$LOG_PREFIX ${files[i]} → ${outputs[i]} (${millis(std.sys.Clock.now() - start)}ms)")
                 }

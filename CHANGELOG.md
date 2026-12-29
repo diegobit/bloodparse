@@ -13,6 +13,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - `is-complex` and `--complexity`: which pages need OCR, and why
 - `screenshot`: pages as PNG files
 - Office files, through LibreOffice, and PNG, JPEG, GIF, BMP, TIFF, WebP and SVG files
+- Word files as Markdown and text without LibreOffice, in milliseconds: headings, numbered lists, tables, links, equations, notes
+  and comments
 - Excel files as Markdown and text without LibreOffice, in milliseconds: each sheet with its name, tables, links and comments, and
   numbers as Excel shows them. `--office-reader libreoffice` goes back to LibreOffice, and `--include-hidden` reads hidden cells
 - Extras: annotations, form fields, the structure tree, vector graphics, XFA packets and image files
@@ -25,7 +27,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 ### Different from LiteParse
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
 - SVG files don't show pictures from other files, unless `--svg-linked-pictures` is given
-- Markdown and text of an Excel file come from the file itself, not from a PDF of it
+- Markdown and text of a Word or Excel file come from the file itself, not from a PDF of it
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
 
 ### Speed

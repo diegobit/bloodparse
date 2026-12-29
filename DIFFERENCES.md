@@ -36,8 +36,9 @@ in them too: their kinds and text, and which items belong to them.
 | Shows text as code, some of it as Python, and joins what is left with less regard for its layout (Markdown) | A document typed in Courier or another font with even widths, as many older contracts are | If most of the document is in such a font and reads as text, with 5 or more words a line and hardly any signs that only code has, it is treated as in any other font, but a line that ends early on purpose, and each line of a list or an address, stays a paragraph of its own. Diagrams and grammars in it, by their signs, stay code. In lines that read as text, words that are also English, such as "for" and "from", count as Python only where they have the shape of code, such as `from a import b`. A log of whole sentences, typed in such a font, is taken for text too |
 | Reads "2.1Term" | The number of a clause ("2.1", "3." or "(a)") starts a line and is drawn apart from its text, but closer than words are | "2.1 Term". It stays joined where the page shows no gap, but the white edge of a wide letter such as M counts as one, so a line that starts with "1.5MHz" reads "1.5 MHz" |
 
-Markdown and text of Excel files (`.xlsx`, `.xlsm`) come from bloodparse's own reader, not from a PDF that LibreOffice made.
-Each sheet is a page with its name as the label, a table isn't cut at the edge of the paper, and no OCR or PDF is involved.
+Markdown and text of Word and Excel files (`.docx`, `.docm`, `.xlsx`, `.xlsm`) come from bloodparse's own reader, not from a PDF
+that LibreOffice made. A document is one page, with each header and footer once, and its notes and comments at the end.
+Each sheet is a page with its name as the label. No table is cut at the edge of the paper, and no OCR or PDF is involved.
 `--office-reader libreoffice` gives what LiteParse gives. [docs/usage.md](docs/usage.md) has more.
 
 LiteParse stops with a crash, which also ends a whole `batch-parse`, where bloodparse goes on:

@@ -41,7 +41,12 @@ const MOST_WRITTEN: u64 = 256 * 1024 * 1024
 fn check_written(n: u64) fails { OfficeError } { if n > MOST_WRITTEN { fail .TooLarge("the text of the file would take more than ${MOST_WRITTEN >> 20} MB") } }
 
 /// Links to longer addresses are left out, and their text stays.
-priv const MOST_ADDRESS: u64 = 8192
+const MOST_ADDRESS: u64 = 8192
+
+/// No program gives the parts of a file longer names. One name may be used in any number of places.
+priv const MOST_PART_NAME: u64 = 1024
+/// More sheets or slides than that are no document.
+const MOST_PAGES: u64 = 100_000
 
 /// From one part of the file to another, or to somewhere else.
 priv struct Relation {
@@ -69,8 +74,9 @@ fn read_relations(mut z: ZipPackage, d: [u8], name: str) -> Vec<Relation> fails 
                 let external = x.text_of(s, "TargetMode") == "External"
                 let target = x.text_of(s, "Target")
                 // a link may be used in any number of places
-                if external && target.len() > MOST_ADDRESS { target = "" }
+                if target.len() > (if external { MOST_ADDRESS } else { MOST_PART_NAME }) { target = "" }
                 let kind = x.text_of(s, "Type")
+                if kind.len() > MOST_PART_NAME { kind = "" }
                 out.push(Relation {
                     id: x.text_of(s, "Id")
                     kind: kind.split("/")[kind.split("/").len() - 1].clone()
@@ -158,5 +164,8 @@ fn office_link(text: str, url: str) -> str { apply_link(text, url.replace("<", "
 pub fn read_office(d: [u8], options: OfficeOptions) -> OfficeDocument fails { OfficeError } {
     let z = ZipPackage.open(d)?
     let main = first_of_kind(read_relations(mut z, d, "")?, "officeDocument") ?? "xl/workbook.xml"
+    let .Some(s) = z.read_large_xml(d, main)? else { fail bad_package() }
+    let x = XmlScan {}
+    if x.next_element(s) && x.is(s, "document") { return read_word(mut z, d, main, s, options)? }
     read_workbook(mut z, d, main, options)?
 }

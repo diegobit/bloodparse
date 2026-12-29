@@ -25,9 +25,9 @@ others fetch, such as calling functions by their address.
    each page into blocks (`page_markdown.blood`, `page_blocks.blood`, `region_blocks.blood`) and then writes them
    (`markdown_writer.blood`). `--extract-blocks` lists those same blocks with the page, in JSON too (`layout_blocks.blood`).
 
-## Excel files without a PDF
-For Markdown and text, an Excel file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
-PDF if the file can't be read. A sheet has no pages and no places in points, so everything that needs those goes the long way.
+## Word and Excel files without a PDF
+For Markdown and text, a Word or Excel file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
+PDF if the file can't be read. These files have no pages and no places in points, so everything that needs those goes the long way.
 
 1. `zip_package.blood` finds the parts in the ZIP file, checks them and limits what they may unpack to. `xml_scan.blood` walks
    through their XML without a tree. `office_document.blood` has what Office formats share: relations between parts, and escaping.
@@ -36,6 +36,9 @@ PDF if the file can't be read. A sheet has no pages and no places in points, so 
    and dates as Excel shows them.
 3. `sheet_layout.blood` drops what doesn't show and finds the tables: cells between empty rows, and the tables that
    Excel itself knows. `sheet_text.blood` writes them. `drawing_text.blood` reads text boxes, pictures and charts.
+4. A Word document is written while its text is walked through once, by `word_document.blood`. `word_styles.blood` knows what
+   styles say about it and counts its lists. `word_line.blood` holds the paragraph that is read and writes it as Markdown,
+   `office_blocks.blood` puts paragraphs, lists and tables one after the other, and `office_math.blood` turns equations into LaTeX.
 
 None of this needs PDFium, files or other services: it goes from bytes to text.
 
@@ -50,6 +53,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Math set by TeX | `tex_*.blood` |
 | Right-to-left text | `bidi.blood`, `run_order.blood`, `actual_text.blood`, `visual_order.blood` |
 | Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `document_metadata.blood` |
+| Word and Excel files | `word_*.blood`, `office_math.blood`, `workbook.blood`, `sheet_*.blood`, `number_format.blood`, with `office_*.blood` and `zip_package.blood` |
 | Pictures of pages | `page_render.blood`, `screenshots.blood`, `png.blood` |
 | OCR engines | `ocr_tesseract.blood`, `ocr_server.blood`, `ocr_nano.blood` with `nano_*.blood` |
 | Markdown text | `inline.blood`, `paragraphs.blood`, `headings.blood`, `lists.blood`, `running_lines.blood`, `code_*.blood`, `typewritten.blood` |

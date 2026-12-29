@@ -1,0 +1,326 @@
+/// The equations of Word and PowerPoint (Office Math, OMML) as LaTeX, or as one line of plain text.
+namespace bloodparse;
+
+/// How deep parts of an equation may lie within each other. Deeper ones are left out.
+priv const MOST_MATH_DEPTH: u64 = 60
+
+/// What an element of an equation holds: its parts by their names, and what its properties say.
+priv struct MathParts {
+    names: Vec<str> = []
+    texts: Vec<str> = []
+    /// The rows of a matrix come one after the other, each with this many parts.
+    rows: Vec<u64> = []
+    properties: Vec<(str, str)> = []
+}
+
+priv fn MathParts.of(p: MathParts, name: str) -> str {
+    for i in 0..p.names.len() { if p.names[i] == name { return p.texts[i].trim().clone() } }
+    ""
+}
+
+priv fn MathParts.property(p: MathParts, name: str) -> Option<str> {
+    for (n, v) in p.properties { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+/// Reads the equation that just started, up to its end.
+fn read_office_math(s: [u8], mut x: XmlScan, latex: bool) -> str { math_row(s, mut x, latex, 0).trim().clone() }
+
+/// Reads what follows each other in the element that just started.
+priv fn math_row(s: [u8], mut x: XmlScan, latex: bool, depth: u64) -> str {
+    let out = ""
+    if depth > MOST_MATH_DEPTH {
+        x.skip(s)
+        return out
+    }
+    while true {
+        match x.next(s) {
+            .Start => {
+                let part = if x.is(s, "r") { math_run(s, mut x, latex) } else if ends_in_pr(s, x) || x.is(s, "del") || x.is(s, "moveFrom") {
+                    x.skip(s)
+                    ""
+                } else { math_part(s, mut x, latex, depth + 1) }
+                push_math(mut out, part)
+            }
+            .End => break
+            .Text => {}
+            .Done => break
+        }
+    }
+    out
+}
+
+/// A command needs a space before a letter that follows.
+priv fn push_math(mut out: str, part: str) {
+    if part.is_empty() { return }
+    let first = part.byte(0)
+    if (first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z') && ends_in_command(out) { out.push(" ") }
+    out.push(part)
+}
+
+priv fn ends_in_command(t: str) -> bool {
+    let i = t.len()
+    while i > 0 && (t.byte(i - 1) >= 'a' && t.byte(i - 1) <= 'z' || t.byte(i - 1) >= 'A' && t.byte(i - 1) <= 'Z') { i -= 1 }
+    i > 0 && i < t.len() && t.byte(i - 1) == '\\'
+}
+
+/// Whether the element holds properties, as `fPr` does.
+priv fn ends_in_pr(s: [u8], x: XmlScan) -> bool { x.to - x.from > 2 && s[x.to - 2] == 'P' && s[x.to - 1] == 'r' }
+
+/// Reads the text of a run.
+priv fn math_run(s: [u8], mut x: XmlScan, latex: bool) -> str {
+    let text = std.bytes.Bytes.new()
+    let words = false
+    let upright = false
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "t") {
+                    while x.next(s) == .Text { push_xml_text(mut text, s[x.from..x.to], x.raw) }
+                    continue
+                }
+                depth += 1
+                if x.is(s, "nor") { words = x.switches_on(s) }
+                else if x.is(s, "sty") { upright = x.attribute(s, "val") == .Some(b"p") }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    let t = std.text.from_utf8_lossy(text)
+    if !latex { return t }
+    if words { return if t.trim().is_empty() { t } else { "\\text{${t.replace("\\", "").replace("{", "\\{").replace("}", "\\}").replace("$", "\\$").replace("&", "\\&").replace("%", "\\%").replace("#", "\\#").replace("_", "\\_")}}" } }
+    if upright && is_tex_operator(t) { return operator_name(t) }
+    let out = ""
+    for c in to_chars(t) { push_math(mut out, math_character(c)) }
+    out
+}
+
+priv fn operator_name(t: str) -> str {
+    if TEX_NAMED_OPERATORS.any({ o => o == t }) || t == "tr" || t == "mod" || t == "lcm" { "\\operatorname{$t}" } else { "\\$t" }
+}
+
+priv fn math_character(c: u32) -> str {
+    match c {
+        '\\' => return "\\backslash "
+        '{' => return "\\{"
+        '}' => return "\\}"
+        '$' => return "\\$"
+        '%' => return "\\%"
+        '#' => return "\\#"
+        '_' => return "\\_"
+        '&' => return "\\&"
+        '~' => return "\\sim "
+        0x2212 => return "-"
+        0x2026 => return "\\ldots "
+        0x22EF => return "\\cdots "
+        0x2061 | 0x2062 | 0x2063 | 0x200B => return ""
+        0xA0 | 0x2003 | 0x2009 => return " "
+        _ => {}
+    }
+    if c < 0x80 { return from_chars([c]) }
+    let t = if tex_greek(c) is .Some(g) { "\\$g" } else if tex_symbol_char(c) is .Some(k) { k } else if tex_math_alphanumeric(c) is .Some(a) { a } else { return from_chars([c]) }
+    if ends_in_command(t) { "$t " } else { t }
+}
+
+/// Reads all parts and properties of the element that just started.
+priv fn math_parts(s: [u8], mut x: XmlScan, latex: bool, depth: u64) -> MathParts {
+    let out = MathParts {}
+    while true {
+        match x.next(s) {
+            .Start => {
+                let name = std.text.from_utf8_lossy(s[x.from..x.to])
+                if name == "ctrlPr" { x.skip(s) }
+                else if ends_in_pr(s, x) { read_math_properties(s, mut x, mut out) }
+                else if name == "mr" {
+                    let row = math_parts(s, mut x, latex, depth)
+                    out.rows.push(row.texts.len())
+                    for t in row.texts { out.texts.push(t.trim().clone()) }
+                } else {
+                    out.names.push(name)
+                    out.texts.push(math_row(s, mut x, latex, depth))
+                }
+            }
+            .End => break
+            .Text => {}
+            .Done => break
+        }
+    }
+    out
+}
+
+priv fn read_math_properties(s: [u8], mut x: XmlScan, mut out: MathParts) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                depth += 1
+                let value = x.text_of(s, "val")
+                // a sign, which may come between any number of parts
+                if value.len() > 64 { value = "" }
+                out.properties.push((std.text.from_utf8_lossy(s[x.from..x.to]), value))
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+}
+
+/// In brackets if it is more than a letter or a number.
+priv fn in_brackets(t: str) -> str { if to_chars(t).all({ c => is_alphanumeric(c) || c == '.' }) { t.clone() } else { "($t)" } }
+
+/// Reads an element such as a fraction. One that isn't known gives what it holds.
+priv fn math_part(s: [u8], mut x: XmlScan, latex: bool, depth: u64) -> str {
+    let name = std.text.from_utf8_lossy(s[x.from..x.to])
+    let known: Vec<str> = ["f", "sSup", "sSub", "sSubSup", "sPre", "rad", "nary", "d", "func", "limLow", "limUpp", "acc", "bar", "groupChr", "m", "eqArr", "borderBox"]
+    if !known.contains(name) { return math_row(s, mut x, latex, depth) }
+    if depth > MOST_MATH_DEPTH {
+        x.skip(s)
+        return ""
+    }
+    let p = math_parts(s, mut x, latex, depth)
+    let e = p.of("e")
+    let sub = p.of("sub")
+    let sup = p.of("sup")
+    let low = if sub.is_empty() { "" } else if latex { "_{$sub}" } else { "_${in_brackets(sub)}" }
+    let high = if sup.is_empty() { "" } else if latex { "^{$sup}" } else { "^${in_brackets(sup)}" }
+    match name {
+        "f" => {
+            let (n, d) = (p.of("num"), p.of("den"))
+            let kind = p.property("type") ?? "bar"
+            if !latex || kind == "lin" || kind == "skw" { "${in_brackets(n)}/${in_brackets(d)}" }
+            else if kind == "noBar" { "{$n \\atop $d}" }
+            else { "\\frac{$n}{$d}" }
+        }
+        "sSup" | "sSub" | "sSubSup" => "${script_base(e, latex)}$low$high"
+        "sPre" => if latex { "{}$low$high$e" } else { "$low$high$e" }
+        "rad" => {
+            let degree = p.of("deg")
+            if !latex { if degree.is_empty() { "√${in_brackets(e)}" } else { "$degree√${in_brackets(e)}" } }
+            else if degree.is_empty() { "\\sqrt{$e}" } else { "\\sqrt[$degree]{$e}" }
+        }
+        "nary" => {
+            let sign = p.property("chr") ?? "∫"
+            "${if latex { large_operator(sign) } else { sign }}$low$high $e"
+        }
+        "d" => delimited(p, latex)
+        "func" => {
+            let f = p.of("fName")
+            let space = if f.is_empty() || e.starts_with("(") || e.starts_with("\\left") { "" } else { " " }
+            "$f$space$e"
+        }
+        "limLow" | "limUpp" => {
+            let lim = p.of("lim")
+            let under = name == "limLow"
+            if !latex { "$e${if under { "_" } else { "^" }}${in_brackets(lim)}" }
+            else if e.starts_with("\\") && ends_in_command(e) { "$e${if under { "_" } else { "^" }}{$lim}" }
+            else if under { "\\underset{$lim}{$e}" } else { "\\overset{$lim}{$e}" }
+        }
+        "acc" => {
+            let sign = to_chars(p.property("chr") ?? "\u{302}")
+            let accent = if sign.is_empty() { "hat" } else { accent_name(sign[0]) }
+            if latex { "\\$accent{$e}" } else { "$e${from_chars(sign)}" }
+        }
+        "bar" => if !latex { e } else if p.property("pos") == .Some("top") { "\\overline{$e}" } else { "\\underline{$e}" }
+        "groupChr" => {
+            let sign = p.property("chr") ?? "⏟"
+            if !latex { e } else if sign == "⏞" { "\\overbrace{$e}" } else if sign == "⏟" { "\\underbrace{$e}" }
+            else if p.property("pos") == .Some("top") { "\\overset{${tex_line(sign)}}{$e}" } else { "\\underset{${tex_line(sign)}}{$e}" }
+        }
+        "m" => {
+            let rows: Vec<str> = []
+            let at: u64 = 0
+            for n in p.rows {
+                rows.push(std.text.join(p.texts.view_of()[at..at + n].to_vec(), if latex { " & " } else { ", " }))
+                at += n
+            }
+            if latex { "\\begin{matrix} ${std.text.join(rows, " \\\\ ")} \\end{matrix}" } else { std.text.join(rows, "; ") }
+        }
+        "eqArr" => {
+            let rows = p.texts.map { t => t.trim().clone() }
+            // here it says where the rows line up
+            if latex { "\\begin{aligned} ${std.text.join(rows, " \\\\ ").replace("\\&", "&")} \\end{aligned}" } else { std.text.join(rows, "; ").replace("&", "") }
+        }
+        _ => if latex { "\\boxed{$e}" } else { e }
+    }
+}
+
+priv fn tex_line(t: str) -> str {
+    let out = ""
+    for c in to_chars(t) { push_math(mut out, math_character(c)) }
+    out.trim().clone()
+}
+
+/// What a raised or lowered part belongs to. More than one sign needs braces, or LaTeX takes the last alone.
+priv fn script_base(e: str, latex: bool) -> str {
+    if !latex { return in_brackets(e) }
+    if e.is_empty() { return "{}" }
+    let alone = to_chars(e).len() == 1 || e.starts_with("\\") && ends_in_command(e) && !e[1..].contains("\\") || e.starts_with("\\left") || e.starts_with("(") && e.ends_with(")")
+    if alone { e.clone() } else { "{$e}" }
+}
+
+priv fn large_operator(sign: str) -> str {
+    match sign {
+        "∑" => "\\sum"
+        "∏" => "\\prod"
+        "∐" => "\\coprod"
+        "∫" => "\\int"
+        "∬" => "\\iint"
+        "∭" => "\\iiint"
+        "∮" => "\\oint"
+        "⋃" => "\\bigcup"
+        "⋂" => "\\bigcap"
+        "⋁" => "\\bigvee"
+        "⋀" => "\\bigwedge"
+        _ => tex_line(sign)
+    }
+}
+
+priv fn accent_name(c: u32) -> str {
+    match c {
+        0x300 => "grave"
+        0x301 => "acute"
+        0x303 => "tilde"
+        0x304 => "bar"
+        0x305 | 0xAF => "overline"
+        0x306 => "breve"
+        0x307 => "dot"
+        0x308 => "ddot"
+        0x30C => "check"
+        0x20D7 | 0x2192 => "vec"
+        _ => "hat"
+    }
+}
+
+priv fn delimited(p: MathParts, latex: bool) -> str {
+    let open = p.property("begChr") ?? "("
+    let close = p.property("endChr") ?? ")"
+    let between = p.property("sepChr") ?? "|"
+    let all: Vec<str> = []
+    for i in 0..p.names.len() { if p.names[i] == "e" { all.push(p.texts[i].trim().clone()) } }
+    if !latex { return "$open${std.text.join(all, between)}$close" }
+    let inner = std.text.join(all, bracket_tex(between))
+    let tall = open.is_empty() || close.is_empty() || ["\\frac", "\\begin", "\\sum", "\\prod", "\\int", "\\atop"].any({ t => inner.contains(t) })
+    if !tall { return "${bracket_tex(open)}$inner${bracket_tex(close)}" }
+    if open.is_empty() && close.is_empty() { return inner }
+    let (a, b) = (if open.is_empty() { "." } else { bracket_tex(open) }, if close.is_empty() { "." } else { bracket_tex(close) })
+    "\\left$a $inner \\right$b"
+}
+
+priv fn bracket_tex(t: str) -> str {
+    match t {
+        "{" => "\\{"
+        "}" => "\\}"
+        "⟨" | "〈" => "\\langle "
+        "⟩" | "〉" => "\\rangle "
+        "‖" | "∥" => "\\|"
+        "⌈" => "\\lceil "
+        "⌉" => "\\rceil "
+        "⌊" => "\\lfloor "
+        "⌋" => "\\rfloor "
+        _ => t.clone()
+    }
+}

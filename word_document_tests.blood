@@ -1,0 +1,252 @@
+/// Small Word documents made up here.
+namespace bloodparse;
+
+priv const WORD_STYLES: str = """
+    <styles><docDefaults><rPrDefault><rPr><b/></rPr></rPrDefault></docDefaults>
+    <style type="paragraph" default="1" styleId="N"><name val="Normal"/></style>
+    <style type="paragraph" styleId="Berschrift1"><name val="heading 1"/><basedOn val="N"/><rPr><b/></rPr></style>
+    <style type="paragraph" styleId="Mine"><name val="My chapter"/><basedOn val="Berschrift1"/></style>
+    <style type="paragraph" styleId="Q"><name val="Quote"/></style>
+    <style type="paragraph" styleId="C"><name val="HTML Preformatted"/></style>
+    <style type="paragraph" styleId="L2"><name val="List Bullet 2"/><pPr><numPr><numId val="2"/></numPr></pPr></style>
+    <style type="character" styleId="Strong"><name val="Strong"/><rPr><b/></rPr></style></styles>
+    """
+priv const WORD_NUMBERING: str = """
+    <numbering><abstractNum abstractNumId="0">
+    <lvl ilvl="0"><start val="1"/><numFmt val="decimal"/><lvlText val="%1."/></lvl>
+    <lvl ilvl="1"><start val="1"/><numFmt val="lowerLetter"/><lvlText val="%1.%2)"/></lvl>
+    <lvl ilvl="2"><start val="1"/><numFmt val="bullet"/><lvlText val="o"/></lvl></abstractNum>
+    <abstractNum abstractNumId="1"><lvl ilvl="0"><start val="1"/><numFmt val="bullet"/><lvlText val="x"/></lvl></abstractNum>
+    <num numId="1"><abstractNumId val="0"/></num><num numId="2"><abstractNumId val="1"/></num>
+    <num numId="3"><abstractNumId val="0"/><lvlOverride ilvl="0"><startOverride val="7"/></lvlOverride></num></numbering>
+    """
+
+/// The document with this body, and with other parts and what they are to it.
+priv fn made_word(body: str, more: [(str, str, str)]) -> Vec<u8> {
+    let parts: Vec<(str, str)> = [
+        ("_rels/.rels", "<Relationships><Relationship Id='1' Type='x/officeDocument' Target='word/document.xml'/></Relationships>")
+        ("word/document.xml", "<?xml version='1.0'?>\n<w:document xmlns:w='w'><w:body>$body</w:body></w:document>")
+        ("word/styles.xml", WORD_STYLES)
+        ("word/numbering.xml", WORD_NUMBERING)
+    ]
+    let relations = "<Relationship Id='s' Type='x/styles' Target='styles.xml'/><Relationship Id='n' Type='x/numbering' Target='numbering.xml'/>"
+    for (kind, name, text) in more {
+        if text.is_empty() {
+            relations.push("<Relationship Id='$kind' Type='x/hyperlink' TargetMode='External' Target='$name'/>")
+            continue
+        }
+        relations.push("<Relationship Id='$name' Type='x/$kind' Target='$name.xml'/>")
+        parts.push(("word/$name.xml", text.clone()))
+    }
+    parts.push(("word/_rels/document.xml.rels", "<Relationships>$relations</Relationships>"))
+    made_zip(parts, true)
+}
+
+priv fn word_text(body: str, more: [(str, str, str)], options: OfficeOptions) -> str {
+    let r: Result<OfficeDocument, OfficeError> = try read_office(made_word(body, more), options)
+    match r {
+        .Ok(doc) => doc.pages[0].content.clone()
+        .Err(e) => e.message()
+    }
+}
+
+priv fn word_markdown(body: str) -> str { word_text(body, [], OfficeOptions {}) }
+priv fn word_plain(body: str) -> str { word_text(body, [], OfficeOptions { markdown: false }) }
+
+/// A paragraph with these properties.
+priv fn word_paragraph(look: str, text: str) -> str { "<w:p><w:pPr>$look</w:pPr><w:r><w:t>$text</w:t></w:r></w:p>" }
+
+priv fn listed_paragraph(list: u64, level: u64, text: str) -> str { word_paragraph("<w:numPr><w:ilvl w:val='$level'/><w:numId w:val='$list'/></w:numPr>", text) }
+
+priv fn word_table(rows: [str]) -> str {
+    let out = "<w:tbl><w:tblPr/>"
+    for r in rows {
+        out.push("<w:tr>")
+        for c in r.split("|") { out.push("<w:tc>${word_paragraph("", c)}</w:tc>") }
+        out.push("</w:tr>")
+    }
+    "$out</w:tbl>"
+}
+
+test "headings and paragraphs" {
+    let body = "${word_paragraph("<w:pStyle w:val='Berschrift1'/>", "One")}${word_paragraph("<w:pStyle w:val='Mine'/>", "Two")}${word_paragraph("<w:outlineLvl w:val='2'/>", "Three")}${word_paragraph("", "text &amp; more")}<w:p/>${word_paragraph("<w:outlineLvl w:val='9'/>", "# none")}"
+    assert word_markdown(body) == "# One\n\n# Two\n\n### Three\n\ntext & more\n\n\\# none\n"
+    assert word_plain(body) == "One\n\nTwo\n\nThree\n\ntext & more\n\n# none\n"
+}
+
+test "bold, italic and other looks" {
+    let run = "<w:p><w:r><w:t xml:space='preserve'>a </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space='preserve'>b </w:t></w:r><w:r><w:rPr><w:rStyle w:val='Strong'/></w:rPr><w:t>c</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t xml:space='preserve'> d</w:t></w:r><w:r><w:rPr><w:strike/></w:rPr><w:t>e</w:t></w:r><w:r><w:t>x</w:t></w:r><w:r><w:rPr><w:vertAlign w:val='superscript'/></w:rPr><w:t>2</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>gone</w:t></w:r></w:p>"
+    assert word_markdown(run) == "a **b c** *d*~~e~~x<sup>2</sup>\n"
+    assert word_text(run, [], OfficeOptions { markdown: false, hidden: true }) == "a b c dex2gone\n"
+}
+
+test "signs of Markdown in the text" {
+    assert word_markdown(word_paragraph("", "a*b_c &lt;i&gt; \\ [x]")) == "a\\*b_c \\<i> \\\\ [x]\n"
+    assert word_markdown(word_paragraph("", "3. of May")) == "3\\. of May\n" && word_markdown(word_paragraph("", "- a")) == "\\- a\n"
+}
+
+test "lists" {
+    let body = "${listed_paragraph(1, 0, "a")}${listed_paragraph(1, 1, "b")}${listed_paragraph(1, 1, "c")}${listed_paragraph(1, 2, "d")}${listed_paragraph(1, 0, "e")}${word_paragraph("", "between")}${listed_paragraph(1, 0, "f")}${listed_paragraph(3, 0, "g")}${listed_paragraph(2, 0, "h")}${word_paragraph("<w:pStyle w:val='L2'/>", "i")}"
+    assert word_markdown(body) == "1. a\n   - 1.a) b\n   - 1.b) c\n     - d\n2. e\n\nbetween\n\n3. f\n7. g\n- h\n  - i\n"
+    assert word_plain(listed_paragraph(2, 0, "h")) == "• h\n"
+}
+
+test "quotes and code" {
+    let body = "${word_paragraph("<w:pStyle w:val='Q'/>", "said")}${word_paragraph("<w:pStyle w:val='Q'/>", "again")}${word_paragraph("<w:pStyle w:val='C'/>", "  a_b();")}${word_paragraph("<w:pStyle w:val='C'/>", "```")}${word_paragraph("", "end")}"
+    assert word_markdown(body) == "> said\n>\n> again\n\n```\n  a_b();\n` ` `\n```\n\nend\n"
+}
+
+test "tables of a document" {
+    assert word_markdown("${word_table(["a|b", "c|d&#10;e", "|x"])}${word_paragraph("", "after")}") == "| a | b |\n|---|---|\n| c | d<br>e |\n|  | x |\n\nafter\n"
+    assert word_plain(word_table(["a|b", "c|d"])) == "a\tb\nc\td\n"
+    // a table with one cell is a box around text
+    assert word_markdown(word_table(["only"])) == "only\n"
+    let merged = "<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val='2'/></w:tcPr>${word_paragraph("", "wide")}</w:tc><w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>${word_paragraph("", "tall")}</w:tc></w:tr><w:tr><w:tc>${word_paragraph("", "a")}</w:tc><w:tc>${word_paragraph("", "b")}</w:tc><w:tc><w:tcPr><w:vMerge/></w:tcPr>${word_paragraph("", "covered")}</w:tc></w:tr></w:tbl>"
+    assert word_markdown(merged) == "| wide |  | tall |\n|---|---|---|\n| a | b |  |\n"
+    let inner = "<w:tbl><w:tr><w:tc>${word_paragraph("", "x")}${word_table(["1|2", "3|4"])}</w:tc><w:tc>${word_paragraph("", "y")}</w:tc></w:tr></w:tbl>"
+    assert word_markdown(inner) == "| x<br>1 \\| 2<br>3 \\| 4 | y |\n|---|---|\n"
+}
+
+test "links of a document" {
+    let site: (str, str, str) = ("h", "https://a.com/", "")
+    let link = "<w:p><w:r><w:t xml:space='preserve'>see </w:t></w:r><w:hyperlink r:id='h'><w:r><w:rPr><w:b/></w:rPr><w:t>this</w:t></w:r><w:r><w:t xml:space='preserve'> page </w:t></w:r></w:hyperlink><w:r><w:t>now</w:t></w:r></w:p>"
+    assert word_text(link, [site.clone()], OfficeOptions {}) == "see [**this** page](https://a.com/) now\n"
+    assert word_text(link, [site], OfficeOptions { links: false }) == "see **this** page now\n"
+    let field = "<w:p><w:r><w:fldChar w:fldCharType='begin'/></w:r><w:r><w:instrText> HYPERLINK \"https://b.com/\" </w:instrText></w:r><w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r><w:t>b</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r><w:r><w:t>, c</w:t></w:r></w:p>"
+    assert word_markdown(field) == "[b](https://b.com/), c\n"
+    // a place in the same document
+    assert word_markdown("<w:p><w:hyperlink w:anchor='x'><w:r><w:t>here</w:t></w:r></w:hyperlink></w:p>") == "here\n"
+}
+
+test "changes that are tracked" {
+    assert word_markdown("<w:p><w:r><w:t>a</w:t></w:r><w:del><w:r><w:delText>b</w:delText></w:r></w:del><w:ins><w:r><w:t>c</w:t></w:r></w:ins></w:p>") == "ac\n"
+    // the end of the first paragraph was deleted
+    assert word_markdown("<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>a</w:t></w:r></w:p>${word_paragraph("", "b")}") == "ab\n"
+}
+
+test "notes and comments of a document" {
+    let body = "<w:p><w:r><w:t>one</w:t></w:r><w:r><w:footnoteReference w:id='5'/></w:r><w:commentRangeStart w:id='0'/><w:r><w:t xml:space='preserve'> two</w:t></w:r><w:commentRangeEnd w:id='0'/><w:r><w:commentReference w:id='0'/></w:r><w:r><w:endnoteReference w:id='2'/></w:r></w:p>"
+    let more = [
+        ("footnotes", "f", "<w:footnotes><w:footnote w:id='-1'>${word_paragraph("", "line")}</w:footnote><w:footnote w:id='5'>${word_paragraph("", "first")}${word_paragraph("", "more")}</w:footnote></w:footnotes>")
+        ("endnotes", "e", "<w:endnotes><w:endnote w:id='2'>${word_paragraph("", "last")}</w:endnote></w:endnotes>")
+        ("comments", "c", "<w:comments><w:comment w:id='0' w:author='Ann'>${word_paragraph("", "why?")}</w:comment></w:comments>")
+    ]
+    assert word_text(body, more, OfficeOptions {}) == "one[^1] two[^i]\n\n[^1]: first\n\n    more\n\n[^i]: last\n\n- Comment on \"two\" by Ann: why?\n"
+    assert word_text(body, more, OfficeOptions { markdown: false }).starts_with("one[1] two[i]\n")
+}
+
+priv fn word_section(header: str) -> str { "<w:sectPr><w:headerReference w:type='default' r:id='$header'/><w:footerReference w:type='default' r:id='foot'/><w:headerReference w:type='first' r:id='first'/></w:sectPr>" }
+
+test "headers and footers once" {
+    let head = "<w:hdr>${word_paragraph("", "Report")}</w:hdr>"
+    let foot = "<w:ftr><w:p><w:r><w:t>Secret</w:t></w:r><w:r><w:tab/><w:t xml:space='preserve'>Page </w:t></w:r><w:fldSimple w:instr=' PAGE '><w:r><w:t>3</w:t></w:r></w:fldSimple></w:p></w:ftr>"
+    let more = [("header", "h1", head.clone()), ("header", "h2", head.clone()), ("header", "first", "<w:hdr>${word_paragraph("", "unused")}</w:hdr>"), ("footer", "foot", foot)]
+    let body = "<w:p><w:pPr>${word_section("h1")}</w:pPr><w:r><w:t>a</w:t></w:r></w:p>${word_paragraph("", "b")}${word_section("h2")}"
+    assert word_text(body, more, OfficeOptions {}) == "Report\n\na\n\nb\n\nSecret\n"
+}
+
+test "text boxes, pictures and signs" {
+    let box = "<w:p><w:r><w:t>before</w:t></w:r><w:r><mc:AlternateContent><mc:Choice><w:drawing><wp:docPr descr='A cat'/><a:blip/><w:txbxContent>${word_paragraph("", "in a box")}</w:txbxContent></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent>${word_paragraph("", "in a box")}</w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r><w:r><w:t xml:space='preserve'> after</w:t></w:r></w:p>"
+    let t = word_markdown(box)
+    assert t.starts_with("before after\n\n") && t.contains("A cat") && t.ends_with("\n\nin a box\n")
+    assert word_markdown("<w:p><w:r><w:sym w:font='Wingdings' w:char='F0FC'/><w:t>x</w:t><w:noBreakHyphen/><w:t>y</w:t><w:br/><w:t>z</w:t></w:r></w:p>") == "✓x-y  \nz\n"
+    assert font_symbol("Symbol", "F061") == "α" && font_symbol("Symbol", "zz") == ""
+}
+
+test "equations of a document" {
+    let half = "<m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>x</m:t></m:r></m:den></m:f>"
+    assert word_markdown("<w:p><w:r><w:t xml:space='preserve'>so </w:t></w:r><m:oMath>$half</m:oMath></w:p>") == "so $$\\frac{1}{x}$$\n"
+    assert word_plain("<w:p><m:oMathPara><m:oMath>$half</m:oMath></m:oMathPara></w:p>") == "1/x\n"
+}
+
+test "what LibreOffice has to try of documents" {
+    let cut = [("comments", "c", "<w:comments><w:comment w:id='0'><w:p><w:r><w:t>lost</w:t")]
+    assert is_unreadable(made_word("<w:p><w:r><w:commentReference w:id='0'/></w:r></w:p>", cut)) && is_unreadable(made_word("<w:altChunk r:id='a'/>", []))
+}
+
+test "a small document can't ask for any amount of text" {
+    let too_much = "the text of the file would take more than 256 MB"
+    let address = "https://a.com/${"x".repeat(8000)}"
+    let linked = "<w:hyperlink r:id='h'><w:r><w:t>a</w:t></w:r></w:hyperlink><w:r><w:t>b</w:t></w:r>"
+    assert word_text("<w:p>${linked.repeat(40_000)}</w:p>", [("h", address.clone(), "")], OfficeOptions {}) == too_much
+    assert word_text("<w:p>$linked</w:p>".repeat(40_000), [("h", address.clone(), "")], OfficeOptions {}) == too_much
+    // an address too long to be one
+    assert word_text("<w:p>$linked</w:p>", [("h", "$address$address", "")], OfficeOptions {}) == "ab\n"
+}
+
+test "documents that go deep end" {
+    let deep = "<w:tbl><w:tr><w:tc>".repeat(5000)
+    let up = "</w:tc></w:tr></w:tbl>".repeat(5000)
+    assert word_markdown("$deep${word_paragraph("", "x")}$up${word_paragraph("", "after")}") == "x\n\nafter\n"
+    let fields = "<w:fldSimple w:instr='A'>".repeat(20_000)
+    assert word_markdown("<w:p>$fields${"<w:r><w:t>q</w:t></w:r>".repeat(20_000)}${"</w:fldSimple>".repeat(20_000)}</w:p>${word_paragraph("", "after")}") == "after\n"
+    let boxes = "<w:p><w:r><w:drawing><w:txbxContent>".repeat(2000)
+    assert word_markdown("$boxes${"</w:txbxContent></w:drawing></w:r></w:p>".repeat(2000)}${word_paragraph("", "after")}") == "after\n"
+}
+
+test "headers keep what stands around the number of the page" {
+    assert without_page_number("  a  b ") == "a  b"
+    for (from, to) in [
+        ("Acme Corp – Contract 77 – Page # of 9", "Acme Corp – Contract 77"), ("Confidential - Company X - #", "Confidential - Company X")
+        ("NML 2.1 Page # of #", "NML 2.1"), ("#", ""), ("- # -", ""), ("Seite # von #", ""), ("Page #/#", ""), ("p. # | Draft", "Draft")
+        ("Contract/#", "Contract"), ("# of the best", "of the best")
+    ] { assert without_page_number(from.replace("#", from_chars([PAGE_MARK.to_u32()]))) == to }
+    let foot = "<w:ftr><w:p><w:r><w:t xml:space='preserve'>Acme – Page </w:t></w:r><w:fldSimple w:instr='PAGE'/><w:r><w:t xml:space='preserve'> of 9</w:t></w:r></w:p></w:ftr>"
+    assert word_text("${word_paragraph("", "a")}${word_section("none")}", [("footer", "foot", foot)], OfficeOptions {}) == "a\n\nAcme\n"
+}
+
+test "a field without an end hides nothing" {
+    let begin = "<w:r><w:fldChar w:fldCharType='begin'/><w:instrText>PAGE</w:instrText></w:r>"
+    let end = "<w:r><w:fldChar w:fldCharType='end'/></w:r>"
+    let kept = "<w:r><w:t>kept?</w:t></w:r>"
+    assert word_markdown("<w:p>$begin$kept</w:p>${word_paragraph("", "b")}") == "kept?\n\nb\n"
+    assert word_markdown("<w:p>$begin$begin$kept$end$kept</w:p>") == "kept?kept?\n"
+    assert word_markdown("<w:p>$begin$kept$end</w:p>${word_paragraph("", "b")}") == "b\n"
+}
+
+test "dollar signs next to an equation, and signs of fonts" {
+    let equation = "<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"
+    let price = "<w:r><w:t xml:space='preserve'>It costs $$5 per </w:t></w:r>"
+    assert word_markdown("<w:p>$price$equation<w:r><w:t xml:space='preserve'> and $$6</w:t></w:r></w:p>") == "It costs \\$$5 per $$x$$ and \\$$6\n"
+    assert word_markdown("<w:p>$price</w:p>") == "It costs $$5 per\n"
+    assert word_plain("<w:p>$price$equation</w:p>") == "It costs $$5 per x\n"
+    let typed = "<w:p><w:r><w:t>&#xF0B7;a</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii='Wingdings'/></w:rPr><w:t>&#xF0FC;</w:t></w:r><w:r><w:t>&#xF061;é</w:t></w:r></w:p>"
+    assert word_markdown(typed) == "•a✓αé\n"
+}
+
+test "a small document can't fill memory by naming things often" {
+    let far = [("one", "http://${std.text.repeat("x", 8000)}", ""), ("two", "http://${std.text.repeat("y", 8000)}", "")]
+    let turns = std.text.repeat("<w:hyperlink r:id='one'><w:r><w:t>a</w:t></w:r></w:hyperlink><w:hyperlink r:id='two'><w:r><w:t>b</w:t></w:r></w:hyperlink>", 20_000)
+    let large = "would take more than 256 MB"
+    assert word_text("<w:p>$turns</w:p>", far, OfficeOptions {}).contains(large)
+    let about = std.text.repeat("cat ", 100_000)
+    assert word_markdown("<w:p><w:r><w:drawing><wp:docPr descr='$about'/>${std.text.repeat("<a:blip/>", 1000)}</w:drawing></w:r></w:p>").contains(large)
+    let words = "<c><a:title><a:p><a:r><a:t>$about</a:t></a:r></a:p></a:title></c>"
+    assert word_text(repeated_drawing("<c:chart r:id='part'/>"), [("chart", "part", words.clone())], OfficeOptions {}).contains(large)
+    assert word_text(repeated_drawing("<dgm:relIds r:dm='part'/>"), [("diagramData", "part", words)], OfficeOptions {}).contains(large)
+}
+
+priv fn repeated_drawing(t: str) -> str { "<w:p><w:r>${std.text.repeat("<w:drawing>$t</w:drawing>", 1000)}</w:r></w:p>" }
+
+test "what a document mentions but doesn't have is said" {
+    let comments = "<w:comments><w:comment w:id='1'>${word_paragraph("", "x")}</w:comment><w:comment w:id='2'>${word_paragraph("", "y")}</w:comment></w:comments>"
+    let body = "<w:p><w:r><w:t>a</w:t><w:footnoteReference w:id='4'/><w:commentReference w:id='1'/></w:r></w:p>"
+    let r: Result<OfficeDocument, OfficeError> = try read_office(made_word(body, [("comments", "comments", comments)]), OfficeOptions {})
+    let notes: Vec<str> = if r is .Ok(doc) { doc.notes.clone() } else { [] }
+    assert notes == ["the file doesn't have the text of 1 of its footnotes and endnotes", "1 comment was left out, as the text doesn't say where"]
+}
+
+test "the words of a diagram in a document" {
+    let points = "<dgm:dataModel><dgm:pt><dgm:t><a:bodyPr/><a:p><a:r><a:t>Plan</a:t></a:r></a:p></dgm:t></dgm:pt>\n<dgm:pt><dgm:t>\n<a:p><a:r><a:t>Do</a:t></a:r><a:r><a:t/></a:r></a:p></dgm:t></dgm:pt></dgm:dataModel>"
+    let body = "<w:p><w:r><w:drawing><dgm:relIds r:dm='part'/></w:drawing></w:r></w:p>"
+    assert word_text(body, [("diagramData", "part", points)], OfficeOptions {}) == "Plan\n\nDo\n"
+}
+
+test "many signs in a header or in a font take no long time" {
+    let mark = from_chars([PAGE_MARK.to_u32()])
+    assert without_page_number("${std.text.repeat("- ", 300_000)}$mark") == ""
+    assert without_page_number("${std.text.repeat("- ", 300_000)}a $mark${std.text.repeat(" -", 300_000)}") == "a"
+    let font = "Wingdings${std.text.repeat("x", 1_000_000)}"
+    let typed = "<w:p><w:r><w:rPr><w:rFonts w:ascii='$font'/></w:rPr><w:t>${std.text.repeat("&#xF0B7;", 100_000)}</w:t></w:r></w:p>"
+    assert word_markdown(typed) == "${std.text.repeat("•", 100_000)}\n"
+}

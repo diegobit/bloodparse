@@ -116,11 +116,13 @@ the short version.
   packages (`_config.py`, `parser.py`, `types.py`, `_results.py`; `types.ts`, `config.ts`, `convert.ts`).
 
 ## Office files
-- Excel files are read without LibreOffice for Markdown and text (`office_direct.blood` decides, `workbook.blood` reads), unless
-  an option needs pages. Pass `--office-reader libreoffice` to compare them with LiteParse. Its output has no LiteParse to
+- Word and Excel files are read without LibreOffice for Markdown and text (`office_direct.blood` decides, `word_document.blood`
+  and `workbook.blood` read), unless an option needs pages. Pass `--office-reader libreoffice` to compare them with LiteParse. Its output has no LiteParse to
   match: its tests and [ARCHITECTURE.md](ARCHITECTURE.md) say what it should be.
 - These files may come from anyone. Everything unpacked is counted by `ZipPackage.spend`, and work that grows with the
   square of a sheet's size needs a limit. A file that isn't understood is `Unreadable`, and LibreOffice tries it.
+- Anything that a file names once and uses often, such as a link, a label or a string, can fill memory from a few KB. Count
+  what is written with `check_written` while it is made, not afterwards.
 
 ## Pictures
 - They may come from anyone. Check a size that a file claims before taking memory for it (`MOST_PICTURE_BYTES`), and with
