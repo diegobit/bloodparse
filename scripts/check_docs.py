@@ -2,9 +2,9 @@
 """Find what the docs name that isn't there, and files that they leave out.
 
 Looks at every Markdown file but those in fixtures, for links and anchors that lead nowhere, names of files in `backticks`
-that no file has, source files that ARCHITECTURE.md doesn't name, scripts that docs/checks.md doesn't, and an AGENTS.md of
-more than 8 KiB, as agents read it at the start of every task. Also for `Map` and `Set` in the
-Office reader, which may not be used there (ARCHITECTURE.md). Needs only Python and Git."""
+that no file has, source files that ARCHITECTURE.md doesn't name, scripts that docs/checks.md doesn't, options in the agent
+skill that the program doesn't have, and an AGENTS.md of more than 8 KiB, as agents read it at the start of every task. Also for
+`Map` and `Set` in the Office reader, which may not be used there (ARCHITECTURE.md). Needs only Python and Git."""
 import fnmatch, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -69,6 +69,11 @@ checks = (ROOT / "docs/checks.md").read_text()
 for f in files:
     if f.startswith("scripts/") and os.path.basename(f) not in checks:
         problems.append(f"docs/checks.md: {f} isn't there")
+
+options = set(re.findall(r"^    (?:@cli\.Command\(.*?\) )?(\w+): ", (ROOT / "program/commands.blood").read_text(), re.M))
+for option in sorted(set(re.findall(r"(?<![\w-])--([a-z][a-z-]+)", (ROOT / "skills/bloodparse/SKILL.md").read_text()))):
+    if option != "help" and option.replace("-", "_") not in options:
+        problems.append(f"skills/bloodparse/SKILL.md: the program has no option --{option}")
 
 if (ROOT / "CLAUDE.md").read_text() != "@AGENTS.md\n":
     problems.append("CLAUDE.md: should only point to AGENTS.md, with the line @AGENTS.md")

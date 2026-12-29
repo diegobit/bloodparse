@@ -29,6 +29,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - A page that crashes PDFium or takes it longer than a minute when it is drawn for OCR loses only its OCR, with a warning, where it ended the
   whole parse
 - Packages for Python, Node and the browser, to build yourself, and a library for other Blood projects
+- A skill that teaches coding agents to read documents with bloodparse: `npx skills add doug-andrade/bloodparse`
 - macOS on Apple Silicon, next to Linux on x86-64. Text whose font isn't in the PDF can come out a little differently there, as
   in LiteParse
 
