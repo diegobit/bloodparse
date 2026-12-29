@@ -303,6 +303,23 @@ priv fn is_prose_run(run: StreamRun, median_h: f32, least: u64) -> bool {
     widths[widths.len() / 2] >= STREAM_MIN_WIDTH * median_h
 }
 
+/// Whether the last run is only the last cell in a row of three and more that starts at about `x`. A paragraph below the
+/// table that starts there too has nothing to do with that cell.
+priv fn ends_row_from(x: f32, runs: Vec<StreamRun>, median_h: f32) -> bool {
+    let k = runs.len() - 1
+    if runs[k].lines.len() > 1 { return false }
+    let cell: view StreamLine = runs[k].lines[0]
+    let (start, cells) = (cell.left, 1u64)
+    while k > 0 && start > x + median_h {
+        k -= 1
+        let beside: view StreamLine = runs[k].lines[runs[k].lines.len() - 1]
+        if beside.right > start || beside.bottom.min(cell.bottom) - beside.top.max(cell.top) <= 0.5 * median_h { return false }
+        start = beside.left
+        cells += 1
+    }
+    cells >= 3 && start >= x - median_h
+}
+
 /// The items in the order in which they were drawn, as runs of lines.
 priv fn stream_runs(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<StreamRun> {
     let drawn = idxs.clone()
@@ -328,7 +345,7 @@ priv fn stream_runs(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32
             let same_line = (top - p_top).abs() < 0.5 * median_h || shared > 0.4 * (bottom - top).min(p_height)
             let goes_on = same_line && left >= p_right - 0.5 * median_h && (it.of_scan || left - p_right < STREAM_LINE_GAP * median_h)
             let below = !same_line && top > p_top && top - p_top < STREAM_LINE_GAP * median_h + (p_height - median_h).max(0.0)
-                && right.min(p_right) > left.max(p_left)
+                && right.min(p_right) > left.max(p_left) && !ends_row_from(left, out, median_h)
             if goes_on {
                 out[r].lines[l].right = p_right.max(right)
                 out[r].lines[l].letters += letters

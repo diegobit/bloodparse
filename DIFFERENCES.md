@@ -210,6 +210,19 @@ JSON, Markdown and `--extract-blocks` unless one is named:
   reads from right to left, if the stored lines go across two columns, or if more than a fifth of them don't follow the one
   before in their column. Not solved: spaces that line up by chance can still make a table of justified lines, and a table with
   close columns and a wrapped line under each row can lose its first and last rows.
+- **Two columns that each hold tables,** as in a budget, are parted even if the space between them is narrower than those in
+  their rows (`twin_columns.blood`). They have to be about equally wide, with numbers on both sides, at least 14 rows each, and
+  at most 40% of these at the height of a row on the other side: the two sides of one table stand at the same heights. Such a
+  column isn't cut between its labels and values, no table is joined or found across both, and each table is written
+  in its column (Markdown, layout blocks).
+- **A paragraph right below a table** isn't put together with the last cell of the table's last row when columns are read as drawn.
+- **A bold paragraph stays one** (Markdown, layout blocks) if a line that starts in lower case goes on with it where a heading
+  would be too long. LiteParse makes a heading of the first lines, without their links, and a paragraph of the rest. A short
+  line above, followed by a capital, is still a heading if it has no colon.
+- **Codes such as "012-1144-0-1-351"** aren't taken for a range of pages, so the first row of a table that has one isn't dropped as a
+  running header (Markdown, layout blocks).
+- **Two borders close together** in a drawn table count as one at the left border, not in the middle, if at least eight
+  texts start right after that and none crosses it (Markdown, layout blocks). LiteParse cuts texts such as "0°C to 70°C" in two there.
 - **A justified line with wide spaces** stays one line (Markdown, layout blocks) if it is exactly as wide as two whole lines near
   it (`loose_lines.blood`), but not beside dots that lead to a number. LiteParse takes its pieces for cells.
 - **Running text over drawn lines is no table** (Markdown, layout blocks) if its words lie across the edges of the columns in at
@@ -243,8 +256,8 @@ mostly where clauses had been taken for a table. Of their 4.06 million words, 5 
 
 What can go wrong: a table without lines whose cells are long sentences can be read column by column, as in three of the 510
 contracts, and a page number or margin
-number far from its line can still end up apart from it. The tests are in `reading_order_tests.blood`, `ocr_lines_tests.blood` and
-those of the files that changed.
+number far from its line can still end up apart from it. The tests are in `reading_order_tests.blood`, `twin_columns_tests.blood`,
+`ocr_lines_tests.blood` and those of the files that changed.
 
 ## Letters that LiteParse loses
 Text, JSON and Markdown have these letters now, found on pages of the accuracy test and on papers, journals and web pages:

@@ -9,7 +9,7 @@ test "gutters go, but a narrow column with text stays" {
         line_with_spans([("alpha", 45.0), ("beta", 165.0), ("gamma", 285.0)], 100.0, 10.0),
         line_with_spans([("delta", 45.0), ("eps", 165.0), ("zeta", 285.0)], 120.0, 10.0),
     ]
-    collapse_gutters(mut xs, ink_centres(rows.to_vec(), true))
+    collapse_gutters(mut xs, ink_centres(rows.to_vec(), true), spans_across(rows.to_vec(), 0.0, 200.0))
     assert xs.len() == 4
 
     let narrow: Vec<f32> = [40.0, 60.0, 200.0, 380.0]
@@ -17,14 +17,14 @@ test "gutters go, but a narrow column with text stays" {
         line_with_spans([("1", 45.0), ("desc", 65.0), ("more text", 205.0)], 100.0, 10.0),
         line_with_spans([("2", 45.0), ("desc two", 65.0), ("text here", 205.0)], 120.0, 10.0),
     ]
-    collapse_gutters(mut narrow, ink_centres(numbered.to_vec(), true))
+    collapse_gutters(mut narrow, ink_centres(numbered.to_vec(), true), spans_across(numbered.to_vec(), 0.0, 200.0))
     assert narrow == [40.0, 60.0, 200.0, 380.0]
 }
 
 test "an empty column of usual width is no gutter" {
     let xs: Vec<f32> = [40.0, 240.0, 440.0, 640.0]
     let rows = [line_with_spans([("K+", 45.0)], 100.0, 10.0), line_with_spans([("Na+", 45.0)], 120.0, 10.0)]
-    collapse_gutters(mut xs, ink_centres(rows.to_vec(), true))
+    collapse_gutters(mut xs, ink_centres(rows.to_vec(), true), spans_across(rows.to_vec(), 0.0, 200.0))
     assert xs == [40.0, 240.0, 440.0, 640.0]
 }
 
@@ -72,6 +72,20 @@ test "one rule that goes on too far makes no column" {
     let xs: Vec<f32> = [123.8, 382.9, 652.1]
     extend_edges(mut xs, reaching([29.7, 124.0, 123.9], [652.0, 652.2, 930.3]), 0.0, [50.0, 900.0])
     assert xs == [123.8, 382.9, 652.1]
+}
+
+/// Not from LiteParse's tests: it always takes the middle.
+test "a gutter closes at its left where text starts right after that border" {
+    let ranges = Vec.from_fn(8) { i => line_with_spans([("Part $i", 45.0), ("0 to 70", 142.0), ("yes", 280.0), ("no", 400.0)], 100.0 + i.to_f32() * 20.0, 10.0) }
+    let edges: [f32] = [40.0, 140.0, 154.0, 270.0, 390.0, 500.0]
+    let xs = edges.to_vec()
+    collapse_gutters(mut xs, ink_centres(ranges, true), spans_across(ranges, 0.0, 400.0))
+    assert xs == [40.0, 140.0, 270.0, 390.0, 500.0]
+    // too few such cells
+    let few = ranges.slice(0, 7)
+    xs = edges.to_vec()
+    collapse_gutters(mut xs, ink_centres(few, true), spans_across(few, 0.0, 400.0))
+    assert xs == [40.0, 147.0, 270.0, 390.0, 500.0]
 }
 
 test "underlines within a known table leave, unless vertical rules touch it" {

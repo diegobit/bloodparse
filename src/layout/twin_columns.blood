@@ -1,0 +1,112 @@
+/// Two columns of a page that each hold tables, such as a budget. The gutter between them is often narrower than the gaps
+/// between the cells, so the search for valleys cuts elsewhere, or takes both for one wide table and mixes their rows.
+/// What tells them apart: the rows of one table stand at the same heights on both sides, those of two columns don't.
+///
+/// LiteParse has nothing like this.
+namespace bloodparse;
+
+/// The least rows on each side.
+const TWIN_MIN_ROWS: u64 = 14
+/// The least width of the gutter, in line heights.
+const TWIN_GUTTER: f32 = 0.7
+/// How much the widths of the columns may differ, as a share of the wider one.
+const TWIN_MAX_UNEVEN: f32 = 0.08
+/// How far apart rows may be that are meant to stand at one height, in line heights, and the greatest share of rows with
+/// such a partner. Rows of other columns meet by chance now and then.
+const TWIN_SAME_HEIGHT: f32 = 0.08
+const TWIN_MAX_PAIRED: f32 = 0.4
+/// The most rows that may cross the gutter, such as titles.
+const TWIN_MAX_CROSSING: u64 = 3
+
+/// The cut between two such columns, or the one that frees them from a line that crosses both.
+priv fn find_twin_cut(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, idxs: Vec<u64>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> Option<Cut> {
+    if idxs.len() < 2 * TWIN_MIN_ROWS || bbox.width < 40.0 * median_h { return .None }
+    let (x, crossing) = twin_gutter(idxs.map { i => item_box(items[i].item) }, median_h)?
+    // columns of prose are found by their lines, and pictures side by side by what is drawn
+    let before = idxs.filter { i => items[i].item.x < x }
+    let after = idxs.filter { i => items[i].item.x >= x }
+    if !has_number_cells(texts, before) || !has_number_cells(texts, after) { return .None }
+    if crossing > 0 { return find_crossing_line_cut(items, idxs, x, median_h, false) }
+    if cuts_obstacle(.Vertical, x, bbox, obstacles) { .None } else { .Some(Cut { axis: .Vertical, position: x, source: .Twins }) }
+}
+
+/// The middle of the gutter between two columns with rows of their own that are about as wide, and how many of `boxes`
+/// cross it. `boxes` are those of the text.
+pub fn twin_gutter(boxes: Vec<Rect>, median_h: f32) -> Option<(f32, u64)> {
+    let (from, to) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for b in boxes {
+        from = from.min(b.x)
+        to = to.max(b.x + b.width)
+    }
+    if !(to - from > 0.0) || !(to - from).is_finite() { return .None }
+    let x = clear_strip(boxes, from, to - from, median_h)?
+    let (left, right): (Vec<f32>, Vec<f32>) = ([], [])
+    let (left_end, right_start) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+    let crossing: u64 = 0
+    for b in boxes {
+        // by their feet: rows of one table may have text of more than one size
+        if b.x + b.width.max(0.0) <= x {
+            left.push(b.y + b.height)
+            left_end = left_end.max(b.x + b.width)
+        } else if b.x >= x {
+            right.push(b.y + b.height)
+            right_start = right_start.min(b.x)
+        } else { crossing += 1 }
+    }
+    let (a, b) = (left_end - from, to - right_start)
+    if (a - b).abs() > TWIN_MAX_UNEVEN * a.max(b) || !have_rows_of_their_own(left, right, median_h) { return .None }
+    .Some((x, crossing))
+}
+
+/// The middle of the widest strip near the middle of `from..from + width` that at most a few boxes cross.
+priv fn clear_strip(boxes: Vec<Rect>, from: f32, width: f32, median_h: f32) -> Option<f32> {
+    // steps of a point, over a fifth of the width
+    let origin = from + 0.4 * width
+    let steps = (0.2 * width).min(2000.0).to_u64()
+    let covered: Vec<u64> = Vec.filled(steps + 1, 0)
+    for b in boxes {
+        let first = (b.x - origin).floor().max(0.0)
+        let end = (b.x + b.width.max(0.0) - origin).ceil().min(steps.to_f32())
+        if !(end > first) { continue }
+        for k in first.to_u64()..end.to_u64() { covered[k] += 1 }
+    }
+    let least = (TWIN_GUTTER * median_h).ceil().max(3.0).to_u64()
+    let best: Option<(u64, u64)> = .None
+    let k: u64 = 0
+    while k < steps {
+        let first = k
+        while k < steps && covered[k] <= TWIN_MAX_CROSSING { k += 1 }
+        if k - first >= least && !(best is .Some(b) && b.1 - b.0 >= k - first) { best = .Some((first, k)) }
+        k += 1
+    }
+    let (start, end) = best?
+    .Some(origin + (start + end).to_f32() * 0.5)
+}
+
+priv fn distinct_heights(ys: Vec<f32>, near: f32) -> Vec<f32> {
+    let sorted = ys.clone()
+    sorted.sort_by { a, b => total_cmp(a, b) }
+    let out: Vec<f32> = []
+    for y in sorted { if out.is_empty() || y - out[out.len() - 1] > near { out.push(y) } }
+    out
+}
+
+/// Whether the rows whose feet are at `left` and those at `right` are of two columns, each with many rows, and not the two
+/// sides of one table. There, all stand at the same height, or one side a little lower than the other.
+pub fn have_rows_of_their_own(left: Vec<f32>, right: Vec<f32>, median_h: f32) -> bool {
+    let near = (TWIN_SAME_HEIGHT * median_h).max(0.3)
+    let (a, b) = (distinct_heights(left, near), distinct_heights(right, near))
+    if a.len() < TWIN_MIN_ROWS || b.len() < TWIN_MIN_ROWS { return false }
+    // how much lower the nearest row on the other side is
+    let lower: Vec<f32> = []
+    let k: u64 = 0
+    for y in a {
+        while k + 1 < b.len() && (b[k + 1] - y).abs() <= (b[k] - y).abs() { k += 1 }
+        if (b[k] - y).abs() <= 0.5 * median_h { lower.push(b[k] - y) }
+    }
+    if lower.is_empty() { return true }
+    lower.sort_by { x, y => total_cmp(x, y) }
+    let usual = lower[lower.len() / 2]
+    let paired = (lower.count { d => (d - usual).abs() <= near || d.abs() <= near })
+    paired.to_f32() <= TWIN_MAX_PAIRED * std.num.min(a.len(), b.len()).to_f32()
+}

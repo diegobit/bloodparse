@@ -188,7 +188,8 @@ priv fn has_year(s: str) -> bool {
     false
 }
 
-/// Whether `t` has two numbers with a dash between them, but for a date such as 2024-07.
+/// Whether `t` has two numbers with a dash between them, but for a date such as 2024-07. LiteParse also takes three and more,
+/// as in "Identification code 012-1144-0-1-351", for a range of pages.
 priv fn has_digit_range(t: str) -> bool {
     let cs = to_chars(t)
     let i: u64 = 0
@@ -198,18 +199,32 @@ priv fn has_digit_range(t: str) -> bool {
             i += 1
             continue
         }
-        let dash = end_of_spaces(cs, j)
-        let from = end_of_spaces(cs, dash + 1)
-        let to = end_of_digits(cs, from)
-        if dash == cs.len() || (cs[dash] != '-' && cs[dash] != '–' && cs[dash] != '—') || from == to {
+        let to = end_of_next_number(cs, j)
+        if to == j {
             i = j
             continue
         }
+        let last = end_of_next_number(cs, to)
+        if last > to {
+            i = last
+            while end_of_next_number(cs, i) > i { i = end_of_next_number(cs, i) }
+            continue
+        }
         let is_year = j - i == 4 && ((cs[i] == '1' && cs[i + 1] == '9') || (cs[i] == '2' && cs[i + 1] == '0'))
-        if !is_year || to - from > 2 { return true }
+        let digits = to - end_of_spaces(cs, end_of_spaces(cs, j) + 1)
+        if !is_year || digits > 2 { return true }
         i = to
     }
     false
+}
+
+/// The end of the number that a dash joins to the one that ends at `at`, or `at` if there is none.
+priv fn end_of_next_number(cs: Vec<u32>, at: u64) -> u64 {
+    let dash = end_of_spaces(cs, at)
+    if dash == cs.len() || (cs[dash] != '-' && cs[dash] != '–' && cs[dash] != '—') { return at }
+    let from = end_of_spaces(cs, dash + 1)
+    let to = end_of_digits(cs, from)
+    if to == from { at } else { to }
 }
 
 priv fn end_of_digits(cs: Vec<u32>, from: u64) -> u64 {

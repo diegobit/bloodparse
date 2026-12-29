@@ -369,6 +369,10 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       78.3) and opendataloader-bench (98.0 to 98.5). Still weak: tagged forms and brochures, lists of contents with dotted
       lines, vertical Chinese and Japanese, and numbers of lines in transcripts. An idea for later: a dark bar along the page's edge
       isn't the side of a table. It was tried and left out, as it helped no page of the tests
+- [x] Smaller faults in the reading order: two columns that each hold tables, as in the appendix of the US budget, are parted, bold
+      paragraphs stay whole with their links, and rows with codes aren't dropped as running headers. On 1,180 pages of yearly
+      reports that changed, numbers missing from Markdown fell from 2,896 to 1,199, and those in cells of their own rose from
+      154,857 to 167,205. On 24 of these pages tables have at least five such cells fewer, on 356 more
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
 - [x] Damaged PDFs: text is rescued from files that were cut short, overwritten in places or have a wrong table of contents, and

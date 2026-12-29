@@ -1,0 +1,103 @@
+/// Not from LiteParse's tests: it has no such rule.
+namespace bloodparse;
+
+/// Two columns with 24 rows each, a label and two numbers. The gutter is 12 points wide, and the gaps before the numbers
+/// 70 and 10. The rows of the right column are `step` apart, those of the left 12.
+priv fn twin_tables(step: f32) -> Vec<ProjectedTextItem> {
+    let items: Vec<ProjectedTextItem> = []
+    for (name, x, down) in [("left", 50.0f32, 12.0f32), ("right", 312.0, step)] {
+        for i in 0..24u64 {
+            let y = 100.0 + i.to_f32() * down
+            items.push(item_at("$name$i", x, y, 110.0, 10.0))
+            items.push(item_at("1,2$i", x + 180.0, y, 30.0, 10.0))
+            items.push(item_at("3,4$i", x + 220.0, y, 30.0, 10.0))
+        }
+    }
+    items
+}
+
+priv fn boxes_of(items: Vec<ProjectedTextItem>) -> Vec<Rect> { items.map { i => item_box(i.item) } }
+
+test "two columns with tables are parted, and each table's rows stay whole" {
+    let items = twin_tables(13.1)
+    let (x, crossing) = twin_gutter(boxes_of(items), 10.0).get()?
+    assert (x - 306.0).abs() < 2.0 && crossing == 0
+    let texts = std.text.join(read_order(items, 612.0, 792.0, []), "|")
+    for i in 1..24u64 {
+        assert texts.contains("left$i|1,2$i|3,4$i")
+        assert texts.contains("right$i|1,2$i|3,4$i")
+    }
+    assert texts.find("left23")? < texts.find("right0")?
+}
+
+test "the two sides of one table stay together" {
+    assert twin_gutter(boxes_of(twin_tables(12.0)), 10.0).is_none()
+    // also where one side stands a little lower than the other
+    let items = twin_tables(12.0)
+    for it in mut items { if it.item.x > 300.0 { it.item.y += 1.5 } }
+    assert twin_gutter(boxes_of(items), 10.0).is_none()
+}
+
+test "a title across both columns is counted, and columns of unequal width aren't twins" {
+    let items = twin_tables(13.1)
+    items.push(item_at("DEPARTMENT OF WORKS AND BRIDGES", 200.0, 80.0, 212.0, 10.0))
+    assert twin_gutter(boxes_of(items), 10.0).get()?.1 == 1
+    for it in mut items { if it.item.x > 300.0 { it.item.x += 40.0 } }
+    items.push(item_at("a note", 312.0, 60.0, 340.0, 10.0))
+    assert twin_gutter(boxes_of(items), 10.0).is_none()
+}
+
+test "few rows say too little" {
+    let few = twin_tables(13.1).filter { i => i.item.y < 230.0 }
+    assert twin_gutter(boxes_of(few), 10.0).is_none()
+}
+
+test "damaged boxes give no gutter" {
+    let items = twin_tables(13.1)
+    items[0].item.x = std.f32.INFINITY
+    assert twin_gutter(boxes_of(items), 10.0).is_none()
+    assert twin_gutter([], 10.0).is_none()
+}
+
+/// The same page as lines, one for each row of a column.
+priv fn twin_page() -> ParsedPage {
+    let lines: Vec<ProjectedLine> = []
+    for (name, x, down, path) in [("left", 50.0f32, 12.0f32, 0u16), ("right", 312.0, 13.1, 1)] {
+        for i in 0..24u64 {
+            let y = 100.0 + i.to_f32() * down
+            let line = if i == 0 { line_with_spans([("$name text of a paragraph that is above the table", x)], y, 10.0) } else {
+                line_with_spans([("$name row number $i", x), ("1,2${10 + i}", x + 182.0), ("3,4${10 + i}", x + 220.0)], y, 10.0)
+            }
+            lines.push(in_region(line, [path]))
+        }
+    }
+    page_of(lines)
+}
+
+test "the tables of two columns stay apart, each in its column" {
+    let blocks = default_blocks(twin_page())
+    assert table_blocks(blocks) == 2
+    let order: Vec<str> = []
+    for b in blocks {
+        match b.block {
+            .Table { rows, header } => order.push("table of ${table_rows(header.clone(), rows.clone())[1][0].text.split(" ")[0]}")
+            .Paragraph { text } => order.push(text.clone())
+            .Heading { text, .. } => order.push(text.clone())
+            _ => order.push("?")
+        }
+    }
+    assert order == ["left text of a paragraph that is above the table", "table of left", "right text of a paragraph that is above the table", "table of right"]
+}
+
+test "rows on both sides of the gutter aren't joined to one table" {
+    // the first columns of `sliced_numbers`, whose rows stand at the same heights
+    assert find_cross_region_table_merge(sliced_numbers()).is_some()
+    assert find_cross_region_table_merge(sliced_numbers(), .Some(PageGutter { x: 170.0, is_twin: true })).is_none()
+    // columns of prose may have a table above them that goes across both, whose numbers have no labels of their own
+    let gutter = Option.Some(PageGutter { x: 170.0, is_twin: false })
+    assert find_cross_region_table_merge(sliced_numbers(), gutter).is_some()
+    let named = sliced_numbers()
+    for l in mut named { if l.bbox.x > 170.0 { l.text = "boats and ${l.text}" } }
+    assert find_cross_region_table_merge(named).is_some()
+    assert find_cross_region_table_merge(named, gutter).is_none()
+}

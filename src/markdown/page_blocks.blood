@@ -205,10 +205,10 @@ priv struct JoinedRows { start: u64, end: u64, runs: Vec<TableRun> }
 
 /// Puts tables together that were cut between their columns. Answers the lines with their rows
 /// whole, and where these are.
-priv fn join_cut_tables(move lines: Vec<ProjectedLine>) -> (Vec<ProjectedLine>, Vec<JoinedRows>) {
+priv fn join_cut_tables(move lines: Vec<ProjectedLine>, gutter: Option<PageGutter>) -> (Vec<ProjectedLine>, Vec<JoinedRows>) {
     let joined: Vec<JoinedRows> = []
     for _ in 0..MAX_CROSS_REGION_MERGES {
-        let .Some(m) = find_cross_region_table_merge(lines) else { break }
+        let .Some(m) = find_cross_region_table_merge(lines, gutter) else { break }
         let start = m.start + m.before.len()
         let end = start + m.merged.len()
         let next = lines.slice(0, m.start)
@@ -306,6 +306,7 @@ pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec
     let words = if learned.used.is_empty() { settled_words(words_of_lines(all_words, kept), page_label(lines, page.page_width)) } else { page_words(lines, page.page_width) }
     let seen: Vec<SeenRegion> = []
     let parts = pages_of_words(words, page.page_width)
+    let gutter = parts[0].gutter
     let (found, before) = number_tables_of(page, lines, parts, rules, options.image_mode, mut seen)
     let tables = std.mem.take(mut learned.found)
     let known_footers = footers.len()
@@ -322,11 +323,14 @@ pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec
         rules.segs = without_underlines_in(rules.segs, found.map { t => t.block.bbox ?? Rect {} })
         // with other rules, a region may read otherwise
         if rules.segs.raw_hs.len() != drawn_before { seen.clear() }
-        for t in found { tables.push(Interruption { y: t.top, is_table: true, block: t.block.clone() }) }
+        for t in found {
+            let in_column = parts[0].is_half && t.block.bbox is .Some(b) && b.width < 0.55 * page.page_width
+            tables.push(Interruption { y: t.top, is_table: true, block: t.block.clone(), in_column, column_first: gutter is .Some(g) && g.is_twin })
+        }
     }
     // without other tables, that would give the same again
     let is_known = found.is_empty() && tables.is_empty()
-    let out = if is_known && before is .Some(b) { b } else { classify_lines(lines, page, rules, options.image_mode, tables, mut seen) }
+    let out = if is_known && before is .Some(b) { b } else { classify_lines(lines, page, rules, options.image_mode, gutter, tables, mut seen) }
     if !found.is_empty() {
         out = without_emptied_rows(out, found)
         // a line drawn between the page and its number
@@ -339,6 +343,7 @@ pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec
 /// The tables of numbers on the page that the other ways to find tables miss or read worse, and the page's blocks without
 /// them, if these were needed to tell. `parts` are the page or its halves, with the words of the lines, which the tables count. The regions read for it go to `seen`.
 priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, parts: Vec<NumberPage>, rules: PageRules, image_mode: ImageMode, mut seen: Vec<SeenRegion>) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
+    let gutter = parts[0].gutter
     let found: Vec<NumberTable> = []
     if may_have_columns(lines) {
         for part in parts {
@@ -355,7 +360,7 @@ priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, parts: Vec
     for g in grids { for w in g.words { closed.insert(w) } }
     grids.append_move(ruled_row_tables(rules.segs.raw_hs, rules.segs.raw_vs, parts[0].words).filter { t => !(t.words.any { w => closed.contains(w) }) })
     if found.is_empty() && other.is_empty() && grids.is_empty() { return ([], .None) }
-    let blocks = classify_lines(lines.clone(), page, rules, image_mode, [], mut seen)
+    let blocks = classify_lines(lines.clone(), page, rules, image_mode, gutter, [], mut seen)
     // a closed grid says where its table's cells are, so no other table takes text from it
     if !grids.is_empty() {
         let (new, taken) = sorted_grids(grids, blocks, found, other)
@@ -383,6 +388,24 @@ priv fn is_next_to(a: NumberTable, b: NumberTable) -> bool {
     a.block.bbox is .Some(p) && b.block.bbox is .Some(q) && p.x < q.x + q.width && q.x < p.x + p.width && p.y < q.y + q.height + 18.0 && q.y < p.y + p.height + 18.0
 }
 
+/// A table in one of the page's columns, and whether it has been written.
+priv struct ColumnTable { block: PositionedBlock, y: f32, column_first: bool, placed: bool = false }
+
+@derive(Copy)
+priv enum TablePlaceInOrder { Before, Within, Later }
+
+/// Where the table is read when the next lines are `lines`: a column's tables come between its own lines, and
+/// before the column to its right.
+priv fn ColumnTable.place_at(t: ColumnTable, lines: LineLeaf) -> TablePlaceInOrder {
+    let .Some(b) = t.block.bbox else { return .Before }
+    if t.placed { return .Later }
+    let shared = lines.x1.min(b.x + b.width) - lines.x0.max(b.x)
+    if shared > 0.5 * (lines.x1 - lines.x0).min(b.width) {
+        return if t.y < lines.y0 { .Before } else if t.y <= lines.y1 { .Within } else { .Later }
+    }
+    if lines.x0 >= b.x + 0.5 * b.width && (t.column_first || lines.y1 > t.y) { .Before } else { .Later }
+}
+
 /// A region with nothing between its lines, and what it was read as.
 priv struct SeenRegion { lines: Vec<ProjectedLine>, blocks: Vec<PositionedBlock> }
 
@@ -408,19 +431,21 @@ priv fn seen_as(seen: Vec<SeenRegion>, lines: Vec<ProjectedLine>) -> Option<u64>
 }
 
 /// The blocks of the lines, with `tables` among them. Regions in `seen` were read before with the same rules, and the others are added.
-priv fn classify_lines(move lines: Vec<ProjectedLine>, page: ParsedPage, rules: PageRules, image_mode: ImageMode, move given: Vec<Interruption>, mut seen: Vec<SeenRegion>) -> Vec<PositionedBlock> {
+priv fn classify_lines(move lines: Vec<ProjectedLine>, page: ParsedPage, rules: PageRules, image_mode: ImageMode, gutter: Option<PageGutter>, move given: Vec<Interruption>, mut seen: Vec<SeenRegion>) -> Vec<PositionedBlock> {
     let global = tables_across_regions(lines, page, rules.segs)
     lines = without_lines(lines, global.used)
     let tables = std.mem.take(mut global.found)
     tables.append_move(given)
     let joined: Vec<JoinedRows> = []
     if !rules.is_toc {
-        let (whole, found) = join_cut_tables(lines)
+        let (whole, found) = join_cut_tables(lines, gutter)
         lines = whole
         joined = found
     }
 
     let interruptions = page_interruptions(page, rules.drawn, image_mode, tables)
+    let of_columns = interruptions.filter { t => t.in_column }.map { t => ColumnTable { block: t.block.clone(), y: t.y, column_first: t.column_first } }
+    interruptions.retain { t => !t.in_column }
     let next: u64 = 0
     let blocks: Vec<PositionedBlock> = []
     // where the blocks of each region start
@@ -439,10 +464,22 @@ priv fn classify_lines(move lines: Vec<ProjectedLine>, page: ParsedPage, rules: 
             next += 1
         }
         let own: Vec<Interruption> = []
+        if !of_columns.is_empty() {
+            let part = leaf_of(own_lines, Vec.from_fn(own_lines.len()) { k => k }, 0, 0)
+            for t in mut of_columns {
+                match t.place_at(part) {
+                    .Before => blocks.push(t.block.clone())
+                    .Within => own.push(Interruption { y: t.y, is_table: true, block: t.block.clone() })
+                    .Later => continue
+                }
+                t.placed = true
+            }
+        }
         while next < interruptions.len() && interruptions[next].y <= bottom {
             own.push(Interruption { y: interruptions[next].y, is_table: interruptions[next].is_table, block: interruptions[next].block.clone() })
             next += 1
         }
+        own.sort_by { a, b => total_cmp(a.y, b.y) }
         let known: Option<Vec<TableRun>> = .None
         for j in joined {
             if j.start == from && j.end == to { known = .Some(j.runs.clone()) }
@@ -461,6 +498,7 @@ priv fn classify_lines(move lines: Vec<ProjectedLine>, page: ParsedPage, rules: 
         blocks.push(interruptions[next].block.clone())
         next += 1
     }
+    for t in of_columns { if !t.placed { blocks.push(t.block.clone()) } }
 
     let out: Vec<PositionedBlock> = []
     for pb in move stitch_regions(blocks, starts) {

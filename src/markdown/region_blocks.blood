@@ -5,7 +5,15 @@ namespace bloodparse;
 
 /// A block that stands at a height on the page and breaks the text there: a rule, a figure, or a
 /// table (or its caption) whose rows came from several regions.
-pub struct Interruption { y: f32, is_table: bool, block: PositionedBlock }
+pub struct Interruption {
+    y: f32
+    is_table: bool
+    block: PositionedBlock
+    /// It stands in one of the page's columns, so its height alone doesn't tell where it is read.
+    in_column: bool = false
+    /// All of that column is read before the one beside it.
+    column_first: bool = false
+}
 
 /// What a page's lines are read by.
 pub struct PageRules {
@@ -27,9 +35,13 @@ const TABLE_HEADROOM_ROWS: f32 = 4.0
 /// The most lines that the title of one bookmark is looked for in.
 const MAX_OUTLINE_HEADING_LINES: u64 = 8
 
-/// The heading that the next line may go on with. `outline` is the bookmark it matched.
-@derive(Copy)
-priv struct HeadingRun { level: u8, last_line: u64, outline: Option<u64> }
+/// How much of the width is free after the last line of a heading that a paragraph follows without a space.
+const REOPENED_SHORT_LINE: f32 = 0.4
+
+/// The heading that the next line may go on with, and its lines. `outline` is the bookmark it matched.
+priv struct HeadingRun { level: u8, lines: Vec<u64>, outline: Option<u64> }
+
+priv fn HeadingRun.last_line(h: HeadingRun) -> u64 { h.lines[h.lines.len() - 1] }
 
 /// The lines of a bookmark's whole title.
 @derive(Copy)
@@ -350,25 +362,28 @@ priv fn flow_of(lines: Vec<ProjectedLine>, runs: Vec<TableRun>, move interruptio
         // not look like text.
         let goes_on = false
         if heading is .Some(h) {
-            goes_on = flow.paragraph.is_none() && flow.ends_in_heading(h.level) && continues_heading(lines[h.last_line], line)
+            goes_on = flow.paragraph.is_none() && flow.ends_in_heading(h.level) && continues_heading(lines[h.last_line()], line)
             if level is .Some(l) {
                 goes_on = goes_on && l == h.level && !starts_other_title(rules.outline, h.outline, bookmark, text)
             } else {
                 goes_on = goes_on && parse_list_marker(text).is_none() && !text.contains(". ")
             }
             if goes_on && flow.extend_heading(line) {
-                heading = .Some(HeadingRun { level: h.level, last_line: i, outline: h.outline })
+                let own = h.lines.clone()
+                own.push(i)
+                heading = .Some(HeadingRun { level: h.level, lines: own, outline: h.outline })
                 continue
             }
-            if goes_on && level.is_some() {
-                // So long a heading was a note in slightly larger type.
-                reopen_heading(mut flow, h.last_line)
+            if goes_on && (level.is_some() || h.outline.is_none() && starts_lowercase(text)) {
+                // So long a heading was a note in slightly larger type, or a bold paragraph, where LiteParse makes a heading
+                // of its first lines and drops their links.
+                reopen_heading(mut flow, lines, h)
                 heading = .None
             }
         }
         if level is .Some(l) && !goes_on {
             flow.push_heading(line, l)
-            heading = .Some(HeadingRun { level: l, last_line: i, outline: bookmark })
+            heading = .Some(HeadingRun { level: l, lines: [i], outline: bookmark })
             continue
         }
 
@@ -377,6 +392,7 @@ priv fn flow_of(lines: Vec<ProjectedLine>, runs: Vec<TableRun>, move interruptio
         if marker is .Some(m) {
             if m.ordered && !is_entry && looks_like_numbered_bold_heading(lines, i, flow.line_above(), m.rest) {
                 flow.push_heading(line, bold_level)
+                heading = .None
                 continue
             }
             push_list_item(mut flow, line, i, m)
@@ -388,7 +404,7 @@ priv fn flow_of(lines: Vec<ProjectedLine>, runs: Vec<TableRun>, move interruptio
         }
         if !is_entry && looks_like_bold_heading(lines, i, flow.line_above()) && !(learned is .Some(m) && m.is_none()) {
             flow.push_heading(line, bold_level)
-            heading = .Some(HeadingRun { level: bold_level, last_line: i, outline: .None })
+            heading = .Some(HeadingRun { level: bold_level, lines: [i], outline: .None })
             continue
         }
         if !(flow.paragraph is .Some(p) && !is_meant_break(lines, p.last, i)
@@ -412,12 +428,25 @@ priv fn starts_other_title(outline: Vec<OutlineTarget>, heading: Option<u64>, li
     heading is .Some(a) && line is .Some(b) && a != b && normalize_outline_text(text) == normalize_outline_text(outline[b].title)
 }
 
-/// Turns the last block, a heading, into the open paragraph.
-priv fn reopen_heading(mut f: Flow, last_line: u64) {
-    let last = f.blocks.len() - 1
-    let .Heading { text, .. } = f.blocks[last].block else { return }
-    let p = ParaAccum { raw: text.clone(), inline: text.clone(), last: last_line, bbox: f.blocks[last].bbox, item_indices: f.blocks[last].text_item_indices.clone() }
-    f.blocks.truncate(last)
+/// Turns the last block, heading `h`, into the open paragraph. Its first lines stay a heading where one ends early and the
+/// next starts a sentence.
+priv fn reopen_heading(mut f: Flow, lines: Vec<ProjectedLine>, h: HeadingRun) {
+    f.blocks.truncate(f.blocks.len() - 1)
+    let right: f32 = 0.0
+    for i in h.lines { right = right.max(lines[i].bbox.x + lines[i].bbox.width) }
+    let from: u64 = 0
+    for k in 1..h.lines.len() {
+        let above = lines[h.lines[k - 1]].bbox
+        if right - above.x - above.width > REOPENED_SHORT_LINE * (right - above.x) && is_ascii_upper(first_char(trim_both(lines[h.lines[k]].text))) {
+            from = k
+            break
+        }
+    }
+    // labels, as below a signature, are no heading
+    for k in 0..from { if lines[h.lines[k]].text.contains(":") { from = 0 } }
+    for k in 0..from { if k == 0 { f.push_heading(lines[h.lines[0]], h.level) } else { f.extend_heading(lines[h.lines[k]]) } }
+    let p = ParaAccum { last: h.last_line() }
+    for k in from..h.lines.len() { append_to_paragraph(mut p, lines, h.lines[k]) }
     f.paragraph = .Some(p)
 }
 

@@ -218,10 +218,27 @@ priv fn dedup_edges(mut edges: Vec<f32>, tol: f32) {
     edges = out
 }
 
+/// From where to where each run of text between `top` and `bottom` goes across the page.
+priv fn spans_across(lines: Vec<ProjectedLine>, top: f32, bottom: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for l in lines {
+        for s in l.spans {
+            let y = s.y + s.height * 0.5
+            if y > top && y < bottom && !is_blank(s.text) { out.push((s.x, s.x + s.width)) }
+        }
+    }
+    out
+}
+
+/// The least edges of a table, and the least runs that start in the left half of a gutter, for an edge at its left.
+const GUTTER_MIN_EDGES: u64 = 4
+const GUTTER_MIN_STARTS: u64 = 8
+
 /// Closes the narrow columns between the borders of neighbouring cells. No run of text has its
 /// middle in one, and it is less than half as wide as a usual column with text. An empty column
-/// to write in is as wide as the others.
-priv fn collapse_gutters(mut xs: Vec<f32>, centres: Vec<f32>) {
+/// to write in is as wide as the others. One edge stays, in the middle, or at the left if several of `runs` start right after
+/// that and none crosses it. LiteParse always takes the middle, and cuts "0°C to 70°C" in two.
+priv fn collapse_gutters(mut xs: Vec<f32>, centres: Vec<f32>, runs: Vec<(f32, f32)>) {
     while xs.len() > 3 {
         let widths = steps_of(xs)
         let is_used = Vec.from_fn(widths.len()) { i => centres.any { c => c >= xs[i] && c < xs[i + 1] } }
@@ -239,8 +256,12 @@ priv fn collapse_gutters(mut xs: Vec<f32>, centres: Vec<f32>) {
         let .Some(k) = narrowest else { return }
         let left = xs[k]
         let right = xs[k + 1]
+        let edge = (left + right) * 0.5
+        // a frame around text has few columns, and its text starts beside a border too
+        if xs.len() > GUTTER_MIN_EDGES && !(runs.any { r => r.0 < left - 0.5 && r.1 > edge })
+            && (runs.count { r => r.0 < edge && r.1 > edge }) >= GUTTER_MIN_STARTS { edge = left }
         xs = Vec.from_fn(xs.len() - 1) { i =>
-            if i < k { xs[i] } else if i == k { (left + right) * 0.5 } else { xs[i + 1] }
+            if i < k { xs[i] } else if i == k { edge } else { xs[i + 1] }
         }
     }
 }

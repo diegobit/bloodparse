@@ -55,6 +55,8 @@ pub enum CutSource {
     Signatures
     /// Two panels of a slide side by side (`find_panel_cut`).
     Panels
+    /// Two columns with tables of their own (`find_twin_cut`).
+    Twins
 }
 
 @derive(Copy)
@@ -466,6 +468,7 @@ priv fn cut_candidates(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, sorte
     let cuts: Vec<Cut> = []
     if find_signature_cut(items, texts, sorted, median_h) is .Some(c) { cuts.push(c) }
     if is_slide && !inherited_tabular && find_panel_cut(found, idxs.len(), bbox, median_h, obstacles) is .Some(c) { cuts.push(c) }
+    if !is_slide && find_twin_cut(items, texts, idxs, bbox, median_h, obstacles) is .Some(c) { cuts.push(c) }
     if find_banner_cut(items, idxs, bbox, median_h) is .Some(c) { cuts.push(c) }
     let h = find_valley_cut(items, texts, idxs, bbox, .Horizontal, median_h, obstacles)
     let v = find_valley_cut(items, texts, idxs, bbox, .Vertical, median_h, obstacles)
@@ -503,7 +506,7 @@ priv fn cut_candidates(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, sorte
     cuts
 }
 
-/// `keep_columns` tells that signature blocks were cut off from the region. What is left may be a table, which only
+/// `keep_columns` tells that signature blocks were cut off from the region, or that it is one of two columns with tables. What is left may be a table, which only
 /// now has room for a cut between its columns. `by_y` has the items as `sorted_by_y_x` does, and `idxs` in the order in
 /// which a leaf gets them.
 priv fn cut_region(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, move idxs: Vec<u64>, move by_y: Vec<u64>, bbox: Rect, depth: u32, inherited_tabular: bool, keep_columns: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool) -> Region {
@@ -539,7 +542,8 @@ priv fn cut_region(items: Vec<ProjectedTextItem>, texts: Vec<CutText>, move idxs
             children.push(leaf_region(second_box, after))
         } else {
             let inherits = tabular && cut.axis == .Horizontal && cut.source != .Panels && cut.source != .Signatures
-            let keep = keep_columns || (cut.source == .Signatures && cut.axis == .Horizontal && !has_columns)
+            // columns that hold tables aren't cut between the cells of these
+            let keep = keep_columns || cut.source == .Twins || (cut.source == .Signatures && cut.axis == .Horizontal && !has_columns)
             children.push(cut_region(items, texts, before, first_by_y, first_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
             children.push(cut_region(items, texts, after, second_by_y, second_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
         }

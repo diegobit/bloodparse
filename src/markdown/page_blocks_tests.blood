@@ -386,6 +386,42 @@ test "a heading's box has the lines of the heading" {
     assert note[0].bbox is .Some(b) && b.y == 50.0 && b.y + b.height == 96.0
 }
 
+/// A page with `texts` in bold, one line below the other, above plain text.
+priv fn bold_opening(texts: [str]) -> ParsedPage {
+    let lines = Vec.from_fn(texts.len()) { i => styled_line([(texts[i].clone(), 50.0, "Arial-Bold")], 100.0 + i.to_f32() * 12.0, 10.0) }
+    for l in mut lines { l.all_bold = true }
+    for i in 0..10u64 { lines.push(styled_line([("plain body text keeps the size map honest and is dominant on this page of text", 50.0, "Arial")], 300.0 + i.to_f32() * 12.0, 10.0)) }
+    page_of(lines)
+}
+
+/// Not from LiteParse's tests: there the first lines are a heading, without their link, and the rest is a paragraph.
+test "a bold paragraph isn't cut into a heading and the rest" {
+    let texts = ["Applications may be sent to the office until the last", "day of the month in which the notice was given to all of", "the people who are named in the first part of that notice"]
+    let page = bold_opening(texts)
+    page.projected_lines[0].spans[0].link = .Some("https://example.org/a")
+    let blocks = default_blocks(page)
+    let .Paragraph { text } = blocks[0].block else { assert false; return }
+    assert text.contains("](https://example.org/a)") && text.contains("**") && text.contains("named in the first part")
+}
+
+test "a heading right above a bold paragraph stays one" {
+    let texts = ["Where to apply", "Applications may be sent to the office until the last", "day of the month in which the notice was given to all of", "the people who are named in the first part of that notice"]
+    let blocks = default_blocks(bold_opening(texts))
+    assert blocks[0].block is .Heading { text, .. } && text == "Where to apply"
+    assert blocks[1].block is .Paragraph { text } && text.contains("Applications may") && text.contains("named in the first part")
+    // but not a label
+    texts[0] = "Name: A. Author"
+    assert default_blocks(bold_opening(texts))[0].block is .Paragraph { text } && text.contains("A. Author") && text.contains("named in the first part")
+}
+
+test "a numbered bold heading isn't replaced by the one before it" {
+    let texts = ["Require the developer of the system, system component, or system service to:", "(a) Produce, as an integral part of the process, a formal policy model", "describing the elements of the policy that is to be enforced in all parts of the system;", "(b) Document each exception; and", "(c) Review and remove exceptions."]
+    let blocks = default_blocks(bold_opening(texts))
+    let all = ""
+    for b in blocks { if b.block is .Heading { text, .. } { all.push("$text|") } else if b.block is .Paragraph { text } { all.push("$text|") } else if b.block is .ListItem { text, .. } { all.push("$text|") } }
+    assert times_in(all, "Require the developer") == 1 && times_in(all, "Produce, as an integral") == 1 && times_in(all, "describing the elements") == 1
+}
+
 test "a line that no cell of a drawn table took keeps its item" {
     let ys: [f32] = [100.0, 130.0, 160.0, 190.0, 220.0]
     let rows = [["Part", "Qty", "Price"], ["Bolt", "2,000", "$$1.20"], ["Nut", "3,000", "$$0.80"], ["Washer", "1,500", "$$0.40"]]
@@ -524,9 +560,9 @@ test "a region is read again only if it changed or something came between its li
     let page = page_of(lines.clone())
     let rules = PageRules { segs: extract_rule_segments([]), sizes: [], outline: [], is_toc: false, is_turned: false, drawn: [] }
     let seen: Vec<SeenRegion> = []
-    let texts = classify_lines(lines.clone(), page, rules, .Off, [], mut seen).map { b => paragraph_or_none(b.block) }
+    let texts = classify_lines(lines.clone(), page, rules, .Off, .None, [], mut seen).map { b => paragraph_or_none(b.block) }
     assert texts.len() == 2 && seen.len() == 2
-    assert classify_lines(lines.clone(), page, rules, .Off, [], mut seen).map { b => paragraph_or_none(b.block) } == texts && seen.len() == 2
+    assert classify_lines(lines.clone(), page, rules, .Off, .None, [], mut seen).map { b => paragraph_or_none(b.block) } == texts && seen.len() == 2
     // a line that lost a word, or only its place, and one line fewer
     let shorter = lines.clone()
     shorter[1].text = "and its second"
@@ -535,12 +571,12 @@ test "a region is read again only if it changed or something came between its li
     for changed in [shorter, moved, lines[1..].to_vec()] {
         assert seen_as(seen, changed).is_none()
         let own = [SeenRegion { lines: seen[0].lines.clone(), blocks: seen[0].blocks.clone() }, SeenRegion { lines: seen[1].lines.clone(), blocks: seen[1].blocks.clone() }].to_vec()
-        let _ = classify_lines(changed.clone(), page, rules, .Off, [], mut own)
+        let _ = classify_lines(changed.clone(), page, rules, .Off, .None, [], mut own)
         assert own.len() == 3
     }
     // a table between the lines
     let table = Interruption { y: 106.0, is_table: true, block: PositionedBlock { block: .Table { header: .None, rows: [[Cell { text: "x" }]] }, bbox: .None } }
-    let parted = classify_lines(lines[0..3].to_vec(), page, rules, .Off, [table], mut seen)
+    let parted = classify_lines(lines[0..3].to_vec(), page, rules, .Off, .None, [table], mut seen)
     assert (parted.any { b => b.block is .Table { .. } }) && seen.len() == 2
 }
 

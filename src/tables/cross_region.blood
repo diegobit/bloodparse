@@ -476,13 +476,17 @@ priv fn line_range(leaves: Vec<LineLeaf>) -> (u64, u64) {
     (lo, hi)
 }
 
-/// The first table to put together again. The page may have more, so ask again with it in place.
-pub fn find_cross_region_table_merge(lines: Vec<ProjectedLine>) -> Option<CrossRegionMerge> {
+/// The first table to put together again. The page may have more, so ask again with it in place. No table crosses the
+/// page's `gutter` if both columns have rows of their own, or both parts have labels: LiteParse joins the rows of tables
+/// on both sides.
+pub fn find_cross_region_table_merge(lines: Vec<ProjectedLine>, gutter: Option<PageGutter> = .None) -> Option<CrossRegionMerge> {
     let leaves = build_leaves(lines)
     // several pairs may stand for the same regions, which make no table however often they are asked
     let tried: Vec<Vec<(u64, bool)>> = []
     for i in 0..leaves.len() {
         for j in i + 1..leaves.len() {
+            if gutter is .Some(g) && (middle_x(leaves[i]) < g.x) != (middle_x(leaves[j]) < g.x)
+                && (g.is_twin || (has_labels(lines, leaves[i]) && has_labels(lines, leaves[j]))) { continue }
             if as_sides(leaves[i], leaves[j], lines) is .Some(sides) && merge_sides(lines, leaves, sides.0, sides.1, mut tried) is .Some(m)
                 && !(m.runs.any { r => is_columns_of_prose(r.block) }) {
                 return .Some(m)
@@ -490,6 +494,13 @@ pub fn find_cross_region_table_merge(lines: Vec<ProjectedLine>) -> Option<CrossR
         }
     }
     .None
+}
+
+/// Whether at least half of a region's lines have words, so that they aren't only the numbers of rows named elsewhere.
+priv fn has_labels(lines: Vec<ProjectedLine>, leaf: LineLeaf) -> bool {
+    let named: u64 = 0
+    for i in leaf.start..leaf.end { if (words_of(lines[i].text).any { w => has_more_letters(w) }) { named += 1 } }
+    named * 2 >= leaf.end - leaf.start
 }
 
 /// The table that the regions of a pair make together. `tried` has the regions of the pairs before, each by its first line and
@@ -522,7 +533,9 @@ priv fn merge_sides(lines: Vec<ProjectedLine>, leaves: Vec<LineLeaf>, left: Line
         return .None
     }
 
-    let tolerance = CR_ROW_TOLERANCE * (upper_median(set.map { s => lines[s.line].bbox.height }) ?? 0.0).max(1.0)
+    let height = (upper_median(set.map { s => lines[s.line].bbox.height }) ?? 0.0).max(1.0)
+    if have_rows_of_their_own(on_left.map { i => line_bottom(lines[i]) }, on_right.map { i => line_bottom(lines[i]) }, height) { return .None }
+    let tolerance = CR_ROW_TOLERANCE * height
     let clusters = cluster_rows(lines, set, tolerance)
     let aligned = clusters.count { c => c.is_aligned() }
     let fewer = std.num.min(on_left.len(), on_right.len())

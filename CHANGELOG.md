@@ -52,6 +52,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Cells of tables keep their links in Markdown, and charts are written as text instead of as tables
 - Columns of text are read one after the other more often, where LiteParse mixes their sentences: beside figures, under titles, on
   drawn backgrounds and on slides. Signature blocks side by side come one signer after the other
+- Two columns that each hold tables, as in budgets, are read one after the other, and their rows no longer end up in one table
+- A bold paragraph is no longer cut into a heading and the rest, which lost the links in its first lines
 - Letters that LiteParse loses or mixes up are read: accents drawn as signs of their own, Hindi, Thai, Bengali and pointed Arabic
   as browsers print them, small capitals, old-style figures, Greek of the Symbol and Mathematical Pi fonts, and files saved again
   by Preview on a Mac. The line beside a large first letter is no longer lost
