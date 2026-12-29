@@ -159,16 +159,19 @@ priv fn read_words(data_dir: str, languages: str, image: OcrPixels, dpi: f32, wo
     if Tesseract.recognize(t, 0, std.num.min(workers, 1000u64).to_i32()) != 0 { fail OcrFailure { message: "OCR operation failed" } }
     let .Some(words) = Tesseract.words(t) else { fail OcrFailure { message: "Null pointer error" } }
     defer Tesseract.close_words(words)
-    let out: Vec<OcrResult> = []
+    let out: Vec<InkWord> = []
     while true {
         if word_at(words) is .Some(w) { out.push(w) }
         if Tesseract.next(words, RIL_WORD) == 0 { break }
     }
-    out
+    even_out_lines(move out)
 }
 
+/// A word with the box of its ink, and the two ends of the line that the words of its line stand on: x, y, x, y.
+priv struct InkWord { result: OcrResult, baseline: [i32; 4] }
+
 /// The word where `words` stands, or `.None` if there is none that is sure enough.
-priv fn word_at(words: TessWordsH) -> Option<OcrResult> needs { Tesseract } {
+priv fn word_at(words: TessWordsH) -> Option<InkWord> needs { Tesseract } {
     let .Some(raw) = Tesseract.text(words, RIL_WORD) else { return .None }
     let read: Option<str> = try raw.to_str()
     Tesseract.free_text(raw)
@@ -177,5 +180,72 @@ priv fn word_at(words: TessWordsH) -> Option<OcrResult> needs { Tesseract } {
     if Tesseract.bounds(words, RIL_WORD, mut left, mut top, mut right, mut bottom) == 0 { return .None }
     let confidence = Tesseract.confidence(words, RIL_WORD) / 100.0
     if !(confidence > MIN_CONFIDENCE) || is_blank(text) { return .None }
-    .Some(OcrResult { text, bbox: [left.to_f32(), top.to_f32(), right.to_f32(), bottom.to_f32()], confidence })
+    let (x1, y1, x2, y2) = (0i32, 0i32, 0i32, 0i32)
+    if Tesseract.baseline(words, RIL_LINE, mut x1, mut y1, mut x2, mut y2) == 0 { x2 = x1 }
+    let result = OcrResult { text, bbox: [left.to_f32(), top.to_f32(), right.to_f32(), bottom.to_f32()], confidence }
+    .Some(InkWord { result, baseline: [x1, y1, x2, y2] })
+}
+
+/// A line that rises or falls more than this for each pixel to the right is left as it was read.
+priv const STEEPEST_LINE: f32 = 0.2
+/// Words that reach higher above the baseline than this many times the middle one of their line don't count, nor do
+/// those that reach lower than `MOST_BELOW` of it: a drawing or a large first letter would stretch the whole line.
+priv const MOST_ABOVE: f32 = 1.6
+priv const MOST_BELOW: f32 = 0.5
+
+/// Gives the words of each line the same height above and below what they stand on. Tesseract's boxes fit the ink, so
+/// "seasons" has a lower top than "The" beside it and "camp" a lower bottom, and layout would take them for words of
+/// other lines. No box gets smaller. LiteParse keeps the boxes of the ink.
+priv fn even_out_lines(move words: Vec<InkWord>) -> Vec<OcrResult> {
+    let start: u64 = 0
+    while start < words.len() {
+        let end = start + 1
+        while end < words.len() && words[end].baseline == words[start].baseline { end += 1 }
+        even_out(mut words, start, end)
+        for i in start..end { words[i].result.line = .Some(start) }
+        start = end
+    }
+    let out: Vec<OcrResult> = []
+    for w in words { out.push(w.result.clone()) }
+    out
+}
+
+/// The same for one line, the words from `start` up to `end`.
+priv fn even_out(mut words: Vec<InkWord>, start: u64, end: u64) {
+    let line = words[start].baseline
+    let (x1, y1) = (line[0].to_f32(), line[1].to_f32())
+    let (dx, dy) = (line[2].to_f32() - x1, line[3].to_f32() - y1)
+    if dx <= 0.0 || dy.abs() > dx * STEEPEST_LINE { return }
+    let above: Vec<f32> = []
+    let below: Vec<f32> = []
+    let bases: Vec<f32> = []
+    for i in start..end {
+        let b = words[i].result.bbox
+        let base = y1 + dy / dx * ((b[0] + b[2]) / 2.0 - x1)
+        above.push(base - b[1])
+        below.push(b[3] - base)
+        bases.push(base)
+    }
+    let sorted = above.clone()
+    sorted.sort_by { a, b => total_cmp(a, b) }
+    let middle = sorted[sorted.len() / 2]
+    let (up, down) = (highest_up_to(above, middle * MOST_ABOVE), highest_up_to(below, middle * MOST_BELOW))
+    for i in start..end {
+        let b = words[i].result.bbox
+        let base = bases[i - start]
+        words[i].result.bbox[1] = std.num.max(std.num.min(b[1], (base - up).round()), 0.0)
+        words[i].result.bbox[3] = std.num.max(b[3], (base + down).round())
+        // the corners tell the slant of the page, so that it can be set straight
+        let (top, bottom) = (base - std.num.max(up, above[i - start]), base + std.num.max(down, below[i - start]))
+        let rise = dy / dx * (b[2] - b[0]) / 2.0
+        words[i].result.polygon = .Some([[b[0], top - rise], [b[2], top + rise], [b[2], bottom + rise], [b[0], bottom - rise]])
+        words[i].result.rotation = .Some(0.0)
+    }
+}
+
+/// The highest of `values` that is no higher than `most`, or 0.
+priv fn highest_up_to(values: [f32], most: f32) -> f32 {
+    let highest: f32 = 0.0
+    for v in values { if v <= most && v > highest { highest = v } }
+    highest
 }

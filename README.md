@@ -113,7 +113,8 @@ checked against them.
 
 - **510 real contracts, 9,348 pages.** Text, JSON and Markdown equalled LiteParse's on every one.
 - **Then better, on purpose.** Two faults that those contracts showed in both programs are fixed here since, along with other
-  bugs of LiteParse. Tables of numbers are read by a step of our own, which keeps rows apart that LiteParse puts in one cell.
+  bugs of LiteParse. Tables of numbers are read by a step of our own, which keeps rows apart that LiteParse puts in one cell,
+  and columns of text are mixed less often.
   [DIFFERENCES.md](DIFFERENCES.md) lists each one, and [docs/accuracy.md](docs/accuracy.md) has the scores.
 - **Not all there yet.** Some small differences are left.
   [ROADMAP.md](ROADMAP.md#small-differences-from-liteparse-that-are-left) has them.

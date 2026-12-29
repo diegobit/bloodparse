@@ -34,6 +34,11 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Markdown and text of a Word, Excel or PowerPoint file come from the file itself, not from a PDF of it
 - Tables of numbers keep their rows and columns in Markdown more often, where LiteParse puts several rows in one cell or finds no
   table
+- Columns of text are read one after the other more often, where LiteParse mixes their sentences: beside figures, under titles, on
+  drawn backgrounds and on slides. Signature blocks side by side come one signer after the other
+- The hidden text of a scan is kept if it looks as good as what OCR reads, says the same, and none
+  of it is blacked out or covered in the picture
+- Fewer paragraphs, footnotes and last lines of references are taken for running headers and footers and lost
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
 
 ### Speed

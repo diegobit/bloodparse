@@ -25,6 +25,9 @@ class Style(unittest.TestCase):
             self.same("sequence", answer, text)
             self.assertEqual(letters(answer), letters(text))
 
+    def test_apostrophes_that_count_as_letters(self):
+        self.assertEqual(letters("the stateʼs law"), letters("the state's law"))
+
     def test_words_split_at_a_line_end(self):
         self.same("text", "more information here", "more infor-\nmation here")
         self.same("text", "more infor-\nmation here", "more information here")

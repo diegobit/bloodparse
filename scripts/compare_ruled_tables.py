@@ -7,11 +7,17 @@ Usage: scripts/compare_ruled_tables.py [-v] [DUMPS [PDF...]]
 DUMPS holds one NAME.json per PDF from LiteParse itself (see scripts/dump_ruled_tables.rs), or
 NAME.json.gz, and defaults to fixtures/ruled_tables. PDFs default to those in fixtures/pdf and
 fixtures/ruled_tables. -v shows the first differences of each document.
+
+Where the output differs on purpose (DIFFERENCES.md), fixtures/fixed/ruled_tables has the file that ./bp must match instead.
+To save those from ./bp, by the name of the PDF: compare_ruled_tables.py --save-fixed NAME...
 """
 import concurrent.futures, gzip, json, os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 args = sys.argv[1:]
+save_fixed = args[1:] if args[:1] == ["--save-fixed"] else []
+if save_fixed: args = []
+FIXED = ROOT / "fixtures/fixed/ruled_tables"
 verbose = "-v" in args
 paths = [pathlib.Path(a) for a in args if not a.startswith("-")]
 dumps = paths[0] if paths else ROOT / "fixtures/ruled_tables"
@@ -45,9 +51,14 @@ def diffs(want, got, path=""):
 
 
 def check(pdf):
-    want = [json.loads(l) for l in read(pdf.stem).split("\n") if l]
+    ours = FIXED / f"{pdf.stem}.json.gz"
     run = subprocess.run([ROOT / "bp", "dump", pdf, "--ruled-tables"], capture_output=True, text=True, env=env)
     got = [json.loads(l) for l in run.stdout.split("\n") if l]
+    if pdf.stem in save_fixed:
+        ours.parent.mkdir(parents=True, exist_ok=True)
+        ours.write_bytes(gzip.compress(run.stdout.encode(), 9, mtime=0))
+    text = gzip.decompress(ours.read_bytes()).decode() if not paths and ours.exists() else read(pdf.stem)
+    want = [json.loads(l) for l in text.split("\n") if l]
     notes = []
     if run.returncode or len(want) != len(got):
         notes.append(f"exit {run.returncode}, {len(got)} of {len(want)} pages {run.stderr[-200:]}")

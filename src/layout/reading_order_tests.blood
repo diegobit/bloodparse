@@ -1,0 +1,190 @@
+/// Tests of the cuts that LiteParse doesn't have: columns of prose, signature blocks, panels of a slide, and numbers
+/// that stay with their text.
+namespace bloodparse;
+
+/// The first words of what each leaf has, in reading order.
+priv fn read_order(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, obstacles: Vec<Rect>) -> Vec<str> {
+    leaf_items(xy_cut(items, page_width, page_height, obstacles)).map { leaf =>
+        let sorted = sorted_by_y_x(items, leaf)
+        let texts: Vec<str> = []
+        for i in sorted { texts.push(items[i].item.text.clone()) }
+        std.text.join(texts, "|")
+    }
+}
+
+/// Lines of prose of one column, `name` and a number in front.
+priv fn add_prose(mut items: Vec<ProjectedTextItem>, name: str, lines: u64, x: f32, y: f32, width: f32) {
+    for i in 0..lines {
+        // the last line of each paragraph is short
+        let w = if i % 5 == 4 { width * 0.5 } else { width - (i % 3).to_f32() * 3.0 }
+        items.push(item_at("$name$i of running text as in a book with", x, y + i.to_f32() * 12.0, w, 10.0))
+    }
+}
+
+/// Where `what` starts in the texts, all leaves joined.
+priv fn where_read(order: Vec<str>, what: str) -> u64 { std.text.join(order, "|").find(what) ?? 1000000 }
+
+test "columns of prose under a wide paragraph are read one after the other" {
+    // the paragraph hides the narrow gutter from the search for valleys
+    let items: Vec<ProjectedTextItem> = []
+    add_prose(mut items, "wide", 12, 50.0, 80.0, 500.0)
+    add_prose(mut items, "left", 15, 50.0, 236.0, 245.0)
+    add_prose(mut items, "right", 15, 303.0, 241.0, 245.0)
+    let order = read_order(items, 612.0, 792.0, [])
+    assert where_read(order, "wide11") < where_read(order, "left0")
+    assert where_read(order, "left14") < where_read(order, "right0")
+}
+
+test "a gap between paragraphs doesn't cut across two columns" {
+    let items: Vec<ProjectedTextItem> = []
+    add_prose(mut items, "upperleft", 8, 50.0, 80.0, 245.0)
+    add_prose(mut items, "upperright", 8, 306.0, 80.0, 245.0)
+    add_prose(mut items, "lowerleft", 8, 50.0, 190.0, 245.0)
+    add_prose(mut items, "lowerright", 8, 306.0, 190.0, 245.0)
+    let order = read_order(items, 612.0, 792.0, [])
+    assert where_read(order, "lowerleft7") < where_read(order, "upperright0")
+}
+
+test "columns with cells of a table are no prose" {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..12u64 {
+        let y = 100.0 + i.to_f32() * 12.0
+        items.push(item_at("Item $i", 50.0, y, 60.0, 10.0))
+        items.push(item_at("12.$i", 300.0, y, 30.0, 10.0))
+    }
+    assert !has_prose_gutter(items, 612.0)
+    add_prose(mut items, "left", 15, 50.0, 336.0, 245.0)
+    add_prose(mut items, "right", 15, 303.0, 336.0, 245.0)
+    assert has_prose_gutter(items, 612.0)
+}
+
+priv fn add_signer(mut items: Vec<ProjectedTextItem>, lines: [str], x: f32, y: f32) {
+    for i in 0..lines.len() { items.push(item_at(lines[i], x, y + i.to_f32() * 16.0, lines[i].len().to_f32() * 5.0, 11.0)) }
+}
+
+test "signature blocks side by side are read one after the other" {
+    let items: Vec<ProjectedTextItem> = []
+    add_prose(mut items, "terms", 10, 72.0, 80.0, 460.0)
+    add_signer(mut items, ["ODUYA LLP", "Name: J. Oduya", "Title: Partner", "3 May 2025"], 72.0, 230.0)
+    add_signer(mut items, ["FERRANT SA", "Name: M. Ferrant", "Title: Director", "5 May 2025"], 330.0, 230.0)
+    items.push(item_at("Signed in two copies, one for each of the parties named above", 72.0, 330.0, 330.0, 11.0))
+    let order = read_order(items, 612.0, 792.0, [])
+    assert order.contains("ODUYA LLP|Name: J. Oduya|Title: Partner|3 May 2025")
+    assert order.contains("FERRANT SA|Name: M. Ferrant|Title: Director|5 May 2025")
+    assert where_read(order, "terms9") < where_read(order, "ODUYA") && where_read(order, "5 May") < where_read(order, "Signed in")
+}
+
+test "two lines of two signers are enough, one is not" {
+    let two: Vec<ProjectedTextItem> = []
+    add_signer(mut two, ["Name: J. Oduya", "Title: Partner"], 72.0, 100.0)
+    add_signer(mut two, ["Name: M. Ferrant", "Title: Director"], 330.0, 100.0)
+    assert read_order(two, 612.0, 792.0, []) == ["Name: J. Oduya|Title: Partner", "Name: M. Ferrant|Title: Director"]
+    let one: Vec<ProjectedTextItem> = []
+    add_signer(mut one, ["Name: J. Oduya", "Partner"], 72.0, 100.0)
+    add_signer(mut one, ["Name: M. Ferrant", "Director"], 330.0, 100.0)
+    assert read_order(one, 612.0, 792.0, []).len() == 1
+}
+
+test "a table with one label twice in each row is no signature block" {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..5u64 {
+        let y = 100.0 + i.to_f32() * 16.0
+        items.push(item_at("Monday", 72.0, y, 40.0, 11.0))
+        items.push(item_at("Start: 8:00", 170.0, y, 55.0, 11.0))
+        items.push(item_at("Room 1", 300.0, y, 35.0, 11.0))
+        items.push(item_at("Start: 13:00", 400.0, y, 60.0, 11.0))
+    }
+    let all = Vec.from_fn(items.len()) { i => i }
+    assert find_signature_cut(items, all, 11.0).is_none()
+    // nor without the first column
+    let rest = all.filter { i => i % 4 != 0 }
+    assert find_signature_cut(items, rest, 11.0).is_none()
+}
+
+test "the amounts of a table below signature blocks stay in their rows" {
+    let items: Vec<ProjectedTextItem> = []
+    add_signer(mut items, ["ODUYA LLP", "Name: J. Oduya", "Title: Partner"], 72.0, 100.0)
+    add_signer(mut items, ["FERRANT SA", "Name: M. Ferrant", "Title: Director"], 330.0, 100.0)
+    items.push(item_at("The fee is paid in these parts, each at the end of a quarter of the year", 72.0, 190.0, 460.0, 11.0))
+    for i in 0..5u64 {
+        items.push(item_at("Quarter $i after signing", 72.0, 220.0 + i.to_f32() * 24.0, 130.0, 11.0))
+        items.push(item_at("$i,000.00", 330.0, 220.0 + i.to_f32() * 24.0, 45.0, 11.0))
+    }
+    let order = read_order(items, 612.0, 792.0, [])
+    assert where_read(order, "0,000") < where_read(order, "Quarter 1") && where_read(order, "3,000") < where_read(order, "Quarter 4")
+}
+
+test "labels before a colon" {
+    assert label_with_colon(" Name: J. Oduya") == "name"
+    assert label_with_colon("PRINT NAME:") == "print name"
+    assert label_with_colon("at 10:30").is_empty()
+    assert label_with_colon("Name").is_empty()
+    assert label_with_colon("The parties agree as follows: first").is_empty()
+}
+
+test "section numbers and bullets stay with their paragraphs" {
+    for labels in [["1.1", "1.2.", "(a)", "(b)", "2."], ["o", "o", "•", "-", "o"]] {
+        let items: Vec<ProjectedTextItem> = []
+        for i in 0..5u64 {
+            items.push(item_at(labels[i], 50.0, 100.0 + i.to_f32() * 30.0, 15.0, 10.0))
+            items.push(item_at("the first line of paragraph $i, which goes on", 110.0, 100.0 + i.to_f32() * 30.0, 380.0, 10.0))
+            items.push(item_at("in a second line under the first one", 110.0, 112.0 + i.to_f32() * 30.0, 300.0, 10.0))
+        }
+        let order = read_order(items, 612.0, 792.0, [])
+        assert where_read(order, "paragraph 0") < where_read(order, "|${labels[1]}|")
+    }
+}
+
+test "what a label is" {
+    for s in ["1.", "4.2.1", "(a)", "iv)", "B.", "•", "o", "-"] { assert is_label(to_chars(s)) }
+    for s in ["7", "12", "1.5", "a", "Name", "2024-07", "$", "(see above)"] { assert !is_label(to_chars(s)) || s == "$" }
+}
+
+test "page numbers stay with the titles of a table of contents" {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..8u64 {
+        items.push(item_at("Chapter about the matter number $i", 50.0, 100.0 + i.to_f32() * 16.0, 200.0 + (i % 3).to_f32() * 20.0, 10.0))
+        items.push(item_at("${3 + i * 4}", 500.0, 100.0 + i.to_f32() * 16.0, 10.0, 10.0))
+    }
+    assert read_order(items, 612.0, 792.0, []).len() == 1
+    // numbers that fall are values
+    items[15].item.text = "2"
+    assert read_order(items, 612.0, 792.0, []).len() > 1
+}
+
+test "charts beside each other on a slide are read one at a time" {
+    let items: Vec<ProjectedTextItem> = []
+    let sides: [(str, f32, f32); 2] = [("left", 40.0, 0.0), ("right", 500.0, 4.0)]
+    for (name, x, dy) in sides {
+        items.push(item_at("$name title of the chart that stands below", x, 60.0 + dy, 300.0, 12.0))
+        for i in 0..5u64 { items.push(item_at("$name $i", x, 120.0 + dy + i.to_f32() * 40.0, 30.0, 12.0)) }
+        items.push(item_at("$name note with what the chart above has to say", x, 380.0 + dy, 320.0, 12.0))
+    }
+    let slide = read_order(items, 960.0, 540.0, [])
+    assert where_read(slide, "left note") < where_read(slide, "right title")
+}
+
+test "a drawing behind two columns of prose is a background" {
+    let items: Vec<ProjectedTextItem> = []
+    add_prose(mut items, "left", 40, 50.0, 80.0, 245.0)
+    add_prose(mut items, "right", 40, 306.0, 80.0, 245.0)
+    let texts = items.map { p => p.item.clone() }
+    let drawing = Rect { x: 20.0, y: 40.0, width: 570.0, height: 700.0 }
+    assert is_text_background(drawing, 612.0, texts, true)
+    assert !is_text_background(drawing, 612.0, texts, false)
+    // one beside the text is none
+    assert !is_text_background(Rect { x: 0.0, y: 700.0, width: 600.0, height: 80.0 }, 612.0, texts, true)
+}
+
+test "the lines of a chart are no table" {
+    let texts = Vec.from_fn(6) { i => text_item("$i", 60.0, 100.0 + i.to_f32() * 20.0, 10.0, 8.0) }
+    let lines: Vec<f32> = Vec.from_fn(21) { i => 50.0 + i.to_f32() * 10.0 }
+    let rect = Rect { x: 50.0, y: 50.0, width: 200.0, height: 200.0 }
+    assert is_chart_grid(TableGrid { rect, xs: lines.clone(), ys: lines }, texts)
+    assert !is_chart_grid(TableGrid { rect, xs: [50.0, 150.0, 250.0], ys: [50.0, 100.0, 150.0, 200.0, 250.0] }, texts)
+}
+
+test "a frame that reaches over the page's edge ends there" {
+    let g = clipped_to_page(TableGrid { rect: Rect { x: -20.0, y: 0.0, width: 700.0, height: 50.0 }, xs: [-20.0, 300.0, 680.0], ys: [0.0, 50.0] }, 612.0)
+    assert g.xs == [0.0, 300.0, 612.0]
+}

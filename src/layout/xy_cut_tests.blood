@@ -100,15 +100,23 @@ test "a column of signed numbers is still a column" {
     assert split_axis(cut_page(items)) == .Some(CutAxis.Vertical)
 }
 
-test "a column of short cells in small print is still a column" {
+/// Names and numbers in small print, ten rows of them.
+priv fn small_table() -> Vec<ProjectedTextItem> {
     let items: Vec<ProjectedTextItem> = []
-    for row in 0..30u64 { items.push(item_at("body text of the page", 50.0, 60.0 + row.to_f32() * 12.0, 500.0, 10.0)) }
     for row in 0..10u64 {
         let y = 450.0 + row.to_f32() * 9.0
         items.push(item_at("Sydney area", 50.0, y, 60.0, 6.5))
         items.push(item_at("160", 330.0, y, 12.0, 6.5))
     }
-    assert has_vertical_split(cut_page(items))
+    items
+}
+
+test "a small table below paragraphs is cut off from them and stays whole" {
+    // LiteParse cuts through the paragraphs and the table at once
+    let items = small_table()
+    for row in 0..30u64 { items.push(item_at("body text of the page", 50.0, 60.0 + row.to_f32() * 12.0, 500.0, 10.0)) }
+    let leaves = leaf_items(cut_page(items))
+    assert leaves.any { leaf => leaf.len() == 20 && (leaf.all { i => i < 20 }) }
 }
 
 test "a column beside a quote in large type is cut from it" {

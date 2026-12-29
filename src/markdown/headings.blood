@@ -398,7 +398,18 @@ pub fn normalize_outline_text(s: str) -> str {
 }
 
 /// Whether a line is turned, as stamps in the margin are. Such lines count for no size.
-pub fn is_rotated_line(line: ProjectedLine) -> bool { line.spans.any { it => is_sideways(it.rotation) } }
+pub fn is_rotated_line(line: ProjectedLine) -> bool {
+    line.spans.any { it => is_sideways(it.rotation) } && !(line.spans.any { it => has_slanted_letters(it) })
+}
+
+/// Whether only the letters slant while the text runs level: some files make italics by skewing a font, and PDFium
+/// gives that as an angle. Turned text rises by its width times the sine of the angle, so its box can't be flat.
+/// LiteParse takes such text for a stamp in the margin and leaves it out.
+priv fn has_slanted_letters(it: TextItem) -> bool {
+    let r = it.rotation.rem_euclid(360.0)
+    let off = r.min(360.0 - r)
+    off >= 5.0 && off <= 35.0 && it.height < it.width * (off * (std.f32.PI / 180.0)).sin() * 0.6
+}
 
 /// Whether text at `rotation` degrees is more than about 5° off the horizontal, either way up.
 priv fn is_sideways(rotation: f32) -> bool {

@@ -1,0 +1,120 @@
+/// Panels that stand side by side, such as two charts on a slide, each with a title above and notes below. Not in
+/// LiteParse, which cuts between titles and charts first and so gives all titles, then all charts, then all notes.
+namespace bloodparse;
+
+/// How much wider than high the space is: that of a slide.
+const PANEL_PAGE_SHAPE: f32 = 1.2
+
+/// The least blank space between two panels, in line heights.
+const PANEL_GAP: f32 = 2.0
+
+/// How many places in it are tried for the cut.
+const PANEL_PLACES: u64 = 9
+
+/// The part of the text's height that both panels run through.
+const PANEL_MIN_HEIGHT: f32 = 0.6
+
+/// The least lines of running text in each panel. Without them it may be a column of a table or of a chart.
+const PANEL_MIN_TEXT: u64 = 2
+
+/// The least rows in each panel.
+const PANEL_MIN_ROWS: u64 = 5
+
+/// The largest part of the rows of one panel that go on in the other. More of them make a table.
+const PANEL_MOST_SHARED: f32 = 0.5
+
+/// How far apart the feet of two cells of a row may be, in line heights.
+const PANEL_SAME_ROW: f32 = 0.1
+
+/// The cut that parts two panels, or parts them from what lies across both.
+priv fn find_panel_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> Option<Cut> {
+    if bbox.width < PANEL_PAGE_SHAPE * bbox.height || idxs.len() < 2 * PANEL_MIN_ROWS || bbox.width < 2.0 * PROSE_MIN_WIDTH * median_h { return .None }
+    let found = stretches(items, idxs, median_h)
+    let (top, bottom) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    let starts: Vec<f32> = []
+    for p in found {
+        top = top.min(p.top)
+        bottom = bottom.max(p.bottom)
+        if p.left > bbox.x + PROSE_MIN_WIDTH * median_h { starts.push(p.left) }
+    }
+    starts.sort_by { a, b => total_cmp(a, b) }
+    let last = std.f32.NEG_INFINITY
+    for x in starts {
+        if x - last < 1.0 { continue }
+        last = x
+        let walls: Vec<(f32, f32)> = [(top, top)]
+        for p in found { if p.left < x - 1.0 && p.right > x - PANEL_GAP * median_h { walls.push((p.top, p.bottom)) } }
+        walls.push((bottom, bottom))
+        walls.sort_by { a, b => total_cmp(a.0, b.0) }
+        let from = top
+        for k in 0..walls.len() {
+            let w = walls[k]
+            if w.0 - from >= PANEL_MIN_HEIGHT * (bottom - top) && are_panels(found, x, from, w.0, median_h) {
+                let (above, below) = (from > top, w.0 < bottom)
+                let axis: CutAxis = if above || below { .Horizontal } else { .Vertical }
+                // a drawing may reach further than its text
+                let places: Vec<f32> = if above { [edge_of(found, from)] } else if below { [edge_of(found, w.0)] } else {
+                    let end = std.f32.NEG_INFINITY
+                    for p in found { if p.left < x - 1.0 { end = end.max(p.right) } }
+                    Vec.from_fn(PANEL_PLACES) { k => end + (x - end) * (k.to_f32() + 1.0) / (PANEL_PLACES.to_f32() + 1.0) }
+                }
+                for position in places {
+                    if !cuts_obstacle(axis, position, bbox, obstacles) { return .Some(Cut { axis, position, source: .Panels }) }
+                }
+            }
+            from = from.max(w.1)
+        }
+    }
+    .None
+}
+
+/// The middle of the blank space next to the edge `y` of a line across both panels.
+priv fn edge_of(stretches: Vec<Stretch>, y: f32) -> f32 {
+    let (above, below) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+    for p in stretches {
+        let middle = (p.top + p.bottom) * 0.5
+        if middle < y { above = above.max(p.bottom) } else { below = below.min(p.top) }
+    }
+    if above.is_finite() && below.is_finite() { (above + below) * 0.5 } else { y }
+}
+
+priv fn is_panel_text(p: Stretch, median_h: f32) -> bool {
+    p.right - p.left >= PROSE_MIN_WIDTH * median_h && p.letters >= PROSE_MIN_LETTERS && p.letters >= 2 * p.others
+}
+
+/// Whether what lies left and right of `x` between `from` and `to` are two texts of their own.
+priv fn are_panels(stretches: Vec<Stretch>, x: f32, from: f32, to: f32, median_h: f32) -> bool {
+    let (left, right): (Vec<u64>, Vec<u64>) = ([], [])
+    let (left_text, right_text) = (0u64, 0u64)
+    let bottoms: Vec<f32> = []
+    let (shared, right_pieces) = (0u64, 0u64)
+    let (left_from, left_to, right_from, right_to) = (std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for p in stretches {
+        let middle = (p.top + p.bottom) * 0.5
+        if middle < from || middle > to { continue }
+        let text: u64 = if is_panel_text(p, median_h) { 1 } else { 0 }
+        if p.left < x - 1.0 {
+            if !left.contains(p.row) { left.push(p.row) }
+            left_text += text
+            bottoms.push(p.bottom)
+            left_from = left_from.min(p.top)
+            left_to = left_to.max(p.bottom)
+        } else {
+            if !right.contains(p.row) { right.push(p.row) }
+            right_text += text
+            right_pieces += 1
+            right_from = right_from.min(p.top)
+            right_to = right_to.max(p.bottom)
+        }
+    }
+    // columns of prose are found elsewhere
+    if 2 * left_text > bottoms.len() && 2 * right_text > right_pieces { return false }
+    if left_text < PANEL_MIN_TEXT || right_text < PANEL_MIN_TEXT || left.len() < PANEL_MIN_ROWS || right.len() < PANEL_MIN_ROWS { return false }
+    if left_to.min(right_to) - left_from.max(right_from) < PANEL_MIN_HEIGHT * (to - from) { return false }
+    for p in stretches {
+        let middle = (p.top + p.bottom) * 0.5
+        if middle < from || middle > to || p.left < x - 1.0 { continue }
+        if (bottoms.any { b => (b - p.bottom).abs() <= PANEL_SAME_ROW * median_h }) { shared += 1 }
+    }
+    shared.to_f32() <= PANEL_MOST_SHARED * bottoms.len().to_f32().max(right_pieces.to_f32())
+}

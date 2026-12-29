@@ -42,9 +42,11 @@ priv fn lay_out(move page: Page, for_markdown: bool, with_signals: bool, with_li
     let figures = detect_figure_rects(page.graphics, page.text_items, page.page_width, page.page_height)
     let (projected_lines, regions): (Vec<ProjectedLine>, Region) = ([], empty_region())
     if with_lines {
-        let obstacles = figures.clone()
+        // a drawing with columns of text on it is a background, which LiteParse never cuts
+        let has_columns = !figures.is_empty() && has_prose_gutter(grid.items, page.page_width)
+        let obstacles = figures.filter { f => !is_text_background(f, page.page_width, page.text_items, has_columns) }
         for t in detect_table_grids(page.graphics, page.page_width, page.page_height) {
-            if !is_layout_frame(t, page.text_items) { obstacles.push(t.rect) }
+            if !is_layout_frame(clipped_to_page(t, page.page_width), page.text_items) && !is_chart_grid(t, page.text_items) { obstacles.push(t.rect) }
         }
         let (found, tree) = build_projected_lines(grid.items, page.page_width, page.page_height, obstacles)
         projected_lines = found

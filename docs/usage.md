@@ -67,6 +67,9 @@ Read those of strangers only one at a time, with a limit on memory and time that
 OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract
 5.5.2, built by `scripts/setup.sh` with the settings LiteParse uses, so both read the same text.
 
+The text stored under a scan stays if it is as good as what OCR reads. If some of it is blacked out in the picture, OCR reads
+the page instead. `--no-ocr` doesn't look at the picture, so with it blacked-out text is printed too.
+
 Tesseract needs a file for each language, which is downloaded the first time it is used: 15 MB for English, 2 to 101 MB
 for others. The files are kept in `~/.tesseract-rs/tessdata`, which LiteParse uses too, or in the folder that
 `--tessdata-path` or the variable `TESSDATA_PREFIX` names. They come from

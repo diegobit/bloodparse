@@ -228,6 +228,12 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       LiteParse's. It finds columns by the numbers below each other, on the whole page. Still weak: tables without numbers,
       tables on a page that is taken for a table of contents, and some tables side by side. [DIFFERENCES.md](DIFFERENCES.md)
       has the details
+- [x] Reading order: columns beside figures, under titles, on drawn backgrounds and on slides, signature blocks side by side, good
+      hidden text of scans, and words of OCR joined to lines. On all pages of the accuracy test the order is now about level with
+      pdfblood's: ahead on olmOCR-bench (86.4 to 85.3) and ParseBench (76.5 to 76.4), behind on opendataloader-bench (98.4 to
+      98.9). On the 40% of pages set aside pdfblood is still ahead on all three. Markdown of the 510 contracts takes about 3%
+      longer than before. Still weak: wrong letters, which cost more than the layout now, and tables without lines whose cells
+      are long sentences, which can come apart (contracts 052, 393 and 408). [DIFFERENCES.md](DIFFERENCES.md) has the details
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
 - [x] Damaged PDFs: text is rescued from files that were cut short, overwritten in places or have a wrong table of contents, and

@@ -1,0 +1,283 @@
+/// Scans often carry text that was read before, hidden under the picture. LiteParse replaces it with what OCR reads.
+/// Much of it is as good or better, from a stronger engine or put right by hand, and its lines are whole. So here it
+/// stays where it has about as much text as OCR finds, in words that look as good, and says the same as the picture.
+/// LiteParse has nothing like this.
+namespace bloodparse;
+
+/// The hidden text needs this share of the letters that OCR reads.
+const HIDDEN_MIN_LETTERS: f32 = 0.85
+/// How much smaller its share of letters in well-formed words may be.
+const HIDDEN_MAX_WORSE: f32 = 0.05
+
+/// How sure OCR has to be of a word before the hidden text must have it too.
+const HIDDEN_SURE: f32 = 0.95
+/// Shorter words are left out, as they are often read as one with their neighbours.
+const HIDDEN_SURE_LETTERS: u64 = 5
+/// Fewer such words tell nothing.
+const HIDDEN_SURE_WORDS: u64 = 10
+/// The share of these words that the hidden text needs. On 74 real scans it was 0.91 or more.
+const HIDDEN_MIN_AGREEING: f32 = 0.85
+/// A pixel darker than this counts as black, from 0 to 255.
+const BLACK_LEVEL: u8 = 128
+/// A black square with this share of a line's height as its side covers text: strokes of letters are thinner.
+const BLACK_SQUARE_SIZE: f32 = 0.5
+/// The share of the square's pixels that has to be black, as a scan has specks.
+const BLACK_SQUARE_FILL: f32 = 0.95
+
+/// Letters and digits, and how many of the letters are in words that look right or wrong.
+@derive(Copy)
+priv struct WordQuality { count: u64 = 0, right: u64 = 0, wrong: u64 = 0 }
+
+/// A stretch of a line without any ink, as many times as wide as the line is high, isn't a gap between words.
+const BLANK_STRETCH: f32 = 3.0
+/// Light and dark in a strip of the picture have to be this far apart for ink to be in it.
+const INK_CONTRAST: i32 = 40
+
+/// A line that leans less than this, in degrees, is taken for a level one, and its box for the line.
+const LEAST_TILT: f32 = 0.3
+/// How far the slant of an item's box may be from its rotation, in degrees, before the rotation is used.
+const MOST_TILT_ERROR: f32 = 3.0
+/// A line's height, in font sizes.
+const LINE_HEIGHT: f32 = 1.2
+
+/// Whether somebody covered text: an item with letters or digits lies on solid black in the page's picture, or on a long
+/// stretch of one tone, all of it or a part. `picture` shows the whole page.
+pub fn text_is_covered(items: [TextItem], picture: OcrPixels, page_width: f32, page_height: f32) -> bool {
+    if page_width <= 0.0 || page_height <= 0.0 || picture.width == 0 || picture.height == 0 { return false }
+    let scale = (picture.width.to_f32() / page_width, picture.height.to_f32() / page_height)
+    let (lines, blank) = (0u64, 0u64)
+    let covered = false
+    for it in items {
+        if !(to_chars(it.text).any { c => is_alphanumeric(c) }) { continue }
+        let line = line_in_picture(it, picture, scale)
+        lines += 1
+        let empty = blank_stretch(picture, line)
+        let long = empty >= line.height * BLANK_STRETCH
+        if long { covered = true }
+        // a short item counts if there is nothing in all of it
+        if long || empty >= line.length * 0.9 { blank += 1 }
+        if has_black_square(picture, line) { return true }
+    }
+    // where most lines are blank, the picture couldn't be drawn or the text lies elsewhere on it, and nobody covered it
+    covered && blank * 2 < lines
+}
+
+/// Where a line of text lies in the picture, in pixels. It may be tilted, as in a scan that wasn't put in straight.
+@derive(Copy)
+priv struct PictureLine {
+    /// The middle of its left edge, or of the edge where it comes into the picture.
+    start: (f32, f32)
+    /// The way the text runs, or the opposite one, with a length of 1.
+    along: (f32, f32)
+    length: f32
+    height: f32
+    /// How much of `length` is in the picture.
+    seen: f32
+}
+
+/// The box of a tilted line is higher than the line. So its height comes from the font, and its slant from what the box has
+/// more: the item's own rotation is a little off where the font is stretched.
+priv fn line_in_picture(it: TextItem, picture: OcrPixels, scale: (f32, f32)) -> PictureLine {
+    let (width, height) = (it.width * scale.0, it.height * scale.1)
+    let middle = (it.x * scale.0 + width / 2.0, it.y * scale.1 + height / 2.0)
+    let turn = it.rotation.rem_euclid(180.0)
+    let upright = turn > 45.0 && turn < 135.0
+    let (long, high) = if upright { (height, width) } else { (width, height) }
+    let tilt = if upright { turn - 90.0 } else if turn >= 135.0 { turn - 180.0 } else { turn }
+    let (thick, slant) = (high, 0.0f32)
+    if tilt.abs() >= LEAST_TILT {
+        slant = tilt.abs() * (std.f32.PI / 180.0)
+        let size = it.font_height ?? it.font_size ?? 0.0
+        let from_font = size.abs() * LINE_HEIGHT * (if upright { scale.0 } else { scale.1 })
+        thick = if from_font > 0.0 { from_font.min(high) } else { ((high * slant.cos() - long * slant.sin()) / (slant * 2.0).cos().max(0.1)).max(high * 0.1) }
+        if long > thick * 4.0 {
+            let seen = slant
+            for _ in 0..3u64 { seen = ((high - thick * seen.cos()).max(0.0) / (long - thick * seen.sin()).max(1.0)).atan() }
+            if (seen - slant).abs() < MOST_TILT_ERROR * (std.f32.PI / 180.0) { slant = seen }
+        }
+    }
+    let length = ((long - thick * slant.sin()) / slant.cos()).max(1.0)
+    let sign: f32 = if tilt < 0.0 { -1.0 } else { 1.0 }
+    let along = if upright { (-sign * slant.sin(), slant.cos()) } else { (slant.cos(), sign * slant.sin()) }
+    // A box can reach far out of the page. Counted from the middle of such a one, a step of a pixel is lost in rounding.
+    let (at, end) = if upright { (middle.1, picture.height.to_f32()) } else { (middle.0, picture.width.to_f32()) }
+    let from = (-length / 2.0).max(-at / slant.cos())
+    let to = (length / 2.0).min((end - at) / slant.cos())
+    PictureLine { start: (middle.0 + along.0 * from, middle.1 + along.1 * from), along, length, height: thick, seen: (to - from).max(0.0) }
+}
+
+/// The brightness at a place counted from the start of the line, along it and across it. `.None` outside of the picture.
+priv fn PictureLine.brightness(l: PictureLine, picture: OcrPixels, along: f32, across: f32) -> Option<u8> {
+    let x = (l.start.0 + l.along.0 * along - l.along.1 * across).floor()
+    let y = (l.start.1 + l.along.1 * along + l.along.0 * across).floor()
+    if !(x >= 0.0 && y >= 0.0 && x < picture.width.to_f32() && y < picture.height.to_f32()) { return .None }
+    .Some(brightness(picture, x.to_u64(), y.to_u64()))
+}
+
+/// How many steps of this size a length has. Never more than the picture has pixels along two edges, whatever a file says.
+priv fn steps_in(length: f32, step: f32, picture: OcrPixels) -> u64 {
+    std.num.min(pixel((length / step).ceil()), picture.width.to_u64() + picture.height.to_u64())
+}
+
+/// How long the longest stretch of a line without ink is, in pixels. Looks at strips across the line, each one pixel wide.
+priv fn blank_stretch(picture: OcrPixels, line: PictureLine) -> f32 {
+    if line.height < 4.0 { return 0.0 }
+    let step = (line.height / 32.0).max(1.0)
+    let (run, longest) = (0.0f32, 0.0f32)
+    // in the middle of a pixel, and none past the end
+    let high = steps_in(line.height - 0.5, step, picture)
+    for k in 0..steps_in(line.seen - 0.5, step, picture) {
+        let along = k.to_f32() * step + 0.5
+        // one speck in a strip doesn't count, so the second lightest and the second darkest are compared
+        let (darkest, dark, light, lightest) = (255i32, 255i32, 0i32, 0i32)
+        let outside = false
+        for j in 0..high {
+            if line.brightness(picture, along, j.to_f32() * step + 0.5 - line.height / 2.0) is .Some(b) {
+                let v = b.to_i32()
+                if v < darkest {
+                    dark = darkest
+                    darkest = v
+                } else if v < dark { dark = v }
+                if v > lightest {
+                    light = lightest
+                    lightest = v
+                } else if v > light { light = v }
+            } else { outside = true }
+        }
+        run = if !outside && light - dark < INK_CONTRAST { run + step } else { 0.0 }
+        longest = longest.max(run)
+    }
+    longest
+}
+
+/// Looks at places a quarter of the square apart.
+priv fn has_black_square(picture: OcrPixels, line: PictureLine) -> bool {
+    let side = (line.height * BLACK_SQUARE_SIZE).ceil().max(2.0)
+    let step = (side / 4.0).max(1.0)
+    // an "I" is narrower than the square, so what stands beside it counts too
+    let wider = ((side - line.length) / 2.0).max(0.0)
+    let higher = ((side - line.height) / 2.0).max(0.0)
+    let (long, high) = (line.seen + 2.0 * wider - side, line.height + 2.0 * higher - side)
+    if long < 0.0 || high < 0.0 { return false }
+    for k in 0..steps_in(long, step, picture) + 1 {
+        for j in 0..steps_in(high, step, picture) + 1 {
+            // the last place ends with the line
+            let along = (k.to_f32() * step).min(long) - wider
+            let across = (j.to_f32() * step).min(high) - line.height / 2.0 - higher
+            if is_black_square(picture, line, along, across, side) { return true }
+        }
+    }
+    false
+}
+
+/// Looks at up to 16 by 16 pixels.
+priv fn is_black_square(picture: OcrPixels, line: PictureLine, along: f32, across: f32, side: f32) -> bool {
+    let count = std.num.min(pixel(side), 16u64)
+    let step = side / count.to_f32()
+    let light = 0u64
+    let most_light = ((count * count).to_f32() * (1.0 - BLACK_SQUARE_FILL)).to_u64()
+    for row in 0..count {
+        for column in 0..count {
+            let v = line.brightness(picture, along + (column.to_f32() + 0.5) * step, across + (row.to_f32() + 0.5) * step) ?? 255
+            if v >= BLACK_LEVEL { light += 1 }
+            if light > most_light { return false }
+        }
+    }
+    true
+}
+
+priv fn brightness(picture: OcrPixels, x: u64, y: u64) -> u8 {
+    let at = y * picture.width.to_u64() + x
+    if picture.grayscale { return picture.data[at] }
+    let (r, g, b) = (picture.data[at * 3].to_u32(), picture.data[at * 3 + 1].to_u32(), picture.data[at * 3 + 2].to_u32())
+    ((r * 299 + g * 587 + b * 114) / 1000).to_u8()
+}
+
+/// Whether a page's hidden text is worth more than what OCR read on it.
+priv fn keeps_hidden_text(items: [TextItem], results: [OcrResult]) -> bool {
+    let (own, read) = (WordQuality {}, WordQuality {})
+    for it in items { own.add(to_chars(it.text)) }
+    for r in results { if r.confidence > 0.1 { read.add(to_chars(r.text)) } }
+    own.count.to_f32() >= read.count.to_f32() * HIDDEN_MIN_LETTERS && own.share() >= read.share() - HIDDEN_MAX_WORSE && says_the_same(items, results)
+}
+
+/// Whether the hidden text has most of the longer words that OCR is sure of, each as often. Only words in Latin letters
+/// count, as some scripts have no spaces between words.
+priv fn says_the_same(items: [TextItem], results: [OcrResult]) -> bool {
+    let own: Map<str, u64> = Map.new()
+    for it in items { for w in long_latin_words(it.text) { own.insert(w.clone(), (own.lookup(w) ?? 0) + 1) } }
+    let (sure, found) = (0u64, 0u64)
+    for r in results {
+        if r.confidence < HIDDEN_SURE { continue }
+        for w in long_latin_words(r.text) {
+            sure += 1
+            let left = own.lookup(w) ?? 0
+            if left > 0 {
+                found += 1
+                own.insert(w.clone(), left - 1)
+            }
+        }
+    }
+    sure < HIDDEN_SURE_WORDS || found.to_f32() >= sure.to_f32() * HIDDEN_MIN_AGREEING
+}
+
+/// In small letters, without marks.
+priv fn long_latin_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cs = to_chars(text)
+    for (from, to) in word_spans(cs) {
+        let word: Vec<u32> = []
+        for c in cs[from..to] { if is_alphanumeric(c) { word.push(lower_char(c)) } }
+        if word.len() >= HIDDEN_SURE_LETTERS && word.all({ c => is_alphabetic(c) && script_of(c) == SCRIPT_LATIN }) { out.push(from_chars(word)) }
+    }
+    out
+}
+
+priv fn WordQuality.share(q: WordQuality) -> f32 {
+    if q.right == 0 { 0.0 } else { q.right.to_f32() / (q.right + q.wrong).to_f32() }
+}
+
+priv fn WordQuality.add(mut q: WordQuality, cs: [u32]) {
+    for span in word_spans(cs) {
+        let (from, to) = (span.0, span.1)
+        // punctuation at the ends of a word says nothing
+        while from < to && !is_alphanumeric(cs[from]) { from += 1 }
+        while to > from && !is_alphanumeric(cs[to - 1]) { to -= 1 }
+        let word = cs[from..to]
+        for c in word { if is_alphanumeric(c) { q.count += 1 } }
+        match looks_right(word) {
+            .Some(true) => { q.right += word.len() }
+            .Some(false) => { q.wrong += word.len() }
+            .None => {}
+        }
+    }
+}
+
+/// `.None` for a number, and for one or two letters.
+priv fn looks_right(word: [u32]) -> Option<bool> {
+    let (letters, digits, others, capitals) = (0u64, 0u64, 0u64, 0u64)
+    let (vowel, foreign) = (false, false)
+    for c in word {
+        if is_alphabetic(c) {
+            letters += 1
+            if is_uppercase(c) { capitals += 1 }
+            if is_any_vowel(c) { vowel = true }
+            if script_of(c) != SCRIPT_LATIN { foreign = true }
+        } else if is_numeric(c) {
+            digits += 1
+        } else if !(c == '-' || c == '\'' || c == '’' || c == '–' || c == '—' || c == '/' || c == '.' || c == ',') { others += 1 }
+    }
+    if letters == 0 { return if others * 2 > digits { .Some(false) } else { .None } }
+    if digits > 0 || others > 0 { return .Some(false) }
+    if foreign { return .Some(true) }
+    if letters < 3 { return .None }
+    // a capital in the middle is right in a word of capitals, and after a hyphen
+    let inner = 0u64
+    for i in 1u64..word.len() { if is_uppercase(word[i]) && is_lowercase(word[i - 1]) { inner += 1 } }
+    .Some(vowel && (capitals == letters || inner == 0))
+}
+
+priv fn is_any_vowel(c: u32) -> bool {
+    let low = lower_char(c)
+    low == 'a' || low == 'e' || low == 'i' || low == 'o' || low == 'u' || low == 'y' || (c >= 128 && in_ranges(ACCENTED_VOWELS, low))
+}

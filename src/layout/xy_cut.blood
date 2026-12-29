@@ -34,6 +34,12 @@ const XY_BANNER_CLEARANCE_FACTOR: f32 = 1.5
 /// Share of rows with text on both sides of a cut from which on it parts two columns.
 const XY_STRADDLE_FRACTION: f32 = 0.25
 
+/// The least page numbers that stay with their titles.
+const PAGE_NUMBERS_MIN: u64 = 3
+/// The least section numbers or bullets that stay with their paragraphs, and the most characters of one.
+const LABELS_MIN: u64 = 2
+const LABEL_MAX_CHARS: u64 = 8
+
 /// What found a cut.
 @derive(Copy, Eq)
 pub enum CutSource {
@@ -45,6 +51,12 @@ pub enum CutSource {
     Index
     /// A wide line that stands between runs of columns.
     Banner
+    /// Two columns of prose in a part of the region (`find_prose_gutter`).
+    Prose
+    /// Signature blocks side by side (`find_signature_cut`).
+    Signatures
+    /// Two panels of a slide side by side (`find_panel_cut`).
+    Panels
 }
 
 @derive(Copy)
@@ -68,7 +80,7 @@ pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, 
     }
     let bbox = root_bbox(items, all, page_width, page_height)
     let median_h = median_line_height(items, all)
-    let root = cut_region(items, all, bbox, 0, false, median_h, obstacles)
+    let root = cut_region(items, all, bbox, 0, false, false, median_h, obstacles, page_width > page_height)
     if rtl > 2 * ltr { with_columns_rtl(root) } else { root }
 }
 
@@ -293,7 +305,10 @@ priv fn column_cut_x(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, 
 /// of columns. Such a line reaches three line heights past the gutter on both sides, and at
 /// most a third of the lines do; if more did, the gutter would be in the wrong place. Cuts above
 /// the first one, or below those that open the region.
-priv fn find_crossing_line_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, gutter: f32, median_h: f32) -> Option<Cut> {
+///
+/// With `prose`, whole paragraphs may cross it: then what lines up beside each other above or below them is a table.
+/// LiteParse cuts such paragraphs in two.
+priv fn find_crossing_line_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, gutter: f32, median_h: f32, prose: bool) -> Option<Cut> {
     let tol = row_tolerance(median_h)
     let reach = 3.0 * median_h.max(4.0)
     // top, bottom, and whether it crosses
@@ -314,7 +329,7 @@ priv fn find_crossing_line_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, gu
         bands.push((top, bottom, crosses))
     }
     let crossing = bands.count { b => b.2 }
-    if bands.len() < 3 || crossing == 0 || crossing * 3 > bands.len() { return .None }
+    if bands.len() < 3 || crossing == 0 || (!prose && crossing * 3 > bands.len()) || crossing == bands.len() { return .None }
     let above = if bands[0].2 {
         (bands.find_index { b => !b.2 }) ?? 1
     } else {
@@ -428,8 +443,10 @@ priv fn spans_columns(items: Vec<ProjectedTextItem>, thin: Vec<u64>, wide: Vec<u
 
 /// The cuts to try, best first. `tabular` tells that the region holds a table, whose gutters
 /// must not be cut.
-priv fn cut_candidates(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, inherited_tabular: bool, median_h: f32, obstacles: Vec<Rect>, mut tabular: bool) -> Vec<Cut> {
+priv fn cut_candidates(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, inherited_tabular: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool, mut tabular: bool) -> Vec<Cut> {
     let cuts: Vec<Cut> = []
+    if find_signature_cut(items, idxs, median_h) is .Some(c) { cuts.push(c) }
+    if is_slide && !inherited_tabular && find_panel_cut(items, idxs, bbox, median_h, obstacles) is .Some(c) { cuts.push(c) }
     if find_banner_cut(items, idxs, bbox, median_h) is .Some(c) { cuts.push(c) }
     let h = find_valley_cut(items, idxs, bbox, .Horizontal, median_h, obstacles)
     let v = find_valley_cut(items, idxs, bbox, .Vertical, median_h, obstacles)
@@ -439,28 +456,52 @@ priv fn cut_candidates(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect
     // A line across the gutter parts runs of columns, so it is cut out first. Else the columns
     // of all sections join, and the heading between them is cut in two.
     let gutter = if v.is_some() { v } else { column }
-    if !tabular && gutter is .Some(g) && find_crossing_line_cut(items, idxs, g.position, median_h) is .Some(c) { cuts.push(c) }
+    if !tabular && gutter is .Some(g) && find_crossing_line_cut(items, idxs, g.position, median_h, false) is .Some(c) { cuts.push(c) }
+    // paragraphs across a column that only line starts show
+    let torn = v.is_none() && column is .Some(c) && c.source == .Columns && crossing_prose_lines(items, idxs, c.position, median_h) >= PROSE_MIN_LINES
+    if torn && column is .Some(c) {
+        if find_crossing_line_cut(items, idxs, c.position, median_h, true) is .Some(h) { cuts.push(h) }
+        column = .None
+        // signatures and addresses beside each other are columns, figures a table
+        if has_number_cells(items, idxs) { tabular = true }
+    }
     let is_index = column is .Some(c) && c.source == .Index
     let column_first = is_index || (v.is_none() && h.is_none())
-    if column_first && column is .Some(c) { cuts.push(c) }
     let h_first = if h is .Some(a) && v is .Some(b) { b.score <= a.score * XY_V_PREFERENCE_MARGIN } else { true }
+    let runs: Vec<GutterRun> = []
+    let prose = find_prose_gutter(items, idxs, bbox, median_h, obstacles, mut runs)
+    if prose is .Some(c) && v.is_none() { cuts.push(c) }
+    if column_first && column is .Some(c) { cuts.push(c) }
     if h_first && h is .Some(c) { cuts.push(c) }
     if !tabular && v is .Some(c) { cuts.push(c) }
     if !h_first && h is .Some(c) { cuts.push(c) }
     if !column_first && column is .Some(c) { cuts.push(c) }
+    if prose is .Some(c) && v.is_some() { cuts.push(c) }
+    // a cut across two columns of prose only when no other fits
+    let last = cuts.filter { c => cuts_across_columns(items, idxs, c, runs, median_h) }
+    cuts.retain { c => !cuts_across_columns(items, idxs, c, runs, median_h) }
+    cuts.append_cloned(last)
     cuts
 }
 
-priv fn cut_region(items: Vec<ProjectedTextItem>, move idxs: Vec<u64>, bbox: Rect, depth: u32, inherited_tabular: bool, median_h: f32, obstacles: Vec<Rect>) -> Region {
-    if idxs.len() <= XY_MIN_ITEMS_TO_CUT || depth >= XY_MAX_DEPTH { return leaf_region(bbox, idxs) }
+/// `keep_columns` tells that signature blocks were cut off from the region. What is left may be a table, which only
+/// now has room for a cut between its columns.
+priv fn cut_region(items: Vec<ProjectedTextItem>, move idxs: Vec<u64>, bbox: Rect, depth: u32, inherited_tabular: bool, keep_columns: bool, median_h: f32, obstacles: Vec<Rect>, is_slide: bool) -> Region {
+    let is_small = idxs.len() <= XY_MIN_ITEMS_TO_CUT && find_signature_cut(items, idxs, median_h).is_none()
+    if is_small || depth >= XY_MAX_DEPTH { return leaf_region(bbox, idxs) }
     let tabular = false
-    for cut in cut_candidates(items, idxs, bbox, inherited_tabular, median_h, obstacles, mut tabular) {
+    let cuts = cut_candidates(items, idxs, bbox, inherited_tabular, median_h, obstacles, is_slide, mut tabular)
+    let has_columns = cuts.any { c => c.axis == .Vertical && c.source != .Signatures }
+    for cut in cuts {
+        if keep_columns && cut.axis == .Vertical && cut.source != .Signatures && cut.source != .Prose { continue }
         let (before, after) = split_items(items, idxs, cut, median_h)
         if before.is_empty() || after.is_empty() { continue }
+        if cut.axis == .Vertical && cut.source != .Index
+            && (are_page_numbers(items, before, after, median_h) || are_labels(items, before, after, median_h)) { continue }
         let (first_box, second_box) = split_bbox(bbox, cut)
         // Only a banner of the whole page may be a single line. Further down, a single line cut
         // out of a column would tear the text around it.
-        if !(cut.source == .Banner && depth == 0) {
+        if cut.source != .Prose && cut.source != .Panels && cut.source != .Signatures && !(cut.source == .Banner && depth == 0) {
             let few = distinct_lines(items, before, median_h) < XY_MIN_LINES_PER_SIDE
                 || distinct_lines(items, after, median_h) < XY_MIN_LINES_PER_SIDE
             if few && (cut.axis == .Vertical
@@ -475,11 +516,67 @@ priv fn cut_region(items: Vec<ProjectedTextItem>, move idxs: Vec<u64>, bbox: Rec
             children.push(leaf_region(first_box, before))
             children.push(leaf_region(second_box, after))
         } else {
-            let inherits = tabular && cut.axis == .Horizontal
-            children.push(cut_region(items, before, first_box, depth + 1, inherits, median_h, obstacles))
-            children.push(cut_region(items, after, second_box, depth + 1, inherits, median_h, obstacles))
+            let inherits = tabular && cut.axis == .Horizontal && cut.source != .Panels && cut.source != .Signatures
+            let keep = keep_columns || (cut.source == .Signatures && cut.axis == .Horizontal && !has_columns)
+            children.push(cut_region(items, before, first_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
+            children.push(cut_region(items, after, second_box, depth + 1, inherits, keep, median_h, obstacles, is_slide))
         }
         return Region { bbox, kind: RegionKind.Split { axis: cut.axis, children } }
     }
     leaf_region(bbox, idxs)
+}
+
+/// Whether `after` holds only the page numbers of the titles in `before`, as in a table of contents. LiteParse cuts
+/// them off, and gives all titles first and then all numbers.
+priv fn are_page_numbers(items: Vec<ProjectedTextItem>, before: Vec<u64>, after: Vec<u64>, median_h: f32) -> bool {
+    if after.len() < PAGE_NUMBERS_MIN || before.len() < after.len() { return false }
+    let tol = row_tolerance(median_h)
+    let last = 0u64
+    for i in sorted_by_y(items, after) {
+        let it: view TextItem = items[i].item
+        let cs = trimmed_chars(it.text)
+        if cs.is_empty() || cs.len() > 6 { return false }
+        if (cs.all { c => is_ascii_digit(c) }) {
+            let n: u64 = 0
+            for c in cs { n = n * 10 + (c - '0').to_u64() }
+            // they never go down
+            if n < last { return false }
+            last = n
+        } else if !(cs.all { c => c == 'i' || c == 'v' || c == 'x' || c == 'l' }) { return false }
+        let y = it.y + it.height
+        if !(before.any { j => (items[j].item.y + items[j].item.height - y).abs() <= tol }) { return false }
+    }
+    true
+}
+
+/// Whether `before` holds only the section numbers or bullets of the paragraphs in `after`. LiteParse cuts them off, and
+/// gives all numbers first and then all paragraphs.
+priv fn are_labels(items: Vec<ProjectedTextItem>, before: Vec<u64>, after: Vec<u64>, median_h: f32) -> bool {
+    if before.len() < LABELS_MIN || after.len() < before.len() { return false }
+    let tol = row_tolerance(median_h)
+    before.all { i =>
+        let it: view TextItem = items[i].item
+        let y = it.y + it.height
+        is_label(trimmed_chars(it.text)) && after.any { j => (items[j].item.y + items[j].item.height - y).abs() <= tol }
+    }
+}
+
+/// `1.`, `4.2.1`, `(a)`, `iv)`, `B.` or a bullet. A bare number or word is none: it may be a value of a table.
+priv fn is_label(cs: Vec<u32>) -> bool {
+    if cs.is_empty() || cs.len() > LABEL_MAX_CHARS { return false }
+    if cs.len() == 1 { return !is_ascii_digit(cs[0]) && (cs[0] == 'o' || !is_alphabetic(cs[0])) }
+    let last = cs[cs.len() - 1]
+    let dots = cs.count { c => c == '.' }
+    if last != '.' && last != ')' && dots < 2 { return false }
+    let letters = cs.count { c => is_alphabetic(c) }
+    letters <= 4 && (cs.all { c => c == '.' || c == '(' || c == ')' || is_ascii_digit(c) || is_alphabetic(c) })
+}
+
+/// Whether at least a fifth of the items are numbers.
+priv fn has_number_cells(items: Vec<ProjectedTextItem>, idxs: Vec<u64>) -> bool {
+    let numbers = idxs.count { i =>
+        let cs = trimmed_chars(items[i].item.text)
+        (cs.any { c => is_ascii_digit(c) }) && !(cs.any { c => is_alphabetic(c) })
+    }
+    numbers * 5 >= idxs.len()
 }

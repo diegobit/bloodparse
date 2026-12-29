@@ -22,6 +22,14 @@ const SP_BOTTOM_BAND_FRACTION: f32 = 0.15
 /// How far such a line is from the rest of the page, in body font sizes.
 const SP_ISOLATION_GAP_RATIO: f32 = 1.0
 
+/// The least characters of a line that goes on in the next one, and the widest space between both, in line heights.
+const PARAGRAPH_LINE_MIN_CHARS: u64 = 60
+const PARAGRAPH_LINE_GAP: f32 = 0.6
+
+/// How far a line may be below one that it ends, and how far their left edges may be apart, in line heights.
+const LINE_ABOVE_MAX_PITCH: f32 = 1.8
+const LINE_ABOVE_MAX_INDENT: f32 = 2.5
+
 /// `s` in lowercase, with single spaces and each number as `#`, so that "Page 1 of 6" and
 /// "Page 2 of 6" are equal.
 pub fn normalize_for_repetition(s: str) -> str {
@@ -185,10 +193,40 @@ pub fn detect_single_page_chrome(page: ParsedPage, body_size: f32) -> Set<u64> {
         let at_top = is_in_outer_band(page, i, true)
         if !at_top && !is_in_outer_band(page, i, false) { continue }
         let gap = SP_ISOLATION_GAP_RATIO * (if body_size > 0.0 { body_size } else { lines[i].bbox.height.max(1.0) })
-        if is_isolated(page, i, at_top, gap) && trim_both(lines[i].text).char_count() <= 200 { out.insert(i) }
+        if is_isolated(page, i, at_top, gap) && trim_both(lines[i].text).char_count() <= 200 && !is_part_of_text(lines, i) { out.insert(i) }
     }
     for i in detect_margin_line_numbers(page, body_size).items_view() { out.insert(i) }
     out
+}
+
+/// Whether line `i` ends the sentence of the line right above it, as "Experimental Physiology, 15:235-252, 1925." below
+/// "[2] E. Ponder. On sedimentation. Quarterly Journal of".
+priv fn ends_line_above(lines: Vec<ProjectedLine>, i: u64) -> bool {
+    let box = lines[i].bbox
+    lines.any { l =>
+        let pitch = line_bottom(lines[i]) - line_bottom(l)
+        pitch > box.height * 0.5 && pitch <= box.height * LINE_ABOVE_MAX_PITCH && l.region_path == lines[i].region_path && (l.bbox.x - box.x).abs() <= LINE_ABOVE_MAX_INDENT * box.height
+            && l.bbox.x + l.bbox.width >= box.x + box.width * 0.9 && trim_both(l.text).char_count() >= PARAGRAPH_LINE_MIN_CHARS / 2
+            && (l.bbox.height - box.height).abs() <= box.height * 0.3 && !ends_with_any(trim_both(l.text), ".!?:;") && !matches_chrome_pattern(l.text) && !is_rotated_line(l)
+    }
+}
+
+/// Whether line `i` is a footnote with a web address, or goes on in the line below as a paragraph does. LiteParse drops
+/// those too, such as the first line of "© Copyright 2025 HP Development Company, L.P. The information contained
+/// herein is subject to change without notice. …".
+priv fn is_part_of_text(lines: Vec<ProjectedLine>, i: u64) -> bool {
+    let box = lines[i].bbox
+    let cs = to_chars(trim_both(lines[i].text))
+    let mark = end_of_digits(cs, 0)
+    let start = end_of_spaces(cs, mark)
+    if mark > 0 && mark <= 3 && start < cs.len() && from_chars(cs[start..]).starts_with("http") { return true }
+    if ends_line_above(lines, i) { return true }
+    if cs.len() < PARAGRAPH_LINE_MIN_CHARS { return false }
+    lines.any { l =>
+        let gap = l.bbox.y - (box.y + box.height)
+        l.bbox.y > box.y + box.height * 0.5 && gap <= box.height * PARAGRAPH_LINE_GAP && l.bbox.x < box.x + box.width * 0.5 && l.bbox.x + l.bbox.width > box.x + box.width * 0.2
+            && trim_both(l.text).char_count() >= PARAGRAPH_LINE_MIN_CHARS / 2 && !matches_chrome_pattern(l.text) && !is_rotated_line(l)
+    }
 }
 
 priv fn line_bottom(line: ProjectedLine) -> f32 { line.bbox.y + line.bbox.height }

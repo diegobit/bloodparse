@@ -260,6 +260,7 @@ priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvir
     let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: options.grayscale, clean_scans: options.clean_scans })?
     // The merge drops what the engine reads where it keeps the page's own text, so the engine needn't see that text.
     if has_native_text && !replace_native && garbled_scope(page) is .None { mask_native_text(mut image, page) }
+    let covered = replace_native && text_is_covered(page.text_items, image, page.page_width, page.page_height)
     let request_fields = options.request_fields.clone()
     if options.page_request_fields.get_view("${page.page_number}") is .Some(own) {
         for name in own.keys() { request_fields.insert(name.clone(), own.lookup(name) ?? "") }
@@ -267,7 +268,7 @@ priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvir
     .Some(OcrPage {
         options: OcrOptions { language: options.language.clone(), dpi: image.dpi, request_fields, tiling: options.tiling, native_text: has_native_text && !replace_native }
         // nothing uses `image_rects` here
-        outcome: PageOcrOutcome { page_number: page.page_number, dpi: image.dpi, has_native_text, replace_native }
+        outcome: PageOcrOutcome { page_number: page.page_number, dpi: image.dpi, has_native_text, replace_native, covered }
         image
     })
 }

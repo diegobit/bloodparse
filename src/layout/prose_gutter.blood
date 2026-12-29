@@ -1,0 +1,242 @@
+/// Two columns of prose side by side in only a part of a region. A title, a table or a figure above or below them
+/// hides their gutter from the search for valleys, and lines that start at other places hide it from
+/// `find_column_cut`; then the lines of both columns are read across. Here the gutter only has to be clear over a run
+/// of lines, with prose along both sides of it. What lies above or below the run is cut off first.
+///
+/// LiteParse has nothing like this.
+namespace bloodparse;
+
+/// The least lines on each side of the gutter.
+const PROSE_MIN_LINES: u64 = 4
+/// The least width of the lines on each side, in line heights: a table's cells are mostly narrower.
+const PROSE_MIN_WIDTH: f32 = 8.0
+/// The least width of the gutter, in line heights and in points.
+const PROSE_GUTTER: f32 = 0.45
+const PROSE_GUTTER_PT: f32 = 3.0
+/// The share of the height where both columns run side by side that the lines of each must fill, and the share of its
+/// lines that must reach near its edge. Cells of a table leave more space below and beside them.
+const PROSE_MIN_COVER: f32 = 0.28
+const PROSE_MIN_FULL: f32 = 0.4
+/// The least letters in a line, on average. Chinese, Japanese and Korean ones count twice.
+const PROSE_MIN_LETTERS: u64 = 20
+
+/// How far bullets and labels of a figure may hang out of the right column, in line heights.
+const PROSE_HANGING: f32 = 1.5
+
+/// The widest gap between two paragraphs of a column, in line heights.
+const PARAGRAPH_MAX_GAP: f32 = 2.0
+
+/// Text of one row without a gap as wide as a gutter.
+@derive(Copy)
+priv struct Stretch { left: f32, right: f32, top: f32, bottom: f32, letters: u64, others: u64, row: u64 }
+
+/// The run of a gutter that is clear, between what crosses it above and below. `top` and `bottom` are where both
+/// columns run side by side.
+@derive(Copy)
+priv struct GutterRun { x: f32, above: Option<f32>, below: Option<f32>, top: f32, bottom: f32, lines: u64 }
+
+/// Whether a cut goes across both columns of prose beside a gutter, at a gap between paragraphs, with some lines of
+/// both above and below. A wider blank band parts two texts, each with columns of its own.
+priv fn cuts_across_columns(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, cut: Cut, runs: Vec<GutterRun>, median_h: f32) -> bool {
+    if cut.axis != .Horizontal || cut.source == .Prose || cut.source == .Panels || cut.source == .Signatures { return false }
+    let margin = PROSE_MIN_LINES.to_f32() * median_h
+    if !(runs.any { r => cut.position > r.top + margin && cut.position < r.bottom - margin }) { return false }
+    let (above, below) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+    for i in idxs {
+        let it: view TextItem = items[i].item
+        if it.y + it.height * 0.5 < cut.position { above = above.max(it.y + it.height) } else { below = below.min(it.y) }
+    }
+    below - above < PARAGRAPH_MAX_GAP * median_h
+}
+
+/// The cut that sets two columns of prose free, or parts them. `clear` gets the clear runs of all gutters.
+priv fn find_prose_gutter(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>, mut clear: Vec<GutterRun>) -> Option<Cut> {
+    if idxs.len() < 2 * PROSE_MIN_LINES || bbox.width < 2.0 * PROSE_MIN_WIDTH * median_h { return .None }
+    let found = stretches(items, idxs, median_h)
+    // a figure above or below all text is in no cut's way
+    let (top, bottom) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for p in found {
+        top = top.min(p.top)
+        bottom = bottom.max(p.bottom)
+    }
+    let text_box = Rect { x: bbox.x, y: top, width: bbox.width, height: bottom - top }
+    let runs = gutter_runs(found, bbox, median_h, obstacles)
+    runs.sort_by { a, b => b.lines.cmp(a.lines).then(total_cmp(a.x, b.x)) }
+    clear.append_cloned(runs)
+    for r in runs {
+        let y = if r.above is .Some(a) { a } else if r.below is .Some(b) { b } else {
+            if cuts_obstacle(.Vertical, r.x, text_box, obstacles) { continue }
+            return .Some(Cut { axis: .Vertical, position: r.x, source: .Prose })
+        }
+        if tears_text(found, y, r.x, median_h) || cuts_obstacle(.Horizontal, y, bbox, obstacles) { continue }
+        return .Some(Cut { axis: .Horizontal, position: y, source: .Prose })
+    }
+    .None
+}
+
+/// Whether a page has two columns of prose side by side anywhere, whatever is drawn there.
+pub fn has_prose_gutter(items: Vec<ProjectedTextItem>, page_width: f32) -> bool {
+    let idxs: Vec<u64> = []
+    for i in 0..items.len() { if !items[i].item.text.is_empty() { idxs.push(i) } }
+    if idxs.len() < 2 * PROSE_MIN_LINES { return false }
+    let median_h = median_line_height(items, idxs)
+    !gutter_runs(stretches(items, idxs, median_h), Rect { x: 0.0, y: 0.0, width: page_width, height: 0.0 }, median_h, []).is_empty()
+}
+
+priv fn stretches(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<Stretch> {
+    let least = (PROSE_GUTTER * median_h).max(PROSE_GUTTER_PT)
+    let sorted = sorted_by_y_x(items, idxs)
+    let out: Vec<Stretch> = []
+    let number: u64 = 0
+    for r in row_ranges(items, sorted, row_tolerance(median_h)) {
+        let row = sorted.slice(r.0, r.1)
+        row.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+        let first = out.len()
+        for i in row {
+            let it: view TextItem = items[i].item
+            let (letters, others) = (0u64, 0u64)
+            for c in it.text.chars() {
+                if is_alphabetic(c) { letters += if c >= 0x2E80 { 2 } else { 1 } } else if !is_whitespace(c) { others += 1 }
+            }
+            let right = it.x + it.width.max(0.0)
+            let bottom = it.y + it.height.max(0.0)
+            if out.len() > first && it.x - out[out.len() - 1].right < least {
+                let k = out.len() - 1
+                let p = out[k]
+                out[k] = Stretch { left: p.left, right: p.right.max(right), top: p.top.min(it.y), bottom: p.bottom.max(bottom), letters: p.letters + letters, others: p.others + others, row: number }
+            } else {
+                out.push(Stretch { left: it.x, right, top: it.y, bottom, letters, others, row: number })
+            }
+        }
+        number += 1
+    }
+    out
+}
+
+/// Every clear run of a gutter with prose along both sides.
+priv fn gutter_runs(stretches: Vec<Stretch>, bbox: Rect, median_h: f32, obstacles: Vec<Rect>) -> Vec<GutterRun> {
+    let out: Vec<GutterRun> = []
+    // Places where several stretches start that have room for a column to their left. On a scan put in at a slant the
+    // starts drift, so those a little further right count too.
+    let starts: Vec<f32> = []
+    for p in stretches { if p.left > bbox.x + PROSE_MIN_WIDTH * median_h && p.right - p.left >= 4.0 * median_h { starts.push(p.left) } }
+    starts.sort_by { a, b => total_cmp(a, b) }
+    let last = std.f32.NEG_INFINITY
+    for k in 0..starts.len() {
+        let x = starts[k]
+        if x - last < 1.0 { continue }
+        let end = k
+        while end < starts.len() && starts[end] <= x + median_h { end += 1 }
+        if end - k >= PROSE_MIN_LINES - 1 {
+            runs_at(mut out, stretches, x, median_h, obstacles)
+            last = x
+        }
+    }
+    out
+}
+
+/// Adds the runs of the gutter that ends where the right column starts, at `x`.
+priv fn runs_at(mut out: Vec<GutterRun>, stretches: Vec<Stretch>, x: f32, median_h: f32, obstacles: Vec<Rect>) {
+    let least = (PROSE_GUTTER * median_h).max(PROSE_GUTTER_PT)
+    // top and bottom of what crosses the gutter, from top to bottom
+    let walls: Vec<(f32, f32)> = []
+    let edge = x - PROSE_HANGING * median_h
+    for p in stretches { if p.left < edge && p.right > x - least { walls.push((p.top, p.bottom)) } }
+    // what lies above or below all text parts nothing
+    let (highest, lowest) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for p in stretches {
+        highest = highest.min(p.top)
+        lowest = lowest.max(p.bottom)
+    }
+    for o in obstacles {
+        if o.x < edge && o.x + o.width > x - least && o.y + o.height > highest && o.y < lowest { walls.push((o.y, o.y + o.height)) }
+    }
+    walls.sort_by { a, b => total_cmp(a.0, b.0) }
+    let from = std.f32.NEG_INFINITY
+    for k in 0..walls.len() + 1 {
+        let to = if k < walls.len() { walls[k].0 } else { std.f32.INFINITY }
+        if to - from >= PROSE_MIN_LINES.to_f32() * median_h && run_between(stretches, x, from, to, median_h) is .Some(r) { out.push(r) }
+        if k < walls.len() { from = from.max(walls[k].1) }
+    }
+}
+
+priv fn run_between(stretches: Vec<Stretch>, x: f32, from: f32, to: f32, median_h: f32) -> Option<GutterRun> {
+    let (left, right): (Vec<Stretch>, Vec<Stretch>) = ([], [])
+    let (top, bottom) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for p in stretches {
+        let middle = (p.top + p.bottom) * 0.5
+        if middle <= from || middle >= to { continue }
+        top = top.min(p.top)
+        bottom = bottom.max(p.bottom)
+        if p.left < x - PROSE_HANGING * median_h {
+            // only the piece next to the gutter
+            if !left.is_empty() && left[left.len() - 1].row == p.row { left[left.len() - 1] = p } else { left.push(p) }
+        } else if right.is_empty() || right[right.len() - 1].row != p.row { right.push(p) }
+    }
+    if left.len() < PROSE_MIN_LINES || right.len() < PROSE_MIN_LINES { return .None }
+    // where both run side by side
+    let first = left[0].top.max(right[0].top)
+    let last = left[left.len() - 1].bottom.min(right[right.len() - 1].bottom)
+    let l = left.filter { p => p.bottom > first && p.top < last }
+    let r = right.filter { p => p.bottom > first && p.top < last }
+    if l.len() < PROSE_MIN_LINES || r.len() < PROSE_MIN_LINES { return .None }
+    if !is_prose(l, last - first, median_h) || !is_prose(r, last - first, median_h) { return .None }
+    // the right column starts at one place, but for the first lines of paragraphs
+    if (r.count { p => p.left <= x + median_h }) * 2 < r.len() { return .None }
+    let (end, start) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+    for p in left { end = end.max(p.right) }
+    for p in right { start = start.min(p.left) }
+    if start - end < 1.0 { return .None }
+    let above: Option<f32> = if from.is_finite() { .Some((from + top) * 0.5) } else { .None }
+    let below: Option<f32> = if to.is_finite() { .Some((to + bottom) * 0.5) } else { .None }
+    .Some(GutterRun { x: (end + start) * 0.5, above, below, top: first, bottom: last, lines: std.num.min(l.len(), r.len()) })
+}
+
+/// Whether the lines look like a column of prose `height` high. Formulas come in short pieces, so only wide lines
+/// have to look like text, if there are enough of them.
+priv fn is_prose(lines: Vec<Stretch>, height: f32, median_h: f32) -> bool {
+    let wide = lines.filter { p => p.right - p.left >= PROSE_MIN_WIDTH * median_h }
+    if wide.len() < PROSE_MIN_LINES || wide.len() * 3 < lines.len() { return false }
+    // headings and page numbers may reach further than the text
+    let ends = wide.map { p => p.right }
+    ends.sort_by { a, b => total_cmp(a, b) }
+    let edge = ends[ends.len() * 3 / 4]
+    let (letters, others, full) = (0u64, 0u64, 0u64)
+    for p in wide {
+        letters += p.letters
+        others += p.others
+        if p.right >= edge - 4.0 * median_h { full += 1 }
+    }
+    let covered: f32 = 0.0
+    for p in lines { covered += (p.bottom - p.top).min(median_h * 1.5) }
+    letters >= PROSE_MIN_LETTERS * wide.len() && 2 * letters >= 3 * others && full.to_f32() >= PROSE_MIN_FULL * wide.len().to_f32()
+        && covered >= PROSE_MIN_COVER * height
+}
+
+/// Whether a cut at `y` goes through a line, or between two lines of a column that has nothing to do with the gutter
+/// at `x`.
+priv fn tears_text(stretches: Vec<Stretch>, y: f32, x: f32, median_h: f32) -> bool {
+    for p in stretches { if p.top + 0.3 * median_h < y && p.bottom - 0.3 * median_h > y { return true } }
+    for p in stretches {
+        if p.bottom > y + 0.3 * median_h || y - p.bottom > median_h || (p.left < x && p.right > x) { continue }
+        for q in stretches {
+            if q.top < y - 0.3 * median_h || q.top - p.bottom > 0.8 * median_h || (q.left - p.left).abs() > 1.5 || (q.left < x && q.right > x) { continue }
+            if p.right - p.left >= PROSE_MIN_WIDTH * median_h && q.right - q.left >= PROSE_MIN_WIDTH * median_h { return true }
+        }
+    }
+    false
+}
+
+/// How many lines of running text start left of `x` and go on past where most text right of it starts.
+priv fn crossing_prose_lines(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, x: f32, median_h: f32) -> u64 {
+    let reach = 3.0 * median_h.max(4.0)
+    let found = stretches(items, idxs, median_h)
+    let starts: Vec<f32> = []
+    for p in found { if p.left >= x { starts.push(p.left) } }
+    if starts.is_empty() { return 0 }
+    starts.sort_by { a, b => total_cmp(a, b) }
+    let edge = starts[starts.len() / 2]
+    found.count { p =>
+        p.left < x - reach && p.right > edge + median_h && p.right - p.left >= 2.0 * PROSE_MIN_WIDTH * median_h && p.letters >= 2 * PROSE_MIN_LETTERS && p.letters >= 2 * p.others
+    }
+}

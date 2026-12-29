@@ -58,6 +58,8 @@ INLINE = "a|abbr|b|del|em|i|ins|mark|s|small|span|strike|strong|sub|sup|u"
 GREEK = {f"\\{name}": letter for name, letter in zip(
     "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi pi rho sigma tau upsilon phi chi psi omega "
     "Gamma Delta Theta Lambda Xi Pi Sigma Phi Psi Omega".split(), "αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ")}
+# apostrophes that Unicode counts as letters
+APOSTROPHES = dict.fromkeys(map(ord, "ʼˮ"), "'")
 DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−"), "-")
 # Thai, Burmese, Khmer, Japanese and Chinese, which put no spaces between words
 NO_SPACES = "\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
@@ -76,7 +78,7 @@ def plain(text):
     text = re.sub(r"\\([^\w\s])", r"\1", text)
     text = re.sub(r"\\[a-zA-Z]+", lambda m: GREEK.get(m[0], " "), text)
     text = re.sub(r"[*`]|~~", "", text)
-    text = unicodedata.normalize("NFKC", text).translate(DASHES)
+    text = unicodedata.normalize("NFKC", text).translate(DASHES | APOSTROPHES)
     return text.replace("\u00ad", "").replace("\u200b", "").casefold()
 
 

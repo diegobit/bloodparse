@@ -69,7 +69,7 @@ in `scripts`, makes it again from a LiteParse build.
 | `ocria` | What it reads with the models of `make_ocria_models.py` | `--save`, `dump_ocria.rs` |
 | `pictures` | Picture files from `make_pictures.py`, and what it makes of them | `--save`, `dump_picture_pdf.rs` |
 | `wasm` | Digests of what its WebAssembly package gives | `--save` |
-| `fixed` | **Ours:** what `./bp` gives where a fix or a table read better, listed in [DIFFERENCES.md](../DIFFERENCES.md), changes a saved result, for those inputs only. The checks that have `--save-fixed` use it in place of LiteParse's, `compare.py` for Markdown only | `--save-fixed`, by name |
+| `fixed` | **Ours:** what `./bp` gives where a fix, or a table or reading order read better, listed in [DIFFERENCES.md](../DIFFERENCES.md), changes a saved result, for those inputs only. `table_model_pages.json.gz` has pages after layout. The checks that have `--save-fixed` use it in place of LiteParse's, `compare.py` for Markdown only | `--save-fixed`, by name |
 
 `compare_packages.py` runs `dump_package.py` and `dump_package.mjs`, which call one package each.
 

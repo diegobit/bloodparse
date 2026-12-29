@@ -1,7 +1,7 @@
 # Where the output differs from LiteParse's on purpose
 
 bloodparse aims to give the output LiteParse 2.26.0 gives, byte for byte, but for the bugs of LiteParse that are fixed
-here, and for tables of numbers, which it reads better.
+here, and for tables of numbers and the reading order, which it reads better.
 What isn't ported is in [ROADMAP.md](ROADMAP.md), not here.
 
 ## Fixed
@@ -83,6 +83,45 @@ when it was done, and again after each of two rounds of fixes for faults that a 
 CUAD, 459 give the same Markdown as before.
 
 Plain text is unchanged, and so is JSON but for the layout blocks. The tests are in `number_tables_tests.blood`.
+
+## Reading order, read better
+LiteParse cuts a page in two again and again, at blank space or where many lines start. Where a title, a figure or a table hides
+the space between two columns, it reads across both and mixes their sentences. These steps of our own change that, for text,
+JSON, Markdown and `--extract-blocks` unless one is named:
+
+- **Columns of prose** are parted if their gutter is clear over a run of at least four lines a side, with prose along both
+  (`prose_gutter.blood`). What lies above, below or beside the run, such as a figure, is cut off first. A gap between
+  paragraphs doesn't cut across two such columns, and paragraphs above a table are cut off from it as a whole.
+- **Numbers and bullets stay with their text:** page numbers with the titles of a table of contents, section numbers and
+  bullets with their paragraphs. LiteParse may take them for a column.
+- **Signature blocks side by side** are read one signer after the other (`signatures.blood`), if two lines each have the same
+  label twice, such as "Name:". Text left of the first label, or a column between the two, makes it a table.
+- **Panels of a slide,** such as two charts each with a title and notes, are read one after the other (`panels.blood`).
+- **Drawings behind text,** such as the background of a page or a frame around it, no longer keep its columns from being parted.
+- **Columns of prose aren't a table** (Markdown, layout blocks), be it with drawn lines around them or without. A table with long
+  cells stays one if its rows start with section numbers, bullets or short terms, or if it has three columns or more that can't be
+  read one after the other. The lines of a chart are no table either.
+- **Paragraphs, footnotes and the end of a reference** at the top or bottom of a page are no longer dropped as running headers
+  or footers when they look like one (Markdown). Slanted headings are kept.
+- **The hidden text of a scan stays** if it has at least 85% as many letters as OCR reads, in words that look about as good
+  (`hidden_text.blood`), and has 85% of the longer words that OCR is sure of. LiteParse always puts OCR's text in its place.
+  Text that somebody covered in the picture shouldn't come out, so OCR reads the whole page if any hidden text lies on a black
+  spot half a line high and as wide, or on a stretch of any one color that is three times as wide as the line is high while
+  most lines have ink. The hidden text goes then even if OCR finds nothing. Not noticed: single short words under white or
+  light grey, and a few wrong words. With `--no-ocr` nothing looks at the picture, so covered text is printed, as in LiteParse.
+- **Words that Tesseract reads one by one are joined to lines** before layout, and get boxes of one height (`ocr_lines.blood`).
+  LiteParse takes the gaps between them for columns at times.
+
+They were made on 60% of the pages of three public test sets. On the other 40%, by document, which weren't looked at but were
+scored several times during the work, the scores for order went from 78.4 to 86.1 (olmOCR-bench), 72.4 to 76.5 (ParseBench) and 96.7 to 97.9
+(opendataloader-bench). The program pdfblood is still ahead on those pages, with 87.3, 78.3 and 98.5.
+[docs/accuracy.md](docs/accuracy.md) has all pages. Of the 510 contracts of CUAD, 333 give the same Markdown as before; of the
+others, most changed because their signature blocks are no longer mixed. Of their 4.06 million words, 11 went and 35 came.
+
+What can go wrong: a table without lines whose cells are long sentences can be read column by column, as in three of the 510
+contracts, and a page number or margin
+number far from its line can still end up apart from it. The tests are in `reading_order_tests.blood`, `ocr_lines_tests.blood` and
+those of the files that changed.
 
 ## Odd, but kept
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.

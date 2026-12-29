@@ -20,6 +20,12 @@ const TABLE_MAX_PAGE_COVERAGE: f32 = 0.95
 const FRAME_MIN_LINES_PER_CELL: u64 = 6
 const FRAME_MIN_FILL: f32 = 0.6
 const FRAME_MIN_LETTER_SHARE: f32 = 0.6
+/// More letters than this are no labels of a drawing.
+const BACKGROUND_MIN_LETTERS: u64 = 1000
+const BACKGROUND_MIN_LINE_LETTERS: u64 = 20
+const BACKGROUND_MIN_SHARE: f32 = 0.7
+/// A table has fewer cells for each text in it.
+const CHART_CELLS_PER_TEXT: u64 = 16
 /// Rules closer than this bound no text: a double rule, or a border's inner line.
 const FRAME_MIN_CELL_WIDTH_PT: f32 = 20.0
 const FRAME_MIN_CELL_HEIGHT_PT: f32 = 4.0
@@ -326,6 +332,39 @@ pub fn is_layout_frame(grid: TableGrid, items: Vec<TextItem>) -> bool {
         }
     }
     median >= FRAME_MIN_LINES_PER_CELL && filled / total.to_f32() >= FRAME_MIN_FILL
+}
+
+/// Whether a grid has far more cells than texts: the lines of one chart or several.
+pub fn is_chart_grid(grid: TableGrid, items: Vec<TextItem>) -> bool {
+    let r = grid.rect
+    let inside = items.count { it =>
+        let (x, y) = (it.x + it.width / 2.0, it.y + it.height / 2.0)
+        x > r.x && x < r.x + r.width && y > r.y && y < r.y + r.height
+    }
+    (grid.xs.len() - 1) * (grid.ys.len() - 1) > CHART_CELLS_PER_TEXT * std.num.max(inside, 1)
+}
+
+/// The grid without what is left or right of the page, as a colour field may reach over its edge.
+pub fn clipped_to_page(grid: TableGrid, page_width: f32) -> TableGrid {
+    TableGrid { rect: grid.rect, xs: grid.xs.map { x => x.clamp(0.0, page_width.max(0.0)) }, ys: grid.ys.clone() }
+}
+
+/// Whether a drawing lies behind columns of text. It must not stop the cuts between them. `has_columns` tells whether
+/// the page has columns of prose at all: behind a page without them a drawing changes nothing, as in LiteParse.
+pub fn is_text_background(drawing: Rect, page_width: f32, items: Vec<TextItem>, has_columns: bool) -> bool {
+    if !has_columns { return false }
+    let (letters, chars) = (0u64, 0u64)
+    for it in items {
+        let (x, y) = (it.x + it.width / 2.0, it.y + it.height / 2.0)
+        if x < drawing.x || x > drawing.x + drawing.width || y < drawing.y || y > drawing.y + drawing.height { continue }
+        chars += ink_count(it.text)
+        let own: u64 = 0
+        for c in it.text.chars() { if is_alphabetic(c) { own += if c >= 0x2E80 { 2 } else { 1 } } }
+        // lines of text, not cells or labels
+        if own >= BACKGROUND_MIN_LINE_LETTERS { letters += own }
+    }
+    if letters >= BACKGROUND_MIN_LETTERS && letters.to_f32() >= BACKGROUND_MIN_SHARE * chars.to_f32() { return true }
+    is_layout_frame(TableGrid { rect: drawing, xs: [drawing.x.max(0.0), (drawing.x + drawing.width).min(page_width)], ys: [drawing.y, drawing.y + drawing.height] }, items)
 }
 
 /// The column and row of the cell that holds the middle of an item, if the cell can hold text.

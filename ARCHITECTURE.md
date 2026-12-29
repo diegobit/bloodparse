@@ -39,7 +39,8 @@ two files have the same name, and this page names them without their folder.
    `page_objects.blood` reads lines, images and links.
    Beside that, `damage.blood` looks for damage (below).
 3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, `ocr_engine.blood` has them read, and `ocr_merge.blood`
-   puts the results among the page's own text.
+   puts the results among the page's own text. `hidden_text.blood` keeps the hidden text of a scan if it is as good and
+   none of it is covered, and `ocr_lines.blood` joins words to lines. Neither is from LiteParse.
 4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
    lines (`lines.blood`) and draws them on a grid of characters (`grid.blood`).
 5. **Table model,** only if there is one: `table_model_stage.blood`.
@@ -108,6 +109,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Fonts and characters | `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood`, `geometry.blood` |
 | Links and underlines, bookmarks, tags of a PDF | `decorations.blood`, `outline.blood`, `struct_nodes.blood` |
 | Layout, besides the steps above | `rotation.blood`, `gutter.blood`, `figure_cluster.blood`, `projected_lines.blood`, `text_styles.blood` |
+| Cuts that LiteParse doesn't have | `prose_gutter.blood` (columns of prose in a part of a region), `signatures.blood` (signature blocks side by side), `panels.blood` (panels of a slide). `xy_cut.blood` tries them. Their tests are in `reading_order_tests.blood` |
 | Math set by TeX | `tex_*.blood` |
 | Right-to-left text | `bidi.blood`, `run_order.blood`, `actual_text.blood`, `visual_order.blood` |
 | Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `vector_graphics.blood`, `structure_tree.blood`, `document_metadata.blood` |

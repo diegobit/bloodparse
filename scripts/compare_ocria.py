@@ -6,13 +6,17 @@ model in each picture, and its parses of PARSED. The engine needs ONNX Runtime: 
 that ORT_DYLIB_PATH names. To save them again from a LiteParse build with the feature ocria-nano:
 compare_ocria.py --save LITEPARSE DUMP_OCRIA (see scripts/dump_ocria.rs).
 To compare other files: compare_ocria.py --with LITEPARSE DUMP_OCRIA FILE..., where FILE is a PDF or a picture (.pnm),
-with --models DIR for the folder that has ocria-nano with models of your own. -v shows the first differences."""
+with --models DIR for the folder that has ocria-nano with models of your own. -v shows the first differences.
+
+Where the output differs on purpose (DIFFERENCES.md), fixtures/fixed/ocria.json.gz has the parses that ./bp must give
+instead. To save those from ./bp, by the name of the PDF: compare_ocria.py --save-fixed NAME..."""
 import concurrent.futures, gzip, json, os, pathlib, subprocess, sys, tempfile
 
 import make_ocria_models, make_table_model
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIR = ROOT / "fixtures/ocria"
+FIXED = ROOT / "fixtures/fixed/ocria.json.gz"
 lib = str(ROOT / "vendor/lib")
 RUNTIME = os.environ.get("ORT_DYLIB_PATH") or str(ROOT / "vendor/onnxruntime" / ("libonnxruntime.dylib" if sys.platform == "darwin" else "libonnxruntime.so"))
 # models, PDF and options of the parses that are saved
@@ -77,7 +81,7 @@ def main():
         del args[i:i + 2]
     if not pathlib.Path(RUNTIME).exists(): sys.exit(f"ONNX Runtime not found at {RUNTIME}; run scripts/setup.sh or set ORT_DYLIB_PATH")
     mode = args[0] if args else ""
-    if mode not in ("", "--save", "--with") or mode and len(args) < 3: sys.exit(__doc__)
+    if mode not in ("", "--save", "--save-fixed", "--with") or mode in ("--save", "--with") and len(args) < 3: sys.exit(__doc__)
     with tempfile.TemporaryDirectory() as tmp:
         models = {own.name: own} if own else make_ocria_models.write_models(tmp)
         # LiteParse uses the package's table model too
@@ -114,7 +118,15 @@ def main():
                 (DIR / f"{m}.json.gz").write_bytes(gzip.compress(text.encode(), 9, mtime=0))
             print(f"saved {len(jobs)} answers")
             return
+        fixed = json.loads(gzip.decompress(FIXED.read_bytes())) if FIXED.exists() and mode != "--with" else {}
+        if mode == "--save-fixed":
+            for job in jobs:
+                if job[1].suffix.lower() == ".pdf" and job[1].stem in args[1:]: fixed.setdefault(job[0], {})[job[1].stem] = ours(job)
+            text = json.dumps(fixed, ensure_ascii=False, separators=(",", ":"))
+            FIXED.write_bytes(gzip.compress(text.encode(), 9, mtime=0))
+            return
         saved = {} if mode else {m: json.loads(gzip.decompress((DIR / f"{m}.json.gz").read_bytes())) for m in models}
+        for m, found in fixed.items(): saved.get(m, {}).update(found)
 
         def check(job): return theirs(job) if mode else saved[job[0]][job[1].stem], ours(job)
 

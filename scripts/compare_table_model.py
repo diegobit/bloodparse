@@ -16,6 +16,8 @@ import make_table_model
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIR = ROOT / "fixtures/table_model"
 FIXED = ROOT / "fixtures/fixed/table_model.json"
+# the pages after layout that differ, by PDF, model and page
+FIXED_PAGES = ROOT / "fixtures/fixed/table_model_pages.json.gz"
 lib = str(ROOT / "vendor/lib")
 env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 FORMATS = ("json", "markdown", "text")
@@ -145,6 +147,14 @@ def main():
             return
 
         fixed = json.loads(FIXED.read_text()) if FIXED.exists() else {}
+        fixed_pages = json.loads(gzip.decompress(FIXED_PAGES.read_bytes())) if FIXED_PAGES.exists() else {}
+
+        def saved_pages(pdf, m):
+            s = json.loads(gzip.decompress((DIR / f"{pdf.stem}.json.gz").read_bytes()))
+            pages = s["models"][m]["pages"]
+            for x in pages: x["read"] = s["reads"][x["read"]]
+            return pages
+
         if mode == "--save-fixed":
             for pdf, m in jobs:
                 if pdf.stem not in args[1:]: continue
@@ -152,13 +162,19 @@ def main():
                 theirs_saved = json.loads(gzip.decompress((DIR / f"{pdf.stem}.json.gz").read_bytes()))["models"][m]["parses"]["markdown"]
                 if ours != theirs_saved: fixed.setdefault(pdf.stem, {})[m] = ours
                 else: fixed.get(pdf.stem, {}).pop(m, None)
+                ours_pages = [brief(x) for x in lines_of(run(ROOT / "bp", "dump", pdf, "--table-model", models[m]))]
+                differ = {str(w["page"]): g for w, g in zip(saved_pages(pdf, m), ours_pages) if any(diffs(w, g))}
+                fixed_pages.setdefault(pdf.stem, {})[m] = differ
             FIXED.write_text(json.dumps(fixed, indent=1) + "\n")
+            fixed_pages = {p: found for p, found in fixed_pages.items() if any(found.values())}
+            if fixed_pages: FIXED_PAGES.write_bytes(gzip.compress(json.dumps(fixed_pages, ensure_ascii=False, separators=(",", ":")).encode(), 9, mtime=0))
             return
 
         def saved(pdf, m):
             s = json.loads(gzip.decompress((DIR / f"{pdf.stem}.json.gz").read_bytes()))
             t = s["models"][m]
-            for x in t["pages"]: x["read"] = s["reads"][x["read"]]
+            ours = fixed_pages.get(pdf.stem, {}).get(m, {})
+            t["pages"] = [ours.get(str(x["page"]), x) for x in saved_pages(pdf, m)]
             if m in fixed.get(pdf.stem, {}): t["parses"]["markdown"] = fixed[pdf.stem][m]
             return t
 

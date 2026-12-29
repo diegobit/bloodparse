@@ -105,6 +105,9 @@ priv fn is_contents_page(page: ParsedPage) -> bool {
     has_title
 }
 
+/// The least lines of a column of running text inside a frame.
+const PROSE_COLUMN_MIN_LINES: u64 = 12
+
 /// Tables that stand on their own, and the lines that are in them.
 priv struct GlobalTables { found: Vec<Interruption> = [], used: Set<u64> = Set.new() }
 
@@ -116,6 +119,7 @@ priv fn tables_across_regions(lines: Vec<ProjectedLine>, page: ParsedPage, segs:
         // a box around text, without a line inside, is a table of one column
         if table_column_count(t.run.block) < 2 { continue }
         let groups = by_region(lines, t.consumed)
+        if holds_columns_of_prose(lines, groups, t.run.block) { continue }
         if groups.len() < 2 || (groups.any { g => region_has_table(lines, g, t, page, segs) }) { continue }
         if model_denies_table(page, t.consumed.map { i => lines[i].clone() }) { continue }
         let top = std.f32.INFINITY
@@ -141,6 +145,32 @@ priv fn without_lines(move lines: Vec<ProjectedLine>, used: Set<u64>) -> Vec<Pro
         i += 1
     }
     out
+}
+
+/// Whether at least two of the regions in a ruled table are columns of running text, with far more lines than the table
+/// has rows. Then the lines are a frame around the page or between its columns. LiteParse reads the columns as cells.
+priv fn holds_columns_of_prose(lines: Vec<ProjectedLine>, groups: Vec<Vec<u64>>, table: Block) -> bool {
+    let rows = match table {
+        .Table { rows, .. } => rows.len()
+        .MergedTable { rows, .. } => rows.len()
+        _ => 0
+    }
+    let (found, long) = (0u64, 0u64)
+    for g in groups {
+        if g.len() < PROSE_COLUMN_MIN_LINES || g.len() * 2 < rows * 4 { continue }
+        let box = leaf_of(lines, g, 0, 0)
+        let (letters, full) = (0u64, 0u64)
+        for i in g {
+            let b = lines[i].bbox
+            for c in lines[i].text.chars() { if is_alphabetic(c) { letters += 1 } }
+            if b.x + b.width > box.x1 - 4.0 * b.height { full += 1 }
+        }
+        if letters < PROSE_MIN_LETTERS * g.len() { continue }
+        if full * 10 >= g.len() * 6 && g.len() * 2 >= rows * 5 { found += 1 }
+        // a list has lines of any length
+        if g.len() >= 3 * PROSE_COLUMN_MIN_LINES { long += 1 }
+    }
+    found >= 2 || long >= 2
 }
 
 /// The lines `idxs` by the region they are in.

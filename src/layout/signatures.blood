@@ -1,0 +1,127 @@
+/// Signature blocks side by side, as at the end of a contract:
+///
+///     ODUYA PARTNERS LLP          FERRANT SA
+///     Name: J. Oduya              Name: M. Ferrant
+///     Title: Partner              Title: Director
+///
+/// They are too few lines for columns, so LiteParse reads them across and mixes both signers. Two lines that each
+/// have the same label twice show them.
+namespace bloodparse;
+
+/// The least lines with a label twice.
+const SIGNATURE_MIN_LINES: u64 = 2
+const LABEL_WITH_COLON_MAX_CHARS: u64 = 16
+
+/// The widest space between two lines of a block, in line heights.
+const SIGNATURE_MAX_GAP: f32 = 4.0
+
+/// The space before a text that is a cell of its own, and not the rest of the name before it, in line heights.
+const SIGNATURE_CELL_GAP: f32 = 1.5
+
+/// A line of a region: its height range, the places where something starts, and its label pair.
+priv struct SignatureRow { top: f32, bottom: f32, starts: Vec<f32>, ends: Vec<f32>, pair: Option<(f32, f32)> }
+
+/// The cut that sets signature blocks free from the text above or below them, or parts them.
+priv fn find_signature_cut(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Option<Cut> {
+    let rows = signature_rows(items, idxs, median_h)
+    let from = 0u64
+    while from < rows.len() {
+        let .Some((_, x)) = rows[from].pair else {
+            from += 1
+            continue
+        }
+        // further lines with a label at the same place
+        let (last, found) = (from, 1u64)
+        for k in from + 1..rows.len() {
+            if rows[k].top - rows[last].bottom > SIGNATURE_MAX_GAP * median_h || crosses(rows[k], x, median_h) { break }
+            if rows[k].pair is .Some(p) && (p.1 - x).abs() <= median_h {
+                last = k
+                found += 1
+            }
+        }
+        if found < SIGNATURE_MIN_LINES {
+            from += 1
+            continue
+        }
+        let first = from
+        // names and dates above and below, which have no label
+        for k in 0..from {
+            let r: view SignatureRow = rows[from - 1 - k]
+            if rows[first].top - r.bottom > SIGNATURE_MAX_GAP * median_h || crosses(r, x, median_h) { break }
+            if in_both_blocks(r, x, median_h) { first = from - 1 - k }
+        }
+        for k in last + 1..rows.len() {
+            if rows[k].top - rows[last].bottom > SIGNATURE_MAX_GAP * median_h || crosses(rows[k], x, median_h) { break }
+            if in_both_blocks(rows[k], x, median_h) { last = k }
+        }
+        if first > 0 {
+            let y = (rows[first - 1].bottom + rows[first].top) * 0.5
+            return .Some(Cut { axis: .Horizontal, position: y, source: .Signatures })
+        }
+        if last + 1 < rows.len() {
+            let y = (rows[last].bottom + rows[last + 1].top) * 0.5
+            return .Some(Cut { axis: .Horizontal, position: y, source: .Signatures })
+        }
+        let (left, right) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+        for r in rows {
+            for k in 0..r.starts.len() {
+                if r.starts[k] < x - median_h { left = left.max(r.ends[k]) } else { right = right.min(r.starts[k]) }
+            }
+        }
+        return .Some(Cut { axis: .Vertical, position: (left.min(right) + right) * 0.5, source: .Signatures })
+    }
+    .None
+}
+
+/// Whether anything lies over the place where the second block starts.
+priv fn crosses(r: SignatureRow, x: f32, median_h: f32) -> bool {
+    for k in 0..r.starts.len() { if r.starts[k] < x - median_h && r.ends[k] > x - 1.0 { return true } }
+    false
+}
+
+/// Whether the line has text in both blocks.
+priv fn in_both_blocks(r: SignatureRow, x: f32, median_h: f32) -> bool {
+    (r.starts.any { s => (s - x).abs() <= median_h }) && (r.starts.any { s => s < x - median_h })
+}
+
+priv fn signature_rows(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<SignatureRow> {
+    let out: Vec<SignatureRow> = []
+    let sorted = sorted_by_y_x(items, idxs)
+    for range in row_ranges(items, sorted, row_tolerance(median_h)) {
+        let row = sorted.slice(range.0, range.1)
+        row.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+        let r = SignatureRow { top: std.f32.INFINITY, bottom: std.f32.NEG_INFINITY, starts: [], ends: [], pair: .None }
+        let labels: Vec<str> = []
+        let (has_value, has_cell_between) = (false, false)
+        for i in row {
+            let it: view TextItem = items[i].item
+            if is_blank(it.text) { continue }
+            r.top = r.top.min(it.y)
+            r.bottom = r.bottom.max(it.y + it.height)
+            let label = label_with_colon(it.text)
+            let same: Option<u64> = labels.find_index { l => l == label }
+            // text before the first label makes it a cell of a table
+            if !label.is_empty() && r.pair.is_none() && same == .Some(0) && !has_cell_between { r.pair = .Some((r.starts[0], it.x)) }
+            if !r.ends.is_empty() {
+                // so does a further text after the first label's value
+                if has_value && it.x - r.ends[r.ends.len() - 1] > SIGNATURE_CELL_GAP * median_h { has_cell_between = true }
+                has_value = true
+            } else {
+                has_value = !ends_with_any(trim_both(it.text), ":")
+            }
+            labels.push(label)
+            r.starts.push(it.x)
+            r.ends.push(it.x + it.width)
+        }
+        if !r.starts.is_empty() { out.push(r) }
+    }
+    out
+}
+
+/// "name" of "Name: J. Oduya", else "".
+priv fn label_with_colon(text: str) -> str {
+    let cs = trimmed_chars(text)
+    let .Some(n) = cs.find_index { c => c == ':' } else { return "" }
+    if n < 2 || n > LABEL_WITH_COLON_MAX_CHARS || !(cs[0..n].all { c => is_alphabetic(c) || c == ' ' }) { return "" }
+    lower_text(from_chars(cs[0..n]))
+}

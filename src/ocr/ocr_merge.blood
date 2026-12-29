@@ -43,7 +43,8 @@ pub fn OcrMergeState.merge(mut s: OcrMergeState, mut pages: Vec<Page>, outcomes:
             }
             continue
         }
-        if !o.results.is_empty() { merge_page(mut pages[at], o, emit_words) }
+        if o.replace_native && !o.covered && keeps_hidden_text(pages[at].text_items, o.results) { continue }
+        if o.covered || !o.results.is_empty() { merge_page(mut pages[at], o, emit_words) }
     }
 }
 
@@ -108,6 +109,7 @@ priv fn merge_page(mut page: Page, o: PageOcrOutcome, emit_words: bool) {
         }
     }
     let superseded = Vec.filled(native, false)
+    let lines: Vec<Option<u64>> = []
     for r in o.results {
         if r.confidence <= 0.1 { continue }
         let cs = to_chars(r.text)
@@ -128,7 +130,9 @@ priv fn merge_page(mut page: Page, o: PageOcrOutcome, emit_words: bool) {
             }
         }
         page.text_items.push(ocr_item(r, move text, box, frame, emit_words))
+        lines.push(r.line)
     }
+    join_ocr_words(mut page.text_items, native, lines)
     if superseded.contains(true) {
         let i: u64 = 0
         page.text_items.retain { _ =>

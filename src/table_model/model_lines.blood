@@ -149,6 +149,33 @@ pub fn level_by_model(line: ProjectedLine, text: str, shares: HeadingShares, goe
 /// side by side. Labels with their values are read row by row, so no column may be mostly numbers.
 pub fn lists_side_by_side(lines: Vec<ProjectedLine>, run: TableRun) -> Option<Vec<ProjectedLine>> {
     if run.end > lines.len() || run.end < run.start + 2 { return .None }
+    let cuts = list_gutters(lines, run)
+    if cuts.is_empty() { return .None }
+    let out = lines.slice(0, run.start)
+    for c in 0..=cuts.len() {
+        let (count, numeric, labels) = (0u64, 0u64, 0u64)
+        for i in run.start..run.end {
+            let own: Vec<u64> = []
+            for k in 0..lines[i].spans.len() {
+                let x = lines[i].spans[k].x + lines[i].spans[k].width / 2.0
+                if (cuts.count { v => v < x }) == c { own.push(k) }
+            }
+            if residual_line(lines[i], own) is .Some(l) {
+                count += 1
+                if is_half_numbers(l.text) { numeric += 1 }
+                if is_label(trimmed_chars(l.text)) { labels += 1 }
+                out.push(l.clone())
+            }
+        }
+        // bullets and section numbers belong to the text beside them
+        if count < 2 || numeric * 2 >= count || labels * 2 >= count { return .None }
+    }
+    out.append_move(lines.slice(run.end, lines.len()))
+    .Some(out)
+}
+
+/// The middles of the blank strips that go down through all lines of a table.
+pub fn list_gutters(lines: Vec<ProjectedLine>, run: TableRun) -> Vec<f32> {
     let reaches: Vec<(f32, f32)> = []
     for i in run.start..run.end {
         for s in lines[i].spans {
@@ -162,26 +189,7 @@ pub fn lists_side_by_side(lines: Vec<ProjectedLine>, run: TableRun) -> Option<Ve
         if end.is_finite() && r.0 - end >= LIST_GUTTER_PT { cuts.push((r.0 + end) / 2.0) }
         end = end.max(r.1)
     }
-    if cuts.is_empty() { return .None }
-    let out = lines.slice(0, run.start)
-    for c in 0..=cuts.len() {
-        let (count, numeric) = (0u64, 0u64)
-        for i in run.start..run.end {
-            let own: Vec<u64> = []
-            for k in 0..lines[i].spans.len() {
-                let x = lines[i].spans[k].x + lines[i].spans[k].width / 2.0
-                if (cuts.count { v => v < x }) == c { own.push(k) }
-            }
-            if residual_line(lines[i], own) is .Some(l) {
-                count += 1
-                if is_half_numbers(l.text) { numeric += 1 }
-                out.push(l.clone())
-            }
-        }
-        if count < 2 || numeric * 2 >= count { return .None }
-    }
-    out.append_move(lines.slice(run.end, lines.len()))
-    .Some(out)
+    cuts
 }
 
 priv fn is_half_numbers(text: str) -> bool {

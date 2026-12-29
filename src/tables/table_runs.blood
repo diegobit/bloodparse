@@ -156,3 +156,28 @@ pub fn table_block_is_prose(block: Block) -> bool {
     // cells of a few words are lines of narrow columns, where chance pairs are more common
     pairs >= 3 && flowing * 10 >= pairs * (if usual >= 4 { 4 } else { 6 })
 }
+
+/// Whether a table is columns of running text, and not terms with their definitions: those have a first column of a
+/// few words beside a longer text.
+priv fn is_columns_of_prose(block: Block) -> bool {
+    if !table_block_is_prose(block) { return false }
+    let .Table { header, rows } = block else { return true }
+    let (terms, texts): (Vec<u64>, Vec<u64>) = ([], [])
+    let all = rows.clone()
+    if header is .Some(h) { all.push(h.clone()) }
+    for r in all {
+        for c in 0..r.len() {
+            if is_blank(r[c].text) { continue }
+            let n = words_of(r[c].text).len()
+            if c == 0 { terms.push(n) } else { texts.push(n) }
+        }
+    }
+    if terms.is_empty() || texts.is_empty() { return true }
+    terms.sort()
+    texts.sort()
+    let term = terms[terms.len() / 2]
+    !(term <= TERM_MAX_WORDS && texts[texts.len() / 2] >= term * 2)
+}
+
+/// The most words of a usual term.
+const TERM_MAX_WORDS: u64 = 3

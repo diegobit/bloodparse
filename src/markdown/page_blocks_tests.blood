@@ -423,3 +423,58 @@ test "a line beside a table is written once, and escaped like a paragraph" {
     ])
     assert render_blocks(default_blocks(noted)).contains("Dose \\*as written\\*")
 }
+
+/// Eight lines with a text in each of the columns, after one of `labels` if there are any.
+priv fn prose_columns_page(columns: [str], step: f32, labels: [str]) -> ParsedPage {
+    page_of(Vec.from_fn(8) { i =>
+        let cells: Vec<(str, f32)> = []
+        if !labels.is_empty() { cells.push((labels[i].clone(), 50.0)) }
+        for c in 0..columns.len() { cells.push((columns[c].clone(), 90.0 + c.to_f32() * step)) }
+        line_with_spans(cells, 100.0 + i.to_f32() * 14.0, 10.0)
+    })
+}
+
+const PROSE_CELLS: [str; 3] = ["the boats left the harbour", "and nobody on the pier", "could say when they return"]
+
+test "columns of running text are no table and are read one after the other" {
+    let blocks = default_blocks(prose_columns_page(PROSE_CELLS, 165.0, []))
+    assert table_blocks(blocks) == 0
+    let text = render_blocks(blocks)
+    let before: str = ""
+    for part in text.split("nobody on") {
+        before = part.clone()
+        break
+    }
+    assert times_in(before, "boats left") == 8
+}
+
+test "long cells whose rows start with section numbers stay a table" {
+    assert table_blocks(default_blocks(prose_columns_page(PROSE_CELLS, 165.0, ["1.1", "1.2", "1.3", "1.4", "2.1", "2.2", "2.3", "2.4"]))) == 1
+}
+
+/// Whether a table of `rows` rows holds columns of prose, with two regions of `lines` lines each.
+priv fn frame_holds_prose(text: str, lines: u64, rows: u64) -> bool {
+    let all: Vec<ProjectedLine> = []
+    let groups: Vec<Vec<u64>> = [[], []]
+    for i in 0..lines {
+        for c in 0..2u64 {
+            groups[c].push(all.len())
+            all.push(line_with_spans([(text.clone(), 60.0 + c.to_f32() * 270.0)], 80.0 + i.to_f32() * 12.0, 10.0))
+        }
+    }
+    holds_columns_of_prose(all, groups, .Table { header: .None, rows: Vec.from_fn(rows) { _ => [] } })
+}
+
+test "a frame around two columns of running text is no table" {
+    assert frame_holds_prose("the boats left the harbour before the wind turned", 20, 2)
+    // as many rows as lines, or cells with few letters
+    assert !frame_holds_prose("the boats left the harbour before the wind turned", 20, 20)
+    assert !frame_holds_prose("14.50", 20, 2)
+}
+
+test "terms beside their definitions stay a table" {
+    let terms = ["Affiliates", "Agreement", "Aircraft", "Company"]
+    let texts = ["means any entity that controls the first", "has the meaning set out on page four", "means each of the machines in the list", "means the party named on the first page"]
+    let page = page_of(Vec.from_fn(4) { i => line_with_spans([(terms[i].clone(), 60.0), (texts[i].clone(), 250.0)], 100.0 + i.to_f32() * 14.0, 10.0) })
+    assert table_blocks(default_blocks(page)) == 1
+}
