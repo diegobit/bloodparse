@@ -68,3 +68,21 @@ test "bold names are found anywhere in a font's name" {
     }
     assert font_is_bold(.None, .Some(262144)) && !font_is_bold(.None, .Some(4))
 }
+
+test "trimming takes whitespace of any script, and only that" {
+    for s in ["", " ", "a", " a", "a ", "\u{A0}a\u{2003}", "\u{1C}a\u{7F}", "é ", " é", "中\u{3000}", "\t\u{B}x y\r\n", "\u{0}"] {
+        let cs = to_chars(s)
+        let from: u64 = 0
+        while from < cs.len() && is_whitespace(cs[from]) { from += 1 }
+        let to = cs.len()
+        while to > 0 && is_whitespace(cs[to - 1]) { to -= 1 }
+        assert trim_front(s) == from_chars(cs[from..])
+        assert trim_back(s) == from_chars(cs[..to])
+        assert is_blank(s) == (from == cs.len())
+    }
+}
+
+test "the last subset tag of a font's name is left out" {
+    assert after_subset_tag("ABCDEF+Arial") == "Arial" && after_subset_tag("Arial") == "Arial"
+    assert after_subset_tag("A+B+C") == "C" && after_subset_tag("A+") == "" && after_subset_tag("") == ""
+}

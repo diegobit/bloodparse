@@ -92,14 +92,12 @@ priv fn mark_item(mut item: TextItem) {
 /// Whether most of the document is in such a font, and that part reads as text.
 priv fn is_typed_document(pages: Vec<ParsedPage>) -> bool {
     let typed = LineCounts {}
+    for page in pages { for line in page.projected_lines { if line.all_mono { typed.add(line.text) } } }
+    if typed.rows == 0 || !(typed.words.to_f32() >= MIN_TYPED_WORDS * typed.rows.to_f32() && typed.signs.to_f32() <= MAX_TYPED_SIGNS * typed.visible.to_f32()) { return false }
+    // few documents have such lines, so only now the others are counted
     let other = LineCounts {}
-    for page in pages {
-        for line in page.projected_lines {
-            if line.all_mono { typed.add(line.text) } else { other.add(line.text) }
-        }
-    }
-    typed.rows > 0 && typed.visible > other.visible && typed.words.to_f32() >= MIN_TYPED_WORDS * typed.rows.to_f32()
-        && typed.signs.to_f32() <= MAX_TYPED_SIGNS * typed.visible.to_f32()
+    for page in pages { for line in page.projected_lines { if !line.all_mono { other.add(line.text) } } }
+    typed.visible > other.visible
 }
 
 /// Whether typed line `at` ends far before the edge that others from the same column reach, though

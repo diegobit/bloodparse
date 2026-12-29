@@ -75,9 +75,13 @@ priv fn char_before_last(s: str) -> u32 {
     last_char(s[..std.text.char_start_before(s, s.len())])
 }
 
+/// Whether the first word of `text` starts with a digit, as every number below does.
+priv fn starts_with_digit(text: str) -> bool { is_ascii_digit(first_char(trim_front(text))) }
+
 /// Whether `text` starts with a clause number of several levels, such as "22.1.1 USA Climbing".
 /// A lowercase word after it means a decimal number in a sentence instead.
 priv fn starts_with_clause_number(text: str) -> bool {
+    if !starts_with_digit(text) { return false }
     let words = words_of(text)
     if words.len() < 2 || starts_lowercase(words[1]) { return false }
     let end = words[0].len()
@@ -89,6 +93,7 @@ priv fn starts_with_clause_number(text: str) -> bool {
 
 /// Whether `text` starts with a step number, such as "1 Place your Villager".
 priv fn starts_with_step_number(text: str) -> bool {
+    if !starts_with_digit(text) { return false }
     let words = words_of(text)
     words.len() >= 2 && words[0].len() <= 2 && is_digits(words[0])
         && is_uppercase(first_char(words[1]))
@@ -210,6 +215,8 @@ priv fn flows_on(prev: ProjectedLine, cur: ProjectedLine, may_hang: bool) -> boo
     }
     let gap = gap_between(prev, cur)
     let height = taller(prev, cur)
+    // nothing below lets lines of one region go on over a wider gap
+    if same_region && !(gap <= height * PARAGRAPH_GAP_MULTIPLIER) { return false }
     let is_tight = same_region && gap <= height * 0.6
     let is_final = ends_sentence_final(prev.text)
     let bold_runs_on = is_tight && (runs_on(prev, cur) || (ends_open_dash(prev.text) && !is_final))
@@ -231,7 +238,7 @@ priv fn flows_on(prev: ProjectedLine, cur: ProjectedLine, may_hang: bool) -> boo
     }
     // a bold word after a finished sentence and some space starts a new definition
     if !may_hang && !all_bold && gap > height * 0.95 && is_final && line_starts_bold(cur) { return false }
-    gap <= height * PARAGRAPH_GAP_MULTIPLIER
+    true
 }
 
 /// A paragraph while its lines are gathered.
@@ -255,8 +262,10 @@ pub fn append_to_paragraph(mut p: ParaAccum, lines: Vec<ProjectedLine>, i: u64) 
     let line: view ProjectedLine = lines[i]
     let raw = collapse_whitespace(line.text)
     if raw.is_empty() { return }
-    let inline = render_line_inline(line)
-    let style = plain_or_emphasis(line)
+    let whole = line_uniform_style(line)
+    // a line in one style is wrapped as a whole, which `render_line_inline` would only find out again
+    let inline = if whole is .Some(s) { render_span(raw, s) } else { render_line_inline(line) }
+    let style = plain_or_emphasis(whole)
     Rect.extend(mut p.bbox, line.bbox)
     p.item_indices.append_cloned(line.span_item_indices)
     p.last = i
@@ -271,8 +280,8 @@ pub fn append_to_paragraph(mut p: ParaAccum, lines: Vec<ProjectedLine>, i: u64) 
     if p.uniform != style { p.uniform = .None }
 }
 
-/// Whether a line is bold and italic, if all of it is in one style that a paragraph can have.
-priv fn plain_or_emphasis(line: ProjectedLine) -> Option<(bool, bool)> {
-    let s = line_uniform_style(line)?
+/// Whether a line is bold and italic, if all of it is in one style (`whole`) that a paragraph can have.
+priv fn plain_or_emphasis(whole: Option<SpanStyle>) -> Option<(bool, bool)> {
+    let s = whole?
     if s.strike || s.underline || s.mono || s.sup || s.sub { .None } else { .Some((s.bold, s.italic)) }
 }

@@ -7,9 +7,18 @@ priv fn as_char(c: u32) -> std.text.Char { std.text.Char.check(c) ?? std.text.Ch
 
 priv fn is_valid_char(c: u32) -> bool { std.text.Char.check(c).is_some() }
 
+/// Up to so many bytes `to_chars` adds the characters one by one.
+const MOST_PUSHED_BYTES: u64 = 12
+
 priv fn to_chars(s: str) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(s.len())
     let bytes: [u8] = s
+    // a vector that is filled first costs more to make, and less for each character
+    if bytes.len() > MOST_PUSHED_BYTES && std.bytes.is_ascii(bytes) {
+        let plain = Vec.filled(bytes.len(), 0u32)
+        for i in 0..bytes.len() { plain[i] = bytes[i].to_u32() }
+        return plain
+    }
+    let out: Vec<u32> = Vec.with_capacity(s.len())
     for i in 0..bytes.len() {
         if bytes[i] >= 0x80 {
             let rest: view str = s[i..]
@@ -67,10 +76,10 @@ priv fn in_ranges(table: [u32], c: u32) -> bool {
     false
 }
 
-priv fn is_alphabetic(c: u32) -> bool {
-    if c < 128 { return (c | 32) >= 'a' && (c | 32) <= 'z' }
-    is_valid_char(c) && std.text.is_alphabetic(as_char(c))
-}
+@inline
+priv fn is_alphabetic(c: u32) -> bool { if c < 128 { (c | 32) >= 'a' && (c | 32) <= 'z' } else { is_letter_beyond_ascii(c) } }
+
+priv fn is_letter_beyond_ascii(c: u32) -> bool { is_valid_char(c) && std.text.is_alphabetic(as_char(c)) }
 
 priv fn is_numeric(c: u32) -> bool {
     if c < 128 { return is_ascii_digit(c) }
@@ -84,13 +93,14 @@ priv fn is_whitespace(c: u32) -> bool {
     is_valid_char(c) && std.text.is_whitespace(as_char(c))
 }
 
+@inline
 priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c <= 0x9F) }
 priv fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
 priv fn is_ascii_lower(c: u32) -> bool { c >= 'a' && c <= 'z' }
 priv fn is_ascii_upper(c: u32) -> bool { c >= 'A' && c <= 'Z' }
 priv fn is_ascii_letter(c: u32) -> bool { is_ascii_lower(c) || is_ascii_upper(c) }
 
-priv fn lower_char(c: u32) -> u32 { if is_valid_char(c) { std.text.lower_char(as_char(c)) } else { c } }
+priv fn lower_char(c: u32) -> u32 { if c < 128 { if is_ascii_upper(c) { c + 32 } else { c } } else if is_valid_char(c) { std.text.lower_char(as_char(c)) } else { c } }
 priv fn upper_char(c: u32) -> u32 { if is_valid_char(c) { std.text.upper_char(as_char(c)) } else { c } }
 
 /// The uppercase form of a character as text: "SS" for ß.
@@ -134,16 +144,28 @@ priv fn trimmed_chars(s: str) -> Vec<u32> { to_chars(trim_both(s)) }
 /// General category M, which is wider than `is_combining_mark`.
 priv fn is_mark(c: u32) -> bool { c >= 0x300 && in_ranges(MARKS, c) }
 
+@inline
 priv fn total_key(x: f32) -> i32 {
     let bits = x.to_bits().to_i32()
     bits ^ ((bits >> 31).to_u32() >> 1).to_i32()
 }
 
 /// Rust's `f32::total_cmp`.
+@inline
 priv fn total_cmp(a: f32, b: f32) -> Ordering { total_key(a).cmp(total_key(b)) }
 
+/// Whether `b` is a character of ASCII that is no whitespace. Most text starts and ends with one, so nothing is trimmed.
+@inline(always)
+priv fn is_plain_byte(b: u8) -> bool { b > ' ' && b < 0x80 }
+
 /// `s` without the whitespace before it, as Rust's `str::trim_start` sees it.
+@inline
 priv fn trim_front(s: str) -> view str {
+    let bytes: [u8] = s
+    if bytes.len() > 0 && is_plain_byte(bytes[0]) { s } else { without_space_before(s) }
+}
+
+priv fn without_space_before(s: str) -> view str {
     let at: u64 = 0
     while at < s.len() {
         let d = std.text.decode_char(s, at)
@@ -154,7 +176,13 @@ priv fn trim_front(s: str) -> view str {
 }
 
 /// `s` without the whitespace after it.
+@inline
 priv fn trim_back(s: str) -> view str {
+    let bytes: [u8] = s
+    if bytes.len() > 0 && is_plain_byte(bytes[bytes.len() - 1]) { s } else { without_space_after(s) }
+}
+
+priv fn without_space_after(s: str) -> view str {
     let to = s.len()
     while to > 0 {
         let at = std.text.char_start_before(s, to)
@@ -176,9 +204,10 @@ priv fn words_of(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let from: u64 = 0
     let at: u64 = 0
-    while at < s.len() {
+    let bytes: [u8] = s
+    while at < bytes.len() {
         // no character of ASCII above the space is one, and most text is that
-        if s.byte(at) > ' ' && s.byte(at) < 0x80 {
+        if is_plain_byte(bytes[at]) {
             at += 1
             continue
         }
@@ -221,8 +250,13 @@ priv fn may_start_space(b: u8) -> bool { b == 0xC2 || b == 0xE1 || b == 0xE2 || 
 /// Whether the words of `s` have one space between them and none around.
 priv fn has_single_spaces(s: str) -> bool {
     let after_space = true
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_plain_byte(b) {
+            after_space = false
+            continue
+        }
         if b > ' ' {
             if may_start_space(b) && is_whitespace(std.text.decode_char(s, i).c) { return false }
             after_space = false

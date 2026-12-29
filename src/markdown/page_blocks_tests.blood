@@ -543,3 +543,18 @@ test "a region is read again only if it changed or something came between its li
     let parted = classify_lines(lines[0..3].to_vec(), page, rules, .Off, [table], mut seen)
     assert (parted.any { b => b.block is .Table { .. } }) && seen.len() == 2
 }
+
+test "a page with the title of its contents is one, but not above rows of numbers or long text" {
+    let title = plain_line("Table of contents", 72.0, 100.0, 10.0, 10.0)
+    let entry = plain_line("Scope", 72.0, 114.0, 10.0, 10.0)
+    assert is_contents_page(page_of([title.clone(), entry.clone()])) && !is_contents_page(page_of([entry]))
+    let rows = ["Revenue 1,234 1,100", "Costs 800 700", "Profit 434 400", "Tax 134 100"]
+    let report = page_of(Vec.from_fn(4) { i => plain_line(rows[i], 72.0, 114.0 + i.to_f32() * 14.0, 10.0, 10.0) })
+    assert !is_contents_page(report)
+    report.projected_lines.insert(0, title.clone())?
+    assert has_contents_title(report) && !is_contents_page(report)
+    let text = "This text goes on below the title for long enough to be no entry of a table of contents."
+    let prose = page_of(Vec.from_fn(3) { i => plain_line(text, 72.0, 114.0 + i.to_f32() * 14.0, 10.0, 10.0) })
+    prose.projected_lines.insert(0, title)?
+    assert !is_contents_page(prose)
+}

@@ -117,7 +117,9 @@ priv fn before_leader(cs: Vec<u32>, tail: u64) -> Option<u64> {
 
 /// The page number that ends a line shaped like an entry of a table of contents.
 pub fn toc_entry_arabic_number(text: str) -> Option<i32> {
-    let cs = to_chars(trim_both(text))
+    let t = trim_both(text)
+    if !is_ascii_digit(last_char(t)) { return .None }
+    let cs = to_chars(t)
     let tail = cs.len()
     while tail > 0 && is_ascii_digit(cs[tail - 1]) { tail -= 1 }
     if tail == cs.len() || cs.len() - tail > 4 { return .None }
@@ -140,7 +142,9 @@ priv fn count_letters(cs: [u32]) -> u64 {
 /// The same for either kind of number: "Author's Note ... ix".
 pub fn looks_like_toc_entry(text: str) -> bool {
     if toc_entry_arabic_number(text).is_some() { return true }
-    let cs = to_chars(trim_both(text))
+    let t = trim_both(text)
+    if !is_roman_digit(last_char(t)) { return false }
+    let cs = to_chars(t)
     let tail = cs.len()
     while tail > 0 && is_roman_digit(cs[tail - 1]) { tail -= 1 }
     if cs.len() - tail < 2 || cs.len() - tail > 6 { return false }
@@ -155,14 +159,16 @@ priv fn is_roman_digit(c: u32) -> bool {
     }
 }
 
+/// The bytes of "table of contents".
+const LONGEST_TOC_TITLE: u64 = 17
+
 /// Whether `text` is the title of a table of contents, which stays a heading on its page.
 pub fn is_toc_title(text: str) -> bool {
-    let t = std.text.ascii_lower_str(trim_both(text).to_owned())
-    while t.ends_with(":") {
-        let rest = t[..t.len() - 1].clone()
-        t = rest
-    }
-    match t {
+    let t = trim_both(text)
+    let to = t.len()
+    while to > 0 && t.byte(to - 1) == ':' { to -= 1 }
+    if to > LONGEST_TOC_TITLE { return false }
+    match std.text.ascii_lower_str(t[..to].clone()) {
         "contents" | "table of contents" | "table of content" | "index" | "list of figures" | "list of tables"
             | "table of figures" | "toc" => true
         _ => false
@@ -194,8 +200,9 @@ pub fn looks_like_bold_heading(lines: Vec<ProjectedLine>, i: u64, prev: Option<u
     let line: view ProjectedLine = lines[i]
     let text = trim_both(line.text)
     let chars = text.char_count()
-    if text.is_empty() || chars > BOLD_HEADING_MAX_CHARS || is_caption_line(text) || is_attribution_line(text)
-        || !line_all_bold(line) || text.ends_with(".") || is_run_in(text, chars) || starts_lowercase(text)
+    // most lines are not bold
+    if text.is_empty() || chars > BOLD_HEADING_MAX_CHARS || !line_all_bold(line) || is_caption_line(text) || is_attribution_line(text)
+        || text.ends_with(".") || is_run_in(text, chars) || starts_lowercase(text)
         || alpha_ratio(text) < 0.5 {
         return false
     }
@@ -364,21 +371,26 @@ priv fn parse_heading_role(role: str) -> Option<u8> {
 /// page's own. One that points outside the page, or at no height, may name any line on it.
 /// `exclude` leaves one out, to see whether another starts within a long title.
 pub fn outline_heading_match(line: ProjectedLine, page_height: f32, outline: Vec<OutlineTarget>, text: str, exclude: Option<u64>) -> Option<u64> {
-    if outline.is_empty() { return .None }
+    // few lines are at the height of any, and to compare texts takes longer
+    let tolerance = line.bbox.height.max(MIN_ROW_HEIGHT_PT) * 1.5
+    let near: Vec<u64> = []
+    for i in 0..outline.len() {
+        if exclude == .Some(i) { continue }
+        if outline[i].y_pdf is .Some(y) {
+            let top = page_height - y
+            if !(top < 0.0 || top > page_height) && !((top - line.bbox.y).abs() <= tolerance) { continue }
+        }
+        near.push(i)
+    }
+    if near.is_empty() { return .None }
     let name = normalize_outline_text(text)
     if name.is_empty() { return .None }
     let name_len = name.char_count()
     let sentences = std.text.count(name, ". ")
     if sentences >= 2 { return .None }
-    let tolerance = line.bbox.height.max(MIN_ROW_HEIGHT_PT) * 1.5
-    for i in 0..outline.len() {
-        if exclude == .Some(i) { continue }
+    for i in near {
         let title = normalize_outline_text(outline[i].title)
         if title.is_empty() { continue }
-        if outline[i].y_pdf is .Some(y) {
-            let top = page_height - y
-            if !(top < 0.0 || top > page_height) && !((top - line.bbox.y).abs() <= tolerance) { continue }
-        }
         // a line much longer than the title, or with a sentence after it, only starts alike
         let title_len = title.char_count()
         if name_len > std.num.max(title_len * 3, 120) || (sentences == 1 && name_len > title_len + 15) { continue }
@@ -389,11 +401,13 @@ pub fn outline_heading_match(line: ProjectedLine, page_height: f32, outline: Vec
 
 /// `s` in lowercase with single spaces, to compare a bookmark's title with a line.
 pub fn normalize_outline_text(s: str) -> str {
+    let t = collapse_whitespace(s)
     let out = ""
-    for word in words_of(s) {
-        if !out.is_empty() { out.push(" ") }
-        for c in to_chars(word) { push_lower(mut out, c) }
+    if t.is_ascii() {
+        out.push(std.text.ascii_lower_str(t))
+        return out
     }
+    for c in t.chars() { push_lower(mut out, c) }
     out
 }
 
@@ -420,6 +434,7 @@ priv fn is_sideways(rotation: f32) -> bool {
 /// Whether the page's turned lines are its content, such as a table set sideways: they have 30%
 /// or more of its characters.
 pub fn rotated_text_is_content(page: ParsedPage) -> bool {
+    if !(page.projected_lines.any { l => is_rotated_line(l) }) { return false }
     let rotated: u64 = 0
     let all: u64 = 0
     for line in page.projected_lines {

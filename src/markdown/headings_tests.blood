@@ -11,11 +11,19 @@ test "decimals and short labels are no such entry" {
     assert toc_entry_arabic_number("OCR-Recall3 7 94.2") == .None
     assert toc_entry_arabic_number("Chapter 7") == .None
     assert toc_entry_arabic_number("Section1") == .None
+    assert toc_entry_arabic_number("Introduction 7.") == .None && toc_entry_arabic_number("") == .None
+}
+
+test "spaces after the number of an entry don't hide it, and it may be Roman" {
+    assert toc_entry_arabic_number(" Introduction 7 \u{A0}") == .Some(7)
+    assert looks_like_toc_entry("Author's Note ... ix ") && looks_like_toc_entry("Foreword XII") && looks_like_toc_entry("Introduction 7")
+    assert !looks_like_toc_entry("Author's Note ... ix.") && !looks_like_toc_entry("Foreword") && !looks_like_toc_entry("")
 }
 
 test "titles of a table of contents are known" {
     for title in ["Contents", "Table of Contents", "table of contents", "Index"] { assert is_toc_title(title) }
-    assert !is_toc_title("Introduction")
+    for title in [" Contents: ", "TABLE OF CONTENTS::", "Contents:::::::::::::::::::"] { assert is_toc_title(title) }
+    for text in ["Introduction", "", ":", "Table of contents of this", "Contents :"] { assert !is_toc_title(text) }
 }
 
 priv fn stacked(texts: [str], size: f32) -> ParsedPage {
@@ -72,6 +80,17 @@ test "a bookmark names the line at its height" {
     line.bbox.y = 400.0
     assert outline_heading_match(line, 792.0, outline, line.text, .None) == .Some(1)
     assert outline_heading_match(line, 792.0, outline, "Nutrition. It matters to all of us, and here is why.", .None) == .None
+    // the height of one outside the page says nothing
+    let beyond = [OutlineTarget { level: 1, title: "NUTRITION\u{A0}Facts", page_index: 0, y_pdf: .Some(900.0) }].to_vec()
+    assert outline_heading_match(line, 792.0, beyond, line.text, .None) == .Some(0)
+    assert outline_heading_match(line, 792.0, beyond, " ", .None) == .None
+}
+
+test "titles are compared in lowercase with single spaces" {
+    assert normalize_outline_text(" The  FIRST\tPart ") == "the first part"
+    // unlike in `lower_text`, a sigma at the end of a word is as any other
+    assert normalize_outline_text("ΟΔΟΣ\u{A0} İ") == "οδοσ i\u{307}"
+    assert normalize_outline_text(" ") == ""
 }
 
 priv fn bold_lines() -> Vec<ProjectedLine> {

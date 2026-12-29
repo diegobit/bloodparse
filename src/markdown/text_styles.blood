@@ -29,14 +29,18 @@ priv fn is_mono_item(it: TextItem) -> bool {
         return true
     }
     let .Some(n) = it.font_name else { return false }
-    for i in 0..n.len() {
-        let found = match n.byte(i) {
-            'C' => n[i..].starts_with("Courier") || n[i..].starts_with("Consolas")
-            'M' => n[i..].starts_with("Mono") || n[i..].starts_with("Menlo")
-            'S' => n[i..].starts_with("Source Code")
-            'I' => n[i..].starts_with("Inconsolata")
-            'H' => n[i..].starts_with("Hack")
-            'F' => n[i..].starts_with("Fira Code")
+    let bytes: [u8] = n
+    for i in 0..bytes.len() {
+        // most letters are small ones
+        if bytes[i] > 'S' { continue }
+        let rest: view str = n[i..]
+        let found = match bytes[i] {
+            'C' => rest.starts_with("Courier") || rest.starts_with("Consolas")
+            'M' => rest.starts_with("Mono") || rest.starts_with("Menlo")
+            'S' => rest.starts_with("Source Code")
+            'I' => rest.starts_with("Inconsolata")
+            'H' => rest.starts_with("Hack")
+            'F' => rest.starts_with("Fira Code")
             _ => false
         }
         if found { return true }
@@ -192,11 +196,10 @@ priv fn flag_script(mut it: TextItem, body_h: f32, base: f32) {
     if !is_native_text(it) { return }
     let (y, h) = glyph_band(it)
     if h > body_h * 0.78 { return }
-    let cs = to_chars(it.text)
-    let n = to_chars(trimmed(cs)).len()
+    let n = trim_both(it.text).char_count()
     // right-to-left scripts have no raised letters, and a short word without tall letters
     // ("سنة") looks like one
-    if n == 0 || n > 6 || (cs.any { c => is_rtl_char(c) }) { return }
+    if n == 0 || n > 6 || (to_chars(it.text).any { c => is_rtl_char(c) }) { return }
     let bottom = y + h
     if bottom <= base - body_h * 0.2 {
         it.sup = true

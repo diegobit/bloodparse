@@ -204,6 +204,8 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       among all on the page. Without OCR, in processor time: a page of county maps in a paper (arXiv 2506.02303, 12,900
       shapes) took 17 s as text in place of 185, made-up maps of 16,000 and 32,000 regions 0.3 and 0.8 s as Markdown in
       place of 3.0 and 10.7, and page 25 of the Llama 2 paper 0.45 s in place of 0.62. At 1,000 regions it saves 0.01 s
+- [x] Markdown blocks: rules that can fail at once do so before texts are taken apart, with the output unchanged: 5 to 11% fewer
+      processor instructions for six documents to Markdown (counted before the letters of a page went faster)
 - [x] Charts drawn with very many lines are read faster, with the output unchanged, as lines that are already joined to a
       figure aren't compared with each other again. A made-up page with 4,000 curves (196,000 lines) took 0.25 s of
       processor time instead of 9.2 s. Real papers gain where they have such charts: one with large network diagrams took

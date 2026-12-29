@@ -88,9 +88,10 @@ priv fn is_cyrillic(c: u32) -> bool { c >= 0x0400 && c <= 0x04FF }
 /// natural Cyrillic once read again.
 priv fn is_cp1251_mojibake(t: EncodingTables, text: str) -> bool {
     let cs = to_chars(text)
-    let letters = cs.count { c => is_alphabetic(c) }
     let high = cs.count { c => c >= 0xC0 && c <= 0xFF && c != 0xD7 && c != 0xF7 }
-    if high < MOJIBAKE_MIN || high.to_f32() < letters.to_f32() * MOJIBAKE_MIN_SHARE { return false }
+    if high < MOJIBAKE_MIN { return false }
+    let letters = cs.count { c => is_alphabetic(c) }
+    if high.to_f32() < letters.to_f32() * MOJIBAKE_MIN_SHARE { return false }
     let fixed: Vec<u32> = []
     for c in cs { fixed.push(cp1251_from_latin1(t, c)) }
     let vowel_list = to_chars(CYRILLIC_VOWELS)
@@ -133,6 +134,8 @@ priv fn is_cp1252_as_macroman(text: str) -> bool {
     let hits: u64 = 0
     for i in 0..cs.len() {
         let c = cs[i]
+        // neither the capitals nor "í" are ASCII
+        if c < 0x80 { continue }
         let prev = if i > 0 { cs[i - 1] } else { 0 }
         let next = if i + 1 < cs.len() { cs[i + 1] } else { 0 }
         if humps.contains(c) {
@@ -171,6 +174,8 @@ priv fn repair_text_items(mut items: Vec<TextItem>) -> u64 {
     let t = encoding_tables()
     let fixes: Map<str, EncodingFix> = Map.new()
     for e in by_font.into_entries() {
+        // every mistake shows in letters beyond ASCII
+        if e.1.is_ascii() { continue }
         if is_cp1251_mojibake(t, e.1) {
             fixes.insert(e.0.clone(), .Cp1251)
         } else if is_greek_shifted(e.1) {
