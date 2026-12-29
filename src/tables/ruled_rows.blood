@@ -185,15 +185,15 @@ priv fn banded_grid(at: Vec<f32>, left: f32, right: f32, across: Vec<Rule>, word
     ys.append_move(inner.map { r => r.at })
     ys.sort_by { a, b => total_cmp(a, b) }
     // what stands left of an inner line is beside the rows above and below it, and goes with the first
-    let bands = Vec.from_fn(ys.len() - 1) { r =>
-        let whole = own.filter { i =>
-            let (x, y) = ((words[i].x + words[i].right) / 2.0, (words[i].top + words[i].bottom) / 2.0)
-            let k = std.num.max(ys.view_of().partition_point { e => e < y }, 1) - 1
-            while k > 0 && k < ys.len() - 1 && (inner.any { n => n.at == ys[k] && x < n.from }) && !has_own_label(ys[k], at, own, inner, words) { k -= 1 }
-            k == r && y > ys[0] && y <= ys[ys.len() - 1]
-        }
-        box_lines(whole, words)
+    let in_band: Vec<Vec<u64>> = Vec.filled(ys.len() - 1, [])
+    for i in own {
+        let (x, y) = ((words[i].x + words[i].right) / 2.0, (words[i].top + words[i].bottom) / 2.0)
+        if !(y > ys[0] && y <= ys[ys.len() - 1]) { continue }
+        let k = std.num.max(ys.view_of().partition_point { e => e < y }, 1) - 1
+        while k > 0 && (inner.any { n => n.at == ys[k] && x < n.from }) && !has_own_label(ys[k], at, own, inner, words) { k -= 1 }
+        in_band[k].push(i)
     }
+    let bands = in_band.map { whole => box_lines(whole, words) }
     // how far the text stands from the line below it, and from the one above
     let (below, above): (Vec<f32>, Vec<f32>) = ([], [])
     for r in 0..bands.len() {

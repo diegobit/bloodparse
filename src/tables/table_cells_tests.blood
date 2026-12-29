@@ -94,3 +94,29 @@ test "a row of labels has words in nearly every column" {
     assert !is_column_label_row([Cell.of("Name"), Cell.of("2.28")])
     assert !is_column_label_row([Cell.of("Name"), Cell.of("")])
 }
+
+test "the words of a run are its own if its text is no more and no less" {
+    let it = run_with_words([("one", 100.0, 20.0), ("two", 124.0, 20.0), ("three", 148.0, 30.0)])
+    assert follow_text(it) && verified_words(it).unwrap_or([]).len() == 3
+    // one that lies outside is a neighbour's
+    it.words.push(WordBox { text: "four", x: 300.0, y: 0.0, width: 20.0, height: 10.0 })
+    assert follow_text(it) && verified_words(it).unwrap_or([]).len() == 3
+    for text in ["one  two\u{a0}three ", " one two three"] { it.text = text.clone(); assert follow_text(it) }
+    for text in ["one twothree", "one two", "one two threes", "one two three four", ""] {
+        it.text = text.clone()
+        assert !follow_text(it) && verified_words(it).is_none()
+    }
+    // a word with a space of its own is told by its text
+    let odd = run_with_words([("one ", 100.0, 20.0), ("two", 124.0, 20.0)])
+    odd.text = "one two"
+    assert !follow_text(odd) && verified_words(odd).unwrap_or([]).len() == 2
+    odd.words.clear()
+    assert !follow_text(odd) && verified_words(odd).is_none()
+}
+
+test "a run without a wide gap has no gutter" {
+    let row = run_with_words([("Merge", 172.5, 18.3), ("Method", 192.5, 21.9), ("H6", 226.6, 8.6), ("(Avg.)", 237.0, 18.1), ("ARC", 263.5, 14.5)])
+    assert may_have_gutter(row)
+    let prose = run_with_words([("may", 306.1, 19.0), ("not", 327.8, 14.1), ("be", 344.6, 10.4)])
+    assert !may_have_gutter(prose) && split_span_at_gutters(prose).len() == 1
+}

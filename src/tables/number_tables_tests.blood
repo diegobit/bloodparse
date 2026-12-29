@@ -558,3 +558,28 @@ test "words read once for all lines are those of the lines that are kept" {
         }
     }
 }
+
+priv fn word_as_wide(text: str, width: f32) -> PageWord {
+    let w = page_words([pieces_line(100.0, [(text.clone(), 72.0)])], 612.0)[0].clone()
+    w.right = w.x + width
+    w
+}
+
+test "one width for all characters is ruled out only where there is none" {
+    // eight in ten as wide is enough, wherever the others stand
+    for k in 0..10u64 {
+        let words = Vec.from_fn(10) { i => word_as_wide("four", if i == k || i == (k + 3) % 10 { 40.0 } else { 20.0 }) }
+        assert may_have_one_width(words) && one_width(words) == .Some(5.0)
+    }
+    let mixed = Vec.from_fn(10) { i => word_as_wide("four", 15.0 + 3.0 * i.to_f32()) }
+    assert !may_have_one_width(mixed) && one_width(mixed).is_none()
+    // short words don't count
+    assert one_width(Vec.from_fn(10) { _ => word_as_wide("ab", 10.0) }).is_none()
+}
+
+test "words beside a drawn line are left out only if it is all its line has" {
+    let plain = number_pages([pieces_line(100.0, [("a", 72.0), ("b", 200.0)])], 612.0)[0].words.clone()
+    assert words_of_rows(plain) == [0, 1]
+    let words = page_words([pieces_line(100.0, [("----------", 72.0), ("----------", 200.0)]), pieces_line(114.0, [("a", 72.0), ("----------", 200.0)])], 612.0)
+    assert words.len() == 4 && words_of_rows(words) == [2]
+}

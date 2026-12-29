@@ -515,3 +515,31 @@ test "a stray sideways letter leaves a line that has slanted letters too" {
     assert !is_rotated_line(line)
     assert render_blocks(default_blocks(page_of([line])), []) == "An italic start and the rest of the line in upright type."
 }
+
+priv fn paragraph_or_none(block: Block) -> str { if block is .Paragraph { text, .. } { text.clone() } else { "" } }
+
+test "a region is read again only if it changed or something came between its lines" {
+    let lines = text_column(["First line of the text", "and its second line", "and the last one"], 50.0, 100.0, 12.0, 10.0, [0])
+    lines.append_move(text_column(["Other text", "beside it"], 300.0, 100.0, 12.0, 10.0, [1]))
+    let page = page_of(lines.clone())
+    let rules = PageRules { segs: extract_rule_segments([]), sizes: [], outline: [], is_toc: false, is_turned: false, drawn: [] }
+    let seen: Vec<SeenRegion> = []
+    let texts = classify_lines(lines.clone(), page, rules, .Off, [], mut seen).map { b => paragraph_or_none(b.block) }
+    assert texts.len() == 2 && seen.len() == 2
+    assert classify_lines(lines.clone(), page, rules, .Off, [], mut seen).map { b => paragraph_or_none(b.block) } == texts && seen.len() == 2
+    // a line that lost a word, or only its place, and one line fewer
+    let shorter = lines.clone()
+    shorter[1].text = "and its second"
+    let moved = lines.clone()
+    moved[4].spans[0].x += 1.0
+    for changed in [shorter, moved, lines[1..].to_vec()] {
+        assert seen_as(seen, changed).is_none()
+        let own = [SeenRegion { lines: seen[0].lines.clone(), blocks: seen[0].blocks.clone() }, SeenRegion { lines: seen[1].lines.clone(), blocks: seen[1].blocks.clone() }].to_vec()
+        let _ = classify_lines(changed.clone(), page, rules, .Off, [], mut own)
+        assert own.len() == 3
+    }
+    // a table between the lines
+    let table = Interruption { y: 106.0, is_table: true, block: PositionedBlock { block: .Table { header: .None, rows: [[Cell { text: "x" }]] }, bbox: .None } }
+    let parted = classify_lines(lines[0..3].to_vec(), page, rules, .Off, [table], mut seen)
+    assert (parted.any { b => b.block is .Table { .. } }) && seen.len() == 2
+}

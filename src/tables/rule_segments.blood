@@ -21,20 +21,29 @@ pub struct RuleSegments {
     soft_hs: Vec<Rule>
     /// Boxes filled with a visible color, in painting order.
     shaded: Vec<ShadedRect>
+    /// The groups of `hs` and `vs` that cross one another and can be tables, which each search on the page starts from.
+    groups: Vec<RuleGroup>
+}
+
+/// The groups of the joined rules, parted where these belong to several tables.
+priv fn crossing_groups(hs: Vec<Rule>, vs: Vec<Rule>, raw_vs: Vec<Rule>) -> Vec<RuleGroup> {
+    let out: Vec<RuleGroup> = []
+    for group in move grid_components(hs, vs) { out.append_move(split_at_row_gaps(group, raw_vs)) }
+    out
 }
 
 /// A filled box and its color, in lower case.
 pub struct ShadedRect { bbox: Rect, fill: str }
 
 pub fn extract_rule_segments(graphics: Vec<GraphicPrimitive>) -> RuleSegments {
-    let (across, down) = page_rules(graphics)
+    let tinted = boxes_under_white(graphics)
+    let (across, down) = rules_over(graphics, tinted)
     let shaded: Vec<ShadedRect> = []
     for g in graphics {
         if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) {
             shaded.push(ShadedRect { bbox, fill: std.text.ascii_lower_str(trimmed(to_chars(f))) })
         }
     }
-    let tinted = index_boxes(shaded.map { s => s.bbox })
     let soft: Vec<Rule> = []
     for g in graphics {
         let .Rect { bbox, fill: .Some(f), stroke } = g else { continue }
@@ -43,7 +52,9 @@ pub fn extract_rule_segments(graphics: Vec<GraphicPrimitive>) -> RuleSegments {
         soft.push(Rule { at: bbox.y, from: bbox.x, to: bbox.x + bbox.width })
         soft.push(Rule { at: bbox.y + bbox.height, from: bbox.x, to: bbox.x + bbox.width })
     }
-    RuleSegments { hs: merge_rules(across.clone()), vs: merge_rules(down.clone()), raw_vs: down, raw_hs: across, soft_hs: merge_rules(soft), shaded }
+    let (hs, vs) = (merge_rules(across.clone()), merge_rules(down.clone()))
+    let groups = crossing_groups(hs, vs, down)
+    RuleSegments { hs, vs, raw_vs: down, raw_hs: across, soft_hs: merge_rules(soft), shaded, groups }
 }
 
 /// The rules without the underlines within one of `boxes`, whose tables are known: with the lines below them, these could make
@@ -52,7 +63,9 @@ pub fn without_underlines_in(segs: RuleSegments, boxes: Vec<Rect>) -> RuleSegmen
     let near: f32 = 8.0
     let open = boxes.filter { b => !(segs.raw_vs.any { r => r.at > b.x - near && r.at < b.x + b.width + near && r.to > b.y - near && r.from < b.y + b.height + near }) }
     let across = segs.raw_hs.filter { r => !(open.any { b => r.at > b.y - near && r.at < b.y + b.height + near && r.from > b.x - near && r.to < b.x + b.width + near }) }
-    RuleSegments { hs: merge_rules(across.clone()), vs: segs.vs.clone(), raw_vs: segs.raw_vs.clone(), raw_hs: across, soft_hs: segs.soft_hs.clone(), shaded: segs.shaded.clone() }
+    let hs = merge_rules(across.clone())
+    let groups = crossing_groups(hs, segs.vs, segs.raw_vs)
+    RuleSegments { hs, vs: segs.vs.clone(), raw_vs: segs.raw_vs.clone(), raw_hs: across, soft_hs: segs.soft_hs.clone(), shaded: segs.shaded.clone(), groups }
 }
 
 /// The row or column between two neighbouring `edges` that holds `v`; the first when it lies on

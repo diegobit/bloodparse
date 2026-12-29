@@ -252,7 +252,7 @@ priv fn ends_heading(words: Vec<PageWord>, line: Vec<u64>, p: HeadingPlace) -> b
     if text.starts_with("(in ") && text.ends_with(")") && b.left < p.cols[0].1 && b.right > p.cols[1].0 { return true }
     let runs = close_runs(words, line, p.high)
     // running text, also behind the number of its line
-    if (runs.any { r => r.len() > 7 && (r.filter { w => starts_lowercase(words[w].text) }).len() * 3 >= r.len() && box_of_words(words, r).right - words[r[0]].x > 0.5 * (right - left) }) { return true }
+    if (runs.any { r => r.len() > 7 && (r.count { w => starts_lowercase(words[w].text) }) * 3 >= r.len() && box_of_words(words, r).right - words[r[0]].x > 0.5 * (right - left) }) { return true }
     if runs.len() == 1 {
         if line.len() > 3 && text.ends_with(".") { return true }
         // a title starts over the labels and runs on, or is in the middle of the whole table
@@ -420,7 +420,7 @@ priv fn heading_runs(mut page: HeadingPage, place: HeadingPlace, lines: Vec<Vec<
                 if !goes_on { break }
             }
             // names above columns that all have one, unless the old heading had both
-            if !is_tight && !(lines[i].all { w => old.contains(w) }) && (runs.all { r => r.from == r.to }) && (has_name[1..].to_vec().all { h => h }) { break }
+            if !is_tight && !(lines[i].all { w => old.contains(w) }) && (runs.all { r => r.from == r.to }) && (has_name[1..].all { h => h }) { break }
         }
         let left = below.filter { u => !(runs.any { r => r.from <= u.to && r.to >= u.from }) }
         below = runs.clone()
@@ -843,7 +843,7 @@ pub fn with_headings(move blocks: Vec<PositionedBlock>, page: ParsedPage, move w
         }
         if n < 2 { continue }
         // several rows that have a label and more are text above the numbers
-        if (rows[..start].to_vec().filter { r => !is_blank(r[0].text) && filled_count(row_texts(r)) > 1 }).len() > 2 { continue }
+        if (rows[..start].to_vec().count { r => !is_blank(r[0].text) && filled_count(row_texts(r)) > 1 }) > 2 { continue }
         if !state.spend(state.words.len() + tables.len()) { break }
         let .Some(place) = heading_place(mut state, by_item, rows, start) else { continue }
         let .Some(named) = old_heading(state.words, by_item, rows[..start].to_vec()) else { continue }
@@ -928,7 +928,7 @@ pub fn with_headings(move blocks: Vec<PositionedBlock>, page: ParsedPage, move w
 priv fn without_unnamed_gaps(rows: Vec<Vec<Cell>>, heads: u64) -> Vec<Vec<Cell>> {
     let n = rows[0].len()
     let keep = Vec.from_fn(n) { c =>
-        c == 0 || (rows[heads..].to_vec().any { r => !is_blank(r[c].text) }) || (rows[..heads].to_vec().any { r => !is_blank(r[c].text) && (!(to_chars(r[c].text).any { x => is_alphabetic(x) || is_ascii_digit(x) }) || (r[c].text != r[c - 1].text && (c + 1 == n || r[c].text != r[c + 1].text))) })
+        c == 0 || (rows[heads..].any { r => !is_blank(r[c].text) }) || (rows[..heads].any { r => !is_blank(r[c].text) && (!(to_chars(r[c].text).any { x => is_alphabetic(x) || is_ascii_digit(x) }) || (r[c].text != r[c - 1].text && (c + 1 == n || r[c].text != r[c + 1].text))) })
     }
     rows.map { r => (Vec.from_fn(n) { c => c }).filter { c => keep[c] }.map { c => r[c].clone() } }
 }
@@ -1015,7 +1015,7 @@ priv fn tears_names(words: Vec<PageWord>, old: Vec<(u64, Vec<u64>)>, cells: Vec<
     old.any { o =>
         // numbers of columns and units may have a row of their own
         let own = cells.filter { c => (c.from < c.to || !has_groups) && c.runs.any { r => r.words.any { w => o.1.contains(w) } } && is_cell_name(words, c) }
-        let is_torn = (Vec.from_fn(own.len()) { k => k }).any { k => own[..k].to_vec().any { c => c.from == own[k].from && c.to == own[k].to } }
+        let is_torn = (Vec.from_fn(own.len()) { k => k }).any { k => own[..k].any { c => c.from == own[k].from && c.to == own[k].to } }
         is_torn || !(cells.any { c => c.from <= o.0 && c.to >= o.0 }) && cells.any { c => c.runs.any { r =>
             r.words.any { w => o.1.contains(w) } && old.any { b => b.0 != o.0 && r.words.any { w => b.1.contains(w) } }
         } }

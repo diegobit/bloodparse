@@ -38,32 +38,44 @@ pub struct SpanPiece {
 /// The word boxes of a run, if they make up its text exactly. Layout may add those of a merged
 /// neighbour, which lie outside the run and are left out.
 pub fn verified_words(it: TextItem) -> Option<Vec<WordBox>> {
-    let right = it.x + it.width.max(0.0)
+    if follow_text(it) { return .Some(it.words.filter { w => is_word_of(it, w) }) }
     let words: Vec<WordBox> = []
-    for w in it.words {
-        let centre = w.x + w.width.max(0.0) / 2.0
-        if !is_blank(w.text) && centre >= it.x - 1.0 && centre <= right + 1.0 { words.push(w.clone()) }
-    }
-    if words.is_empty() || (!follow_each_other(words, it.text) && words_text(words) != collapse_whitespace(it.text)) { return .None }
+    for w in it.words { if is_word_of(it, w) { words.push(w.clone()) } }
+    // a word may have white space of its own
+    if words.is_empty() || words_text(words) != collapse_whitespace(it.text) { return .None }
     .Some(words)
 }
 
-/// Whether `text` is these words with white space between them. Where a word has some of its own, `words_text` has to tell.
-priv fn follow_each_other(words: [WordBox], text: str) -> bool {
-    let at: u64 = 0
-    for w in words {
-        at = after_space(text, at)
-        if !text[at..].starts_with(w.text) { return false }
-        at += w.text.len()
-        if at < text.len() && after_space(text, at) == at { return false }
+/// Whether a word box has text and lies in the run.
+priv fn is_word_of(it: TextItem, w: WordBox) -> bool {
+    let centre = w.x + w.width.max(0.0) / 2.0
+    !is_blank(w.text) && centre >= it.x - 1.0 && centre <= it.x + it.width.max(0.0) + 1.0
+}
+
+/// Whether a run has words, and its text is these with white space between them. Where a word has some of its own,
+/// `words_text` has to tell.
+priv fn follow_text(it: TextItem) -> bool {
+    let text: view str = it.text
+    let bytes: [u8] = text
+    let (at, count) = (0u64, 0u64)
+    for w in it.words {
+        if !is_word_of(it, w) { continue }
+        let from = after_space(text, at)
+        // between two words there is some
+        if count > 0 && from == at { return false }
+        at = from + w.text.len()
+        if at > text.len() || !std.bytes.eq(bytes[from..at], w.text) { return false }
+        count += 1
     }
-    after_space(text, at) == text.len()
+    count > 0 && after_space(text, at) == text.len()
 }
 
 /// The place of the first character from `at` on that is no white space.
 priv fn after_space(text: str, at: u64) -> u64 {
     let i = at
     while i < text.len() {
+        // no character of ASCII above the space is one
+        if text.byte(i) > ' ' && text.byte(i) < 0x80 { break }
         let d = std.text.decode_char(text, i)
         if !is_whitespace(d.c) { break }
         i += d.len
@@ -103,6 +115,21 @@ pub fn split_span_at_gutters(it: TextItem) -> Vec<SpanPiece> {
     [SpanPiece { x: it.x, end_x: it.x + it.width.max(0.0), text: collapse_whitespace(it.text), words }]
 }
 
+/// Whether a gap between two words of a run could be wide enough for `gutter_width`. Most text has none.
+priv fn may_have_gutter(it: TextItem) -> bool {
+    let floor = ordinary_gap(it)
+    let end: Option<f32> = .None
+    for w in it.words {
+        if !is_word_of(it, w) { continue }
+        if end is .Some(x) && w.x - x >= SPAN_GUTTER_MIN_PT && (w.x - x) / floor >= SPAN_GUTTER_MIN_RATIO { return true }
+        end = .Some(w.x + w.width.max(0.0))
+    }
+    false
+}
+
+/// The least that a space between words of a run counts as.
+priv fn ordinary_gap(it: TextItem) -> f32 { it.font_size.unwrap_or(it.height).max(1.0) * SPAN_GUTTER_MIN_ORDINARY_EM }
+
 /// The space before word `i`.
 priv fn word_gap(words: Vec<WordBox>, i: u64) -> f32 { words[i].x - (words[i - 1].x + words[i - 1].width.max(0.0)) }
 
@@ -111,7 +138,7 @@ priv fn gutter_width(it: TextItem, words: Vec<WordBox>) -> Option<f32> {
     if words.len() < 3 { return .None }
     let gaps = Vec.from_fn(words.len() - 1) { i => word_gap(words, i + 1) }
     gaps.sort_by { a, b => total_cmp(a, b) }
-    let floor = it.font_size.unwrap_or(it.height).max(1.0) * SPAN_GUTTER_MIN_ORDINARY_EM
+    let floor = ordinary_gap(it)
     let least: Option<f32> = .None
     let best = SPAN_GUTTER_MIN_RATIO
     for i in 1..gaps.len() {
@@ -250,7 +277,7 @@ priv fn join_spans(line: ProjectedLine, order: [u64]) -> TableCell {
 /// Whether `text` has more letters than digits, as a label does.
 pub fn is_alpha_dominant(text: str) -> bool {
     let cs = to_chars(text)
-    (cs.filter { c => is_alphabetic(c) }).len() > (cs.filter { c => is_ascii_digit(c) }).len()
+    (cs.count { c => is_alphabetic(c) }) > (cs.count { c => is_ascii_digit(c) })
 }
 
 /// Whether each column of `row` has a label of its own: nearly all have text, mostly words, none

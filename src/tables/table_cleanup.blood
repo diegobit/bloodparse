@@ -23,6 +23,8 @@ priv struct CellGrid {
     rows: u64
     cols: u64
     header_rows: u64
+    /// Whether each cell has one slot and they stand row by row, so that a slot tells its cell.
+    is_even: bool
 }
 
 /// Cleans up a table; other blocks stay as they are. One with covered cells must keep its columns
@@ -124,7 +126,7 @@ priv fn plain_cell(c: SpanCell) -> Cell {
 }
 
 /// Places cells as HTML does: each row's go into its next free slots. `.None` for no cells.
-priv fn CellGrid.of(rows: Vec<Vec<SpanCell>>, header_rows: u64) -> Option<CellGrid> {
+fn CellGrid.of(rows: Vec<Vec<SpanCell>>, header_rows: u64) -> Option<CellGrid> {
     let taken: Vec<Vec<bool>> = Vec.from_fn(rows.len()) { _ => [] }
     let cells: Vec<GridCell> = []
     let cols: u64 = 0
@@ -159,7 +161,17 @@ priv fn CellGrid.of(rows: Vec<Vec<SpanCell>>, header_rows: u64) -> Option<CellGr
             cells.push(GridCell { row: r, col: c, rowspan: 1, colspan: 1, text: "", bbox: .None, items: [] })
         }
     }
-    .Some(CellGrid { cells, rows: rows.len(), cols, header_rows: std.num.min(header_rows, rows.len()) })
+    let is_even = is_even_grid(cells, rows.len(), cols)
+    .Some(CellGrid { cells, rows: rows.len(), cols, header_rows: std.num.min(header_rows, rows.len()), is_even })
+}
+
+priv fn is_even_grid(cells: Vec<GridCell>, rows: u64, cols: u64) -> bool {
+    if cells.len() != rows * cols { return false }
+    for k in 0..cells.len() {
+        let c: view GridCell = cells[k]
+        if c.row != k / cols || c.col != k % cols || c.rowspan != 1 || c.colspan != 1 { return false }
+    }
+    true
 }
 
 priv fn CellGrid.span_rows(g: CellGrid) -> Vec<Vec<SpanCell>> {
@@ -186,6 +198,7 @@ priv fn CellGrid.clean(mut g: CellGrid) {
 
 /// The cell that covers a slot, as its place in `cells`.
 priv fn slot_cell(g: CellGrid, r: u64, c: u64) -> Option<u64> {
+    if g.is_even { return if r < g.rows && c < g.cols { .Some(r * g.cols + c) } else { .None } }
     g.cells.find_index { x => x.row <= r && r < x.row + x.rowspan && x.col <= c && c < x.col + x.colspan }
 }
 
@@ -407,7 +420,7 @@ priv fn spanned_wraps(g: CellGrid, r: u64) -> Vec<(u64, u64)> {
 /// The same between two rows without spans.
 priv fn plain_wraps(g: CellGrid, row: Vec<u64>, above: Vec<u64>, labelled: bool) -> Vec<(u64, u64)> {
     let wraps: Vec<(u64, u64)> = []
-    let filled_above = (above.filter { k => !is_blank(g.cells[k].text) }).len()
+    let filled_above = (above.count { k => !is_blank(g.cells[k].text) })
     for c in 0..row.len() {
         let text: view str = g.cells[row[c]].text
         if is_blank(text) { continue }
@@ -456,8 +469,8 @@ priv fn starts_with_item_marker(text: str) -> bool {
 /// Whether a cell has digits, and as many as letters: a number, share or date.
 priv fn is_mostly_digits(text: str) -> bool {
     let cs = to_chars(text)
-    let digits = (cs.filter { c => is_ascii_digit(c) }).len()
-    digits > 0 && digits >= (cs.filter { c => is_alphabetic(c) }).len()
+    let digits = (cs.count { c => is_ascii_digit(c) })
+    digits > 0 && digits >= (cs.count { c => is_alphabetic(c) })
 }
 
 /// Adds the text, box and items of cell `from` to cell `to`.
@@ -505,6 +518,7 @@ priv fn span_group_labels(mut g: CellGrid, h: u64) {
         if label is .Some(k) && !is_blank(g.cells[k].text) {
             while end + 1 < g.cols && is_empty_single(g, h, end + 1) && has_text_at(g, h + 1, end + 1) { end += 1 }
             if end > c && is_centred_over(g, k, h, c, end) {
+                g.is_even = false
                 g.cells.retain { x => !(x.row == h && x.rowspan == 1 && x.colspan == 1 && x.col > c && x.col <= end) }
                 if single_at(g, h, c) is .Some(at) { g.cells[at].colspan = end - c + 1 }
             }
@@ -540,6 +554,7 @@ priv fn reach_back(mut g: CellGrid, h: u64) {
             continue
         }
         let col = g.cells[k].col
+        g.is_even = false
         g.cells[k].col = s
         g.cells[k].colspan += col - s
         g.cells.retain { x => !(x.row == h && x.rowspan == 1 && x.colspan == 1 && x.col >= s && x.col < col) }

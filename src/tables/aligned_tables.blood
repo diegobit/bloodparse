@@ -28,24 +28,31 @@ priv fn word_lines(page: NumberPage, gone: Vec<bool>) -> Vec<WordLine> {
     out
 }
 
-/// The parts of `free` that none of the words cover.
-priv fn free_beside(free: Vec<(f32, f32)>, words: Vec<PageWord>, own: Vec<u64>) -> Vec<(f32, f32)> {
+/// The parts of `free` that none of the words cover, but for those narrower than `least`. Both come from the left.
+priv fn free_beside(free: Vec<(f32, f32)>, words: Vec<PageWord>, own: Vec<u64>, least: f32) -> Vec<(f32, f32)> {
     let out: Vec<(f32, f32)> = []
+    let first: u64 = 0
     for f in free {
+        // what ends left of this part also does so of the next
+        while first < own.len() && words[own[first]].right <= f.0 { first += 1 }
         let from = f.0
-        for i in own {
+        for i in own[first..] {
             let w: view PageWord = words[i]
-            if w.right <= from || w.x >= f.1 { continue }
-            if w.x > from { out.push((from, w.x)) }
+            if w.x >= f.1 { break }
+            if w.right <= from { continue }
+            if w.x > from && w.x - from >= least { out.push((from, w.x)) }
             from = from.max(w.right)
         }
-        if from < f.1 { out.push((from, f.1)) }
+        if from < f.1 && f.1 - from >= least { out.push((from, f.1)) }
     }
     out
 }
 
 /// How wide the space between two columns has to be, for so many lines: a few lines of text have such spaces by chance.
-priv fn least_space(lines: u64, high: f32) -> f32 { high * (if lines < 4 { 1.2 } else if lines < 8 { 0.8 } else { 0.5 }) }
+priv fn least_space(lines: u64, high: f32) -> f32 { high * (if lines < 4 { 1.2 } else if lines < 8 { 0.8 } else { NARROWEST_SPACE }) }
+
+/// The least of them.
+const NARROWEST_SPACE: f32 = 0.5
 
 /// How many lines may be looked at for the tables of a page. A page of a hundred lines needs 5,000 at most.
 const MOST_LOOKS: u64 = 6000
@@ -61,7 +68,7 @@ priv fn aligned_run(page: NumberPage, lines: Vec<WordLine>, from: u64) -> (Optio
     for k in from..lines.len() {
         seen += 1
         if k > from && lines[k].top - lines[k - 1].bottom > MOST_LINE_GAP * high { break }
-        free = free_beside(free, page.words, lines[k].words)
+        free = free_beside(free, page.words, lines[k].words, NARROWEST_SPACE * high)
         left = left.min(page.words[lines[k].words[0]].x)
         for w in lines[k].words { right = right.max(page.words[w].right) }
         let least = least_space(k + 1 - from, high)
@@ -76,16 +83,89 @@ priv fn aligned_run(page: NumberPage, lines: Vec<WordLine>, from: u64) -> (Optio
     (best, seen)
 }
 
-/// The words of a line by column.
-priv fn line_cells(page: NumberPage, line: WordLine, spaces: Vec<(f32, f32)>) -> Vec<Vec<u64>> {
-    let out: Vec<Vec<u64>> = Vec.filled(spaces.len() + 1, [])
-    for w in line.words {
-        let (x, right) = (page.words[w].x + 0.1, page.words[w].right)
-        let c: u64 = 0
-        for s in spaces { if s.0 + 0.1 < right && s.1 <= x { c += 1 } }
-        out[c].push(w)
+/// The words of some lines by column. They stand one line after the other in `words`, and `ends` has where each cell ends there.
+struct LineCells {
+    words: Vec<u64>
+    ends: Vec<u64>
+    columns: u64
+    /// Whether the columns of each line follow each other in it, so that two cells side by side make one.
+    is_in_order: bool
+}
+
+fn LineCells.rows(t: LineCells) -> u64 { t.ends.len() / t.columns }
+
+priv fn LineCells.start(t: LineCells, r: u64, c: u64) -> u64 {
+    let k = r * t.columns + c
+    if k == 0 { 0 } else { t.ends[k - 1] }
+}
+
+fn LineCells.has(t: LineCells, r: u64, c: u64) -> bool { t.start(r, c) < t.ends[r * t.columns + c] }
+
+fn LineCells.cell(t: LineCells, r: u64, c: u64) -> [u64] { t.words[t.start(r, c)..t.ends[r * t.columns + c]] }
+
+/// All words of a line.
+priv fn LineCells.line(t: LineCells, r: u64) -> [u64] { t.words[t.start(r, 0)..t.ends[(r + 1) * t.columns - 1]] }
+
+/// How many cells of a line have words.
+fn LineCells.filled(t: LineCells, r: u64) -> u64 {
+    let n: u64 = 0
+    for c in 0..t.columns { if t.has(r, c) { n += 1 } }
+    n
+}
+
+/// How wide the space between a cell and the next one is. Both have words.
+priv fn LineCells.space_after(t: LineCells, words: Vec<PageWord>, r: u64, c: u64) -> f32 {
+    let at = t.start(r, c + 1)
+    words[t.words[at]].x - words[t.words[at - 1]].right
+}
+
+/// The lines `from` to before `to` alone.
+fn LineCells.keep_rows(mut t: LineCells, from: u64, to: u64) {
+    let before = t.start(from, 0)
+    t.ends = Vec.from_fn((to - from) * t.columns) { k => t.ends[from * t.columns + k] - before }
+    t.words = t.words.slice(before, before + (if t.ends.is_empty() { 0 } else { t.ends[t.ends.len() - 1] }))
+}
+
+priv fn line_cells(page: NumberPage, lines: [WordLine], spaces: Vec<(f32, f32)>) -> LineCells {
+    let out = LineCells { words: [], ends: [], columns: spaces.len() + 1, is_in_order: true }
+    let column_of: Vec<u64> = []
+    for line in lines {
+        column_of.clear()
+        let is_in_order = true
+        for w in line.words {
+            let (x, right) = (page.words[w].x + 0.1, page.words[w].right)
+            let c: u64 = 0
+            for s in spaces {
+                // those further right are no nearer
+                if !(s.1 <= x) { break }
+                if s.0 + 0.1 < right { c += 1 }
+            }
+            if !column_of.is_empty() && column_of[column_of.len() - 1] > c { is_in_order = false }
+            column_of.push(c)
+        }
+        let k: u64 = 0
+        for c in 0..out.columns {
+            if is_in_order {
+                while k < column_of.len() && column_of[k] == c {
+                    out.words.push(line.words[k])
+                    k += 1
+                }
+            } else { for i in 0..column_of.len() { if column_of[i] == c { out.words.push(line.words[i]) } } }
+            out.ends.push(out.words.len())
+        }
+        if !is_in_order { out.is_in_order = false }
     }
     out
+}
+
+/// Makes column `c` and the next one, whose cells are `cells`, one: `spaces` no longer has the space between them.
+priv fn join_columns(page: NumberPage, lines: [WordLine], spaces: Vec<(f32, f32)>, mut cells: LineCells, c: u64) {
+    if !cells.is_in_order {
+        cells = line_cells(page, lines, spaces)
+        return
+    }
+    cells.ends = Vec.from_fn(cells.ends.len()) { k => k }.filter { k => k % cells.columns != c }.map { k => cells.ends[k] }
+    cells.columns -= 1
 }
 
 /// Whether a text only marks an entry of a list, as "1.", "(a)" or a bullet do.
@@ -100,10 +180,10 @@ priv fn is_entry(text: str) -> bool {
     let words = words_of(text)
     if words.len() < 2 { return false }
     let cs = to_chars(words[0])
-    cs.len() > 1 && cs.len() < 5 && (cs[cs.len() - 1] == '.' || cs[cs.len() - 1] == ')') && cs[..cs.len() - 1].to_vec().all { c => is_ascii_digit(c) }
+    cs.len() > 1 && cs.len() < 5 && (cs[cs.len() - 1] == '.' || cs[cs.len() - 1] == ')') && cs[..cs.len() - 1].all { c => is_ascii_digit(c) }
 }
 
-priv fn cell_text(page: NumberPage, own: Vec<u64>) -> str {
+priv fn cell_text(page: NumberPage, own: [u64]) -> str {
     let out = ""
     for i in 0..own.len() {
         if i > 0 { out.push(" ") }
@@ -113,21 +193,22 @@ priv fn cell_text(page: NumberPage, own: Vec<u64>) -> str {
 }
 
 /// The spaces between the words of each cell.
-priv fn spaces_inside(page: NumberPage, cells: Vec<Vec<Vec<u64>>>) -> Vec<f32> {
+priv fn spaces_inside(page: NumberPage, cells: LineCells) -> Vec<f32> {
     let out: Vec<f32> = []
-    for row in cells { for own in row { for i in 1..own.len() { out.push(page.words[own[i]].x - page.words[own[i - 1]].right) } } }
+    let from: u64 = 0
+    for to in cells.ends {
+        for i in from + 1..to { out.push(page.words[cells.words[i]].x - page.words[cells.words[i - 1]].right) }
+        from = to
+    }
     out
 }
 
 /// Whether the space right of column `c` is mostly about as wide as those between the words of these lines (`inside`): then
 /// it runs down through a text by chance.
-priv fn is_word_space(page: NumberPage, cells: Vec<Vec<Vec<u64>>>, c: u64, inside: Vec<f32>) -> bool {
+priv fn is_word_space(page: NumberPage, cells: LineCells, c: u64, inside: Vec<f32>) -> bool {
     if inside.is_empty() { return false }
     let between: Vec<f32> = []
-    for row in cells {
-        if row[c].is_empty() || row[c + 1].is_empty() { continue }
-        between.push(page.words[row[c + 1][0]].x - page.words[row[c][row[c].len() - 1]].right)
-    }
+    for r in 0..cells.rows() { if cells.has(r, c) && cells.has(r, c + 1) { between.push(cells.space_after(page.words, r, c)) } }
     if between.is_empty() { return false }
     is_below_middle(middle_space(between), inside)
 }
@@ -144,13 +225,17 @@ priv fn is_below_middle(space: f32, all: Vec<f32>) -> bool {
 }
 
 /// Whether a line of six words or more has no wider spaces between the columns than between its words.
-priv fn is_line_of_text(page: NumberPage, cells: Vec<Vec<Vec<u64>>>, r: u64) -> bool {
-    let all: Vec<u64> = []
-    for own in cells[r] { all.append_cloned(own) }
+priv fn is_line_of_text(page: NumberPage, cells: LineCells, r: u64) -> bool {
+    let all = cells.line(r)
     if all.len() < 6 { return false }
     let gaps = Vec.from_fn(all.len() - 1) { i => page.words[all[i + 1]].x - page.words[all[i]].right }
-    let usual = middle_space(gaps)
-    gaps.all { g => g < 1.7 * usual }
+    let widest = gaps[0]
+    for g in gaps {
+        // these are below nothing
+        if g.is_nan() { return false }
+        widest = widest.max(g)
+    }
+    is_below_middle(widest, gaps)
 }
 
 priv fn middle_space(all: Vec<f32>) -> f32 {
@@ -160,23 +245,26 @@ priv fn middle_space(all: Vec<f32>) -> f32 {
 }
 
 /// Whether the texts of a column start, end or have their middle below each other.
-priv fn is_aligned(page: NumberPage, cells: Vec<Vec<Vec<u64>>>, c: u64) -> bool {
+priv fn is_aligned(page: NumberPage, cells: LineCells, c: u64) -> bool {
     let starts: Vec<f32> = []
     let ends: Vec<f32> = []
-    for row in cells {
-        if row[c].is_empty() { continue }
-        starts.push(page.words[row[c][0]].x)
-        ends.push(page.words[row[c][row[c].len() - 1]].right)
+    for r in 0..cells.rows() {
+        let own = cells.cell(r, c)
+        if own.is_empty() { continue }
+        starts.push(page.words[own[0]].x)
+        ends.push(page.words[own[own.len() - 1]].right)
     }
-    let mids = Vec.from_fn(starts.len()) { i => (starts[i] + ends[i]) / 2.0 }
-    [(starts, 2.5f32), (ends, 2.5f32), (mids, 4.0f32)].to_vec().any { k =>
-        let usual = usual_value(k.0)
-        (k.0.filter { v => (v - usual).abs() <= k.1 }).len() * 10 >= k.0.len() * 6
-    }
+    are_near_usual(starts, 2.5) || are_near_usual(ends, 2.5) || are_near_usual(Vec.from_fn(starts.len()) { i => (starts[i] + ends[i]) / 2.0 }, 4.0)
+}
+
+/// Whether six in ten of the values are no further than `far` from the usual one.
+priv fn are_near_usual(values: Vec<f32>, far: f32) -> bool {
+    let usual = usual_value(values)
+    (values.count { v => (v - usual).abs() <= far }) * 10 >= values.len() * 6
 }
 
 /// How many numbers are among the words.
-priv fn value_count(page: NumberPage, own: Vec<u64>) -> u64 {
+priv fn value_count(page: NumberPage, own: [u64]) -> u64 {
     let n: u64 = 0
     for w in own { if page.words[w].is_value && has_digit(page.words[w].text) { n += 1 } }
     n
@@ -206,13 +294,13 @@ priv fn text_size(text: str) -> TextSize {
     TextSize { chars, wide, parts }
 }
 
-/// How many words `cell_text` has.
-priv fn cell_words(page: NumberPage, own: Vec<u64>) -> u64 {
+/// How many words `cell_text` has, by the sizes of the page's words.
+priv fn cell_words(sizes: Vec<TextSize>, own: [u64]) -> u64 {
     if own.is_empty() { return 0 }
     // the spaces between the words
     let all = TextSize { chars: own.len() - 1, wide: 0, parts: 0 }
     for w in own {
-        let size = text_size(page.words[w].text)
+        let size = sizes[w]
         all.chars += size.chars
         all.wide += size.wide
         all.parts += size.parts
@@ -220,20 +308,33 @@ priv fn cell_words(page: NumberPage, own: Vec<u64>) -> u64 {
     words_of_size(all)
 }
 
+/// The number in a text that has only digits and brackets.
+priv fn page_number_of(text: str) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == ')' { continue }
+        if b < '0' || b > '9' { return .None }
+        if n < 100000 { n = n * 10 + (b - '0').to_u64() }
+    }
+    .Some(n)
+}
+
 /// Whether most texts of a column are numbers without a sign or point, and none is below a larger one: numbers of pages or
 /// equations.
 priv fn has_page_numbers(rows: Vec<Vec<Cell>>, column: u64) -> bool {
-    let last = rows.filter { row => !is_blank(row[column].text) }
-    let plain = last.filter { row => to_chars(row[column].text).all { c => is_ascii_digit(c) || c == '(' || c == ')' } }
-    if plain.len() * 10 < last.len() * 7 { return false }
-    let before: u64 = 0
-    for row in plain {
-        let n: u64 = 0
-        for c in to_chars(row[column].text) { if is_ascii_digit(c) && n < 100000 { n = n * 10 + (c - '0').to_u64() } }
-        if n < before { return false }
+    let (last, plain, before) = (0u64, 0u64, 0u64)
+    let goes_down = false
+    for row in rows {
+        let text: view str = row[column].text
+        if is_blank(text) { continue }
+        last += 1
+        let .Some(n) = page_number_of(text) else { continue }
+        plain += 1
+        if n < before { goes_down = true }
         before = n
     }
-    true
+    plain * 10 >= last * 7 && !goes_down
 }
 
 /// Whether a table is a list of contents: names, and the numbers of their pages.
@@ -252,8 +353,8 @@ pub fn is_contents_beside_text(t: NumberTable) -> bool {
     let all = table_rows(header.clone(), rows.clone())
     let n = all[0].len()
     if all.len() < 6 || n < 3 || (all.any { row => row.len() != n }) { return false }
-    if (all.filter { row => is_clause_number(row[0].text) && row[0].text.contains(".") }).len() * 3 < all.len() { return false }
-    let numbers = (Vec.from_fn(n) { c => c }).filter { c => c > 0 && (all.filter { row => is_lone_value(row[c].text) }).len() > 1 }
+    if (all.count { row => is_clause_number(row[0].text) && row[0].text.contains(".") }) * 3 < all.len() { return false }
+    let numbers = (Vec.from_fn(n) { c => c }).filter { c => c > 0 && (all.count { row => is_lone_value(row[c].text) }) > 1 }
     numbers.len() == 1 && has_page_numbers(all, numbers[0])
 }
 
@@ -270,9 +371,26 @@ pub fn joins_page_numbers(t: NumberTable, blocks: Vec<PositionedBlock>) -> bool 
         if b.block is .Paragraph { text, .. } && b.bbox is .Some(r) && r.y > own.y - 3.0 && r.y + r.height < own.y + own.height + 3.0 {
             let words = words_of(trim_both(text.replace("<u>", "").replace("</u>", "").replace("*", "")))
             let plain = std.text.join(words, " ")
-            (words.len() > 1 && words.all { w => to_chars(w).all { c => is_ascii_digit(c) } }) || (all.filter { row => plain.contains(std.text.join(words_of(row[0].text), " ")) }).len() > 3
+            (words.len() > 1 && words.all { w => to_chars(w).all { c => is_ascii_digit(c) } }) || (all.count { row => plain.contains(std.text.join(words_of(row[0].text), " ")) }) > 3
         } else { false }
     }
+}
+
+/// How many letters stand alone between spaces.
+priv fn lone_letters(text: str) -> u64 {
+    let (n, chars) = (0u64, 0u64)
+    let is_letter = false
+    for c in text.chars() {
+        if c == ' ' {
+            if is_letter { n += 1 }
+            is_letter = false
+            chars = 0
+            continue
+        }
+        chars += 1
+        is_letter = chars == 1 && is_alphabetic(c)
+    }
+    if is_letter { n + 1 } else { n }
 }
 
 /// Whether the rows look like something else than a table: a contents list, numbered clauses, equations, a chart, or running
@@ -280,46 +398,40 @@ pub fn joins_page_numbers(t: NumberTable, blocks: Vec<PositionedBlock>) -> bool 
 priv fn is_other_than_table(rows: Vec<Vec<Cell>>, columns: u64) -> bool {
     let (broken, long, single, all) = (0u64, 0u64, 0u64, 0u64)
     let bullets: u64 = 0
-    // the cell above, in each column
-    let above: Vec<str> = Vec.filled(columns, "")
-    for row in rows {
+    for r in 0..rows.len() {
         for c in 0..columns {
-            let cell: view Cell = row[c]
-            let open = !is_blank(above[c]) && ends_open(above[c])
-            above[c] = cell.text.clone()
-            if is_blank(cell.text) { continue }
-            if cell.text.contains("•") { bullets += 1 }
-            let n = text_words(cell.text)
+            let text: view str = rows[r][c].text
+            if is_blank(text) { continue }
+            if text.contains("•") { bullets += 1 }
+            let n = text_words(text)
             all += n
-            for w in cell.text.split(" ") { let cs = to_chars(w); if cs.len() == 1 && is_alphabetic(cs[0]) { single += 1 } }
+            single += lone_letters(text)
             if n < 3 { continue }
             long += 1
-            if starts_lowercase(cell.text) || cell.text.ends_with("-") || open { broken += 1 }
+            if starts_lowercase(text) || text.ends_with("-") || (r > 0 && ends_open(rows[r - 1][c].text)) { broken += 1 }
         }
     }
     if bullets > 3 || (broken > 1 && broken * 4 > long) || (single > 20 && single * 2 > all) { return true }
-    let last = rows.filter { row => !is_blank(row[columns - 1].text) }
     if columns <= 3 && has_page_numbers(rows, columns - 1) { return true }
     // entries of a list in two columns, and the authors of a paper beside each other
-    if (Vec.from_fn(columns) { c => c }.filter { c => (rows.filter { row => is_entry(row[c].text) }).len() * 2 > rows.len() }).len() > 1 { return true }
-    if (rows.any { row => (row.filter { c => c.text.contains("@") }).len() > 1 }) { return true }
+    if (Vec.from_fn(columns) { c => c }.count { c => (rows.count { row => is_entry(row[c].text) }) * 2 > rows.len() }) > 1 { return true }
+    if (rows.any { row => (row.count { c => c.text.contains("@") }) > 1 }) { return true }
     // the dots of a contents list
-    if (rows.filter { row => row.any { c => is_dotted(c.text) } }).len() > 1 { return true }
+    if (rows.count { row => row.any { c => is_dotted(c.text) } }) > 1 { return true }
     // the ")" beside the names in old contracts
-    if ((Vec.from_fn(columns) { c => c }).any { k => (rows.filter { row => row[k].text.starts_with(")") }).len() > 1 || rows.all { row => is_blank(row[k].text) || (to_chars(row[k].text).all { c => c == ')' || c == '(' || c == ' ' || c == ':' }) } }) { return true }
-    let numbered = rows.filter { row => is_clause_number(row[0].text) || is_clause_letter(row[0].text) || (!is_blank(row[0].text) && is_bullet_mark(row[0].text)) }
+    if ((Vec.from_fn(columns) { c => c }).any { k => (rows.count { row => row[k].text.starts_with(")") }) > 1 || rows.all { row => is_blank(row[k].text) || (to_chars(row[k].text).all { c => c == ')' || c == '(' || c == ' ' || c == ':' }) } }) { return true }
+    let numbered = rows.count { row => is_clause_number(row[0].text) || is_clause_letter(row[0].text) || (!is_blank(row[0].text) && is_bullet_mark(row[0].text)) }
     // a contents list beside the text of the page
-    if numbered.len() * 3 >= rows.len() && (Vec.from_fn(columns) { c => c }).any({ c => c > 0 && has_page_numbers(rows, c) }) { return true }
+    if numbered * 3 >= rows.len() && (Vec.from_fn(columns) { c => c }).any({ c => c > 0 && has_page_numbers(rows, c) }) { return true }
     // clauses with a second column that is only a wide space in one of their lines
-    if columns == 3 && numbered.len() * 2 >= rows.len() && last.len() * 2 < rows.len() { return true }
+    if columns == 3 && numbered * 2 >= rows.len() && (rows.count { row => !is_blank(row[columns - 1].text) }) * 2 < rows.len() { return true }
     if ((Vec.from_fn(columns) { c => c }).any { k => is_reference_list(rows.map { row => row[k].text.clone() }) }) { return true }
     // the same line again and again, whose every space stands below another
     if (rows.all { row => (Vec.from_fn(columns) { c => c }).all { c => row[c].text == rows[0][c].text } }) { return true }
     if columns > 2 { return false }
     // the bullets of a list
     if (rows.all { row => is_blank(row[0].text) || is_bullet_mark(row[0].text) }) { return true }
-    let same = rows.filter { row => row[0].text == row[1].text }
-    numbered.len() * 2 >= rows.len() || same.len() * 2 >= rows.len()
+    numbered * 2 >= rows.len() || (rows.count { row => row[0].text == row[1].text }) * 2 >= rows.len()
 }
 
 /// Whether rows with long text in the columns `long` describe something each: they start together, with short text beside the
@@ -338,7 +450,7 @@ priv fn describes_entries(rows: Vec<Vec<Cell>>, long: Vec<bool>) -> bool {
     }
     if (rows.all { row => row[0].text == rows[rows.len() - 1][0].text }) { return false }
     // what stands beside the abstract of a paper
-    if (rows.any { row => (row[..2].to_vec().any { c => std.text.ascii_lower_str(c.text).starts_with("keywords") }) }) { return false }
+    if (rows.any { row => (row[..2].any { c => std.text.ascii_lower_str(c.text).starts_with("keywords") }) }) { return false }
     let has_names = !has_entry_mark(rows[0][0].text) && rows[0].all { c => !is_blank(c.text) && text_words(c.text) <= 5 && !has_digit(c.text) }
     broken * (if has_names { 10 } else { 20 }) <= cells && (has_names || !(rows.any { row => has_entry_mark(row[0].text) }))
 }
@@ -361,7 +473,7 @@ pub fn has_cut_lines(t: NumberTable) -> bool {
     let .Table { header, rows } = t.block.block else { return false }
     let all = table_rows(header.clone(), rows.clone())
     // the names of columns have as many lines in a table of numbers
-    let first = all.find_index { row => (row.filter { cell => has_digit(cell.text) && !(to_chars(cell.text).any { c => is_alphabetic(c) }) }).len() * 2 > (row.filter { cell => !is_blank(cell.text) }).len() } ?? 0
+    let first = all.find_index { row => (row.count { cell => has_digit(cell.text) && !(to_chars(cell.text).any { c => is_alphabetic(c) }) }) * 2 > (row.count { cell => !is_blank(cell.text) }) } ?? 0
     all = all[first..].to_vec()
     let (long, broken, columns, sure) = (0u64, 0u64, 0u64, 0u64)
     for c in 0..all[0].len() {
@@ -417,106 +529,124 @@ priv fn is_clause_number(text: str) -> bool {
 /// Whether a text only has the letter or number of a clause in brackets, as "(a)" or "(iv)".
 priv fn is_clause_letter(text: str) -> bool {
     let cs = to_chars(text)
-    cs.len() >= 3 && cs.len() <= 6 && cs[0] == '(' && cs[cs.len() - 1] == ')' && cs[1..cs.len() - 1].to_vec().all { c => is_alphanumeric(c) }
+    cs.len() >= 3 && cs.len() <= 6 && cs[0] == '(' && cs[cs.len() - 1] == ')' && cs[1..cs.len() - 1].all { c => is_alphanumeric(c) }
 }
 
 /// Whether a text is only dots that lead to a page number, as ". . ." or "....". Behind a name they may lead to an amount.
 priv fn is_dotted(text: str) -> bool {
-    let cs = to_chars(text)
-    (cs.filter { c => c == '.' }).len() > 1 && cs.all { c => c == '.' || c == ' ' }
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '.' { n += 1 } else if text.byte(i) != ' ' { return false } }
+    n > 1
 }
 
 /// Whether a column, which has so many words, holds the lines of running text, which are all about as long.
-priv fn is_running_text(page: NumberPage, cells: Vec<Vec<Vec<u64>>>, c: u64, words: u64) -> bool {
-    let (own, widest) = (0u64, 0f32)
+priv fn is_running_text(page: NumberPage, cells: LineCells, c: u64, words: u64) -> bool {
+    let widest: f32 = 0.0
     let wide: Vec<f32> = []
-    for row in cells {
-        if row[c].is_empty() { continue }
-        own += 1
-        let w = page.words[row[c][row[c].len() - 1]].right - page.words[row[c][0]].x
+    for r in 0..cells.rows() {
+        let own = cells.cell(r, c)
+        if own.is_empty() { continue }
+        let w = page.words[own[own.len() - 1]].right - page.words[own[0]].x
         widest = widest.max(w)
         wide.push(w)
     }
-    own > 0 && words * 10 >= own * (if cells[0].len() == 2 { 30 } else { 38 }) && (wide.filter { w => w >= 0.75 * widest }).len() * 10 >= own * 6
+    let own = wide.len()
+    own > 0 && words * 10 >= own * (if cells.columns == 2 { 30 } else { 38 }) && (wide.count { w => w >= 0.75 * widest }) * 10 >= own * 6
 }
 
 /// Whether a cell in column `c` has a number, and nothing else if it is the first. In a column of long text (`long`), one among
 /// many words is part of the text.
-priv fn is_all_values(page: NumberPage, own: Vec<u64>, c: u64, long: Vec<bool>) -> bool {
+priv fn is_all_values(page: NumberPage, own: [u64], c: u64, long: Vec<bool>) -> bool {
     let n = value_count(page, own)
     n > 0 && (if c > 0 { !long[c] || n * 6 > own.len() } else { n == own.len() })
 }
 
 /// Whether two cells of a line have the same text, as names below the names of groups do.
-priv fn has_same_twice(page: NumberPage, row: Vec<Vec<u64>>) -> bool {
+priv fn has_same_twice(page: NumberPage, cells: LineCells, r: u64) -> bool {
     let seen: Set<str> = Set.new()
-    for c in row {
-        if c.is_empty() { continue }
-        let text = cell_text(page, c)
-        if seen.contains(text) { return true }
-        seen.insert(text)
+    for c in 0..cells.columns {
+        if cells.has(r, c) && !seen.insert(cell_text(page, cells.cell(r, c))) { return true }
     }
     false
 }
 
 /// Which lines go on with the row above them.
-priv fn joined_lines(page: NumberPage, lines: Vec<WordLine>, cells: Vec<Vec<Vec<u64>>>, long: Vec<bool>) -> Vec<bool> {
+priv fn joined_lines(page: NumberPage, lines: [WordLine], cells: LineCells, long: Vec<bool>) -> Vec<bool> {
     let n = lines.len()
-    let columns = cells[0].len()
-    let filled = cells.map { row => (row.filter { c => !c.is_empty() }).len() }
+    let columns = cells.columns
+    let filled = Vec.from_fn(n) { i => cells.filled(i) }
     let steps = Vec.from_fn(n) { i => if i == 0 { std.f32.INFINITY } else { lines[i].top - lines[i - 1].top } }
     let least = std.f32.INFINITY
     for s in steps { least = least.min(s) }
     // where lines of one row stand closer than rows do, that tells them apart
     let close = Vec.from_fn(n) { i => i }.filter { i => i > 0 && steps[i] < 1.18 * least }
-    let whole = close.filter { i => filled[i] == columns }
-    let by_step = close.len() + 1 < n && !close.is_empty() && whole.len() * 3 <= close.len()
+    let whole = close.count { i => filled[i] == columns }
+    let by_step = close.len() + 1 < n && !close.is_empty() && whole * 3 <= close.len()
     let out: Vec<bool> = [false]
     // the names of the columns are what stands above the first numbers, unless these are in a text
-    let values_from = if long.contains(true) { 0 } else { cells.find_index { row => (row[1..].to_vec().filter { c => value_count(page, c) > 0 }).len() * 2 >= columns - 1 } ?? 0 }
+    let values_from: u64 = 0
+    if !long.contains(true) {
+        values_from = Vec.from_fn(n) { i => i }.find_index { i => (Vec.from_fn(columns) { c => c }.count { c => c > 0 && value_count(page, cells.cell(i, c)) > 0 }) * 2 >= columns - 1 } ?? 0
+    }
     let line_height = (lines[0].bottom - lines[0].top).max(1.0)
-    let has_text = Vec.from_fn(columns) { c => !cells[0][c].is_empty() }
-    let has_value = Vec.from_fn(columns) { c => is_all_values(page, cells[0][c], c, long) }
+    let has_text = Vec.from_fn(columns) { c => cells.has(0, c) }
+    let has_value = Vec.from_fn(columns) { c => is_all_values(page, cells.cell(0, c), c, long) }
     for i in 1..n {
-        let own = Vec.from_fn(columns) { c => is_all_values(page, cells[i][c], c, long) }
-        let first = cells[i].find_index { c => !c.is_empty() } ?? 0
-        let text = cell_text(page, cells[i][first])
+        let own = Vec.from_fn(columns) { c => is_all_values(page, cells.cell(i, c), c, long) }
+        let first: u64 = 0
+        while first + 1 < columns && !cells.has(i, first) { first += 1 }
+        let starts_low = starts_lowercase(cell_text(page, cells.cell(i, first)))
+        let has_label = cells.has(i - 1, 0)
+        // whether the label above goes on
+        let is_open = first == 0 && has_label && ends_open(cell_text(page, cells.cell(i - 1, 0)))
         // a row has one number in a column, and a title above a row of numbers is no part of it
-        let is_own = (Vec.from_fn(columns) { c => c }).any { c => own[c] && has_value[c] }
-        let is_titled = first == 0 && filled[i] == columns && filled[i - 1] == 1 && !cells[i - 1][0].is_empty() && !starts_lowercase(text) && (own[1..].any { v => v })
+        let is_own = false
+        for c in 0..columns { if own[c] && has_value[c] { is_own = true } }
+        let is_titled = first == 0 && filled[i] == columns && filled[i - 1] == 1 && has_label && !starts_low && (own[1..].any { v => v })
         let joins = !is_own && !is_titled && (if by_step { steps[i] < 1.18 * least } else if first > 0 {
-            filled[i] + 1 < columns || filled[i] == 1 || starts_lowercase(text)
+            filled[i] + 1 < columns || filled[i] == 1 || starts_low
         } else {
-            filled[i] == 1 && (starts_lowercase(text) || (!cells[i - 1][0].is_empty() && ends_open(cell_text(page, cells[i - 1][0]))))
+            filled[i] == 1 && (starts_low || is_open)
         })
-        if i < values_from && steps[i] < 1.6 * line_height && filled[i] >= filled[i - 1] && filled[i] > 1 && (filled[i] == filled[i - 1] || !has_same_twice(page, cells[i])) { joins = true }
+        if i < values_from && steps[i] < 1.6 * line_height && filled[i] >= filled[i - 1] && filled[i] > 1 && (filled[i] == filled[i - 1] || !has_same_twice(page, cells, i)) { joins = true }
         // the values of a name of several lines stand beside any of these
-        if first == 0 && !cells[i - 1][0].is_empty() && (starts_lowercase(text) || ends_open(cell_text(page, cells[i - 1][0]))) && !((Vec.from_fn(columns) { c => c }).any { c => c > 0 && !cells[i][c].is_empty() && has_text[c] }) { joins = true }
+        if first == 0 && has_label && (starts_low || is_open) {
+            let is_beside = false
+            for c in 1..columns { if cells.has(i, c) && has_text[c] { is_beside = true } }
+            if !is_beside { joins = true }
+        }
         // beside a long text a name goes on too where both do
-        if long.contains(true) && filled[i] > 1 && cells[i].all({ c => c.is_empty() || starts_lowercase(cell_text(page, c)) }) { joins = true }
+        if starts_low && filled[i] > 1 && long.contains(true) {
+            let all_low = true
+            for c in 0..columns { if cells.has(i, c) && !starts_lowercase(cell_text(page, cells.cell(i, c))) { all_low = false } }
+            if all_low { joins = true }
+        }
         // so do they half a line lower
         if !is_own && steps[i] < 0.8 * line_height { joins = true }
         out.push(joins)
-        for c in 0..columns { has_text[c] = !cells[i][c].is_empty() || (joins && has_text[c]) }
+        for c in 0..columns { has_text[c] = cells.has(i, c) || (joins && has_text[c]) }
         for c in 0..columns { has_value[c] = own[c] || (joins && has_value[c]) }
     }
     out
 }
 
 /// Whether column `c` ends in the currency signs of the numbers in the next.
-priv fn ends_in_signs(page: NumberPage, cells: Vec<Vec<Vec<u64>>>, c: u64) -> bool {
-    cells.any { row =>
-        let n = row[c].len()
-        n > 0 && !row[c + 1].is_empty() && value_count(page, row[c + 1]) > 0 && (to_chars(page.words[row[c][n - 1]].text).all { k => is_currency_sign(k) })
+priv fn ends_in_signs(page: NumberPage, cells: LineCells, c: u64) -> bool {
+    for r in 0..cells.rows() {
+        if !cells.has(r, c) || !cells.has(r, c + 1) { continue }
+        if is_currency_text(page.words[cells.words[cells.start(r, c + 1) - 1]].text) && value_count(page, cells.cell(r, c + 1)) > 0 { return true }
     }
+    false
+}
+
+/// Whether a text has nothing but signs of currency.
+priv fn is_currency_text(text: str) -> bool {
+    for c in text.chars() { if !is_currency_sign(c) { return false } }
+    true
 }
 
 /// Whether some of the text is far larger than the rest, as the headings and numbers of a designed page beside its short texts are.
-priv fn has_far_larger_text(page: NumberPage, cells: Vec<Vec<Vec<u64>>>) -> bool {
-    let heights: Vec<f32> = []
-    for row in cells { for c in row { for w in c { heights.push(page.words[w].bottom - page.words[w].top) } } }
-    is_largest_far_above(heights)
-}
+priv fn has_far_larger_text(page: NumberPage, cells: LineCells) -> bool { is_largest_far_above(cells.words.map { w => page.words[w].bottom - page.words[w].top }) }
 
 /// Whether the largest of `all` is above 1.6 times the middle one. To count those it is that far above takes no sorting.
 priv fn is_largest_far_above(all: Vec<f32>) -> bool {
@@ -533,90 +663,91 @@ priv fn is_largest_far_above(all: Vec<f32>) -> bool {
     (all.count { h => high > 1.6 * h }) > all.len() / 2
 }
 
+/// Whether a line has far more words in a cell than tables do, or starts in the middle of a sentence.
+priv fn starts_as_sentence(page: NumberPage, cells: LineCells, r: u64) -> bool {
+    for c in 0..cells.columns { if cells.cell(r, c).len() > 11 { return true } }
+    let first = cells.cell(r, 0)
+    first.len() > 2 && starts_lowercase(page.words[first[0]].text)
+}
+
 /// The table that lines `run` make, if they look like one.
-priv fn build_aligned_table(page: NumberPage, all: Vec<WordLine>, run: AlignedRun, may_have_text: bool) -> Option<NumberTable> {
+priv fn build_aligned_table(page: NumberPage, sizes: Vec<TextSize>, all: Vec<WordLine>, run: AlignedRun, may_have_text: bool) -> Option<NumberTable> {
     let (from, to) = (run.from, run.to)
     let spaces = run.spaces.clone()
-    let cells = Vec.from_fn(to - from) { i => line_cells(page, all[from + i], spaces) }
+    let cells = line_cells(page, all.view_of()[from..to], spaces)
     // the marks of a list are no column, and neither is what stands one space from the next word
     let c: u64 = 0
     let inside = spaces_inside(page, cells)
     while c < spaces.len() {
         let (own, marks) = (0u64, 0u64)
-        for row in cells {
-            if row[c].is_empty() { continue }
+        for r in 0..cells.rows() {
+            let words = cells.cell(r, c)
+            if words.is_empty() { continue }
             own += 1
-            if row[c].len() == 1 && is_entry_mark(page.words[row[c][0]].text) { marks += 1 }
+            if words.len() == 1 && is_entry_mark(page.words[words[0]].text) { marks += 1 }
         }
         if marks * 10 < own * 7 && !ends_in_signs(page, cells, c) && !is_word_space(page, cells, c, inside) {
             c += 1
             continue
         }
         let kept = spaces[..c].to_vec()
-        kept.append_cloned(spaces[c + 1..].to_vec())
+        for s in spaces[c + 1..] { kept.push(s) }
         spaces = kept
-        cells = Vec.from_fn(to - from) { i => line_cells(page, all[from + i], spaces) }
+        join_columns(page, all.view_of()[from..to], spaces, mut cells, c)
         inside = spaces_inside(page, cells)
     }
     if spaces.is_empty() { return .None }
-    // the first line of the table among `cells`
-    let first: u64 = 0
+    // the lines of the table among `cells`
+    let (first, end) = (0u64, cells.rows())
     // a sentence above the table has wide spaces by chance
-    while to - from > 1 && ((cells[first].any { c => c.len() > 11 }) || (cells[first][0].len() > 2 && starts_lowercase(page.words[cells[first][0][0]].text))) {
-        from += 1
-        first += 1
-    }
+    while end - first > 1 && starts_as_sentence(page, cells, first) { first += 1 }
     // and so may one below it have one that is no wider than others
-    while to - from > 1 && is_line_of_text(page, cells, cells.len() - 1) {
-        to -= 1
-        cells.truncate(first + to - from)
-    }
-    while to - from > 1 && is_line_of_text(page, cells, first) {
-        from += 1
-        first += 1
-    }
+    while end - first > 1 && is_line_of_text(page, cells, end - 1) { end -= 1 }
+    while end - first > 1 && is_line_of_text(page, cells, first) { first += 1 }
     // lines with text in one column only, at the end, are what comes after
-    while to - from > 1 && (cells[cells.len() - 1].filter { c => !c.is_empty() }).len() < 2 {
-        to -= 1
-        cells.truncate(first + to - from)
-    }
+    while end - first > 1 && cells.filled(end - 1) < 2 { end -= 1 }
     let columns = spaces.len() + 1
-    if to - from < 3 { return .None }
-    if first > 0 { cells = cells[first..].to_vec() }
-    if has_far_larger_text(page, cells) { return .None }
+    if end - first < 3 { return .None }
+    if end - first < cells.rows() { cells.keep_rows(first, end) }
+    let lines = all.view_of()[from + first..from + end]
     let long: Vec<bool> = []
     // the words of each column
     let words: Vec<u64> = Vec.filled(columns, 0)
     for c in 0..columns {
         let own: u64 = 0
-        for row in cells { if !row[c].is_empty() { own += 1 } }
-        if own < 2 || own * 4 < cells.len() || (c > 0 && !is_aligned(page, cells, c)) { return .None }
-        for row in cells { words[c] += cell_words(page, row[c]) }
+        for r in 0..lines.len() { if cells.has(r, c) { own += 1 } }
+        if own < 2 || own * 4 < lines.len() { return .None }
+        for r in 0..lines.len() { words[c] += cell_words(sizes, cells.cell(r, c)) }
         long.push(words[c] >= 6 * own)
     }
     // two columns of running text stand beside each other on many pages
-    let running = Vec.from_fn(columns) { c => c }.filter { c => is_running_text(page, cells, c, words[c]) }
-    if running.len() > (if may_have_text { 1u64 } else { 0u64 }) { return .None }
+    let running: u64 = 0
+    for c in 0..columns {
+        if !is_running_text(page, cells, c, words[c]) { continue }
+        running += 1
+        if running > 1 || !may_have_text { return .None }
+    }
+    for c in 1..columns { if !is_aligned(page, cells, c) { return .None } }
+    if has_far_larger_text(page, cells) { return .None }
     // numbers that share a cell belong to columns that weren't found
     let (values, shared) = (0u64, 0u64)
-    for row in cells {
-        for cell in row {
-            let n = value_count(page, cell)
+    for r in 0..lines.len() {
+        for c in 0..columns {
+            let n = value_count(page, cells.cell(r, c))
             if n > 0 { values += 1 }
-            if n > 1 && n == cell.len() { shared += 1 }
+            if n > 1 && n == cells.cell(r, c).len() { shared += 1 }
         }
     }
     if shared * 10 > values { return .None }
-    let lines = Vec.from_fn(to - from) { i => all[from + i].clone() }
     let joins = joined_lines(page, lines, cells, long)
     let rows: Vec<Vec<Cell>> = []
     let used: Vec<u64> = []
-    for i in 0..cells.len() {
+    for i in 0..lines.len() {
         if !joins[i] { rows.push(Vec.from_fn(columns) { _ => Cell {} }) }
         let last = rows.len() - 1
         for c in 0..columns {
-            if cells[i][c].is_empty() { continue }
-            let own = cells[i][c].clone()
+            if !cells.has(i, c) { continue }
+            let own = cells.cell(i, c).to_vec()
             let e = page.words[own[own.len() - 1]].right
             let piece = PagePiece { x: page.words[own[0]].x, right: e, top: lines[i].top, bottom: lines[i].bottom, text: cell_text(page, own), is_value: false, words: own.clone() }
             add_piece(mut rows[last][c], page, piece)
@@ -624,20 +755,18 @@ priv fn build_aligned_table(page: NumberPage, all: Vec<WordLine>, run: AlignedRu
         }
     }
     // one row of numbers below names of several lines will do
-    let is_short = rows.len() == 2 && columns > 2 && lines.len() > 2 && rows[1][1..].to_vec().all { c => is_lone_value(c.text) }
+    let is_short = rows.len() == 2 && columns > 2 && lines.len() > 2 && rows[1][1..].all { c => is_lone_value(c.text) }
     if (rows.len() < 3 && !is_short) || (columns == 2 && rows.len() < 4) { return .None }
-    let full = rows.filter { row => filled_count(row_texts(row)) >= 2 }
-    if full.len() * 10 < rows.len() * 6 { return .None }
+    if (rows.count { row => (row.count { c => !is_blank(c.text) }) >= 2 }) * 10 < rows.len() * 6 { return .None }
     // names and places to fill in are no table, and neither are lines with a page number
     let blanks: u64 = 0
     for row in rows { for c in row { if c.text.contains("___") { blanks += 1 } } }
     if blanks > 1 { return .None }
-    let noted = rows.filter { row => row.all { c => is_blank(c.text) || (c.text.starts_with("(") && c.text.ends_with(")")) } }
-    if columns == 2 && noted.len() > 1 { return .None }
+    if columns == 2 && (rows.count { row => row.all { c => is_blank(c.text) || (c.text.starts_with("(") && c.text.ends_with(")")) } }) > 1 { return .None }
     if is_other_than_table(rows, columns) { return .None }
-    let prose = (long.filter { l => l }).len()
+    let prose = (long.count { l => l })
     if (prose > 1 || (columns == 2 && prose > 0)) && !describes_entries(rows, long) { return .None }
-    if columns == 2 && (rows.filter { row => row[0].text.ends_with(":") }).len() * 2 > rows.len() { return .None }
+    if columns == 2 && (rows.count { row => row[0].text.ends_with(":") }) * 2 > rows.len() { return .None }
     let boxes = cells_bbox(rows)
     let items: Set<u64> = Set.new()
     for w in used { if page.words[w].item is .Some(i) { items.insert(i) } }
@@ -652,15 +781,24 @@ pub fn find_aligned_tables(page: NumberPage, gone: Vec<bool>, may_have_text: boo
     let lines = word_lines(page, gone)
     let out: Vec<NumberTable> = []
     let looks: u64 = 0
+    // needed for few pages
+    let sizes: Vec<TextSize> = []
     let i: u64 = 0
     while i + 2 < lines.len() && looks < MOST_LOOKS {
         let own: view Vec<u64> = lines[i].words
         let high = lines[i].bottom - lines[i].top
-        let wide = (Vec.from_fn(own.len()) { k => k }).any { k => k > 0 && page.words[own[k]].x - page.words[own[k - 1]].right >= high }
-        if wide {
+        let is_wide = false
+        for k in 1..own.len() {
+            if page.words[own[k]].x - page.words[own[k - 1]].right >= high {
+                is_wide = true
+                break
+            }
+        }
+        if is_wide {
             let (run, seen) = aligned_run(page, lines, i)
             looks += seen
-            if run is .Some(found) && found.to - i >= 3 && build_aligned_table(page, lines, found, may_have_text) is .Some(t) {
+            if sizes.is_empty() { sizes = page.words.map { w => text_size(w.text) } }
+            if run is .Some(found) && found.to - i >= 3 && build_aligned_table(page, sizes, lines, found, may_have_text) is .Some(t) {
                 // nor is any part of a text in columns a table
                 if !has_cut_lines(t) { out.push(t) }
                 i = found.to
@@ -740,7 +878,7 @@ priv fn reads_better_aligned(t: NumberTable, old: Vec<Vec<Vec<OldCell>>>) -> boo
         most = std.num.max(most, wide)
         for row in rows {
             places += wide
-            filled += (row.filter { c => c.size > 0 }).len()
+            filled += (row.count { c => c.size > 0 })
         }
         // it has much that the new table lacks
         if (all - here) * 8 > all { return false }
@@ -748,7 +886,7 @@ priv fn reads_better_aligned(t: NumberTable, old: Vec<Vec<Vec<OldCell>>>) -> boo
     // cells that the old tables kept apart
     if merged * 10 > pairs { return false }
     let own_filled: u64 = 0
-    for row in new { own_filled += (row.filter { c => c.size > 0 }).len() }
+    for row in new { own_filled += (row.count { c => c.size > 0 }) }
     // columns that are mostly empty come from names that stand between two
     let is_fuller = own_filled.to_f32() / (std.num.max(new.len() * columns, 1)).to_f32() > filled.to_f32() / (std.num.max(places, 1)).to_f32() + 0.2
     if most > columns { return is_fuller }

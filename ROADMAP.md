@@ -237,6 +237,9 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       processor time on a busy machine: Apple's 10-K (121 pages) went from 547 to 468 ms, the GPT-3 paper (75) from 410 to
       353 ms, IRS Publication 17 (142) from 2,454 to 2,244 ms and a volume of the CFR (849) from 4,932 to 4,330 ms. Plain
       text gains next to nothing
+- [x] Finding tables turns away what can't be one before it is built, groups crossing rules once for a page, and keeps cells in
+      flat lists, with the output unchanged: 8 to 15% fewer processor instructions for five documents to Markdown (counted
+      before the letters of a page went faster). A made-up sheet of 50,000 cells went from 14.9 to 1.1 s
 - [x] Finding tables makes fewer lists and reads a page's words once, with the output unchanged. With the step above, in
       processor time (LiteParse / before / after): Apple's 10-K 500 / 580 / 502 ms, the GPT-3 paper 422 / 529 / 409 ms, the
       BERT paper (16 pages) 162 / 205 / 158 ms, a contract (18) 68 / 58 / 48 ms, IRS Publication 17 2.26 / 3.60 / 2.34 s and

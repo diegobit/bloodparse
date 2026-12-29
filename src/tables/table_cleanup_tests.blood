@@ -151,3 +151,15 @@ test "lines under and through text are marked in cells" {
     let out = decorate_table(table, items)
     assert (out is .Table { rows, .. } && rows[0][0].text == "<u>one</u>" && rows[0][1].text == "two ~~old <u>new</u>~~")
 }
+
+test "the cell of a slot is told by its place only where no cell spans several" {
+    let plain: Vec<Vec<SpanCell>> = [[span_of("a", 1, 1), span_of("b", 1, 1)], [span_of("c", 1, 1), span_of("d", 1, 1)]]
+    let spanned: Vec<Vec<SpanCell>> = [[span_of("a", 2, 1)], [span_of("c", 1, 1), span_of("d", 1, 1)]]
+    for rows in [plain, spanned] {
+        let .Some(g) = CellGrid.of(rows, 1) else { assert false; continue }
+        assert g.is_even == (rows[0].len() == 2)
+        for r in 0..3u64 { for c in 0..3u64 {
+            assert slot_cell(g, r, c) == g.cells.find_index { x => x.row <= r && r < x.row + x.rowspan && x.col <= c && c < x.col + x.colspan }
+        } }
+    }
+}

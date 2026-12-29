@@ -479,9 +479,11 @@ priv fn line_range(leaves: Vec<LineLeaf>) -> (u64, u64) {
 /// The first table to put together again. The page may have more, so ask again with it in place.
 pub fn find_cross_region_table_merge(lines: Vec<ProjectedLine>) -> Option<CrossRegionMerge> {
     let leaves = build_leaves(lines)
+    // several pairs may stand for the same regions, which make no table however often they are asked
+    let tried: Vec<Vec<(u64, bool)>> = []
     for i in 0..leaves.len() {
         for j in i + 1..leaves.len() {
-            if as_sides(leaves[i], leaves[j], lines) is .Some(sides) && merge_sides(lines, leaves, sides.0, sides.1) is .Some(m)
+            if as_sides(leaves[i], leaves[j], lines) is .Some(sides) && merge_sides(lines, leaves, sides.0, sides.1, mut tried) is .Some(m)
                 && !(m.runs.any { r => is_columns_of_prose(r.block) }) {
                 return .Some(m)
             }
@@ -490,11 +492,16 @@ pub fn find_cross_region_table_merge(lines: Vec<ProjectedLine>) -> Option<CrossR
     .None
 }
 
-priv fn merge_sides(lines: Vec<ProjectedLine>, leaves: Vec<LineLeaf>, left: LineLeaf, right: LineLeaf) -> Option<CrossRegionMerge> {
+/// The table that the regions of a pair make together. `tried` has the regions of the pairs before, each by its first line and
+/// its side, as nothing else about the pair matters. These are not tried again.
+priv fn merge_sides(lines: Vec<ProjectedLine>, leaves: Vec<LineLeaf>, left: LineLeaf, right: LineLeaf, mut tried: Vec<Vec<(u64, bool)>>) -> Option<CrossRegionMerge> {
     let shared = left.y1.min(right.y1) - left.y0.max(right.y0)
     if shared < CR_MIN_Y_OVERLAP * (left.y1 - left.y0).min(right.y1 - right.y0).max(1.0) { return .None }
     let cut = (left.x1.min(right.x1) + right.x0.max(left.x0)) * 0.5
     let regions = regions_of_pair(leaves, left, right, cut)?
+    let sides = regions.map { leaf => (leaf.start, middle_x(leaf) < cut) }
+    if tried.contains(sides) { return .None }
+    tried.push(sides)
     let (start, end) = line_range(regions)
 
     let set: Vec<SideLine> = []

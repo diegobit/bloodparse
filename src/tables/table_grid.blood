@@ -62,6 +62,10 @@ pub fn detect_table_grids(graphics: Vec<GraphicPrimitive>, page_width: f32, page
 
 /// A color that leaves no mark on a white page: transparent, or nearly white.
 priv fn is_invisible_ink(argb: str) -> bool {
+    // nearly white starts with an f for red, the sixth digit from the end, and only eight characters can hold a clear color
+    let n = argb.len()
+    let may_be_clear = n == 8 && (argb.byte(0) == '0' || argb.byte(0) == '#')
+    if !may_be_clear && (n < 6 || argb.byte(n - 6) | 32 != 'f') { return false }
     let v: u64 = 0
     let digits: u64 = 0
     for i in 0..argb.len() {
@@ -180,13 +184,29 @@ priv fn is_visible_at(color: Option<str>, tinted: TintedBoxes, x: f32, y: f32) -
     !is_invisible_ink(c) || is_over_tint(tinted, x, y)
 }
 
-/// The horizontal and the vertical lines that show, with the edges of boxes that do.
-fn page_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
+/// The boxes to look up the lines in white ink in: none if there is no such line, as nothing is looked up then.
+priv fn boxes_under_white(graphics: Vec<GraphicPrimitive>) -> TintedBoxes {
     let boxes: Vec<Rect> = []
-    for g in graphics {
-        if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) { boxes.push(bbox) }
+    if (graphics.any { g => is_drawn_in_white(g) }) {
+        for g in graphics {
+            if g is .Rect { bbox, fill: .Some(f), .. } && !is_invisible_ink(f) { boxes.push(bbox) }
+        }
     }
-    let tinted = index_boxes(boxes)
+    index_boxes(boxes)
+}
+
+priv fn is_drawn_in_white(g: GraphicPrimitive) -> bool {
+    match g {
+        .Stroke { color: .Some(c), .. } => is_invisible_ink(c)
+        .Rect { stroke: .Some(c), .. } => is_invisible_ink(c)
+        _ => false
+    }
+}
+
+/// The horizontal and the vertical lines that show, with the edges of boxes that do.
+fn page_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) { rules_over(graphics, boxes_under_white(graphics)) }
+
+priv fn rules_over(graphics: Vec<GraphicPrimitive>, tinted: TintedBoxes) -> (Vec<Rule>, Vec<Rule>) {
     let across: Vec<Rule> = []
     let down: Vec<Rule> = []
     for g in graphics {
@@ -223,8 +243,9 @@ fn page_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
     (across, down)
 }
 
-/// Joins rules that lie together into one as long as all of them.
+/// Joins rules that lie together into one as long as all of them. They come by where they lie, and each lies where its first does.
 fn merge_rules(move rules: Vec<Rule>) -> Vec<Rule> {
+    if merge_by_strips(rules) is .Some(merged) { return merged }
     rules.sort_by { a, b => total_cmp(a.at, b.at) }
     let out: Vec<Rule> = []
     for r in rules {
@@ -241,8 +262,76 @@ fn merge_rules(move rules: Vec<Rule>) -> Vec<Rule> {
     out
 }
 
+/// So few rules are faster sorted.
+const STRIPS_MIN_RULES: u64 = 32
+/// The strips of a page of ordinary size, and more. Rules farther apart are sorted.
+const MOST_STRIPS: f32 = 4096.0
+
+/// The rules that lie in a strip a point wide: the lowest and highest place, the ends of all, and the last of them,
+/// counted from 1. 0 is none.
+@derive(Copy)
+priv struct RuleStrip { least: f32, most: f32, from: f32, to: f32, last: u64 }
+
+/// `merge_rules` without a sort, for a drawing with thousands of lines. Rules in one strip are near each other, so all of
+/// them join the rule before or start one, except where that rule's reach ends within the strip. None for few rules, or some
+/// that lie far apart or nowhere.
+priv fn merge_by_strips(rules: Vec<Rule>) -> Option<Vec<Rule>> {
+    if rules.len() < STRIPS_MIN_RULES { return .None }
+    let (least, most) = (rules[0].at, rules[0].at)
+    for r in rules {
+        // also ends the search at one that is NaN
+        if !(r.at.abs() < 1.0e6 && r.from.is_finite() && r.to.is_finite()) { return .None }
+        least = least.min(r.at)
+        most = most.max(r.at)
+    }
+    let start = least.floor()
+    if !(most - start < MOST_STRIPS) { return .None }
+    let strips = Vec.filled((most - start).to_u64() + 1, RuleStrip { least: 0.0, most: 0.0, from: 0.0, to: 0.0, last: 0 })
+    // for each rule the one before it in its strip
+    let before: Vec<u64> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let k = (r.at - start).to_u64()
+        let s = strips[k]
+        before.push(s.last)
+        strips[k] = if s.last == 0 { RuleStrip { least: r.at, most: r.at, from: r.from, to: r.to, last: i + 1 } } else {
+            RuleStrip { least: s.least.min(r.at), most: s.most.max(r.at), from: s.from.min(r.from), to: s.to.max(r.to), last: i + 1 }
+        }
+    }
+    let out: Vec<Rule> = []
+    for s in strips {
+        if s.last == 0 { continue }
+        let whole = Rule { at: s.least, from: s.from, to: s.to }
+        if out.is_empty() || !are_one_rule(out[out.len() - 1], s.least) { out.push(whole); continue }
+        let k = out.len() - 1
+        if are_one_rule(out[k], s.most) { out[k] = joined_rule(out[k], whole); continue }
+        // the rest of the strip starts a rule of its own
+        let rest: Option<Rule> = .None
+        let i = s.last
+        while i > 0 {
+            let r = rules[i - 1]
+            if are_one_rule(out[k], r.at) { out[k] = joined_rule(out[k], r) } else {
+                rest = .Some(if rest is .Some(o) { Rule { at: o.at.min(r.at), ..joined_rule(o, r) } } else { r })
+            }
+            i = before[i - 1]
+        }
+        if rest is .Some(r) { out.push(r) }
+    }
+    .Some(out)
+}
+
+priv fn are_one_rule(first: Rule, at: f32) -> bool { (first.at - at).abs() <= TABLE_GRID_CLUSTER_PT }
+
+/// `a` as long as both.
+priv fn joined_rule(a: Rule, b: Rule) -> Rule { Rule { at: a.at, from: a.from.min(b.from), to: a.to.max(b.to) } }
+
 /// Rules that cross one another: the horizontal ones by y, the vertical ones by x.
 pub struct RuleGroup { hs: Vec<Rule>, vs: Vec<Rule> }
+
+/// `uf_union` for two that may well be in one group already.
+priv fn unite(mut parent: Vec<u64>, a: u64, b: u64) {
+    if parent[a] != parent[b] { uf_union(mut parent, a, b) }
+}
 
 /// The groups with two or more rules of each direction, by their topmost rule.
 priv fn grid_components(hs: Vec<Rule>, vs: Vec<Rule>) -> Vec<RuleGroup> {
@@ -253,7 +342,7 @@ priv fn grid_components(hs: Vec<Rule>, vs: Vec<Rule>) -> Vec<RuleGroup> {
         for j in 0..vs.len() {
             if vs[j].at >= hs[i].from - tol && vs[j].at <= hs[i].to + tol && hs[i].at >= vs[j].from - tol
                 && hs[i].at <= vs[j].to + tol {
-                uf_union(mut parent, i, n + j)
+                unite(mut parent, i, n + j)
             }
         }
     }

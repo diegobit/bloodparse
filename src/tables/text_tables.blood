@@ -40,12 +40,12 @@ priv struct BodyRow { line: u64, cells: Vec<TableCell> }
 /// Text that a table goes past: a whole line, or a cell cut off a row.
 priv struct SteppedOver { line: u64, is_whole: bool, cell: Cell }
 
-pub fn detect_tables(lines: Vec<ProjectedLine>) -> Vec<TableRun> { detect_tables_in(lines, pieces_of_lines(lines), true) }
+pub fn detect_tables(lines: Vec<ProjectedLine>) -> Vec<TableRun> { detect_tables_in(lines, searched_pieces(lines), true) }
 
 /// The same, with the tables of two columns that lie between two of the page's rules: `across`
 /// merged by `merge_rules`, `down` as drawn.
 pub fn detect_tables_banded(lines: Vec<ProjectedLine>, across: Vec<Rule>, down: Vec<Rule>, page_height: f32) -> Vec<TableRun> {
-    let pieces = pieces_of_lines(lines)
+    let pieces = searched_pieces(lines)
     let runs = detect_tables_in(lines, pieces, true)
     let extra: Vec<TableRun> = []
     for band in rule_bands(across, down, page_height) {
@@ -55,9 +55,25 @@ pub fn detect_tables_banded(lines: Vec<ProjectedLine>, across: Vec<Rule>, down: 
 }
 
 /// How many tables there are, without lists of labels, which read well as text.
-pub fn count_text_table_runs(lines: Vec<ProjectedLine>) -> u64 { detect_tables_in(lines, pieces_of_lines(lines), false).len() }
+pub fn count_text_table_runs(lines: Vec<ProjectedLine>) -> u64 { detect_tables_in(lines, searched_pieces(lines), false).len() }
 
 pub fn pieces_of_lines(lines: Vec<ProjectedLine>) -> Vec<Vec<SpanPiece>> { lines.map { l => line_pieces(l) } }
+
+/// The same for the search, which only looks at how many there are where it is one: that has no text then.
+priv fn searched_pieces(lines: Vec<ProjectedLine>) -> Vec<Vec<SpanPiece>> {
+    lines.map { l => if single_span(l) is .Some(it) { [SpanPiece { x: it.x, end_x: it.x + it.width.max(0.0), text: "", words: [] }] } else { line_pieces(l) } }
+}
+
+/// The only run of text of a line, if `split_span_at_gutters` leaves it whole.
+priv fn single_span(line: ProjectedLine) -> Option<view TextItem> {
+    let found: Option<u64> = .None
+    for i in 0..line.spans.len() {
+        if is_blank(line.spans[i].text) { continue }
+        if found.is_some() || may_have_gutter(line.spans[i]) { return .None }
+        found = .Some(i)
+    }
+    if found is .Some(i) { .Some(line.spans[i]) } else { .None }
+}
 
 priv fn detect_tables_in(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, with_labels: bool) -> Vec<TableRun> {
     let out: Vec<TableRun> = []
@@ -147,8 +163,9 @@ priv fn table_in_band(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, ru
     let from = inside[0]
     let to = inside[inside.len() - 1] + 1
     if to - from != inside.len() || (runs.any { r => r.start < to && from < r.end }) || pieces[from].len() != 2 { return .None }
-    // on these lines alone, as the rules are what makes it a table
-    let run = table_by_starts(lines.view_of()[from..to], pieces.view_of()[from..to], 0, 0, false, true)?
+    // on these lines alone, as the rules are what makes it a table. Lines in one piece may be rows here
+    let whole = Vec.from_fn(to - from) { i => line_pieces(lines[from + i]) }
+    let run = table_by_starts(lines.view_of()[from..to], whole, 0, 0, false, true)?
     run.start += from
     run.end += from
     run.body_start += from

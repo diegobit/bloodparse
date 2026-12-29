@@ -61,16 +61,42 @@ pub fn validated_ruled_table_rects(lines: Vec<ProjectedLine>, graphics: Vec<Grap
 priv fn find_ruled_tables(lines: Vec<ProjectedLine>, segs: RuleSegments, page_width: f32, page_height: f32, global: bool) -> Vec<RuledTable> {
     let out: Vec<RuledTable> = []
     let place = TablePlace { page_width, page_height, global }
+    // most regions have no text between the rules of most groups
+    let near = segs.groups.filter { g => has_line_within(g, lines) }
+    if near.is_empty() { return out }
     let centres = TextCentres { x: ink_centres(lines, true), y: ink_centres(lines, false) }
-    for group in move grid_components(segs.hs, segs.vs) {
-        for part in move split_at_row_gaps(group, segs.raw_vs) {
-            if ruled_table(part, segs, lines, centres, place) is .Some(t) {
-                if !ignores_columns(lines, t.consumed, t.xs, t.ys) { out.push(t) }
-            }
+    for group in near {
+        if ruled_table(group, segs, lines, centres, place) is .Some(t) {
+            if !ignores_columns(lines, t.consumed, t.xs, t.ys) { out.push(t) }
         }
     }
     out.sort_by { a, b => a.run.start.cmp(b.run.start) }
     out
+}
+
+/// Whether a line could be in the table of a group. No table goes on past the ends of its rules, and `assign_cells` takes only
+/// lines whose middle is in a row and that lie between its sides.
+priv fn has_line_within(group: RuleGroup, lines: Vec<ProjectedLine>) -> bool {
+    let (left, top) = (std.f32.INFINITY, std.f32.INFINITY)
+    let (right, bottom) = (-std.f32.INFINITY, -std.f32.INFINITY)
+    for h in group.hs {
+        top = top.min(h.at)
+        bottom = bottom.max(h.at)
+        left = left.min(h.from)
+        right = right.max(h.to)
+    }
+    for v in group.vs {
+        left = left.min(v.at)
+        right = right.max(v.at)
+        top = top.min(v.from)
+        bottom = bottom.max(v.to)
+    }
+    // edges are means of places, which are rounded
+    let (across, down) = (GRID_X_SLACK_PT + 1.0 + 0.001 * (left.abs() + right.abs()), 1.0 + 0.001 * (top.abs() + bottom.abs()))
+    lines.any { l =>
+        let middle = l.bbox.y + l.bbox.height * 0.5
+        !(middle < top - down || middle > bottom + down || l.bbox.x < left - across || l.bbox.x + l.bbox.width > right + across)
+    }
 }
 
 /// Where a table is looked for.
