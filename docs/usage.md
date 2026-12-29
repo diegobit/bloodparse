@@ -3,7 +3,7 @@
 What each kind of file needs, what can go wrong, and the options beyond the everyday ones. To build the program and run it
 for the first time, see the [README](../README.md#quick-start).
 
-[Office files](#office-files) · [Pictures](#pictures) · [OCR](#ocr) · [More options](#more-options) · [On a Mac](#on-a-mac)
+[Office files](#office-files) · [Pictures](#pictures) · [OCR](#ocr) · [Several files at once](#several-files-at-once) · [More options](#more-options) · [On a Mac](#on-a-mac)
 
 The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password`, `--continue-on-page-error`,
 `-o FILE` and more (`./bp parse --help`).
@@ -108,6 +108,20 @@ trust. For a server elsewhere, use a tunnel, such as `ssh -L`, and the tunnel's 
 Unlike in LiteParse, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, and the headers `Host`, `Content-Length` and
 `Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL. What else differs a
 little is listed in [ROADMAP.md](../ROADMAP.md#small-differences-from-liteparse-that-are-left).
+
+## Several files at once
+`batch-parse --jobs 4` reads 4 files at once, each in a process of its own, and `--jobs 0` one for each core. LiteParse has no
+such option. The messages, their order and the exit code are those of one job, and the results are written in the same
+order: one is held until the files before it are done, so after an error or Ctrl-C the folder has what one job would leave.
+
+The results are the same too, but for some pages read with OCR. Each file gives what `parse` gives for it. In a batch of one
+job, as in LiteParse, PDFium draws text whose font isn't in the PDF a little differently after other files, and OCR can then read
+it differently.
+
+It helps when cores are free, and each job needs the memory of a whole program: 20 to 90 MB, and more for scans and big files.
+A file that crashes the program, which ends a batch of one job, then fails alone. Office files also need room for temporary
+files, once for each job. `--num-workers` is shared out among the jobs, at least one each. Scans with many pages gain little,
+as OCR already uses all cores within a file.
 
 ## More options
 

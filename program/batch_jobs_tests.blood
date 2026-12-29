@@ -1,0 +1,44 @@
+namespace bloodparse;
+
+priv fn read_as(text: str) -> FileRead { FileRead { result: .Some(std.bytes.of_str(text)) } }
+
+priv fn finished(mut p: BatchProgress) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while p.next_read() is .Some(next) { out.push(next.0) }
+    out
+}
+
+test "results come in the order of the files, whichever is read first" {
+    let p = BatchProgress { files: 3 }
+    assert p.take() == .Read(0) && p.take() == .Read(1) && p.take() == .Read(2) && p.take() == .NoMore
+    p.add(2, read_as("c"))
+    assert finished(mut p).is_empty()
+    p.add(0, read_as("a"))
+    assert finished(mut p) == [0]
+    p.add(1, FileRead {})
+    assert finished(mut p) == [1, 2]
+    assert p.finished == 3 && p.failures == 1 && p.waiting_bytes == 0
+}
+
+test "after a result that can't be written no other is written or begun" {
+    let p = BatchProgress { files: 3 }
+    let _ = p.take()
+    let _ = p.take()
+    p.add(1, read_as("b"))
+    p.stop = .Some("disk full")
+    p.add(0, read_as("a"))
+    assert finished(mut p).is_empty()
+    assert p.take() == .NoMore
+}
+
+test "no file is begun while too much waits for a slow one" {
+    let p = BatchProgress { files: 4 }
+    let _ = p.take()
+    let _ = p.take()
+    p.add(1, FileRead { result: .Some(Vec.filled<u8>(134217729, 0)) })
+    assert finished(mut p).is_empty()
+    assert p.take() == .Later
+    p.add(0, read_as("a"))
+    assert finished(mut p) == [0, 1]
+    assert p.take() == .Read(2)
+}

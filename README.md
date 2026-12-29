@@ -63,6 +63,7 @@ Then draw some:
 ./bp parse report.pdf --format markdown    # headings, lists, tables and figures
 ./bp parse report.pdf --format json        # text with boxes, fonts and bookmarks
 ./bp batch-parse reports out               # every document in a directory
+./bp batch-parse reports out --jobs 4      # the same, 4 documents at a time
 ./bp screenshot report.pdf -o pages        # each page as a PNG file
 ./bp is-complex report.pdf                 # which pages need OCR, and why
 ```

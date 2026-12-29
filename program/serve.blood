@@ -1,6 +1,6 @@
-/// The hidden command `serve`, through which the Node and Python packages use this program. They start it, write
-/// requests to its stdin and read an answer to each from its stdout. It ends when stdin does, and at once, whatever it is
-/// doing, when nobody can read its stdout any more.
+/// The hidden command `serve`, through which the Node and Python packages use this program, and `batch-parse --jobs` its
+/// copies of itself. They start it, write requests to its stdin and read an answer to each from its stdout. It ends when
+/// stdin does, and at once, whatever it is doing, when nobody can read its stdout any more.
 ///
 /// Requests and answers are framed alike: two numbers of 8 bytes, big-endian, then as many bytes of JSON as the first
 /// says and as many other bytes as the second says. The JSON of a request is a `Request`; its other bytes are the
@@ -44,6 +44,8 @@ struct Service {
 ///
 /// `configure` takes a configuration and answers `true`; `parse`, `is_complex` and `screenshot` read a document;
 /// `open` begins to parse one in batches and `next` gives each batch, then `null`; and `parse_pages` lays out pages.
+/// For `batch-parse --jobs`, `load_table_model` reads the model ahead of the files, and `batch_file` gives in `files` what
+/// goes to the output file.
 fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let op = request.op.clone()
     if op == "configure" {
@@ -51,7 +53,7 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
         return "true"
     }
     let c = s.config.clone()
-    if (op == "parse" || op == "next") && !s.table_model_read {
+    if (op == "parse" || op == "next" || op == "load_table_model" || op == "batch_file") && !s.table_model_read {
         s.table_model = configured_table_model(c)
         s.table_model_read = true
     }
@@ -80,6 +82,17 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
         for shot in shots { out.push(library_screenshot(shot, mut files)) }
         return std.json.encode(out)
     }
+    if op == "load_table_model" { return "true" }
+    if op == "batch_file" {
+        let file = request.path ?? ""
+        // What PDFium drew before changes later pictures a little, and which files a copy gets is up to chance. So where
+        // pages are drawn, PDFium starts anew, and each file gives what `parse` gives.
+        if c.ocr_enabled || s.table_model.is_some() { Pdfium.destroy() }
+        let r = parse_file_with(file, c, s.table_model)?
+        warn_page_errors(r, file)
+        files.append_copy(std.bytes.of_str(format_result(r, c)))
+        return "true"
+    }
     if op == "parse_pages" { return std.json.encode(library_result(parse_from_pages(request.pages.clone(), c)?, c, mut files)) }
     fail .Other("unknown request: $op")
 }
@@ -103,13 +116,18 @@ fn serve() -> u8 needs { CallerWatch, Pdfium, Resvg, Tesseract, OnnxRuntime, Gly
                 .Err(e) => std.json.encode(Failure { error: e.message() })
             }
         }
-        let head: Vec<u8> = []
-        head.push_u64_be(out.len())
-        head.push_u64_be(files.len())
-        std.sys.Stdio.write_out(head)?
+        std.sys.Stdio.write_out(frame_head(out.len(), files.len()))?
         std.sys.Stdio.write_out(std.bytes.of_str(out))?
         if !files.is_empty() { std.sys.Stdio.write_out(files)? }
     }
+}
+
+/// What a request or an answer begins with.
+fn frame_head(json: u64, data: u64) -> Vec<u8> {
+    let head: Vec<u8> = []
+    head.push_u64_be(json)
+    head.push_u64_be(data)
+    head
 }
 
 struct BadRequest { why: str }

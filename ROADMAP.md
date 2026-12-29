@@ -127,6 +127,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       metadata (where LiteParse reads it piece by piece). PNG rows are filtered 32 bytes at a time, and images shown more
       than once are found by a hash
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] `batch-parse --jobs N` reads N files at once, each in a process of its own, and writes the results in the order of the
+      files. On 4 cores, 4 jobs took 1.3 s in place of 3.2 for 11 papers and reports to Markdown, 0.9 in place of 2.6 for 2,000
+      PDFs of a page or a few, and 1.2 in place of 3.2 for 12 scans of one page, with two to three times the memory. It
+      needs free cores, many files of a like size, and little OCR within a file: 6 scans of 6 pages took 19 s in place of
+      21, as OCR already uses all cores
 - [x] Markdown with `--extract-images` no longer slows down with the square of the pictures shown again. A made-up PDF of
       1,000 pages took 22.2 s of processor time with the same 20 small pictures on each page, and now takes 3.3 s; with 40
       pictures it was 46.3 s and is 3.3 s. With one logo on each page it is 3.0 s instead of 3.8 s

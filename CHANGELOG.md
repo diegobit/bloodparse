@@ -55,3 +55,5 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - A page with thousands of colored shapes with white borders is read faster: one of county maps went from 155 to 16 seconds
 - Charts drawn with very many lines are read faster: one such paper went from 61 to 8 seconds
 - Topographic maps, and other pages with thousands of drawn lines, take a third to two thirds less time
+- `batch-parse --jobs N` reads several files at once. With 4 jobs on 4 free cores, folders took a third to half of the time, but
+  scans with many pages hardly gain, as OCR already uses all cores

@@ -103,7 +103,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | For | Files |
 |:---|:---|
 | Types and options | `types.blood`, `config.blood`, `errors.blood` |
-| The command line | `program/main.blood`, `program/commands.blood`, `program/arguments.blood`, `batch_output.blood` |
+| The command line | `program/main.blood`, `program/commands.blood`, `program/arguments.blood`, `batch_output.blood`, `program/batch_jobs.blood` for `--jobs` |
 | Opening a PDF | `pdf_input.blood`, `pdf_page.blood`, `page.blood`, `page_tree.blood`. `pdf_save.blood` and `acroform_repair.blood` make copies in memory of files that are encrypted or whose form is broken |
 | PDFium's C functions | Declared in `pdfium.blood` and nowhere else. The files that read pages call them through its layer `Pdfium` |
 | Fonts and characters | `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood`, `geometry.blood` |

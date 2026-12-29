@@ -1,0 +1,224 @@
+/// `batch-parse --jobs`: several files at once. PDFium is not thread-safe, so each job is a copy of this program that
+/// runs the hidden command `serve`. It is given a file at a time, and keeps what is slow to load from one to the next.
+/// The configuration goes through its stdin, as everyone on the computer can read a command line.
+///
+/// The copies only read. This program writes the results and says what there is to say, in the order of the files, so
+/// that what is there after an error or Ctrl-C is what one job would leave. A copy that crashes or is stopped fails only
+/// its own file, and another takes its place. When this program ends in any way, its copies do too
+/// (caller_watch.blood). LiteParse has no such option.
+namespace bloodparse;
+
+/// What came of a file.
+struct FileRead {
+    /// What was said about it, as it goes to stderr.
+    messages: Vec<u8> = []
+    /// `.None` if it couldn't be parsed.
+    result: Option<Vec<u8>> = .None
+    ms: str = ""
+}
+
+/// Which file is next, and what was read before its turn.
+struct BatchProgress {
+    files: u64
+    given: u64 = 0
+    /// What came of files that come after one that is still being read, and how many bytes that is.
+    waiting: Map<u64, FileRead> = Map.new()
+    waiting_bytes: u64 = 0
+    finished: u64 = 0
+    failures: u64 = 0
+    /// Why the batch ends early.
+    stop: Option<str> = .None
+    /// What the first copy said while it started, such as a warning about the table model, has been told.
+    started: bool = false
+    /// Why a copy couldn't be started.
+    trouble: Option<str> = .None
+}
+
+/// While more than this waits for a slow file, no other is begun.
+priv const MOST_WAITING_BYTES: u64 = 134217728
+
+@derive(std.Eq, Copy)
+enum NextFile { Read(u64), Later, NoMore }
+
+fn BatchProgress.take(mut p: BatchProgress) -> NextFile {
+    if p.given == p.files || p.stop.is_some() { return .NoMore }
+    if p.waiting_bytes > MOST_WAITING_BYTES { return .Later }
+    p.given += 1
+    .Read(p.given - 1)
+}
+
+/// Keeps what came of file `i` until its turn.
+fn BatchProgress.add(mut p: BatchProgress, i: u64, move read: FileRead) {
+    p.waiting_bytes += size(read)
+    p.waiting.insert(i, move read)
+}
+
+/// The next file in order, if it has been read.
+fn BatchProgress.next_read(mut p: BatchProgress) -> Option<(u64, FileRead)> {
+    if p.stop.is_some() { return .None }
+    let .Some(read) = p.waiting.remove(p.finished) else { return .None }
+    p.waiting_bytes -= size(read)
+    p.finished += 1
+    if read.result.is_none() { p.failures += 1 }
+    .Some((p.finished - 1, move read))
+}
+
+priv fn size(read: FileRead) -> u64 { read.messages.len() + (if read.result is .Some(r) { r.len() } else { 0 }) }
+
+/// Reads `files` with `jobs` copies of this program and writes `outputs`. Gives how many couldn't be parsed.
+fn read_with_jobs(jobs: u64, files: [str], outputs: [str], config: LiteParseConfig) -> u64 needs { OnnxRuntime, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CommandError } {
+    let command = std.sys.command(try { std.sys.Process.self_path()? } catch { e => fail io_failed(e) })
+    command.args = ["serve"]
+    command.env = job_environment(jobs, config)
+    let progress = std.sync.Mutex.new(BatchProgress { files: files.len() })
+    let _ = std.tasks.for_n_bounded(jobs, jobs) { _ => run_job(command, files, outputs, config, progress) }
+    let end = std.sync.Mutex.into_inner(move progress)
+    if end.stop is .Some(why) { fail .Failed(why.clone()) }
+    if end.finished < files.len() { fail .Failed("can't start another process to read files: ${end.trouble ?? "it ended"}") }
+    end.failures
+}
+
+/// `.None` is that of this program. The models of ocria-nano run on as many threads as there are cores, which the copies
+/// share.
+priv fn job_environment(jobs: u64, config: LiteParseConfig) -> Option<Vec<str>> needs { OnnxRuntime, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    if !config.ocr_enabled || config.with_installed_engine().effective_ocr_backend() != .OcriaNano { return .None }
+    if std.sys.Env.var("ORT_INTRA_OP_NUM_THREADS").is_some() { return .None }
+    let vars: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        // a variable that would change on the way matters more than the threads
+        vars.push(try { "${std.text.from_utf8_slice(e.key)?}=${std.text.from_utf8_slice(e.value)?}" } catch { std.Malformed { .. } => { return .None } })
+    }
+    vars.push("ORT_INTRA_OP_NUM_THREADS=${std.num.max(std.tasks.Tasks.width() / jobs, 1)}")
+    .Some(vars)
+}
+
+/// Keeps a copy at work until no file is left. It takes a file only once it runs, so if some can't be started the others
+/// read all files.
+priv fn run_job(command: std.sys.Command, files: [str], outputs: [str], config: LiteParseConfig, progress: std.sync.Mutex<BatchProgress>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    while (progress.with { mut p => p.given < p.files && p.stop.is_none() }) {
+        let copy = match move (try start_job(command, config, progress)) {
+            .Ok(c) => move c
+            .Err(e) => {
+                progress.with { mut p => p.trouble = .Some(e.why.clone()) }
+                return
+            }
+        }
+        let lost: Option<(u64, FileRead)> = .None
+        while lost.is_none() {
+            let i: u64 = 0
+            match (progress.with { mut p => p.take() }) {
+                .Read(n) => { i = n }
+                .Later => {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+                .NoMore => { break }
+            }
+            let start = std.sys.Clock.now()
+            let read = FileRead {}
+            let .Some(answer) = ask(mut copy, Request { op: "batch_file", path: .Some(files[i].clone()) }, mut read.messages) else {
+                lost = .Some((i, move read))
+                break
+            }
+            if answer.0.error is .Some(why) { read.messages.append_copy(failure_line(files[i], why)) } else { read.result = .Some(answer.1.clone()) }
+            read.ms = millis(std.sys.Clock.now() - start)
+            progress.with { mut p => finish(mut p, i, read.clone(), files, outputs, config.quiet) }
+        }
+        let ended = close_job(move copy)
+        if lost is .Some(l) {
+            let read = l.1.clone()
+            read.messages.append_copy(failure_line(files[l.0], "the process that read it ended early, $ended"))
+            progress.with { mut p => finish(mut p, l.0, read.clone(), files, outputs, config.quiet) }
+        }
+    }
+}
+
+priv fn failure_line(file: str, why: str) -> Vec<u8> { std.bytes.of_str("$LOG_PREFIX error parsing $file: $why\n") }
+
+/// Writes and says what can be now that file `i` has been read, as `run_batch` does for one file after another.
+priv fn finish(mut p: BatchProgress, i: u64, move read: FileRead, files: [str], outputs: [str], quiet: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    p.add(i, move read)
+    while p.next_read() is .Some(next) {
+        let (n, done) = next
+        try {
+            make_parent(outputs[n])?
+            tell(done.messages)
+            if done.result is .Some(text) {
+                write_bytes(outputs[n], text)?
+                if !quiet { tell(std.bytes.of_str("$LOG_PREFIX ${files[n]} → ${outputs[n]} (${done.ms}ms)\n")) }
+            }
+        } catch {
+            CommandError.Failed(why) => { p.stop = .Some(why) }
+            CommandError.Usage(why) => { p.stop = .Some(why) }
+        }
+    }
+}
+
+priv struct JobFailure { why: str }
+
+/// The JSON that `serve` answers to the requests here.
+@derive(std.Json)
+priv struct JobAnswer { result: Option<bool> = .None, error: Option<str> = .None }
+
+/// Starts a copy and has it load what all files need.
+priv fn start_job(command: std.sys.Command, config: LiteParseConfig, progress: std.sync.Mutex<BatchProgress>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Stdio } fails { JobFailure } {
+    // in the process group of this program, so that Ctrl-C reaches it too
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let copy = try { std.sys.spawn_io(command, options)? } catch { e => fail JobFailure { why: ParseError.from_io(e).message() } }
+    let messages: Vec<u8> = []
+    let ready = true
+    for request in [Request { op: "configure", config: .Some(config.clone()) }, Request { op: "load_table_model" }] {
+        ready = ready && ask(mut copy, request, mut messages) is .Some(answer) && answer.0.error.is_none()
+    }
+    if !ready {
+        let ended = close_job(move copy)
+        fail JobFailure { why: "it ended early, $ended. ${std.text.from_utf8_lossy(messages).trim()}" }
+    }
+    progress.with { mut p =>
+        if !p.started { tell(messages) }
+        p.started = true
+    }
+    copy
+}
+
+/// Has the copy carry out a request, and adds what it says meanwhile to `messages`. Gives the answer and the bytes that
+/// come with it, or `.None` if the copy ended.
+priv fn ask(mut copy: std.sys.IoChild, request: Request, mut messages: Vec<u8>) -> Option<(JobAnswer, Vec<u8>)> {
+    let json = std.json.encode(request)
+    let out = std.bytes.Bytes.new()
+    let answered = try {
+        copy.write_all(frame_head(json.len(), 0))?
+        copy.write_all(std.bytes.of_str(json))?
+        while !is_whole_answer(out.view_of()) && copy.read_stdout_some(mut out)? > 0 {}
+        is_whole_answer(out.view_of())
+    } catch { std.sys.IoError { .. } => false }
+    // all of it is in the pipe before the answer is
+    let said = std.bytes.Bytes.new()
+    while (try { copy.read_stderr_within(mut said, 0)? } catch { std.sys.IoError { .. } => 0 }) > 0 {}
+    messages.append_copy(std.bytes.Bytes.into_vec(move said))
+    if !answered { return .None }
+    let data = 16 + std.bytes.load_u64_be(out.view_of(), 0)
+    let answer: Option<JobAnswer> = try std.json.decode<JobAnswer>(std.text.from_utf8_lossy(out.view_of()[16..data]))
+    let .Some(a) = answer else { return .None }
+    .Some((a, out.view_of()[data..out.len()].to_vec()))
+}
+
+priv fn is_whole_answer(got: [u8]) -> bool {
+    got.len() >= 16 && got.len() - 16 >= std.bytes.load_u64_be(got, 0) + std.bytes.load_u64_be(got, 8)
+}
+
+/// Ends a copy, and says how it ended.
+priv fn close_job(move copy: std.sys.IoChild) -> str needs { std.sys.Process } {
+    match (try std.sys.IoChild.close_exit(move copy)) {
+        .Ok(.Code(n)) => "with code $n"
+        .Ok(.Signal(n)) => "by signal $n"
+        _ => "for an unknown reason"
+    }
+}
+
+/// While there are copies a signal doesn't end the program when nobody reads its stderr any more, as in `2>&1 | head`, so
+/// it ends here.
+priv fn tell(messages: [u8]) needs { std.sys.Process, std.sys.Stdio } {
+    if messages.is_empty() { return }
+    try { std.sys.Stdio.write_err_bytes(messages)? } catch { e => if e.kind is .BrokenPipe { std.sys.Process.exit(141) } }
+}
