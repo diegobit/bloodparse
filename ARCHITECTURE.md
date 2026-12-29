@@ -41,7 +41,8 @@ two files have the same name, and this page names them without their folder.
    Beside that, `damage.blood` looks for damage (below).
 3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, `ocr_engine.blood` has them read, and `ocr_merge.blood`
    puts the results among the page's own text. `hidden_text.blood` keeps the hidden text of a scan if it is as good and
-   none of it is covered, and `ocr_lines.blood` joins words to lines. Neither is from LiteParse.
+   none of it is covered, and `ocr_lines.blood` joins words to lines. `clear_hidden_text.blood` is the
+   quick way for hidden text that is clearly good: OCR reads only five lines. None of the three is from LiteParse.
 4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
    lines (`lines.blood`) and draws them on a grid of characters (`grid.blood`).
 5. **Table model,** only if there is one: `table_model_stage.blood`.

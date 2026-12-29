@@ -216,6 +216,95 @@ test "a scan is read, and a page with text isn't sent" {
     }
 }
 
+/// Reads `text` in every picture, and like the built-in engine wants only a sample of a page whose hidden text is good.
+layer OcrEngine.Sampling(move text: str): OcrEngine {
+    fn replaces_good_text() -> bool { false }
+    fn recognize(_image: OcrPixels, _options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
+        [OcrResult { text: text.clone(), bbox: [100.0, 100.0, 300.0, 130.0], confidence: 0.9 }]
+    }
+}
+
+/// A scan: how many lines its picture shows, how many of them are hidden text too, and what is drawn over the picture.
+priv struct MadeUpScan { shown: u64, hidden: u64, over: str = "" }
+
+priv fn lines_of(line: str, count: u64, mode: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("BT $mode Tr /F1 10 Tf 72 ${740 - 14 * i} Td ($line) Tj ET\n") }
+    out
+}
+
+/// A page's text as a picture in black and white of 1275 by 1650 pixels, which covers a page of Letter size.
+priv fn picture_of_lines(line: str, count: u64) -> str needs { Pdfium } fails { ParseError } {
+    let data = pdf_of(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"
+        stream_of(lines_of(line, count, 0)), "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"])
+    defer keep(data)
+    let doc = open_document(.Bytes(data), LiteParseConfig {})?
+    defer Pdfium.close(doc)
+    let .Some(page) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(page)
+    let drawn = ocr_pixels(page, .None, OcrPixelOptions { dpi: 150.0, grayscale: true, clean_scans: false })?
+    let (width, digits) = (drawn.width.to_u64(), "0123456789ABCDEF")
+    let hex = ""
+    for y in 0..drawn.height.to_u64() {
+        // each row starts with a new byte
+        for x in 0..(width + 7) / 8 * 2 {
+            let four = 0u64
+            for bit in 0..4u64 {
+                let at = x * 4 + bit
+                four = four * 2 + (if at >= width || drawn.data[y * width + at] >= 128 { 1 } else { 0 })
+            }
+            hex.push(digits[four..four + 1])
+        }
+    }
+    "<< /Type /XObject /Subtype /Image /Width $width /Height ${drawn.height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length ${hex.len() + 1} >>\nstream\n$hex>\nendstream"
+}
+
+/// How each scan is read: "kept" if nothing is, "beside" its own text, or "whole".
+priv fn readings_of(line: str, scans: [MadeUpScan]) -> Vec<str> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+    Pdfium.init()
+    let kids = ""
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"]
+    for scan in scans {
+        let at = objects.len() + 1
+        kids.push("$at 0 R ")
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${at + 1} 0 R /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 ${at + 2} 0 R >> >> >>")
+        objects.push(stream_of("q 612 0 0 792 0 0 cm /Im1 Do Q\n${scan.over}\n${lines_of(line, scan.hidden, 3)}"))
+        objects.push(picture_of_lines(line, scan.shown)?)
+    }
+    objects[1] = "<< /Type /Pages /Kids [$kids] /Count ${scans.len()} >>"
+    let data = pdf_of(objects)
+    let inputs: Vec<TableInput> = []
+    let outcomes = ocr_document(.Bytes(data), extracted_pages(data)?, Set.new(), LiteParseConfig { ocr_enabled: true }, mut inputs)?
+    assert outcomes.len() == scans.len()
+    outcomes.map { o => if o.replace_native { "whole" } else if o.results.is_empty() { "kept" } else { "beside" } }
+}
+
+/// Not from LiteParse, which reads all of them again.
+test "clearly good hidden text of a scan stays" {
+    let good = "The minutes of the second meeting were read and approved by all members."
+    let bad = "^ CT L 3 CT =3 y ^ 0- ^-/ T3 t; ^ ^ <u 3 c .=1 3 sit !U a 0 II ^S- > -5 s"
+    let sample = "The minutes of the second meeting were read and approved by all members. The minutes of the second meeting were read"
+    // the second scan has room for more text, which is read beside its own, and the third too little to judge
+    let scans = [MadeUpScan { shown: 45, hidden: 45 }, MadeUpScan { shown: 8, hidden: 8 }, MadeUpScan { shown: 2, hidden: 2 }]
+    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, Resvg } {
+        provide { OcrEngine.Sampling(sample) } {
+            assert readings_of(good, scans)? == ["kept", "beside", "whole"]
+            assert readings_of(bad, [MadeUpScan { shown: 45, hidden: 45 }])? == ["whole"]
+            // half of the text is missing, or a bar is over a word: the text says less or more than the picture
+            assert readings_of(good, [MadeUpScan { shown: 45, hidden: 22 }, MadeUpScan { shown: 45, hidden: 45, over: "0 0 0 rg 150 600 60 9 re f" }])? == ["whole", "whole"]
+            // the last 10 lines of 45 are missing, as when somebody signed after the text was made
+            assert readings_of(good, [MadeUpScan { shown: 45, hidden: 35 }])? == ["whole"]
+        }
+        // the sample says something else, or has too few words to tell
+        for other in ["Payment shall be made within thirty days after the effective date unless both parties agree", "The minutes"] {
+            provide { OcrEngine.Sampling(other.clone()) } { assert readings_of(good, [MadeUpScan { shown: 45, hidden: 45 }])? == ["whole"] }
+        }
+        // an engine of the user's own, which may be better than the one that made the text, reads all
+        provide { OcrEngine.OneWord } { assert readings_of(good, scans)? == ["whole", "whole", "whole"] }
+    }
+}
+
 /// The pages of a PDF as they were extracted.
 priv fn extracted_pages(data: [u8]) -> Vec<Page> needs { Pdfium } fails { ParseError } {
     defer keep(data)

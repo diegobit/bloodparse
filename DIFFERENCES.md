@@ -130,6 +130,21 @@ JSON, Markdown and `--extract-blocks` unless one is named:
   spot half a line high and as wide, or on a stretch of any one color that is three times as wide as the line is high while
   most lines have ink. The hidden text goes then even if OCR finds nothing. Not noticed: single short words under white or
   light grey, and a few wrong words. With `--no-ocr` nothing looks at the picture, so covered text is printed, as in LiteParse.
+- **Clearly good hidden text is kept without reading the whole scan** (`clear_hidden_text.blood`), but only with the built-in
+  Tesseract. OCR then reads just five lines where the text is densest. The page has to pass all of this: at least 200 letters in words of
+  three or more, 90% of them in words that look right; nothing covered; no lines of letters in the picture far from the text;
+  and 85% of the words of four letters or more that OCR is sure of in the five lines, of which there have to be eight. Every other
+  page is read whole, as above. Pages that also have pictures or little text are still read beside their own text. `is-complex` and
+  `--complexity` still give `invisible-text-layer`.
+  What gets through, as OCR no longer sees the whole page:
+  - Text that is wrong in a few places. In a test with every tenth word scrambled, about three of four pages were kept; with
+    every fifth word, about one of four; with nearly every third, about one of fourteen; with all, none.
+  - Text that is wrong only outside of the five lines, such as an altered amount or name.
+  - Text that leaves out a part of the page, if that is a small part or has no lines of letters. On a made-up page of 45
+    lines, 9 missing at the end weren't noticed and 10 were. On another, of 34, OCR read all where up to 8 were missing. Of 30
+    pages without the lower half of their text, 3 weren't noticed.
+  - Text that lies a little beside its print. Of 78 pages, 60 to 73 were kept with the text up to a line lower or half an inch to
+    the right, 12 with it half an inch lower and 3 with it an inch lower. Its words are still those of the print.
 - **Words that Tesseract reads one by one are joined to lines** before layout, and get boxes of one height (`ocr_lines.blood`).
   LiteParse takes the gaps between them for columns at times.
 

@@ -66,6 +66,10 @@ Read those of strangers only one at a time, with a limit on memory and time that
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract
 5.5.2, built by `scripts/setup.sh` with the settings LiteParse uses, so both read the same text.
+A scan that already has clearly good invisible text from another OCR program keeps it, and OCR reads only five lines to check
+that it says the same. With one of the other engines below, the whole page is read. So a few wrong words, or a name or an
+amount that was altered in the text and not in the picture, aren't noticed. If that matters, check what comes out against the
+pages. Text that is blacked out in the picture is left out, but not with `--no-ocr`, which never looks at the picture.
 
 The text stored under a scan stays if it is as good as what OCR reads. If some of it is blacked out in the picture, OCR reads
 the page instead. `--no-ocr` doesn't look at the picture, so with it blacked-out text is printed too.

@@ -69,6 +69,12 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Which pages need OCR and why (no text, a scan, hidden or garbled text, text drawn as shapes), and how hard the
       layout is: `--complexity` and the command `is-complex`. Checked by `scripts/compare_complexity.py`, and the output
       equalled LiteParse's on 16 papers from arXiv and about 5,500 generated PDFs
+- [x] Clearly good hidden text of a scan is kept after reading five lines of the page (`clear_hidden_text.blood`), where
+      LiteParse reads it whole, but only with the built-in OCR. See [DIFFERENCES.md](DIFFERENCES.md#reading-order-read-better)
+      for what it can't notice.
+      With little text, the scan is still read beside it, which is worth its time: on 12 of 78 such pages, from the
+      test sets and from books and typed letters on archive.org, that found more, and on 11 it was real, such as the
+      name under a letter or a whole verse
 - [x] Rendering pages: the command `screenshot`, screenshots for library callers with solid rectangles and form fields
       drawn in, and pixels for OCR with the specks taken off 1-bit scans (`render.rs`, `despeckle` in `ocr_merge.rs`).
       Files and pixels equal LiteParse's on every fixture (`scripts/compare_screenshots.py`), and did on 750 generated
@@ -148,6 +154,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       for each line (`scripts/tesseract_lines.patch`). Where there are fewer pages than workers, those left over help with
       the lines. On 4 cores with AVX-512 and pages of 150 dpi, one scanned page went from 7.3 to 2.8 s, 6 pages from 6.2 to
       3.5 s and 25 from 34 to 18 s. Not for several languages at once, nor for language data other than "best"
+- [x] Scans whose hidden text is clearly good are no longer read whole by the built-in OCR. It reads five lines of each page,
+      and the text is kept if it has their words. On a busy 4-core machine a scanned book of 568 pages (Origin of Species)
+      went from 790 to 212 s of processor time. Not for text in which fewer than 90% of
+      the letters are in words, nor where something is covered in the picture; `DIFFERENCES.md` says what gets through
 - [x] What the built-in OCR does with a whole page before it reads goes faster over the white of the page, with the same
       words, boxes and confidences to the last bit (`scripts/tesseract_pictures.patch`): turning it into black and white,
       looking for drawn lines and finding outlines. On 123 lecture slides at 150 dpi, whose own text is painted white

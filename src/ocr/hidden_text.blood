@@ -26,7 +26,7 @@ const BLACK_SQUARE_FILL: f32 = 0.95
 
 /// Letters and digits, and how many of the letters are in words that look right or wrong.
 @derive(Copy)
-priv struct WordQuality { count: u64 = 0, right: u64 = 0, wrong: u64 = 0 }
+struct WordQuality { count: u64 = 0, right: u64 = 0, wrong: u64 = 0 }
 
 /// A stretch of a line without any ink, as many times as wide as the line is high, isn't a gap between words.
 const BLANK_STRETCH: f32 = 3.0
@@ -204,12 +204,18 @@ priv fn keeps_hidden_text(items: [TextItem], results: [OcrResult]) -> bool {
 /// Whether the hidden text has most of the longer words that OCR is sure of, each as often. Only words in Latin letters
 /// count, as some scripts have no spaces between words.
 priv fn says_the_same(items: [TextItem], results: [OcrResult]) -> bool {
+    let (sure, found) = words_in_common(items, results, HIDDEN_SURE, HIDDEN_SURE_LETTERS, true)
+    sure < HIDDEN_SURE_WORDS || found.to_f32() >= sure.to_f32() * HIDDEN_MIN_AGREEING
+}
+
+/// How many words with at least `letters` letters OCR is `sureness` sure of, and how many of them the items have too.
+priv fn words_in_common(items: [TextItem], results: [OcrResult], sureness: f32, letters: u64, latin_only: bool) -> (u64, u64) {
     let own: Map<str, u64> = Map.new()
-    for it in items { for w in long_latin_words(it.text) { own.insert(w.clone(), (own.lookup(w) ?? 0) + 1) } }
+    for it in items { for w in long_words(it.text, letters, latin_only) { own.insert(w.clone(), (own.lookup(w) ?? 0) + 1) } }
     let (sure, found) = (0u64, 0u64)
     for r in results {
-        if r.confidence < HIDDEN_SURE { continue }
-        for w in long_latin_words(r.text) {
+        if r.confidence < sureness { continue }
+        for w in long_words(r.text, letters, latin_only) {
             sure += 1
             let left = own.lookup(w) ?? 0
             if left > 0 {
@@ -218,26 +224,26 @@ priv fn says_the_same(items: [TextItem], results: [OcrResult]) -> bool {
             }
         }
     }
-    sure < HIDDEN_SURE_WORDS || found.to_f32() >= sure.to_f32() * HIDDEN_MIN_AGREEING
+    (sure, found)
 }
 
 /// In small letters, without marks.
-priv fn long_latin_words(text: str) -> Vec<str> {
+priv fn long_words(text: str, letters: u64, latin_only: bool) -> Vec<str> {
     let out: Vec<str> = []
     let cs = to_chars(text)
     for (from, to) in word_spans(cs) {
         let word: Vec<u32> = []
         for c in cs[from..to] { if is_alphanumeric(c) { word.push(lower_char(c)) } }
-        if word.len() >= HIDDEN_SURE_LETTERS && word.all({ c => is_alphabetic(c) && script_of(c) == SCRIPT_LATIN }) { out.push(from_chars(word)) }
+        if word.len() >= letters && word.all({ c => is_alphabetic(c) && (!latin_only || script_of(c) == SCRIPT_LATIN) }) { out.push(from_chars(word)) }
     }
     out
 }
 
-priv fn WordQuality.share(q: WordQuality) -> f32 {
+fn WordQuality.share(q: WordQuality) -> f32 {
     if q.right == 0 { 0.0 } else { q.right.to_f32() / (q.right + q.wrong).to_f32() }
 }
 
-priv fn WordQuality.add(mut q: WordQuality, cs: [u32]) {
+fn WordQuality.add(mut q: WordQuality, cs: [u32]) {
     for span in word_spans(cs) {
         let (from, to) = (span.0, span.1)
         // punctuation at the ends of a word says nothing
@@ -253,7 +259,7 @@ priv fn WordQuality.add(mut q: WordQuality, cs: [u32]) {
     }
 }
 
-/// `.None` for a number, and for one or two letters.
+/// `.None` for a number, and for one or two letters. Marks, such as the vowels of Hindi and Thai, belong to their letter.
 priv fn looks_right(word: [u32]) -> Option<bool> {
     let (letters, digits, others, capitals) = (0u64, 0u64, 0u64, 0u64)
     let (vowel, foreign) = (false, false)
@@ -265,7 +271,7 @@ priv fn looks_right(word: [u32]) -> Option<bool> {
             if script_of(c) != SCRIPT_LATIN { foreign = true }
         } else if is_numeric(c) {
             digits += 1
-        } else if !(c == '-' || c == '\'' || c == '’' || c == '–' || c == '—' || c == '/' || c == '.' || c == ',') { others += 1 }
+        } else if !(is_mark(c) || c == '-' || c == 0x2010 || c == 0x2011 || c == 0xAD || c == '\'' || c == '’' || c == '–' || c == '—' || c == '/' || c == '.' || c == ',') { others += 1 }
     }
     if letters == 0 { return if others * 2 > digits { .Some(false) } else { .None } }
     if digits > 0 || others > 0 { return .Some(false) }

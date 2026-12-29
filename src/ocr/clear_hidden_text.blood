@@ -1,0 +1,208 @@
+/// A quick way out of OCR for scans whose hidden text is clearly good: it reads as words, the picture shows ink where it
+/// lies and none far from it, and a few lines that OCR reads say the same. All other scans are read whole, and
+/// `hidden_text.blood` compares. Not from LiteParse, which reads every such page again.
+namespace bloodparse;
+
+/// Letters in words of three or more. Fewer are too little to judge.
+const CLEAR_TEXT_MIN_LETTERS: u64 = 200
+/// The share of these letters that has to be in words that look right. Good text has 0.95 or more, noise less than 0.2,
+/// and bad readings of real words lie between.
+const CLEAR_TEXT_MIN_WORDS: f32 = 0.9
+
+/// The side of the squares in which letters are looked for, and how far from the text they have to be, in points.
+priv const INK_SQUARE: f32 = 8.0
+priv const FAR_FROM_TEXT: f32 = 9.0
+/// Squares with this share of ink may have letters in them. Lines have less, and dark pictures more.
+priv const LETTER_INK_MIN: f32 = 0.05
+priv const LETTER_INK_MAX: f32 = 0.5
+/// Letters fill this many squares in a row.
+priv const INK_ROW: u64 = 6
+/// Letters without text over this share of the page, and of all letters, mean that the text leaves something out.
+priv const LEFT_OUT_OF_PAGE: f32 = 0.01
+priv const LEFT_OUT_OF_INK: f32 = 0.12
+
+/// The lines of the sample that OCR reads.
+priv const SAMPLE_LINES: u64 = 5
+/// How sure OCR has to be of a word of the sample, and how many letters it needs.
+priv const SAMPLE_SURE: f32 = 0.8
+priv const SAMPLE_SURE_LETTERS: u64 = 4
+/// Fewer such words tell nothing.
+priv const SAMPLE_WORDS: u64 = 8
+/// The share of them that the hidden text needs. On 231 real pages with good text, 5 had less.
+priv const SAMPLE_AGREEING: f32 = 0.85
+
+/// A page's own text that may stay, if a sample of it agrees with the picture.
+struct ClearText {
+    /// Only what the sample and the picture need of the page.
+    page: Page
+    /// Where the sample is, in points: left, top, right, bottom.
+    sample: [f32; 4]
+    /// Whether OCR has nothing else to read on the page.
+    alone: bool
+    /// Whether to paint over the text before OCR reads what is beside it.
+    masked: bool
+}
+
+/// Whether nearly all of the page's text looks like words. Numbers say nothing either way.
+priv fn reads_as_words(page: Page) -> bool {
+    let q = WordQuality {}
+    for it in page.text_items { q.add(to_chars(it.text)) }
+    q.right + q.wrong >= CLEAR_TEXT_MIN_LETTERS && q.share() >= CLEAR_TEXT_MIN_WORDS
+}
+
+/// Whether the picture has much that looks like lines of letters far from all text of the page.
+priv fn leaves_out_text(page: Page, picture: OcrPixels) -> bool {
+    let (width, height) = (picture.width.to_u64(), picture.height.to_u64())
+    if page.page_width <= 0.0 || page.page_height <= 0.0 || width == 0 || height == 0 { return false }
+    let (sx, sy) = (width.to_f32() / page.page_width, height.to_f32() / page.page_height)
+    let side = std.num.max(pixel(INK_SQUARE * sx), 2u64)
+    let (columns, rows) = (width / side, height / side)
+    if columns == 0 || rows == 0 { return false }
+    let (paper, ink) = paper_and_ink(picture)
+    if paper - ink < INK_CONTRAST { return false }
+    let (dark, light) = ((paper - (paper - ink) * 2 / 5).to_u8(), (paper - (paper - ink) / 5).to_u8())
+    let near = Vec.filled(columns * rows, false)
+    for it in page.text_items {
+        if is_blank(it.text) { continue }
+        let (left, top) = (pixel((it.x - FAR_FROM_TEXT) * sx) / side, pixel((it.y - FAR_FROM_TEXT) * sy) / side)
+        let right = std.num.min(pixel((it.x + it.width + FAR_FROM_TEXT) * sx) / side + 1, columns)
+        let bottom = std.num.min(pixel((it.y + it.height + FAR_FROM_TEXT) * sy) / side + 1, rows)
+        for row in top..std.num.max(top, bottom) {
+            for column in left..std.num.max(left, right) { near[row * columns + column] = true }
+        }
+    }
+    // the edges of a scan are often dark
+    let edge = std.num.max(std.num.min(width, height) / 25 / side, 1u64)
+    if columns <= 2 * edge || rows <= 2 * edge { return false }
+    let (with_text, left_out) = (0u64, 0u64)
+    for row in edge..rows - edge {
+        let run = 0u64
+        for column in edge..columns - edge {
+            let letters = may_have_letters(picture, column * side, row * side, side, dark, light)
+            let is_near = near[row * columns + column]
+            if letters && is_near { with_text += 1 }
+            if letters && !is_near {
+                run += 1
+                // the squares before count too once the row is long enough
+                if run == INK_ROW { left_out += INK_ROW } else if run > INK_ROW { left_out += 1 }
+            } else { run = 0 }
+        }
+    }
+    let out = left_out.to_f32()
+    out > (columns * rows).to_f32() * LEFT_OUT_OF_PAGE && out > (with_text + left_out).to_f32() * LEFT_OUT_OF_INK
+}
+
+priv fn may_have_letters(picture: OcrPixels, left: u64, top: u64, side: u64, dark: u8, light: u8) -> bool {
+    let (inked, any_light) = (0u64, false)
+    for y in top..top + side {
+        for x in left..left + side {
+            let v = brightness(picture, x, y)
+            if v < dark { inked += 1 }
+            if v > light { any_light = true }
+        }
+    }
+    let share = inked.to_f32() / (side * side).to_f32()
+    any_light && share > LETTER_INK_MIN && share < LETTER_INK_MAX
+}
+
+/// How bright the paper and the ink are: a quarter of the pixels are brighter than the one, and a hundredth darker than
+/// the other.
+priv fn paper_and_ink(picture: OcrPixels) -> (i32, i32) {
+    let counts = Vec.filled(256, 0u64)
+    let (width, height) = (picture.width.to_u64(), picture.height.to_u64())
+    for y in 0..height {
+        for x in 0..width { counts[brightness(picture, x, y).to_u64()] += 1 }
+    }
+    let (seen, paper, ink) = (0u64, 0i32, 0i32)
+    for v in 0..256u64 {
+        if seen * 100 < width * height { ink = v.to_i32() }
+        if seen * 4 < width * height * 3 { paper = v.to_i32() }
+        seen += counts[v]
+    }
+    (paper, ink)
+}
+
+/// A line of the page as wide as its text: the letters in it, and its box.
+@derive(Copy)
+priv struct SampleLine { letters: u64, left: f32, top: f32, right: f32, bottom: f32 }
+
+/// The lines below each other with the most text, or `.None` where text is slanted or runs up or down.
+priv fn sample_of(page: Page) -> Option<[f32; 4]> {
+    let items: Vec<SampleLine> = []
+    for it in page.text_items {
+        let turn = it.rotation.rem_euclid(180.0)
+        if it.height <= 0.0 || it.width <= 0.0 || turn.min(180.0 - turn) > 5.0 { continue }
+        let letters = to_chars(it.text).count { c => is_alphabetic(c) }
+        if letters > 0 { items.push(SampleLine { letters, left: it.x, top: it.y, right: it.x + it.width, bottom: it.y + it.height }) }
+    }
+    if items.is_empty() { return .None }
+    items.sort_by { a, b => total_cmp(a.top + a.bottom, b.top + b.bottom) }
+    let lines: Vec<SampleLine> = []
+    for it in items {
+        let l = if lines.is_empty() { SampleLine { letters: 0, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } } else { lines[lines.len() - 1] }
+        if l.letters > 0 && (it.top + it.bottom - l.top - l.bottom) / 2.0 < (it.bottom - it.top) / 2.0 {
+            lines[lines.len() - 1] = SampleLine {
+                letters: l.letters + it.letters
+                left: l.left.min(it.left)
+                top: l.top.min(it.top)
+                right: l.right.max(it.right)
+                bottom: l.bottom.max(it.bottom)
+            }
+        } else { lines.push(it) }
+    }
+    let (best, most) = (0u64, 0u64)
+    let count = std.num.min(SAMPLE_LINES, lines.len())
+    for i in 0..lines.len() - count + 1 {
+        let (letters, tall) = (0u64, 0f32)
+        for l in lines[i..i + count] {
+            letters += l.letters
+            tall += l.bottom - l.top
+        }
+        // lines far from each other would take in much between them
+        if letters > most && lines[i + count - 1].bottom - lines[i].top < tall * 3.0 {
+            best = i
+            most = letters
+        }
+    }
+    if most == 0 { return .None }
+    let out = [std.f32.INFINITY, std.f32.INFINITY, 0.0, 0.0]
+    for l in lines[best..best + count] { out = [out[0].min(l.left), out[1].min(l.top), out[2].max(l.right), out[3].max(l.bottom)] }
+    let margin = (out[3] - out[1]) / count.to_f32() / 4.0
+    .Some([out[0] - 3.0 * margin, out[1] - margin, out[2] + 3.0 * margin, out[3] + margin])
+}
+
+/// The part of the picture that shows the sample, with paper around it.
+priv fn sample_picture(text: ClearText, picture: OcrPixels) -> Option<OcrPixels> {
+    let (width, height) = (picture.width.to_u64(), picture.height.to_u64())
+    let (sx, sy) = (width.to_f32() / text.page.page_width, height.to_f32() / text.page.page_height)
+    let (left, top) = (pixel(text.sample[0] * sx), pixel(text.sample[1] * sy))
+    let (right, bottom) = (std.num.min(pixel((text.sample[2] * sx).ceil()), width), std.num.min(pixel((text.sample[3] * sy).ceil()), height))
+    if left >= right || top >= bottom { return .None }
+    let channels: u64 = if picture.grayscale { 1 } else { 3 }
+    let around: u64 = 20
+    let (paper, _) = paper_and_ink(picture)
+    let (wide, tall) = (right - left + 2 * around, bottom - top + 2 * around)
+    let data = Vec.filled(wide * tall * channels, paper.to_u8())
+    for y in 0..bottom - top {
+        let (from, to) = (((top + y) * width + left) * channels, ((around + y) * wide + around) * channels)
+        for i in 0..(right - left) * channels { data[to + i] = picture.data[from + i] }
+    }
+    .Some(OcrPixels { data, width: wide.to_u32(), height: tall.to_u32(), grayscale: picture.grayscale, dpi: picture.dpi })
+}
+
+/// Whether the page's text has nearly all words that OCR is sure of in the sample. Not if there are too few to tell.
+priv fn sample_agrees(text: ClearText, results: [OcrResult]) -> bool {
+    let items: Vec<TextItem> = []
+    for it in text.page.text_items { if it.y + it.height > text.sample[1] && it.y < text.sample[3] { items.push(it.clone()) } }
+    let (sure, found) = words_in_common(items, results, SAMPLE_SURE, SAMPLE_SURE_LETTERS, false)
+    sure >= SAMPLE_WORDS && found.to_f32() >= sure.to_f32() * SAMPLE_AGREEING
+}
+
+/// Has the engine read the sample. A page whose sample can't be read is read whole, which says why.
+fn sample_holds(text: ClearText, picture: OcrPixels, options: OcrOptions, mut kept: OcrKept) -> bool needs { OcrEngine } {
+    let .Some(part) = sample_picture(text, picture) else { return false }
+    match (try OcrEngine.recognize_next(part, options, mut kept)) {
+        .Ok(results) => sample_agrees(text, results)
+        .Err(_) => false
+    }
+}

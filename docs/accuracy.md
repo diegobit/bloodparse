@@ -76,8 +76,9 @@ Pages with fewer than 50 letters in the file. Only bloodparse and LiteParse have
    missing (OCR, and fonts that don't say what their letters are), about 5 because of the answer itself, and about 4 because of the
    layout. Of the 14 missing on olmOCR-bench, it is about 5, 5 and 3. This is an estimate from the pages that were looked at.
 3. **Layout that is still mixed,** mostly pages with columns of different widths, notes in the margin and text around figures.
-4. **Hidden text of scans.** It is kept now if it looks as good as what OCR reads, so tiny print went from 48 to 90. The rule sees
-   only the shape of words, so it can pick wrong.
+4. **Hidden text of scans.** It is kept now if it looks as good as what OCR reads, so tiny print went from 48 to 90. The rule compares
+   the two, or for clearly good text only five lines, so it can pick wrong. The scores above are from before the five lines, which
+   take about 0.2 points from order on olmOCR-bench: one page loses 60 points and one gains 25.
 
 ## How it is scored
 - **words**: the F1 score of the words on the page, wherever they are. Missing, wrong, joined and made-up words all cost.

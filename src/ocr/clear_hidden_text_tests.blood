@@ -1,0 +1,83 @@
+namespace bloodparse;
+
+/// A page of text with `times` this line.
+priv fn repeated_line(line: str, times: u64) -> Page {
+    Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: Vec.from_fn(times) { i => TextItem { text: line.clone(), x: 72.0, y: 20.0 * i.to_f32() } } }
+}
+
+test "text in any language reads as words" {
+    for line in [
+        "The minutes of the second meeting were read, and approved by all."
+        "Die Rechenmodelle für die Feuchteverteilung in der Schüttung"
+        "Il a été décidé que l'augmentation n'aura lieu qu'après-demain"
+        "THE GOVERNOR AND COUNCIL OF NEW HAMPSHIRE"
+        "Клиенттер соңғы жексенбіде өткен кубогы кезінде"
+        "本人は二〇二六年に東京で契約書に署名しました"
+        "هذا العقد مبرم بين الطرفين في مدينة القاهرة"
+        "यह समझौता दोनों पक्षों के बीच दिल्ली में हुआ"
+    ] { assert reads_as_words(repeated_line(line, 10)) }
+}
+
+test "what a bad reading leaves doesn't" {
+    for line in [
+        // from vertical text, from letters taken for signs, and with every word in pieces
+        "^ CT £L 3 CT) =3 y ^ 0- ^-/ T3 t; ^ ^ <u 3 c .=1 3 sit !U a 0 II"
+        ">'j0 »>f6§ 0§»>fö§6 *§'/ö§q6§ *å, »>f6§ f6 -••§6 f6'ö§>ö"
+        "T h e m i n u t e s o f t h e m e e t i n g"
+        "sJxxthJxlly bcdfg hjklm npqrs tvwxz"
+        "k1el acc3pt4ble f0r ch1ldren 0f thi1r"
+    ] { assert !reads_as_words(repeated_line(line, 10)) }
+}
+
+test "numbers don't make a table's text bad" {
+    let row = "Premium 1,032,360 174,922 (38.2%) 12/31/2001 0.343 $1,250.00 2.86-002"
+    assert reads_as_words(repeated_line(row, 40))
+    // nor good, where hardly anything else is left
+    assert !reads_as_words(repeated_line("1,032,360 174,922 (38.2%) 0.343", 100))
+}
+
+test "a few words are too little to judge" {
+    // 50 letters and marks a line
+    let line = "Forty-seven letters stand in this short line, about."
+    assert !reads_as_words(repeated_line(line, 2))
+    assert reads_as_words(repeated_line(line, 6))
+}
+
+test "text with a few bad words too many is read again" {
+    // 29 of 32 letters in words, and 29 of 33
+    assert reads_as_words(repeated_line("minutes meeting approved members xkc", 10))
+    assert !reads_as_words(repeated_line("minutes meeting approved members xkcd", 10))
+}
+
+/// A white picture of 612 by 792 pixels with rows of strokes like letters, from `from` to `to` of 40 rows.
+priv fn picture_with_rows(from: u64, to: u64, dark: u8) -> OcrPixels {
+    let data = Vec.from_fn(612u64 * 792) { i =>
+        let (x, y) = (i % 612, i / 612)
+        let row = y / 18
+        if row >= from + 2 && row < to + 2 && y % 18 < 8 && x >= 72 && x < 540 && x % 6 < 2 { dark } else { 240u8 }
+    }
+    OcrPixels { data, width: 612, height: 792, grayscale: true, dpi: 72.0 }
+}
+
+test "text for a part of the page only is noticed" {
+    let page = Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: Vec.from_fn(20) { i => TextItem { text: "a line of text", x: 72.0, y: 36.0 + 18.0 * i.to_f32(), width: 468.0, height: 9.0 } } }
+    assert !leaves_out_text(page, picture_with_rows(0, 20, 30))
+    // a line or two more may be a stamp or a note, and four may be where somebody signed
+    assert !leaves_out_text(page, picture_with_rows(0, 22, 30))
+    assert leaves_out_text(page, picture_with_rows(0, 24, 30))
+    assert leaves_out_text(page, picture_with_rows(0, 40, 30))
+    // nothing but specks on the paper
+    assert !leaves_out_text(page, picture_with_rows(0, 40, 225))
+}
+
+priv fn item(text: str, x: f32, y: f32) -> TextItem { TextItem { text: text.clone(), x, y, width: 100.0, height: 10.0 } }
+
+test "the sample is where most text is" {
+    let page = Page { page_number: 1, page_width: 612.0, page_height: 792.0, text_items: [item("Title", 200.0, 20.0), item("a longer line", 50.0, 300.0)
+        item("and more beside it", 160.0, 302.0), item("the second line", 50.0, 314.0), item("the third line", 50.0, 328.0), item("the fourth line", 50.0, 342.0)
+        item("the fifth line", 50.0, 356.0), item("7", 300.0, 700.0)] }
+    assert sample_of(page) is .Some(box) && box[1] > 290.0 && box[1] < 300.0 && box[3] > 366.0 && box[3] < 375.0 && box[0] < 50.0 && box[2] > 260.0
+    // upright and slanted text can't be cut out as lines
+    for it in mut page.text_items { it.rotation = 90.0 }
+    assert sample_of(page).is_none()
+}
