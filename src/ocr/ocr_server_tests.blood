@@ -26,8 +26,11 @@ priv fn body_of(r: http.ClientRequest) -> str {
 }
 
 /// What the engine says of one page: the number of results, or the message of its failure.
-priv fn asked(server: OcrServer) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
-    match (try ask_server(server, dot(), in_english(Map.new()))) {
+priv fn asked(server: OcrServer) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } { asked_in_run(server, OcrServerHealth.new()) }
+
+/// The same for a page of a run with others.
+priv fn asked_in_run(server: OcrServer, health: OcrServerHealth) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    match (try ask_server(server, health, dot(), in_english(Map.new()))) {
         .Ok(r) => "${r.len()} results"
         .Err(e) => e.message
     }
@@ -40,8 +43,8 @@ test "the form has the picture, the language and exactly the caller's fields" {
         own.insert("return_word_boxes", "true")
         own.insert("correct_rotation", "false")
         own.insert("language", "fr")
-        let _ = ask_server(server_at(SERVER_URL), dot(), in_english(move own))?
-        let _ = ask_server(server_at(SERVER_URL), dot(), in_english(Map.new()))?
+        let _ = ask_server(server_at(SERVER_URL), OcrServerHealth.new(), dot(), in_english(move own))?
+        let _ = ask_server(server_at(SERVER_URL), OcrServerHealth.new(), dot(), in_english(Map.new()))?
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 2
         let form = body_of(sent[0])
@@ -138,6 +141,99 @@ test "how soon a failure is tried again" {
     assert body_failure(SERVER_URL, as_error(.Timeout { phase: .Total })).wait == .Backoff
 }
 
+/// How often a page of a run is sent when every request ends like this.
+priv fn sent_in_run(kind: http.RequestError, health: OcrServerHealth) -> u64 needs { http.Client, http.ClientStubCtrl, std.tasks.Tasks, std.sys.Clock } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_error(.Post, .Any, kind.clone())
+    assert asked_in_run(server_at(SERVER_URL), health) == "error sending request for url ($SERVER_URL)"
+    http.ClientStubCtrl.request_count()
+}
+
+priv fn no_connection() -> http.RequestError { .Connect { detail: "x: Connection refused" } }
+
+/// Lets time pass with a refusal every ten seconds, about as far apart as attempts are.
+priv fn refused_for(health: OcrServerHealth, seconds: u64) needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    for _ in 0..seconds / 10 {
+        std.sys.Clock.Test.advance(std.time.millis(10000))
+        health.note(true)
+    }
+}
+
+// LiteParse sends each page ten times
+test "pages are sent once after a server has refused every connection for five minutes" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        let health = OcrServerHealth.new()
+        assert sent_in_run(no_connection(), health) == 10
+        refused_for(health, 290)
+        assert sent_in_run(no_connection(), health) == 10
+        refused_for(health, 10)
+        assert sent_in_run(no_connection(), health) == 1
+        assert sent_in_run(.Dns { host: "ocr.test", detail: "no address found" }, health) == 1
+        // the server is back, for good
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/ocr", 200, NO_RESULTS)
+        assert asked_in_run(server_at(SERVER_URL), health) == "0 results"
+        refused_for(health, 600)
+        assert sent_in_run(no_connection(), health) == 10
+    }
+}
+
+test "a single sign of the server gives every page all its attempts" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        let signs: Vec<http.RequestError> = [
+            .Transport { detail: "Connection reset by peer" }, .BodyRead { detail: "connection ended" }, .Timeout { phase: .Connect }
+            .Connect { detail: "x: No route to host" }, .Tls { kind: .Handshake, detail: "" }
+        ]
+        for sign in signs {
+            // before the refusals and after the server was given up
+            for first in [0u64, 600] {
+                let health = OcrServerHealth.new()
+                health.note(true)
+                refused_for(health, first)
+                let _ = sent_in_run(sign, health)
+                refused_for(health, 600)
+                assert sent_in_run(no_connection(), health) == 10
+            }
+        }
+        for status in [400u16, 404, 429, 500, 503] {
+            let health = OcrServerHealth.new()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/ocr", status, "")
+            let _ = asked_in_run(server_at(SERVER_URL), health)
+            refused_for(health, 600)
+            assert sent_in_run(no_connection(), health) == 10
+        }
+    }
+}
+
+test "time without requests doesn't count as time that the server is down" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        let health = OcrServerHealth.new()
+        assert sent_in_run(no_connection(), health) == 10
+        // files without scans
+        std.sys.Clock.Test.advance(std.time.millis(400000))
+        assert sent_in_run(no_connection(), health) == 10
+        refused_for(health, 300)
+        assert sent_in_run(no_connection(), health) == 1
+        std.sys.Clock.Test.advance(std.time.millis(31000))
+        assert sent_in_run(no_connection(), health) == 10
+    }
+}
+
+test "a server that sends requests to one that is down is there" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        let headers = http.ClientHeaders.new()
+        headers.append("Location", "https://other.test/read")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 302, headers, []))
+        http.ClientStubCtrl.on_error(.Get, .Any, no_connection())
+        let health = OcrServerHealth.new()
+        let _ = asked_in_run(server_at(SERVER_URL), health)
+        refused_for(health, 600)
+        assert !health.is_given_up()
+    }
+}
+
 test "a status has the name that reqwest gives it" {
     assert status_failure("u", 418).message == "HTTP status client error (418 I'm a teapot) for url (u)"
     assert status_failure("u", 503).message == "HTTP status server error (503 Service Unavailable) for url (u)"
@@ -149,6 +245,20 @@ test "duplicate requests that all fail are a failure" {
         http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "Connection refused" })
         let s = OcrServer { url: SERVER_URL.clone(), retry: OcrRetryConfig { max_attempts: 1, hedge_delays_ms: [0, 10] } }
         assert asked(s) == "error sending request for url ($SERVER_URL)"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "every one of duplicate requests counts for whether the server is down" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(no_server()) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, no_connection())
+        let s = OcrServer { url: SERVER_URL.clone(), retry: OcrRetryConfig { base_backoff_ms: 0, jitter_ms: 0, hedge_delays_ms: [0, 0] } }
+        let health = OcrServerHealth.new()
+        let _ = asked_in_run(s, health)
+        assert http.ClientStubCtrl.request_count() == 20
+        refused_for(health, 300)
+        http.ClientStubCtrl.clear_requests()
+        let _ = asked_in_run(s, health)
         assert http.ClientStubCtrl.request_count() == 2
     }
 }

@@ -38,6 +38,8 @@ struct Service {
     table_model: Option<TableNet> = .None
     table_model_read: bool = false
     session: Option<ParseSession> = .None
+    /// What `batch_file` learns about the OCR server, for the files after it.
+    ocr_health: OcrServerHealth = OcrServerHealth.new()
 }
 
 /// Carries out one request. Gives the JSON of what it asked for, and puts the bytes of pictures in `files`.
@@ -58,7 +60,7 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
         s.table_model_read = true
     }
     if op == "parse" {
-        let r = if request.path is .Some(p) { parse_file_with(p, c, s.table_model)? } else { parse_data_with(data, c, s.table_model)? }
+        let r = if request.path is .Some(p) { parse_file_with(p, c, s.table_model, OcrServerHealth.new())? } else { parse_data_with(data, c, s.table_model)? }
         return std.json.encode(library_result(r, c, mut files))
     }
     if op == "open" {
@@ -88,7 +90,7 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
         // What PDFium drew before changes later pictures a little, and which files a copy gets is up to chance. So where
         // pages are drawn, PDFium starts anew, and each file gives what `parse` gives.
         if c.ocr_enabled || s.table_model.is_some() { Pdfium.destroy() }
-        let r = parse_file_with(file, c, s.table_model)?
+        let r = parse_file_with(file, c, s.table_model, s.ocr_health)?
         warn_page_errors(r, file)
         files.append_copy(std.bytes.of_str(format_result(r, c)))
         return "true"

@@ -60,18 +60,19 @@ pub fn parse_file(path: str, config: LiteParseConfig) -> ParseResult needs { Pdf
     check_output_config(config)?
     if !is_pdf(path) { check_input(path)? }
     check_ported(config)?
-    parse_file_with(path, config, configured_table_model(config))?
+    parse_file_with(path, config, configured_table_model(config), OcrServerHealth.new())?
 }
 
 /// The same with `net` as its table model, whatever the configuration names, to read the model once for several files.
-pub fn parse_file_with(path: str, config: LiteParseConfig, net: Option<TableNet>) -> ParseResult needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+/// `health` is for the same files, so that they needn't all wait for an OCR server that is down.
+pub fn parse_file_with(path: str, config: LiteParseConfig, net: Option<TableNet>, health: OcrServerHealth) -> ParseResult needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
-    if is_pdf(path) { return parse_input(.File(path.clone()), config, net)? }
+    if is_pdf(path) { return parse_input(.File(path.clone()), config, net, health)? }
     check_input(path)?
     // making a PDF takes seconds, so this comes before
     check_ported(config)?
     if reads_directly(path, config)? && parse_office(read_office_file(path)?, config)? is .Some(r) { return r }
-    parse_converted(convert_file(path, config.password, config.svg_linked_pictures)?, config, net)?
+    parse_converted(convert_file(path, config.password, config.svg_linked_pictures)?, config, net, health)?
 }
 
 /// Parses a file held in memory, whose type shows in its bytes.
@@ -88,30 +89,30 @@ pub fn parse_data(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pd
 pub fn parse_data_with(data: [u8], config: LiteParseConfig, net: Option<TableNet>) -> ParseResult needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
     let name = name_of_data(data)
-    if is_pdf(name) { return parse_input(.Bytes(data), config, net)? }
+    if is_pdf(name) { return parse_input(.Bytes(data), config, net, OcrServerHealth.new())? }
     check_input(name)?
     // making a PDF takes seconds, so this comes before
     check_ported(config)?
     if reads_directly(name, config)? && parse_office(data, config)? is .Some(r) { return r }
-    parse_converted(convert_data(data, name, config.password, config.svg_linked_pictures)?, config, net)?
+    parse_converted(convert_data(data, name, config.password, config.svg_linked_pictures)?, config, net, OcrServerHealth.new())?
 }
 
 /// Parses a PDF that was made from another file. The facts about the document would be about this PDF, so it has none.
-priv fn parse_converted(data: [u8], config: LiteParseConfig, net: Option<TableNet>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn parse_converted(data: [u8], config: LiteParseConfig, net: Option<TableNet>, health: OcrServerHealth) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let c = config.clone()
     c.extract_document_metadata = false
-    parse_input(.Bytes(data), c, net)?
+    parse_input(.Bytes(data), c, net, health)?
 }
 
 /// Parses a PDF held in memory.
 pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     check_output_config(config)?
     check_ported(config)?
-    parse_input(.Bytes(data), config, configured_table_model(config))?
+    parse_input(.Bytes(data), config, configured_table_model(config), OcrServerHealth.new())?
 }
 
-pub fn parse_input(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
-    parse_part(input, config, net, .None)?
+pub fn parse_input(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, health: OcrServerHealth) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    parse_part(input, config, net, .None, health)?
 }
 
 /// A run of pages to parse in place of those the configuration chooses, for `parse_session.blood`.
@@ -125,12 +126,12 @@ struct PageRange {
     damage: DamageReport = DamageReport {}
 }
 
-fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, health: OcrServerHealth) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let config = config.with_installed_engine()
     if config.num_workers == AS_MANY_WORKERS_AS_FIT { config.num_workers = default_num_workers(std.tasks.Tasks.width()) }
     let outside: Option<OutsideOcr> = .None
     if ocr_server(config) is .Some(s) {
-        return provide { OcrEngine.Server(s.clone()) } { parse_with_engine(input, config, net, range, mut outside)? }
+        return provide { OcrEngine.Server(s.clone(), health) } { parse_with_engine(input, config, net, range, mut outside)? }
     }
     if config.ocr_enabled && config.effective_ocr_backend() == .OcriaNano {
         // missing models are an error also if no page needs them, but one in the options comes first

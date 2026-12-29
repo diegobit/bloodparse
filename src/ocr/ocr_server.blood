@@ -37,20 +37,67 @@ priv enum RetryWait {
 }
 
 @derive(Show)
-priv struct RequestFailure { message: str, wait: RetryWait }
+priv struct RequestFailure {
+    message: str
+    wait: RetryWait
+    /// Nothing takes connections at the server's address, or its name isn't known.
+    refused: bool = false
+}
+
+/// What the pages of a run, which can be a whole batch, saw of the server. LiteParse has each page find out by itself
+/// that a server is down, and wait over a minute for it.
+pub struct OcrServerHealth {
+    /// Something other than a refusal happened, if only a dropped connection. Every page gets all its attempts then.
+    seen: std.sync.Atomic<bool>
+    /// When the refusals began and when the last one was, by the program's clock; `NEVER` before the first.
+    refused_since: std.sync.Atomic<u64>
+    refused_last: std.sync.Atomic<u64>
+}
+
+priv const NEVER: u64 = 18446744073709551615
+
+/// How long a server has to refuse every connection until pages stop trying again. Much longer than one page tries, as
+/// a server can take minutes to start: until then, all is as in LiteParse.
+priv const GIVE_UP_AFTER_NS: u64 = 300000000000
+/// After this long without a request, as between the scans of a batch, the time counts from the start. It is longer
+/// than the longest wait between two attempts.
+priv const REFUSALS_APART_NS: u64 = 30000000000
+
+pub fn OcrServerHealth.new() -> OcrServerHealth {
+    OcrServerHealth { seen: std.sync.Atomic.new(false), refused_since: std.sync.Atomic.new(NEVER), refused_last: std.sync.Atomic.new(NEVER) }
+}
+
+/// Notes how a request ended.
+fn OcrServerHealth.note(h: OcrServerHealth, refused: bool) needs { std.sys.Clock } {
+    if !refused {
+        h.seen.store(true, .SeqCst)
+        return
+    }
+    let now = std.sys.Clock.now()
+    let last = h.refused_last.load(.SeqCst)
+    // the start comes first, so that no other page sees the new end with the old start
+    if last == NEVER || (now > last && now - last > REFUSALS_APART_NS) { h.refused_since.store(now, .SeqCst) }
+    h.refused_last.store(now, .SeqCst)
+}
+
+fn OcrServerHealth.is_given_up(h: OcrServerHealth) -> bool {
+    let last = h.refused_last.load(.SeqCst)
+    let since = h.refused_since.load(.SeqCst)
+    !h.seen.load(.SeqCst) && last != NEVER && last > since && last - since >= GIVE_UP_AFTER_NS
+}
 
 /// How many redirects are followed, as `reqwest` does by default.
 priv const MAX_REDIRECTS: u64 = 10
 
 /// Has the server at `server.url` read the pages.
-pub layer OcrEngine.Server(move server: OcrServer): OcrEngine needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
-    fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } { ask_server(server, image, options)? }
+pub layer OcrEngine.Server(move server: OcrServer, health: OcrServerHealth): OcrEngine needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } { ask_server(server, health, image, options)? }
 }
 
-priv fn ask_server(server: OcrServer, image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { OcrFailure } {
+priv fn ask_server(server: OcrServer, health: OcrServerHealth, image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { OcrFailure } {
     let png = try { encode_pixels_png(image.data, image.width, image.height)? } catch { e => fail OcrFailure { message: e.message() } }
     let request = try { ocr_request(server, png, options)? } catch { e => fail OcrFailure { message: e.message.clone() } }
-    let raw = send_with_retries(server.retry, request)?
+    let raw = send_with_retries(server.retry, health, request)?
     try { read_ocr_answer(raw)? } catch {
         e => fail OcrFailure { message: "OCR server returned unparseable response: ${e.message}; body starts: ${first_chars(raw, 200)}" }
     }
@@ -61,16 +108,17 @@ priv fn first_chars(s: str, n: u64) -> str {
     from_chars(cs[0..std.num.min(n, cs.len())])
 }
 
-/// Sends the request until there is an answer, or a failure that another try wouldn't change.
-priv fn send_with_retries(retry: OcrRetryConfig, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { OcrFailure } {
+/// Sends the request until there is an answer, or a failure that another try wouldn't change. Once `health` has given up
+/// on the server, a refusal is such a failure.
+priv fn send_with_retries(retry: OcrRetryConfig, health: OcrServerHealth, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { OcrFailure } {
     let attempts = std.num.max(retry.max_attempts, 1u64)
     let attempt: u64 = 1
     while true {
-        let failure = match (try send_hedged(retry.hedge_delays_ms, request)) {
+        let failure = match (try send_hedged(retry.hedge_delays_ms, health, request)) {
             .Ok(body) => { return body }
             .Err(e) => e
         }
-        if attempt >= attempts || failure.wait == .Never { fail OcrFailure { message: failure.message.clone() } }
+        if attempt >= attempts || failure.wait == .Never || (failure.refused && health.is_given_up()) { fail OcrFailure { message: failure.message.clone() } }
         let pause = retry_wait(retry, failure.wait, attempt) + jitter(retry.jitter_ms)
         try { std.tasks.sleep(std.time.millis(pause.to_i64()))? } catch { _ => fail OcrFailure { message: failure.message.clone() } }
         attempt += 1
@@ -93,12 +141,12 @@ priv fn retry_wait(retry: OcrRetryConfig, wait: RetryWait, attempt: u64) -> u64 
 priv fn jitter(most: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() % 1000000000 % (most + 1) }
 
 /// One attempt. If all of several requests fail, the last failure to arrive counts.
-priv fn send_hedged(delays: Vec<u64>, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks } fails { RequestFailure } {
-    if delays.len() <= 1 { return send_after(if delays.is_empty() { 0 } else { delays[0] }, request)? }
+priv fn send_hedged(delays: Vec<u64>, health: OcrServerHealth, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { RequestFailure } {
+    if delays.len() <= 1 { return send_after(if delays.is_empty() { 0 } else { delays[0] }, health, request)? }
     let failures: std.sync.Channel<RequestFailure> = std.sync.Channel.unbounded<RequestFailure>()
     defer { failures.release() }
     let first = std.tasks.race_n_ok<str, RequestFailure>(delays.len(), delays.len(), |i: u64| -> Result<str, RequestFailure> {
-        let sent = try send_after(delays[i], request)
+        let sent = try send_after(delays[i], health, request)
         if sent is .Err(e) { let _ = failures.send(e.clone()) }
         sent
     })
@@ -110,11 +158,20 @@ priv fn send_hedged(delays: Vec<u64>, request: http.ClientRequest) -> str needs 
     fail last
 }
 
-priv fn send_after(delay_ms: u64, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks } fails { RequestFailure } {
+priv fn send_after(delay_ms: u64, health: OcrServerHealth, request: http.ClientRequest) -> str needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { RequestFailure } {
     if delay_ms > 0 {
         try { std.tasks.sleep(std.time.millis(delay_ms.to_i64()))? } catch { _ => fail RequestFailure { message: "cancelled", wait: .Never } }
     }
-    send_one(request)?
+    match (try send_one(request)) {
+        .Ok(body) => {
+            health.note(false)
+            body
+        }
+        .Err(e) => {
+            health.note(e.refused)
+            fail e
+        }
+    }
 }
 
 /// Sends the request and follows redirects. One that answers a POST with 307 or 308 isn't followed, as `reqwest`
@@ -122,11 +179,18 @@ priv fn send_after(delay_ms: u64, request: http.ClientRequest) -> str needs { ht
 priv fn send_one(first: http.ClientRequest) -> str needs { http.Client } fails { RequestFailure } {
     let request = first.clone()
     let last = ""
-    for _ in 0..MAX_REDIRECTS + 1 {
+    for hop in 0..MAX_REDIRECTS + 1 {
         let url = request.url.clone()
         last = url.clone()
         request.url = plain_url(url)
-        let opened = try { http.Client.open(request)? } catch { e => fail open_failure(url, e) }
+        let opened = try { http.Client.open(request)? } catch {
+            e => {
+                let failure = open_failure(url, e)
+                // a server that sent us elsewhere is there
+                failure.refused = failure.refused && hop == 0
+                fail failure
+            }
+        }
         let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
         defer http.Client.close_body_quiet(move handle)
         if status >= 400 { fail status_failure(url, status) }
@@ -209,16 +273,21 @@ priv fn status_failure(url: str, status: u16) -> RequestFailure {
 /// Why there was no answer. A dropped connection is often a single accident; one that can't be made is not.
 priv fn open_failure(url: str, e: http.ClientError) -> RequestFailure {
     let wait: RetryWait = .Backoff
+    let refused = false
     if e is .Request { method: _, url: _, kind } {
         match kind {
             .InvalidUrl { detail: _ } | .InvalidHeader { err: _ } | .Insecure => { return RequestFailure { message: "builder error for url ($url)", wait: .Never } }
             .Cancelled => wait = .Never
             .BodyRead { detail: _ } => wait = .Short
-            .Transport { detail } | .Connect { detail } => if is_dropped(detail) { wait = .Short }
+            .Dns { host: _, detail: _ } => refused = true
+            .Transport { detail } | .Connect { detail } => {
+                if is_dropped(detail) { wait = .Short }
+                refused = std.text.lower(detail).contains("connection refused")
+            }
             _ => {}
         }
     }
-    RequestFailure { message: "error sending request for url ($url)", wait }
+    RequestFailure { message: "error sending request for url ($url)", wait, refused }
 }
 
 priv fn is_dropped(detail: str) -> bool {

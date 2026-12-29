@@ -27,6 +27,7 @@ in them too: their kinds and text, and which items belong to them.
 | Says "LibreOffice conversion succeeded but output PDF not found" | The Office file isn't there | "file not found" |
 | Spoils the colours, or shows columns of the picture at the wrong end | A TIFF file with more samples than its colours and alpha need, which is stored as differences or in tiles | They are left out |
 | Refuses the file ("no lzw end code found") | Some TIFF files with LZW data in tiles that reach past the edge of the picture | It is read |
+| Sends every page ten times to an OCR server that is down, and waits over a minute for each: a scan of 100 pages takes over half an hour to fail | The server refused every connection, or its name wasn't known, for five minutes, and nothing else has happened in the run: no answer, not even an error, no dropped connection and no timeout | The pages after that, also those of the next files of a `batch-parse`, are sent once. The first sign of the server gives all pages their ten attempts back. The cost: if the server first starts more than five minutes after the run, the pages after that can fail too, where LiteParse loses only those it had given up on by then |
 | Shows another host the whole address of the OCR server, with a key in its query, and sends that host the login and cookies too once it redirects again | The OCR server redirects to another host | The other host gets only the server's origin as `Referer`, and never the login or cookies |
 | Garbles or drops the prefix of page labels, such as "i" for "AÿIi" | An encrypted file whose form fields had to be repaired (`--extract-form-fields`), and a prefix with letters outside ASCII | The label is as it is without that option |
 | Shows any picture on the computer that reads the file, also a private one | An SVG file names it by its path | It is left out, unless `--svg-linked-pictures` is given. Pictures inside the SVG file are shown |
@@ -133,6 +134,6 @@ These may look like bugs, but are choices or limits of LiteParse, and are the sa
   is the first line of the text.
 - Bold Fraktur and sans-serif letters of Unicode's math alphabets aren't turned into LaTeX.
 - The box of an image drawn as a rule is rounded once more than others, which can change its last digit.
-- An OCR request that fails is sent up to 10 times, which can take over a minute.
+- An OCR request that fails is sent up to 10 times, which can take over a minute, unless the server refused every connection for five minutes (see above).
 - A Word, Excel or PowerPoint file of the newer kind (`.docx` and so on) that needs a password can't be read on stdin, only by
   its name: its bytes don't tell which kind it is.
