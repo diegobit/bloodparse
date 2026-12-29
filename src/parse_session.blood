@@ -18,6 +18,10 @@ pub struct ParseSession {
     batch_size: u64
     bookmarks: Vec<Bookmark>
     damage: DamageReport
+    /// The file before it was first opened, unless `data` holds the PDF.
+    file: Option<std.sys.Stat>
+    /// What `is_sound` in outline.blood says of `input`, once it was asked.
+    is_sound: Option<bool>
 }
 
 pub struct ParseBatch {
@@ -65,9 +69,17 @@ priv fn without_metadata(config: LiteParseConfig) -> LiteParseConfig {
 
 priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium, std.sys.Fs } fails { ParseError } {
     check_ported(config)?
+    let file: Option<std.sys.Stat> = if data.is_none() { file_state(path) } else { .None }
     let overview = read_overview(if data is .Some(d) { .Bytes(d) } else { .File(path.clone()) }, config)?
     let damage = overview.damage
-    if damage.rebuilt.take() is .Some(rebuilt) { data = .Some(rebuilt) }
+    let is_sound = overview.is_sound
+    if damage.rebuilt.take() is .Some(rebuilt) {
+        data = .Some(rebuilt)
+        file = .None
+    } else if !damage.warnings.is_empty() {
+        // a damaged file that is read as it is gets opened for each batch
+        is_sound = .Some(false)
+    }
     let total_pages = overview.total_pages
     ParseSession {
         path: path.clone()
@@ -79,11 +91,19 @@ priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseCo
         batch_size
         bookmarks: overview.bookmarks
         damage
+        file
+        is_sound
     }
 }
 
 /// What is read when a document is opened for batches.
-struct DocumentOverview { total_pages: u32, bookmarks: Vec<Bookmark>, damage: DamageReport = DamageReport {} }
+struct DocumentOverview {
+    total_pages: u32
+    bookmarks: Vec<Bookmark>
+    damage: DamageReport = DamageReport {}
+    /// What `is_sound` in outline.blood says, if that came to light.
+    is_sound: Option<bool> = .None
+}
 
 /// How many pages the PDF has, its bookmarks and what is damaged in it. They are those of the rebuilt file if there is one.
 fn read_overview(input: PdfInput, config: LiteParseConfig) -> DocumentOverview needs { Pdfium, std.sys.Fs } fails { ParseError } {
@@ -104,16 +124,82 @@ priv fn overview_of(input: PdfInput, config: LiteParseConfig) -> DocumentOvervie
     Pdfium.init()
     let doc = open_document(input, config)?
     defer Pdfium.close(doc)
-    DocumentOverview { total_pages: std.num.max(Pdfium.page_count(doc), 0).to_u32(), bookmarks: document_bookmarks(doc, input, config) }
+    // `is_sound` can't read an encrypted one
+    let sound: Option<bool> = if Pdfium.security_revision(doc) != -1 { .Some(false) } else { .None }
+    let bookmarks = bookmarks_and_soundness(doc, input, config, mut sound)
+    DocumentOverview { total_pages: std.num.max(Pdfium.page_count(doc), 0).to_u32(), bookmarks, is_sound: sound }
+}
+
+/// With fewer batches than this, each opens the document.
+priv const FEWEST_KEPT_BATCHES: u64 = 4
+
+/// The PDF of a `ParseSession`, left open after a batch for the next one, as opening a long document takes longer than
+/// reading a page of it. Whoever has it must `close` it before the session goes, which holds the bytes PDFium points at.
+struct KeptDocument {
+    open: OpenDocument = OpenDocument {}
+    /// How many pages were read since it was opened.
+    pages_read: u64 = 0
+}
+
+fn KeptDocument.close(mut k: KeptDocument) needs { Pdfium } {
+    if k.open.doc is .Some(d) { Pdfium.close(d) }
+    k.open.doc = .None
 }
 
 /// The next batch, or `.None` after the last one. `net` is the table model.
 pub fn ParseSession.next_batch(mut s: ParseSession, net: Option<TableNet>) -> Option<ParseBatch> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let open = OpenDocument {}
+    s.read_batch(net, mut open)?
+}
+
+/// The same with the document that `kept` has open.
+fn ParseSession.next_batch_kept(mut s: ParseSession, net: Option<TableNet>, mut kept: KeptDocument) -> Option<ParseBatch> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    s.prepare(net, mut kept)
+    let batch = try s.read_batch(net, mut kept.open)
+    if batch.is_err() { kept.close() }
+    batch?
+}
+
+/// Closes the document if the next batch mustn't use it, and decides whether that batch leaves it open.
+priv fn ParseSession.prepare(mut s: ParseSession, net: Option<TableNet>, mut kept: KeptDocument) needs { Pdfium, std.sys.Fs } {
+    let c = s.config
+    // Without what draws a page or changes the document: PDFium draws a little differently after it drew other pages.
+    let may_keep = net.is_none() && !c.extract_screenshots && !c.effective_extract_images() && !c.extract_form_fields && !c.render_form_fields
+    // An open document holds what its pages load, as in `page_groups`, and who reads in batches wants to need little
+    // memory.
+    let most = pages_per_document(s.input().len(), s.total_pages) / 8
+    // otherwise looking at the page tree takes as long as opening the document for each batch
+    may_keep = may_keep && s.page_limit.to_u64() / s.batch_size >= FEWEST_KEPT_BATCHES && s.batch_size <= most / 2
+    if may_keep && s.input() is .File(path) {
+        // PDFium would go on reading a file that was deleted or replaced since
+        let now = file_state(path)
+        may_keep = now.is_some() && now == s.file
+    }
+    if may_keep && s.is_sound.is_none() { s.is_sound = .Some(is_sound(s.input(), s.total_pages)) }
+    may_keep = may_keep && (s.is_sound ?? false)
+
+    let left = (s.page_limit + 1 - s.next_page).to_u64()
+    let count = std.num.min(s.batch_size, left)
+    if !may_keep || kept.pages_read + count > most { kept.close() }
+    if kept.open.doc.is_none() { kept.pages_read = 0 }
+    kept.pages_read += count
+    let after = std.num.min(count, left - count)
+    kept.open.keep = may_keep && after > 0 && kept.pages_read + after <= most
+}
+
+/// What tells whether a file was changed.
+priv fn file_state(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    // `stat` would tell about a link, not the file it leads to
+    let real: Option<str> = try std.path.resolve(path)
+    if real is .Some(p) { try std.sys.Fs.stat(p) } else { .None }
+}
+
+priv fn ParseSession.read_batch(mut s: ParseSession, net: Option<TableNet>, mut open: OpenDocument) -> Option<ParseBatch> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     if s.next_page > s.page_limit { return .None }
     let first = s.next_page
     let left = (s.page_limit - first).to_u64()
     let last = first + std.num.min(s.batch_size - 1, left).to_u32()
-    let result = parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone(), damage: s.damage.within(first, last) }), OcrServerHealth.new())?
+    let result = parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone(), damage: s.damage.within(first, last) }), OcrServerHealth.new(), mut open)?
     // a batch that failed is tried again by the next call, as in LiteParse
     s.next_page = last + 1
     .Some(ParseBatch { start_page: first, end_page: last, result })

@@ -30,8 +30,17 @@ priv const MOST_CHECKED_BYTES: u64 = 32 * 1024 * 1024
 ///
 /// PDFium goes through the page tree for each bookmark, unless it knows its page already.
 pub fn document_bookmarks(doc: Doc, input: PdfInput, config: LiteParseConfig) -> Vec<Bookmark> needs { Pdfium, std.sys.Fs } {
+    let sound: Option<bool> = .None
+    bookmarks_and_soundness(doc, input, config, mut sound)
+}
+
+/// The same. `sound` gets what `is_sound` says, if this has to ask it.
+fn bookmarks_and_soundness(doc: Doc, input: PdfInput, config: LiteParseConfig, mut sound: Option<bool>) -> Vec<Bookmark> needs { Pdfium, std.sys.Fs } {
     let pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
-    if pages < LONG_DOCUMENT || !has_bookmarks(doc, SLOW_LOOKUPS / pages.to_u64() + 1) || !is_sound(input, pages) { return read_bookmarks(doc) }
+    if pages < LONG_DOCUMENT || !has_bookmarks(doc, SLOW_LOOKUPS / pages.to_u64() + 1) { return read_bookmarks(doc) }
+    let fine = is_sound(input, pages)
+    sound = .Some(fine)
+    if !fine { return read_bookmarks(doc) }
     // finding a bookmark's page can also change which page PDFium reads next, but not in a sound tree
     if config.outline_unused && !config.extract_blocks { return [] }
     let (out, unsure) = read_with_pages(doc, .Some(PageList { last: pages.to_i32() - 1 }))
@@ -58,7 +67,8 @@ priv fn has_bookmarks(doc: Doc, n: u64) -> bool needs { Pdfium } {
     false
 }
 
-priv fn is_sound(input: PdfInput, pages: u32) -> bool needs { std.sys.Fs } {
+/// Whether PDFium finds the same pages whatever it was asked before.
+fn is_sound(input: PdfInput, pages: u32) -> bool needs { std.sys.Fs } {
     if input.len() > MOST_CHECKED_BYTES { return false }
     match input {
         .Bytes(data) => has_sound_page_tree(data, pages)

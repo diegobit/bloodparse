@@ -63,6 +63,135 @@ test "batches of chosen pages are refused, and empty ones" {
     }
 }
 
+/// What sets a document of `numbered_pages` apart.
+priv struct Numbered {
+    word: str = "Page"
+    /// Of these pages: 4, 7, 10 and 13.
+    kids: str = "4 0 R 7 0 R 10 0 R 13 0 R"
+    /// At the end of every page.
+    pad: str = ""
+    /// Each page has a form field.
+    fields: bool = false
+}
+
+/// Four pages of a few lines each.
+priv fn numbered_pages(n: Numbered) -> Vec<u8> {
+    let form = if n.fields { "/AcroForm << /Fields [6 0 R 9 0 R 12 0 R 15 0 R] >>" } else { "" }
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R $form >>"
+        "<< /Type /Pages /Kids [${n.kids}] /Count 4 >>"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    ]
+    for i in 1..5 {
+        let at = objects.len() + 1
+        let annots = if n.fields { "/Annots [${at + 2} 0 R]" } else { "" }
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${at + 1} 0 R $annots >>")
+        let lines = "BT /F1 12 Tf 14 TL 72 700 Td (${n.word} $i) Tj"
+        // so many that the page needs no OCR
+        for _ in 0..12 { lines.push(" T* (and other words, as a page with few may be a scan) Tj") }
+        objects.push(stream_of("$lines ET${n.pad}"))
+        objects.push("<< /Type /Annot /Subtype /Widget /FT /Tx /T (f$i) /V (Field) /Rect [50 100 250 120] /F 4 /AP << /N 16 0 R >> >>")
+    }
+    let value = "BT /F1 9 Tf 2 4 Td (Field) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >> /Length ${value.len()} >>\nstream\n$value\nendstream")
+    pdf_of(objects)
+}
+
+/// The JSON of what each batch gives, and for each an `o` if the document was open after it, else a `-`.
+fn kept_batches(mut session: ParseSession) -> (Vec<str>, str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let pages: Vec<str> = []
+    let open = ""
+    let kept = KeptDocument {}
+    defer { kept.close() }
+    let c = session.config.clone()
+    while session.next_batch_kept(.None, mut kept)? is .Some(b) {
+        let files: Vec<u8> = []
+        pages.push(std.json.encode(library_result(b.result, c, mut files)))
+        open.push(if kept.open.doc.is_some() { "o" } else { "-" })
+    }
+    (pages, open)
+}
+
+fn batches_opened_anew(mut session: ParseSession) -> Vec<str> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let pages: Vec<str> = []
+    let c = session.config.clone()
+    while session.next_batch(.None)? is .Some(b) {
+        let files: Vec<u8> = []
+        pages.push(std.json.encode(library_result(b.result, c, mut files)))
+    }
+    pages
+}
+
+test "a document kept open gives what one opened for each batch gives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let markdown = quiet()
+        markdown.output_format = .Markdown
+        // no page needs OCR, so the engine isn't asked
+        let with_ocr = quiet()
+        with_ocr.ocr_enabled = true
+        let shots = quiet()
+        shots.extract_screenshots = true
+        let form = quiet()
+        form.extract_form_fields = true
+        for (data, c, open) in [
+            (numbered_pages(Numbered {}), quiet(), "ooo-")
+            (numbered_pages(Numbered {}), markdown, "ooo-")
+            (numbered_pages(Numbered {}), with_ocr, "ooo-")
+            // these draw pages, or may change the document
+            (numbered_pages(Numbered {}), shots, "----")
+            (numbered_pages(Numbered {}), form, "----")
+            // which page is the third can depend on what was asked before
+            (numbered_pages(Numbered { kids: "4 0 R 7 0 R 4 0 R 13 0 R" }), quiet(), "----")
+            // the form is lost for the pages after one whose fields are made part of it
+            (numbered_pages(Numbered { fields: true }), quiet(), "----")
+        ] {
+            let anew = open_data_session(data, c, 1)?
+            let kept = open_data_session(data, c, 1)?
+            let (pages, was_open) = kept_batches(mut kept)?
+            assert pages == batches_opened_anew(mut anew)?
+            assert was_open == open
+        }
+    }
+}
+
+test "a document is opened again after so many pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        // about 0.4 MB a page, of which a document that is kept may hold two
+        let filler = Vec.filled(400_000, 32u8)
+        let session = open_data_session(numbered_pages(Numbered { pad: std.text.from_utf8(filler)? }), quiet(), 1)?
+        let (pages, open) = kept_batches(mut session)?
+        assert pages.len() == 4 && open == "o-o-"
+    }
+}
+
+test "a file that is replaced or deleted between batches is not read on from the open document" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
+        let path = std.path.join(dir, "a.pdf")
+        std.sys.Fs.write(path, numbered_pages(Numbered { word: "Old" }))?
+        let session = open_session(path, quiet(), 1)?
+        let kept = KeptDocument {}
+        defer { kept.close() }
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.pages[0].text.contains("Old 1")
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.pages[0].text.contains("Old 2")
+        assert kept.open.doc.is_some()
+
+        let other = std.path.join(dir, "b.pdf")
+        std.sys.Fs.write(other, numbered_pages(Numbered { word: "New" }))?
+        std.sys.Fs.rename(other, path)?
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.pages[0].text.contains("New 3")
+        assert kept.open.doc.is_none()
+
+        std.sys.Fs.remove(path)?
+        assert (try session.next_batch_kept(.None, mut kept)).is_err()
+        assert kept.open.doc.is_none()
+        // tried again by the next call, as without a kept document
+        std.sys.Fs.write(path, numbered_pages(Numbered { word: "Back" }))?
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.pages[0].text.contains("Back 4")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "pages of the caller are laid out" {
     let c = quiet()
     c.output_format = .Markdown

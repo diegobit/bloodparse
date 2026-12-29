@@ -262,6 +262,17 @@ fn pages_needing_ocr(input: PdfInput, pages: [Page], flattened: Set<u32>, config
     out
 }
 
+/// Whether one of the pages needs OCR or can't be loaded. `doc` is the document they were extracted from, as long as
+/// that left it unchanged.
+fn any_needs_ocr(doc: Doc, pages: [Page]) -> bool needs { Pdfium } {
+    for page in pages {
+        let .Some(handle) = Pdfium.load_page(doc, (page.page_number - 1).to_i32()) else { return true }
+        defer Pdfium.close_page(handle)
+        if ocr_need(handle, page).is_some() { return true }
+    }
+    false
+}
+
 /// The page's picture, or `.None` if the page doesn't need OCR.
 priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
     let handle = load_for_ocr(doc, page, flatten)?

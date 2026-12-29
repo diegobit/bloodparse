@@ -38,6 +38,8 @@ struct Service {
     table_model: Option<TableNet> = .None
     table_model_read: bool = false
     session: Option<ParseSession> = .None
+    /// Of `session`, open between its batches.
+    kept: KeptDocument = KeptDocument {}
     /// What `batch_file` learns about the OCR server, for the files after it.
     ocr_health: OcrServerHealth = OcrServerHealth.new()
 }
@@ -50,6 +52,8 @@ struct Service {
 /// goes to the output file.
 fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let op = request.op.clone()
+    // nothing else may find a document open, and `open` lets go of the session with its bytes
+    if op != "next" { s.kept.close() }
     if op == "configure" {
         s = Service { config: (request.config.clone() ?? LiteParseConfig {}).with_installed_engine() }
         return "true"
@@ -72,7 +76,7 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
     }
     if op == "next" {
         let .Some(session) = s.session.take() else { fail .Other("session is closed") }
-        let batch = try session.next_batch(s.table_model)
+        let batch = try session.next_batch_kept(s.table_model, mut s.kept)
         s.session = .Some(move session)
         let .Some(b) = (match move batch { .Ok(b) => move b, .Err(e) => fail e }) else { return "null" }
         return std.json.encode(LibraryBatch { start_page: b.start_page, end_page: b.end_page, result: library_result(b.result, c, mut files) })

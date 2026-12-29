@@ -155,6 +155,44 @@ test "batches of a damaged file have the warnings of their own pages" {
     }
 }
 
+test "a rebuilt file is kept open between batches, not the damaged one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let c = LiteParseConfig { quiet: true, ocr_enabled: false }
+        let cut = cut_before(four_pages(), "9 0 obj")
+        for (data, open) in [
+            // nothing is left of page 4
+            (cut.clone(), "ooo-")
+            (with_change(cut_before(four_pages(), "xref"), "<< /Type /Pages", "<< /Typo /Pag"), "ooo-")
+            // read as it is, with a warning
+            (four_pages_of("/F1 3 0 R", [stream_of(line_of(1)), NOISE.clone(), stream_of(line_of(3)), stream_of(line_of(4))]), "----")
+        ] {
+            let anew = open_data_session(data, c, 1)?
+            let kept = open_data_session(data, c, 1)?
+            assert !kept.damage.warnings.is_empty()
+            let (pages, was_open) = kept_batches(mut kept)?
+            assert pages == batches_opened_anew(mut anew)?
+            assert was_open == open
+        }
+
+        // the rebuilt copy is in memory, so the file on disk no longer counts
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
+        let path = std.path.join(dir, "cut.pdf")
+        std.sys.Fs.write(path, cut)?
+        let session = open_session(path, c, 1)?
+        let kept = KeptDocument {}
+        defer { kept.close() }
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.warnings.is_empty()
+        assert kept.open.doc.is_some()
+        std.sys.Fs.remove_tree(dir)?
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.pages[0].text.contains("Page number 2")
+        assert session.next_batch_kept(.None, mut kept)?.get()?.result.warnings.len() == 1
+        assert kept.open.doc.is_some()
+        let last = session.next_batch_kept(.None, mut kept)?.get()?.result
+        assert last.pages.is_empty() && last.warnings.len() == 1
+        assert kept.open.doc.is_none()
+    }
+}
+
 test "signals and pictures of a file that only opens once it is rebuilt" {
     provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
         let data = cut_before(four_pages(), "9 0 obj")
@@ -171,13 +209,14 @@ test "OCR from outside gets its pictures from the rebuilt file" {
         let data = with_change(cut_before(whole, "\nxref"), "/Type /Pages", "/Typo /Pages")
         let c = LiteParseConfig { quiet: true }
         let outside: Option<OutsideOcr> = .Some(OutsideOcr {})
-        assert (try parse_with_engine(.Bytes(data), c, .None, .None, mut outside)).is_err()
+        let open = OpenDocument {}
+        assert (try parse_with_engine(.Bytes(data), c, .None, .None, mut open, mut outside)).is_err()
         let .Some(stopped) = outside else { fail ParseError.Other("no pages") }
         assert !stopped.waiting.is_empty() && stopped.waiting.all { w => w.is_rebuilt }
         let outcomes = outcomes_of(data, stopped.waiting, c)?
         assert outcomes.len() == stopped.waiting.len()
         let answered: Option<OutsideOcr> = .Some(OutsideOcr { answers: .Some(outcomes) })
-        let r = parse_with_engine(.Bytes(data), c, .None, .None, mut answered)?
+        let r = parse_with_engine(.Bytes(data), c, .None, .None, mut open, mut answered)?
         assert r.pages.len() == 3 && !r.warnings.is_empty() && r.pages.any { p => p.text.contains("eng") }
     }
 }

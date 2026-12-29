@@ -112,7 +112,8 @@ pub fn parse_bytes(data: [u8], config: LiteParseConfig) -> ParseResult needs { P
 }
 
 pub fn parse_input(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, health: OcrServerHealth) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
-    parse_part(input, config, net, .None, health)?
+    let open = OpenDocument {}
+    parse_part(input, config, net, .None, health, mut open)?
 }
 
 /// A run of pages to parse in place of those the configuration chooses, for `parse_session.blood`.
@@ -126,12 +127,20 @@ struct PageRange {
     damage: DamageReport = DamageReport {}
 }
 
-fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, health: OcrServerHealth) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+/// The document that one part of a parse leaves open for the next, for `parse_session.blood`.
+struct OpenDocument {
+    /// Leave it open, if the next part can't tell it from one opened anew.
+    keep: bool = false
+    /// Already open. A part that reads pages closes it or leaves it here; whoever made this closes what is left.
+    doc: Option<Doc> = .None
+}
+
+fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, health: OcrServerHealth, mut open: OpenDocument) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let config = config.with_installed_engine()
     if config.num_workers == AS_MANY_WORKERS_AS_FIT { config.num_workers = default_num_workers(std.tasks.Tasks.width()) }
     let outside: Option<OutsideOcr> = .None
     if ocr_server(config) is .Some(s) {
-        return provide { OcrEngine.Server(s.clone(), health) } { parse_with_engine(input, config, net, range, mut outside)? }
+        return provide { OcrEngine.Server(s.clone(), health) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
     }
     if config.ocr_enabled && config.effective_ocr_backend() == .OcriaNano {
         // missing models are an error also if no page needs them, but one in the options comes first
@@ -140,13 +149,13 @@ fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, r
         let _ = target_pages(config)?
         if !OnnxRuntime.is_usable() { fail .Ocr("ocria-nano only works in the program bloodparse, not in others that use its library") }
         let dir = try { checked_nano_dir()? } catch { e => fail .Ocr(e.message) }
-        return provide { OcrEngine.Nano(dir) } { parse_with_engine(input, config, net, range, mut outside)? }
+        return provide { OcrEngine.Nano(dir) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
     }
-    provide { OcrEngine.Tesseract(tessdata_dir(config), config.num_workers) } { parse_with_engine(input, config, net, range, mut outside)? }
+    provide { OcrEngine.Tesseract(tessdata_dir(config), config.num_workers) } { parse_with_engine(input, config, net, range, mut open, mut outside)? }
 }
 
 /// The same with the OCR engine that is in place, whichever the configuration names, or with `outside`.
-fn parse_with_engine(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, mut outside: Option<OutsideOcr>) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+fn parse_with_engine(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, mut open: OpenDocument, mut outside: Option<OutsideOcr>) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let start = std.sys.Clock.now()
     check_output_config(config)?
     check_ported(config)?
@@ -155,8 +164,8 @@ fn parse_with_engine(input: PdfInput, config: LiteParseConfig, net: Option<Table
     let repaired: Option<Vec<u8>> = .None
     if config.extract_form_fields { repaired = repaired_input(input, config.password) }
     let result = if repaired is .Some(data) {
-        parse_pages(.Bytes(data), input, true, config, net, range, .None, mut outside, start)?
-    } else { parse_pages(input, input, false, config, net, range, .None, mut outside, start)? }
+        parse_pages(.Bytes(data), input, true, config, net, range, .None, mut open, mut outside, start)?
+    } else { parse_pages(input, input, false, config, net, range, .None, mut open, mut outside, start)? }
     if config.effective_extract_images() && config.image_output_dir is .Some(dir) {
         try { write_images(dir, mut result.images)? } catch { e => fail ParseError.from_io(e) }
     }
@@ -183,7 +192,7 @@ priv struct ReadDocument {
 }
 
 /// Reads the pages `range` names, or those that the configuration chooses, but for those in `lost`.
-priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, range: Option<PageRange>, lost: Set<u32>) -> ReadDocument needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, range: Option<PageRange>, lost: Set<u32>, mut open: OpenDocument) -> ReadDocument needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let targets = target_pages(config)?
     let max_pages = config.max_pages
     if range is .Some(r) {
@@ -192,7 +201,8 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
         targets = .Some(move set)
         max_pages = std.u64.MAX
     }
-    let doc = open_document(input, config)?
+    let doc = if open.doc is .Some(d) { d } else { open_document(input, config)? }
+    open.doc = .None
     let form_type: Option<i32> = if config.extract_form_fields { .Some(Pdfium.form_type(doc)) } else { .None }
     let creator = info_text(doc, c"Creator")
     let producer = info_text(doc, c"Producer")
@@ -206,14 +216,14 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
         for g in mut groups { g.retain { n => !lost.contains(n) } }
         groups.retain { g => !g.is_empty() }
     }
-    // this closes the document, and nothing between opening it and here can fail
-    let read = read_page_groups(doc, input, groups, config, for_model, config.ocr_enabled)?
+    // this closes the document unless it is to be kept, and nothing between opening it and here can fail
+    let read = read_page_groups(doc, input, groups, config, for_model, config.ocr_enabled, open.keep)?
     ReadDocument { form_type, creator, producer, doc_meta, xfa_packets, total_pages, bookmarks, read }
 }
 
 /// Parses `input`. `original` is the PDF as it came, which differs where `input` is a `repaired` one. `damage` is what is
 /// known of the file; without it the file is checked while its pages are read.
-priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, damage: Option<DamageReport>, mut outside: Option<OutsideOcr>, start: u64) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, damage: Option<DamageReport>, mut open: OpenDocument, mut outside: Option<OutsideOcr>, start: u64) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     let report = DamageReport {}
@@ -228,7 +238,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
         let first: Option<Result<ReadDocument, ParseError>> = .None
         scope {
             let check: std.tasks.Task<Option<PdfScan>, std.tasks.NoError> = fork { checked_pages(original, config) }
-            first = .Some(try read_document(input, original, repaired, config, net.is_some(), range, Set.new()))
+            first = .Some(try read_document(input, original, repaired, config, net.is_some(), range, Set.new(), mut open))
             scan = std.tasks.Task.join_ok(move check)
         }
         let has_failed = false
@@ -241,7 +251,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
         if scan is .Some(s) && (has_failed || s.is_suspicious()) {
             let found = damage_report(original, s, has_failed, config.password)
             if found.rebuilt.take() is .Some(data) {
-                let again = try parse_pages(.Bytes(data), original, true, config, net, range, .Some(found), mut outside, start)
+                let again = try parse_pages(.Bytes(data), original, true, config, net, range, .Some(found), mut open, mut outside, start)
                 // their pictures have to come from the rebuilt file too
                 outside = marked_as_rebuilt(outside.take())
                 return again?
@@ -256,7 +266,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     }
     let document = match move document {
         .Some(d) => move d
-        .None => read_document(input, original, repaired, config, net.is_some(), range, report.lost)?
+        .None => read_document(input, original, repaired, config, net.is_some(), range, report.lost, mut open)?
     }
     let read = document.read
     log_time(config, "extract", read.extract_time, " (${read.pages.len()} pages)")
@@ -265,11 +275,15 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
 
     let pages = read.pages
     let start_ocr = std.sys.Clock.now()
+    if read.left_open is .Some(d) {
+        // OCR draws pages in documents of its own, with no other open
+        if config.ocr_enabled && any_needs_ocr(d, pages) { Pdfium.close(d) } else { open.doc = .Some(d) }
+    }
     if config.ocr_enabled {
         if !config.quiet && ocr_server(config) is .Some(s) && uses_tls(s.url) {
             std.sys.Stdio.eprintln("$LOG_PREFIX warning: this uses Blood's own TLS code, which its authors call unaudited and not ready for production. The server needs TLS 1.3 and a certificate that this system trusts")
         }
-        let outcomes = if outside is .Some(_) { outside_outcomes(input, pages, read.flattened, config, mut outside)? } else { ocr_document(input, pages, read.flattened, config, mut inputs)? }
+        let outcomes = if open.doc.is_some() { [] } else if outside is .Some(_) { outside_outcomes(input, pages, read.flattened, config, mut outside)? } else { ocr_document(input, pages, read.flattened, config, mut inputs)? }
         merge_ocr_results(mut pages, outcomes, config.ocr_failure_fatal, config.effective_emit_word_boxes())?
     }
     log_time(config, "ocr", std.sys.Clock.now() - start_ocr, "")
@@ -363,7 +377,7 @@ priv fn read_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageCom
     let targets = target_pages(c)?
     let doc = open_document(input, c)?
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
-    let read = read_page_groups(doc, input, page_groups(input.len(), total_pages, targets, c.max_pages, false), c, false, false)?
+    let read = read_page_groups(doc, input, page_groups(input.len(), total_pages, targets, c.max_pages, false), c, false, false, false)?
     log_time(c, "extract", read.extract_time, " (${read.pages.len()} pages)")
     log_time(c, "complexity", read.complexity_time, "")
     let start = std.sys.Clock.now()
@@ -437,11 +451,13 @@ priv struct ReadPages {
     /// What a table model reads of `pages`.
     table_inputs: Vec<TableInput> = []
     table_input_time: u64 = 0
+    /// The document, if it was to be kept and is as it was when it was opened.
+    left_open: Option<Doc> = .None
 }
 
 /// Reads the pages in `groups` and closes `doc`, which was opened from `input`. `for_model` is whether a table model
-/// reads them too, and `with_ocr` whether OCR comes after this.
-priv fn read_page_groups(doc: Doc, input: PdfInput, groups: Vec<Vec<u32>>, config: LiteParseConfig, for_model: bool, with_ocr: bool) -> ReadPages needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+/// reads them too, and `with_ocr` whether OCR comes after this. With `keep` it leaves the document open where it can.
+priv fn read_page_groups(doc: Doc, input: PdfInput, groups: Vec<Vec<u32>>, config: LiteParseConfig, for_model: bool, with_ocr: bool, keep: bool) -> ReadPages needs { Pdfium, GlyphShapes, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let doc = doc
     let open = true
     defer { if open { Pdfium.close(doc) } }
@@ -518,6 +534,10 @@ priv fn read_page_groups(doc: Doc, input: PdfInput, groups: Vec<Vec<u32>>, confi
             out.table_input_time += std.sys.Clock.now() - from
         }
     }
+    if keep && !turned && out.flattened.is_empty() && out.page_errors.is_empty() {
+        open = false
+        out.left_open = .Some(doc)
+    }
     out
 }
 
@@ -558,8 +578,7 @@ priv fn page_or_error<T>(number: u32, move read: Result<T, ParseError>, go_on: b
 /// full of images costs about its own size again by the last page. Groups follow the file's
 /// average bytes per page; a file with small pages stays in one, and so does any with `single`.
 priv fn page_groups(file_len: u64, total_pages: u32, targets: Option<Set<u32>>, max_pages: u64, single: bool) -> Vec<Vec<u32>> {
-    let per_page = file_len / std.num.max(total_pages, 1u32).to_u64()
-    let group_len = if single || per_page == 0 { std.u64.MAX } else { std.num.max(OPEN_DOCUMENT_BYTES / per_page, 1u64) }
+    let group_len = if single { std.u64.MAX } else { pages_per_document(file_len, total_pages) }
     let groups: Vec<Vec<u32>> = []
     let group: Vec<u32> = []
     let count: u64 = 0
@@ -575,6 +594,12 @@ priv fn page_groups(file_len: u64, total_pages: u32, targets: Option<Set<u32>>, 
     }
     if !group.is_empty() { groups.push(move group) }
     groups
+}
+
+/// How many pages to read from one open document.
+fn pages_per_document(file_len: u64, total_pages: u32) -> u64 {
+    let per_page = file_len / std.num.max(total_pages, 1u32).to_u64()
+    if per_page == 0 { std.u64.MAX } else { std.num.max(OPEN_DOCUMENT_BYTES / per_page, 1u64) }
 }
 
 /// Opens the document as it is. Bytes have to outlive it.

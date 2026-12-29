@@ -19,18 +19,19 @@ test "a parse that stops for OCR and one with the answers give what a parse with
             let data = std.sys.Fs.read("fixtures/$name")?
             let c = LiteParseConfig { quiet: true, output_format: .Markdown }
             let never: Option<OutsideOcr> = .None
-            let want = parse_with_engine(.Bytes(data), c, .None, .None, mut never)?
+            let open = OpenDocument {}
+            let want = parse_with_engine(.Bytes(data), c, .None, .None, mut open, mut never)?
             assert want.pages.any { p => p.text.contains("eng") }
 
             let outside: Option<OutsideOcr> = .Some(OutsideOcr {})
-            assert (try parse_with_engine(.Bytes(data), c, .None, .None, mut outside)).is_err()
+            assert (try parse_with_engine(.Bytes(data), c, .None, .None, mut open, mut outside)).is_err()
             let .Some(stopped) = outside else { fail ParseError.Other("no pages") }
             assert !stopped.waiting.is_empty()
             let outcomes = outcomes_of(data, stopped.waiting, c)?
             assert outcomes.len() == stopped.waiting.len()
 
             let answered: Option<OutsideOcr> = .Some(OutsideOcr { answers: .Some(outcomes.clone()) })
-            let got = parse_with_engine(.Bytes(data), c, .None, .None, mut answered)?
+            let got = parse_with_engine(.Bytes(data), c, .None, .None, mut open, mut answered)?
             assert got.markdown == want.markdown
 
             // a preview has the page's text, and no Markdown
@@ -44,7 +45,8 @@ test "a parse that stops for OCR and one with the answers give what a parse with
 test "pages with text of their own don't stop a parse" {
     provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OnnxRuntime.Missing, GlyphShapes.Unknown, OcrEngine.Failing } {
         let outside: Option<OutsideOcr> = .Some(OutsideOcr {})
-        let r = parse_with_engine(.File("fixtures/pdf/sample.pdf"), LiteParseConfig { quiet: true }, .None, .None, mut outside)?
+        let open = OpenDocument {}
+        let r = parse_with_engine(.File("fixtures/pdf/sample.pdf"), LiteParseConfig { quiet: true }, .None, .None, mut open, mut outside)?
         assert r.pages[0].text != "" && outside is .Some(o) && o.waiting.is_empty()
     }
 }

@@ -178,6 +178,16 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Finding what is underlined, struck through or linked compares only what is at the same height. Topographic maps, with
       thousands of drawn lines and texts on a page, took 3.4, 3.5 and 4.9 seconds of processor time and take 1.0, 1.0 and
       2.0; two with fewer lines gained about a third. Ordinary documents take as long as before
+- [x] A long PDF that the Python and Node packages read in batches (`parse_batches`, `parseBatches`) stays open between
+      them, where each batch opened it again. The first 400 pages of Intel's manual (5,364 pages) as text took 31 s of
+      processor time one page at a time and take 4.6, five at a time 8.5 and 3.0, and 25 at a time, the default, 3.3 and
+      1.7. NIST SP 800-53 as Markdown, 200 pages one at a time, went from 10.5 to 2.1 s. An annual report of 121 pages
+      gains a tenth to a quarter, and nothing at 25. It needs at least four batches, a file of at most 32 MB that isn't
+      encrypted, small pages and a page tree without mistakes, and nothing that draws a page or fills in forms: a table
+      model, screenshots, image files or form fields. Others are opened for each batch as before, and so are a file that
+      was changed since and a damaged one, unless a rebuilt copy is read, which stays open like any other. After about 1
+      MB of its pages a document is opened again, so that memory stays low. It can still take more than before: 84 MB in
+      place of 44 in the worst case seen
 
 ## LiteParse's own bugs
 - [x] Those noticed while porting are fixed; see [DIFFERENCES.md](DIFFERENCES.md). Three change results saved from
