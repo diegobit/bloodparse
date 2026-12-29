@@ -25,7 +25,14 @@ pub shareable service OcrEngine {
     /// Whether it wants pictures in shades of grey, with one byte a pixel, and not in color.
     fn prefers_grayscale() -> bool { false }
     fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure };
+    /// The same, for a caller that has more pages: what takes long to start may stay in `kept` for its next call.
+    fn recognize_next(image: OcrPixels, options: OcrOptions, mut _kept: OcrKept) -> Vec<OcrResult> fails { OcrFailure } { OcrEngine.recognize(image, options)? }
+    /// Closes what is in `kept`. The caller of `recognize_next` calls it after the last page, also when one failed.
+    fn close_kept(mut _kept: OcrKept) {}
 }
+
+/// What an engine keeps from page to page. Only one page at a time may be read with it.
+pub struct OcrKept { tesseract: Option<LoadedTesseract> = .None }
 
 /// How far the boxes of the page's own text are widened before they are painted over, in points.
 priv const MASK_MARGIN: f32 = 1.0
@@ -137,10 +144,13 @@ priv fn record_answer(mut outcomes: Vec<PageOcrOutcome>, move a: OcrAnswer) {
 }
 
 priv fn read_jobs(jobs: std.sync.Channel<OcrJob>, finished: std.sync.Channel<OcrAnswer>) needs { OcrEngine } {
+    let kept = OcrKept {}
+    // also when the run is cancelled, as `recv` answers then
+    defer OcrEngine.close_kept(mut kept)
     while true {
         let job: Option<OcrJob> = try jobs.recv()
         let .Some(j) = job else { return }
-        let _ = finished.send(OcrAnswer { order: j.order, read: try OcrEngine.recognize(j.image, j.options) })
+        let _ = finished.send(OcrAnswer { order: j.order, read: try OcrEngine.recognize_next(j.image, j.options, mut kept) })
     }
 }
 

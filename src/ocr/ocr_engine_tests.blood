@@ -101,6 +101,73 @@ test "a page that can't be rendered stops the others" {
     }
 }
 
+/// What a run did with what it kept: the pages read with each, those that are closed, and mistakes.
+@derive(std.Default)
+priv struct KeptCounts { pages: Vec<u64> = [], closed: Set<u64> = Set.new(), busy: Set<u64> = Set.new(), mistakes: u64 = 0 }
+
+/// Keeps a number, and takes 5 ms a page. Fails on every third page.
+layer OcrEngine.Counted(move counts: std.sync.Shared<std.sync.Mutex<KeptCounts>>): OcrEngine needs { std.tasks.Tasks } {
+    fn recognize(_image: OcrPixels, _options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } { fail OcrFailure { message: "nothing kept" } }
+    fn recognize_next(_image: OcrPixels, options: OcrOptions, mut kept: OcrKept) -> Vec<OcrResult> fails { OcrFailure } {
+        let own: Option<u64> = .None
+        if kept.tesseract is .Some(k) { own = try std.num.parse_u64(k.languages) }
+        let n = std.sync.Shared.with_mutex<KeptCounts, u64>(counts, |mut c: KeptCounts| {
+            let n = c.pages.len()
+            if own is .Some(o) { n = o } else { c.pages.push(0) }
+            c.pages[n] += 1
+            if c.closed.contains(n) || !c.busy.insert(n) { c.mistakes += 1 }
+            n
+        })
+        kept.tesseract = .Some(LoadedTesseract { handle: TessH { raw: 1 }, languages: "$n" })
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        std.sync.Shared.with_mutex<KeptCounts, ()>(counts, |mut c: KeptCounts| { let _ = c.busy.remove(n) })
+        if options.dpi == 2.0 { fail OcrFailure { message: "third" } }
+        []
+    }
+    fn close_kept(mut kept: OcrKept) {
+        let .Some(k) = kept.tesseract else { return }
+        let n = std.num.parse_u64(k.languages) ?? 0
+        std.sync.Shared.with_mutex<KeptCounts, ()>(counts, |mut c: KeptCounts| { if !c.closed.insert(n) || c.busy.contains(n) { c.mistakes += 1 } })
+    }
+}
+
+/// Reads 20 pages, or stops after sending `sent_before_stop`.
+priv fn count_kept(workers: u64, sent_before_stop: Option<u64>) -> KeptCounts needs { std.tasks.Tasks } {
+    let counts: std.sync.Shared<std.sync.Mutex<KeptCounts>> = std.sync.Shared.new_mutex<KeptCounts>(KeptCounts {})
+    provide { OcrEngine.Counted(counts.share()) } {
+        let sent: u64 = 0
+        let result = try run_ocr(workers, { can_send =>
+            if can_send { sent += 1 }
+            if sent_before_stop is .Some(n) && sent > n { .Err(ParseError.Pdf(.PageNotFound)) }
+            else if !can_send || sent > 20 { .Ok(.None) }
+            else { .Ok(.Some(picture(sent - 1, ((sent - 1) % 3).to_f32()))) }
+        })
+        assert result.is_err() == sent_before_stop.is_some()
+        if result is .Ok(outcomes) {
+            for o in outcomes { assert o.error.is_some() == (o.page_number % 3 == 0) }
+        }
+    }
+    let out = std.sync.Shared.with_mutex<KeptCounts, KeptCounts>(counts, |mut c: KeptCounts| std.mem.take(mut c))
+    std.sync.Shared.release_mutex(move counts)
+    out
+}
+
+test "what is kept serves one page at a time and is closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for workers in [1u64, 3] {
+            let c = count_kept(workers, .None)
+            let read: u64 = 0
+            for n in c.pages { read += n }
+            assert read == 20 && c.pages.len() <= workers && c.closed.len() == c.pages.len() && c.mistakes == 0
+        }
+        // also when a page can't be rendered while others are read
+        for sent in 0..12u64 {
+            let c = count_kept(4, .Some(sent))
+            assert c.pages.len() <= 4 && c.closed.len() == c.pages.len() && c.mistakes == 0
+        }
+    }
+}
+
 priv fn turned_text(text: str, width: f32, height: f32, rotation: f32) -> TextItem { TextItem { text: text.clone(), x: 0.0, y: 0.0, width, height, rotation } }
 
 test "the picture keeps what is under slanted text" {

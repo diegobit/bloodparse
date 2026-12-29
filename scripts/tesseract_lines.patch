@@ -1,37 +1,51 @@
 diff --git a/include/tesseract/capi.h b/include/tesseract/capi.h
-index 589be0a..6c390c7 100644
+index 589be0a..5601525 100644
 --- a/include/tesseract/capi.h
 +++ b/include/tesseract/capi.h
-@@ -305,6 +305,9 @@ TESS_API int TessBaseAPIGetThresholdedImageScaleFactor(
+@@ -305,6 +305,12 @@ TESS_API int TessBaseAPIGetThresholdedImageScaleFactor(
  TESS_API TessPageIterator *TessBaseAPIAnalyseLayout(TessBaseAPI *handle);
  
  TESS_API int TessBaseAPIRecognize(TessBaseAPI *handle, ETEXT_DESC *monitor);
 +// The same, with other threads helping while no more than threads are at work in
 +// all calls of this function together.
 +TESS_API int TessBaseAPIRecognizeWithThreads(TessBaseAPI *handle, ETEXT_DESC *monitor, int threads);
++// Whether any language is read with the old engine, which learns from each page, so
++// that a page read before can change the next one.
++TESS_API BOOL TessBaseAPIUsesOldEngine(const TessBaseAPI *handle);
  
  TESS_API BOOL TessBaseAPIProcessPages(TessBaseAPI *handle, const char *filename,
                                        const char *retry_config,
 diff --git a/src/api/capi.cpp b/src/api/capi.cpp
-index 445f083..95cda1d 100644
+index 445f083..1c30c13 100644
 --- a/src/api/capi.cpp
 +++ b/src/api/capi.cpp
-@@ -17,6 +17,8 @@
+@@ -15,8 +15,15 @@
+ //
+ ///////////////////////////////////////////////////////////////////////
  
++#ifdef HAVE_CONFIG_H
++#  include "config_auto.h"
++#endif
++
  #include <tesseract/capi.h>
  
 +#include "linethreads.h"
++#include "tesseractclass.h"
 +
  const char *TessVersion() {
    return TessBaseAPI::Version();
  }
-@@ -396,6 +398,11 @@ int TessBaseAPIRecognize(TessBaseAPI *handle, ETEXT_DESC *monitor) {
+@@ -396,6 +403,15 @@ int TessBaseAPIRecognize(TessBaseAPI *handle, ETEXT_DESC *monitor) {
    return handle->Recognize(monitor);
  }
  
 +int TessBaseAPIRecognizeWithThreads(TessBaseAPI *handle, ETEXT_DESC *monitor, int threads) {
 +  tesseract::LineThreads::Page page(threads);
 +  return handle->Recognize(monitor);
++}
++
++BOOL TessBaseAPIUsesOldEngine(const TessBaseAPI *handle) {
++  return handle->tesseract() != nullptr && handle->tesseract()->AnyTessLang();
 +}
 +
  BOOL TessBaseAPIProcessPages(TessBaseAPI *handle, const char *filename, const char *retry_config,

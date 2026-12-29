@@ -18,21 +18,37 @@ pub layer OcrEngine.Tesseract(move data_dir: str, workers: u64): OcrEngine needs
     // Tesseract turns a page into black and white first, so it needs no colors
     fn prefers_grayscale() -> bool { true }
     fn recognize(image: OcrPixels, options: OcrOptions) -> Vec<OcrResult> fails { OcrFailure } {
-        let languages = normalize_languages(options.language)
-        for language in languages.split("+") {
-            // the other pages wait here for the download
-            let failure = std.sync.Shared.with_mutex<LanguageData, Option<str>>(data, |mut d: LanguageData| {
-                if !d.checked.contains(language) {
-                    let found: Option<str> = .None
-                    if (try ensure_language(data_dir, language)) is .Err(e) { found = .Some(e.message.clone()) }
-                    d.checked.insert(language.clone(), move found)
-                }
-                d.checked.lookup(language) ?? .None
-            })
-            if failure is .Some(message) { fail OcrFailure { message } }
-        }
-        read_words(data_dir, languages, image, options.dpi, workers)?
+        let kept = OcrKept {}
+        defer close_tesseract(mut kept)
+        let languages = check_languages(data, data_dir, options.language)?
+        read_words(data_dir, languages, image, options.dpi, workers, mut kept)?
     }
+    fn recognize_next(image: OcrPixels, options: OcrOptions, mut kept: OcrKept) -> Vec<OcrResult> fails { OcrFailure } {
+        let languages = check_languages(data, data_dir, options.language)?
+        read_words(data_dir, languages, image, options.dpi, workers, mut kept)?
+    }
+    fn close_kept(mut kept: OcrKept) { close_tesseract(mut kept) }
+}
+
+/// Tesseract with the data of `languages`, which takes about as long to load as a page with little text to read.
+pub struct LoadedTesseract { priv handle: TessH, priv languages: str }
+
+/// Tesseract's names for the wanted languages, whose data is there afterwards.
+priv fn check_languages(data: std.sync.Shared<std.sync.Mutex<LanguageData>>, data_dir: str, wanted: str) -> str needs { http.Client, std.sys.Fs } fails { OcrFailure } {
+    let languages = normalize_languages(wanted)
+    for language in languages.split("+") {
+        // the other pages wait here for the download
+        let failure = std.sync.Shared.with_mutex<LanguageData, Option<str>>(data, |mut d: LanguageData| {
+            if !d.checked.contains(language) {
+                let found: Option<str> = .None
+                if (try ensure_language(data_dir, language)) is .Err(e) { found = .Some(e.message.clone()) }
+                d.checked.insert(language.clone(), move found)
+            }
+            d.checked.lookup(language) ?? .None
+        })
+        if failure is .Some(message) { fail OcrFailure { message } }
+    }
+    languages
 }
 
 /// Tesseract's name for a language.
@@ -136,13 +152,26 @@ priv fn git_hash(data: [u8]) -> str {
     out
 }
 
-/// The words in the picture.
-priv fn read_words(data_dir: str, languages: str, image: OcrPixels, dpi: f32, workers: u64) -> Vec<OcrResult> needs { Tesseract } fails { OcrFailure } {
-    let channels: u64 = if image.grayscale { 1 } else { 3 }
+/// The words in the picture, read with the Tesseract in `kept` if there is one. It stays there for the next page, but not
+/// after a failure, nor if it learns from the pages.
+priv fn read_words(data_dir: str, languages: str, image: OcrPixels, dpi: f32, workers: u64, mut kept: OcrKept) -> Vec<OcrResult> needs { Tesseract } fails { OcrFailure } {
     if image.width == 0 || image.height == 0 { fail OcrFailure { message: "Invalid dimensions" } }
-    if image.data.len() < image.width.to_u64() * image.height.to_u64() * channels { fail OcrFailure { message: "Invalid image data" } }
+    if image.data.len() < image.width.to_u64() * image.height.to_u64() * channels_of(image) { fail OcrFailure { message: "Invalid image data" } }
+    if kept.tesseract is .Some(k) && k.languages != languages { close_tesseract(mut kept) }
+    let t = if kept.tesseract is .Some(k) { k.handle } else { load_tesseract(data_dir, languages)? }
+    kept.tesseract = .Some(LoadedTesseract { handle: t, languages: languages.clone() })
+    errdefer close_tesseract(mut kept)
+    let out = words_in(t, image, dpi, workers)?
+    if Tesseract.uses_old_engine(t) != 0 { close_tesseract(mut kept) } else { Tesseract.clear(t) }
+    out
+}
+
+priv fn channels_of(image: OcrPixels) -> u64 { if image.grayscale { 1 } else { 3 } }
+
+/// The caller closes it.
+priv fn load_tesseract(data_dir: str, languages: str) -> TessH needs { Tesseract } fails { OcrFailure } {
     let t = Tesseract.create()
-    defer Tesseract.close(t)
+    errdefer Tesseract.close(t)
     let ready = false
     provide { std.mem.Arena } {
         // a name with a zero in it can't be passed on, and names no file
@@ -151,9 +180,18 @@ priv fn read_words(data_dir: str, languages: str, image: OcrPixels, dpi: f32, wo
         if dir is .Some(d) && names is .Some(n) { ready = Tesseract.init(t, d, n) == 0 }
     }
     if !ready { fail OcrFailure { message: "Failed to initialize Tesseract" } }
+    t
+}
+
+priv fn close_tesseract(mut kept: OcrKept) needs { Tesseract } {
+    if kept.tesseract is .Some(k) { Tesseract.close(k.handle) }
+    kept.tesseract = .None
+}
+
+priv fn words_in(t: TessH, image: OcrPixels, dpi: f32, workers: u64) -> Vec<OcrResult> needs { Tesseract } fails { OcrFailure } {
     Tesseract.set_page_mode(t, PSM_AUTO)
-    let (width, height) = (image.width.to_i32(), image.height.to_i32())
-    Tesseract.set_image(t, image.data, width, height, channels.to_i32(), width * channels.to_i32())
+    let (width, height, channels) = (image.width.to_i32(), image.height.to_i32(), channels_of(image).to_i32())
+    Tesseract.set_image(t, image.data, width, height, channels, width * channels)
     // Tesseract can't tell the resolution from pixels, and would guess
     Tesseract.set_resolution(t, dpi.round().to_i32())
     if Tesseract.recognize(t, 0, std.num.min(workers, 1000u64).to_i32()) != 0 { fail OcrFailure { message: "OCR operation failed" } }

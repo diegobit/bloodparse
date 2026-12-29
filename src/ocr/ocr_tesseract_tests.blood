@@ -125,6 +125,13 @@ priv fn picture_of(name: str) -> OcrPixels needs { Pdfium, std.sys.Fs } fails { 
     ocr_pixels(page, .None, OcrPixelOptions { dpi: 150.0, grayscale: true, clean_scans: true })?
 }
 
+/// The words, read with a Tesseract of its own.
+priv fn read_words_once(data_dir: str, languages: str, image: OcrPixels, dpi: f32, workers: u64) -> Vec<OcrResult> needs { Tesseract } fails { OcrFailure } {
+    let kept = OcrKept {}
+    defer close_tesseract(mut kept)
+    read_words(data_dir, languages, image, dpi, workers, mut kept)?
+}
+
 test "Tesseract reads a scan" {
     provide { std.sys.Host, Pdfium, Resvg, Tesseract, http.Client.Stub(no_server()), OcrEngine.Tesseract("vendor/tessdata", 1) } {
         assert OcrEngine.prefers_grayscale()
@@ -141,10 +148,10 @@ test "Tesseract reads a scan" {
 test "threads that share the lines of a page change nothing" {
     provide { std.sys.Host, Pdfium, Resvg, Tesseract } {
         let image = picture_of("receipt_scan.pdf")?
-        let alone = read_words("vendor/tessdata", "eng", image, 150.0, 1)?
+        let alone = read_words_once("vendor/tessdata", "eng", image, 150.0, 1)?
         assert !alone.is_empty()
         for workers in [0u64, 3, 100000] {
-            let shared = read_words("vendor/tessdata", "eng", image, 150.0, workers)?
+            let shared = read_words_once("vendor/tessdata", "eng", image, 150.0, workers)?
             assert shared.len() == alone.len()
             for i in 0..alone.len() {
                 assert shared[i].text == alone[i].text && shared[i].bbox == alone[i].bbox
@@ -167,6 +174,35 @@ test "Tesseract's failures are errors" {
         defer std.r#test.TempDir.close(move dir)?
         std.sys.Fs.write(dir.join("eng.traineddata"), std.bytes.of_str("no data"))?
         let image = OcrPixels { data: Vec.filled(100, 255u8), width: 10, height: 10, grayscale: true, dpi: 150.0 }
-        assert (try read_words(dir.path(), "eng", image, 150.0, 1)) is .Err(f) && f.message == "Failed to initialize Tesseract"
+        assert (try read_words_once(dir.path(), "eng", image, 150.0, 1)) is .Err(f) && f.message == "Failed to initialize Tesseract"
+    }
+}
+
+priv fn assert_same_words(a: [OcrResult], b: [OcrResult]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i].text == b[i].text && a[i].bbox == b[i].bbox && a[i].confidence == b[i].confidence }
+}
+
+test "the pages before change nothing" {
+    provide { std.sys.Host, Pdfium, Resvg, Tesseract } {
+        let scan = picture_of("receipt_scan.pdf")?
+        let blank = OcrPixels { data: Vec.filled(90000, 255u8), width: 300, height: 300, grayscale: true, dpi: 150.0 }
+        let alone = read_words_once("vendor/tessdata", "eng", scan, 150.0, 1)?
+        // another size and resolution
+        let other = read_words_once("vendor/tessdata", "eng", scan, 300.0, 1)?
+        let kept = OcrKept {}
+        defer close_tesseract(mut kept)
+        for _ in 0..2u64 {
+            assert_same_words(read_words("vendor/tessdata", "eng", scan, 150.0, 1, mut kept)?, alone)
+            assert read_words("vendor/tessdata", "eng", blank, 70.0, 1, mut kept)?.is_empty()
+            assert_same_words(read_words("vendor/tessdata", "eng", scan, 300.0, 3, mut kept)?, other)
+        }
+        // a picture that can't be right leaves it alone, and other languages replace it
+        let wrong = OcrPixels { data: [], width: 0, height: 0, grayscale: true, dpi: 150.0 }
+        assert (try read_words("vendor/tessdata", "eng", wrong, 150.0, 1, mut kept)).is_err() && kept.tesseract.is_some()
+        assert (try read_words("vendor/tessdata", "none", scan, 150.0, 1, mut kept)).is_err() && kept.tesseract.is_none()
+        assert_same_words(read_words("vendor/tessdata", "eng", scan, 150.0, 1, mut kept)?, alone)
+        assert_same_words(read_words("vendor/tessdata", "eng+eng", scan, 150.0, 1, mut kept)?, alone)
+        assert kept.tesseract is .Some(k) && k.languages == "eng+eng"
     }
 }
