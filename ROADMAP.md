@@ -136,6 +136,13 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       the output unchanged: 3 to 9% fewer processor instructions for six documents to Markdown (counted before the letters
       of a page went faster)
 - [x] Memory for the search for figures and columns no longer grows with the size of the page.
+- [x] Less memory at the peak, with the output unchanged. A page's picture for the built-in OCR kept four times the memory it
+      needed while Tesseract read it. For Markdown of 16 pages or more, what reading and layout let go of is given back to the
+      system before the next step, whose tasks would take new memory. A file over 8 MB is opened again after about 4 MB of its
+      pages, not 8. With pictures of the pages it stays at 8, as what PDFium drew before changes later ones. On 4 cores: five
+      real scans went from 213 to 175 MiB (LiteParse 187), Apple's 10-K as Markdown from 51 to 47 (50), 11 documents in one
+      run from 107 to 96 (98) and a volume of the CFR from 359 to 275 (296). That takes 1 to 3% more time for Markdown of the
+      11 documents and of a file of 13 MB, and none that could be measured for the others
 - [x] A run no longer waits for hours for an OCR server that is down: once the server has refused every connection for five
       minutes, the pages left are sent once instead of ten times. A scan of 100 pages fails after 312 seconds, not 2,291;
       one of 12 pages takes the same 270 as before. Any answer, error or dropped connection in the run turns this off;

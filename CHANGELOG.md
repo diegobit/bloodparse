@@ -67,6 +67,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
 
 ### Speed
+- Less memory: 6 to 20% for scans read with the built-in OCR, and about 10% for long PDFs as Markdown
 - Word, Excel and PowerPoint files and PDFs made to be slow by names that collide in a table of the program no longer are: a
   Word file of 1 MB took a minute and takes a third of a second. Other files take as long as before
 - The WebAssembly package reads documents that need much memory with up to a third less time in Node, and somewhat less in Chromium

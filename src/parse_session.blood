@@ -132,6 +132,10 @@ priv fn overview_of(input: PdfInput, config: LiteParseConfig) -> DocumentOvervie
     DocumentOverview { total_pages: std.num.max(Pdfium.page_count(doc), 0).to_u32(), bookmarks, is_sound: sound }
 }
 
+/// About how much of a file a document that stays open between batches may hold. It holds what its pages load, as in
+/// `page_groups`, and who reads in batches wants to need little memory.
+priv const KEPT_DOCUMENT_BYTES: u64 = 1024 * 1024
+
 /// With fewer batches than this, each opens the document.
 priv const FEWEST_KEPT_BATCHES: u64 = 4
 
@@ -167,9 +171,7 @@ priv fn ParseSession.prepare(mut s: ParseSession, net: Option<TableNet>, mut kep
     let c = s.config
     // Without what draws a page or changes the document: PDFium draws a little differently after it drew other pages.
     let may_keep = net.is_none() && !c.extract_screenshots && !c.effective_extract_images() && !c.extract_form_fields && !c.render_form_fields
-    // An open document holds what its pages load, as in `page_groups`, and who reads in batches wants to need little
-    // memory.
-    let most = pages_per_document(s.input().len(), s.total_pages) / 8
+    let most = pages_per_document(s.input().len(), s.total_pages, KEPT_DOCUMENT_BYTES)
     // otherwise looking at the page tree takes as long as opening the document for each batch
     may_keep = may_keep && s.page_limit.to_u64() / s.batch_size >= FEWEST_KEPT_BATCHES && s.batch_size <= most / 2
     if may_keep && s.input() is .File(path) {

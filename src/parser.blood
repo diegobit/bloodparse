@@ -32,8 +32,11 @@ pub struct ParseResult {
 /// Before a line on stderr.
 pub const LOG_PREFIX: str = "[bloodparse]"
 
-/// About how much of a file one open document may hold; see `page_groups`.
-priv const OPEN_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024
+/// About how much of a file one open document may hold; see `page_groups`. A file of up to `WHOLE_FILE_BYTES` is read from one,
+/// as opening it again takes time and PDFium keeps most of the memory. With pictures of the pages it is `WHOLE_FILE_BYTES` too:
+/// they are drawn between the groups, and what PDFium drew before changes later text and pictures.
+priv const OPEN_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024
+priv const WHOLE_FILE_BYTES: u64 = 8 * 1024 * 1024
 
 pub fn check_output_config(c: LiteParseConfig) fails { ParseError } {
     if c.image_output_dir.is_some() && !c.effective_extract_images() {
@@ -236,7 +239,7 @@ priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, confi
     let xfa_packets: Option<Vec<XfaPacket>> = if config.extract_xfa_packets { .Some(read_xfa_packets(doc)) } else { .None }
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
     let bookmarks = if range is .Some(r) { r.bookmarks.clone() } else { document_bookmarks(doc, input, config) }
-    let groups = page_groups(input.len(), total_pages, targets, max_pages, for_model)
+    let groups = page_groups(input.len(), total_pages, targets, max_pages, for_model, config.extract_screenshots)
     if !lost.is_empty() {
         for g in mut groups { g.retain { n => !lost.contains(n) } }
         groups.retain { g => !g.is_empty() }
@@ -322,6 +325,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
 
     let start_layout = std.sys.Clock.now()
     let wants_markdown = config.output_format == .Markdown
+    if wants_markdown || config.extract_blocks { give_back_memory(pages.len()) }
     let cpus = std.tasks.Tasks.width()
     let workers = config.layout_workers(pages.len(), cpus)
     let styled = config.style_runs()
@@ -353,6 +357,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let markdown = ""
     let images = read.images
     if wants_markdown || config.extract_blocks {
+        give_back_memory(count)
         markdown = apply_layout_with(workers, mut parsed, outline_on_pages(document.bookmarks, read.geometries), config, wants_markdown)
         canonicalize_image_refs(mut parsed, mut markdown, images)
         log_time(config, "markdown", std.sys.Clock.now() - projected, "")
@@ -379,6 +384,13 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
         xfa_packets: document.xfa_packets
     }
 }
+
+/// A document with fewer pages leaves too little memory free to be worth the time.
+priv const MANY_PAGES: u64 = 16
+
+/// Gives the system back the memory that the step before let go of, if it worked on many pages. The next step works in
+/// other tasks, for which the C library would take new memory and keep the free one.
+fn give_back_memory(pages: u64) { if pages >= MANY_PAGES { let _ = std.mem.trim_heap() } }
 
 priv struct LaidOutPage {
     page: ParsedPage
@@ -434,7 +446,7 @@ priv fn read_complexity(input: PdfInput, repaired: bool, config: LiteParseConfig
     if !(own is .Some(o) && o.left.is_empty()) {
         let doc = open_document(input, c)?
         let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
-        let groups = page_groups(input.len(), total_pages, targets, c.max_pages, false)
+        let groups = page_groups(input.len(), total_pages, targets, c.max_pages, false, c.extract_screenshots)
         if own is .Some(o) { leave_out_own_pages(mut groups, o.pages) }
         read = read_page_groups(doc, input, groups, c, false, false, false)?
     }
@@ -727,9 +739,11 @@ priv fn page_or_error<T>(number: u32, move read: Result<T, ParseError>, go_on: b
 ///
 /// PDFium keeps every stream a page loads until the document is closed, so on one document a file
 /// full of images costs about its own size again by the last page. Groups follow the file's
-/// average bytes per page; a file with small pages stays in one, and so does any with `single`.
-priv fn page_groups(file_len: u64, total_pages: u32, targets: Option<Set<u32>>, max_pages: u64, single: bool) -> Vec<Vec<u32>> {
-    let group_len = if single { std.u64.MAX } else { pages_per_document(file_len, total_pages) }
+/// average bytes per page; a file with small pages stays in one, and so does any with `single`. `with_pictures` is whether
+/// pictures of the pages are drawn too.
+priv fn page_groups(file_len: u64, total_pages: u32, targets: Option<Set<u32>>, max_pages: u64, single: bool, with_pictures: bool) -> Vec<Vec<u32>> {
+    let most = if with_pictures { WHOLE_FILE_BYTES } else { OPEN_DOCUMENT_BYTES }
+    let group_len = if single || file_len <= WHOLE_FILE_BYTES { std.u64.MAX } else { pages_per_document(file_len, total_pages, most) }
     let groups: Vec<Vec<u32>> = []
     let group: Vec<u32> = []
     let count: u64 = 0
@@ -747,10 +761,10 @@ priv fn page_groups(file_len: u64, total_pages: u32, targets: Option<Set<u32>>, 
     groups
 }
 
-/// How many pages to read from one open document.
-fn pages_per_document(file_len: u64, total_pages: u32) -> u64 {
+/// How many pages to read from one open document that may hold about `most` bytes of the file.
+fn pages_per_document(file_len: u64, total_pages: u32, most: u64) -> u64 {
     let per_page = file_len / std.num.max(total_pages, 1u32).to_u64()
-    if per_page == 0 { std.u64.MAX } else { std.num.max(OPEN_DOCUMENT_BYTES / per_page, 1u64) }
+    if per_page == 0 { std.u64.MAX } else { std.num.max(most / per_page, 1u64) }
 }
 
 /// Opens the document as it is. Bytes have to outlive it.

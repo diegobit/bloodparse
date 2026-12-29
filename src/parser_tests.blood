@@ -211,15 +211,18 @@ test "a correction needs a right angle" {
 
 test "the pages of a file full of images are read in groups" {
     let mib: u64 = 1024 * 1024
-    assert page_groups(64 * mib, 8, .None, 1000, false) == [[1], [2], [3], [4], [5], [6], [7], [8]]
-    assert page_groups(12 * mib, 6, .None, 1000, false) == [[1, 2, 3, 4], [5, 6]]
-    assert page_groups(100, 1000, .None, 3, false) == [[1, 2, 3]]
+    assert page_groups(64 * mib, 8, .None, 1000, false, false) == [[1], [2], [3], [4], [5], [6], [7], [8]]
+    assert page_groups(12 * mib, 6, .None, 1000, false, false) == [[1, 2], [3, 4], [5, 6]]
+    assert page_groups(8 * mib, 6, .None, 1000, false, false) == [[1, 2, 3, 4, 5, 6]]
+    assert page_groups(100, 1000, .None, 3, false, false) == [[1, 2, 3]]
     let targets: Set<u32> = Set.new()
     for n in [2u32, 5u32, 9u32] { let _ = targets.insert(n) }
-    assert page_groups(12 * mib, 6, .Some(move targets), 1000, false) == [[2, 5]]
-    assert page_groups(12 * mib, 0, .None, 1000, false).is_empty()
+    assert page_groups(12 * mib, 6, .Some(move targets), 1000, false, false) == [[2, 5]]
+    assert page_groups(12 * mib, 0, .None, 1000, false, false).is_empty()
+    // pictures are drawn between the groups and change what PDFium gives next, so these stay as large as they were
+    assert page_groups(12 * mib, 6, .None, 1000, false, true) == [[1, 2, 3, 4], [5, 6]]
     // a table model reads every page from the document that extraction ran on
-    assert page_groups(64 * mib, 3, .None, 1000, true) == [[1, 2, 3]]
+    assert page_groups(64 * mib, 3, .None, 1000, true, false) == [[1, 2, 3]]
 }
 
 /// Five pages of about 3 MB each, the third missing, the others with a form field. Opening the
@@ -242,7 +245,7 @@ test "once a form field was made part of its page, the document stays open" {
             objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >> /Length ${value.len()} >>\nstream\n$value\nendstream")
         }
         let data = pdf_of(objects)
-        assert page_groups(data.len(), 5, .None, 1000, false).len() > 1
+        assert page_groups(data.len(), 5, .None, 1000, false, false).len() > 1
         let c = plain()
         c.continue_on_page_error = true
         let result = parse_bytes(data, c)?
@@ -264,7 +267,7 @@ test "opening the document again changes no page" {
             objects.push(stream_of("BT /F1 12 Tf 72 700 Td (The text of page number $i) Tj ET$pad"))
         }
         let data = pdf_of(objects)
-        assert page_groups(data.len(), 5, .None, 1000, false).len() > 1
+        assert page_groups(data.len(), 5, .None, 1000, false, false).len() > 1
         let result = parse_bytes(data, plain())?
         assert result.pages.len() == 5
         for i in 0..5 {
