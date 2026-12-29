@@ -178,3 +178,48 @@ test "a font is garbage from a tenth of 20 characters on" {
     assert !is_garbage(28, 3)
     assert is_garbage(0, 20)
 }
+
+/// A line of letters 10 wide and high, each as far from the one before as `gaps` says. After every second one PDFium made up a space.
+priv fn line_with_gaps(gaps: [f32]) -> Vec<RawChar> {
+    let chars: Vec<RawChar> = []
+    let at: f32 = 0.0
+    for i in 0..=gaps.len() {
+        chars.push(RawChar { unicode: 'a', loose: RectF { left: at, top: 10.0, right: at + 10.0, bottom: 0.0 } })
+        if i == gaps.len() { break }
+        at += 10.0 + gaps[i]
+        if i % 2 == 1 { chars.push(RawChar { unicode: ' ', kind: CHAR_GENERATED }) }
+    }
+    chars
+}
+
+test "a line is spaced out when the middle one of its gaps is wide" {
+    // the gaps at the even places count, as the others have a space
+    let spaced = find_tracking(line_with_gaps([2.0, 2.5, 2.0, 2.5, 2.0, 9.0, 2.0]))
+    assert spaced.dropped.len() == 2 && spaced.dropped.contains(2) && spaced.dropped.contains(5)
+    assert spaced.spacing.len() == 11 && spaced.spacing.lookup(0) == .Some(0.2)
+    // two of four are wide: the third in order is the middle one
+    assert find_tracking(line_with_gaps([0.0, 2.5, 2.0, 2.5, 0.0, 2.5, 2.0])).spacing.len() == 11
+    // three of four are not, wherever they stand
+    for gaps in [[0.0f32, 2.5, 0.0, 2.5, 0.0, 2.5, 2.0], [2.0f32, 2.5, 0.0, 2.5, -1.0, 2.5, 0.0]] {
+        let close = find_tracking(line_with_gaps(gaps))
+        assert close.spacing.is_empty() && close.dropped.is_empty()
+    }
+    // a long line that is known to be close before it ends
+    let long = line_with_gaps(Vec.from_fn(60) { i => if i > 50 { 5.0f32 } else { 0.0f32 } })
+    assert find_tracking(long).spacing.is_empty()
+}
+
+/// `visible` letters and `invisible` ones, with spaces and made-up characters that don't count.
+priv fn letters_seen(visible: u64, invisible: u64) -> SeenLetters {
+    let chars: Vec<RawChar> = [RawChar { unicode: ' ', render_mode: 3 }, RawChar { unicode: 'a', kind: CHAR_GENERATED, render_mode: 3 }, RawChar { unicode: 0, render_mode: 0 }]
+    for i in 0..visible + invisible { chars.push(RawChar { unicode: 'a', render_mode: if i < visible { 0 } else { 3 } }) }
+    seen_letters(chars)
+}
+
+test "invisible text is left out beside enough visible text, and is a scan's where it is nearly all" {
+    assert letters_seen(8, 2).skips_invisible() && !letters_seen(7, 3).skips_invisible()
+    assert !letters_seen(8, 0).skips_invisible() && !letters_seen(0, 8).skips_invisible()
+    assert letters_seen(1, 9).is_scan_text() && !letters_seen(2, 9).is_scan_text() && letters_seen(0, 1).is_scan_text()
+    assert !letters_seen(0, 0).is_scan_text() && !letters_seen(5, 0).is_scan_text()
+    assert !seen_letters([RawChar { unicode: 'a', render_mode: 0 }]).is_scan_text()
+}

@@ -72,36 +72,52 @@ priv fn image_rules(page: ListedPage, page_h: f32) -> Vec<TexRule> needs { Pdfiu
     out
 }
 
-/// The upright, visible characters.
+/// The upright, visible characters, but for spaces. The characters of a text object share its angle, font and size.
 priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { PdfiumText, GlyphShapes } {
-    let out: Vec<TexChar> = []
+    let out: Vec<TexChar> = Vec.with_capacity(p.chars.len())
     // Not the table the text is read with. Fonts with a garbage Unicode map are read through their
     // glyphs there; here the map is taken as it is.
     let table = p.from.font_table()
     let fonts: Map<u64, TexFont> = Map.new()
     // by text object, from its first character
     let sizes: Map<u64, f32> = Map.new()
-    let names: Map<(u64, u32), Option<u32>> = Map.new()
+    let names = GlyphNames {}
+    let none_garbage: Set<u64> = Set.new()
+    // the text object that `tilted` is about, 0 for none, and the one that the rest is about
+    let (angle_object, object) = (0u64, Option<u64>.None)
+    let tilted = false
+    let at: Option<u64> = .None
+    let font = TexFont {}
+    let size: f32 = 0.0
     for i in 0..p.chars.len() {
-        let raw = p.chars[i]
+        let raw: view RawChar = p.chars[i]
         if raw.is_generated() || raw.render_mode == 3 || p.hidden.contains(i) { continue }
-        let angle = adjust_angle_for_rotation(p.from.angle(i).max(0.0), p.geometry.rotation)
-        if angle > 0.01 && angle < 2.0 * std.f32.PI - 0.01 { continue }
-        let at = p.from.font_of(mut table, i, raw.object)
-        let font = TexFont {}
-        if at is .Some(f) {
-            if fonts.lookup(f) is .Some(known) { font = known } else {
-                font = tex_font_of(table.fonts[f], p.from, i)
-                fonts.insert(f, font)
+        // a piece may be of a space that PDFium made up, which has another angle than its text object
+        if raw.object == 0 || raw.object != angle_object || raw.kind == CHAR_PIECE {
+            let angle = adjust_angle_for_rotation(p.from.angle(i).max(0.0), p.geometry.rotation)
+            tilted = angle > 0.01 && angle < 2.0 * std.f32.PI - 0.01
+            angle_object = if raw.kind == CHAR_PIECE { 0 } else { raw.object }
+        }
+        if tilted { continue }
+        if object != .Some(raw.object) {
+            object = .Some(raw.object)
+            at = p.from.font_of(mut table, i, raw.object)
+            font = TexFont {}
+            if at is .Some(f) {
+                if fonts.lookup(f) is .Some(known) { font = known } else {
+                    font = tex_font_of(table.fonts[f], p.from, i)
+                    fonts.insert(f, font)
+                }
+            }
+            if sizes.lookup(raw.object) is .Some(known) { size = known } else {
+                let scale: f32 = if p.from.matrix(i) is .Some(m) { decompose_scale(m).1 } else { 1.0 }
+                size = p.from.font_size(i) * scale
+                sizes.insert(raw.object, size)
             }
         }
-        let size: f32 = 0.0
-        if sizes.lookup(raw.object) is .Some(known) { size = known } else {
-            let scale: f32 = if p.from.matrix(i) is .Some(m) { decompose_scale(m).1 } else { 1.0 }
-            size = p.from.font_size(i) * scale
-            sizes.insert(raw.object, size)
-        }
-        let .Some(text) = read_tex_text(mut table, mut names, at, font, raw) else { continue }
+        let .Some(text) = read_tex_text(mut table, mut names, none_garbage, at, font, raw) else { continue }
+        // formulas are made without spaces
+        if text is .Char(u) && is_whitespace(u) { continue }
         let .Some((x, y)) = p.from.origin(i) else { continue }
         let loose = p.geometry.view.bounds(raw.loose)
         out.push(TexChar {
@@ -117,25 +133,48 @@ priv fn read_tex_chars(p: PageSource) -> Vec<TexChar> needs { PdfiumText, GlyphS
     out
 }
 
+/// Of how many fonts `GlyphNames` keeps the names in a list: a file may have any number.
+const MOST_SHORT_FONTS: u64 = 64
+
+/// The characters that the names of glyphs stand for, looked up once for each glyph.
+@derive(Default)
+priv struct GlyphNames {
+    /// Of the codes below 256 in the first fonts, font by font; `.None` for one not looked up yet.
+    short: Vec<Option<Option<u32>>> = []
+    /// Of all others, by font and code.
+    long: Map<(u64, u32), Option<u32>> = Map.new()
+}
+
+/// The character that glyph `code` of font `f` is named after.
+priv fn GlyphNames.char_of(mut n: GlyphNames, table: FontTable, f: u64, code: u32) -> Option<u32> needs { PdfiumText } {
+    if code >= 256 || f >= MOST_SHORT_FONTS {
+        if n.long.lookup((f, code)) is .Some(known) { return known }
+        let c = named_char(table.fonts[f].glyphs, code)
+        n.long.insert((f, code), c)
+        return c
+    }
+    let place = f * 256 + code.to_u64()
+    while place >= n.short.len() { n.short.push(.None) }
+    if n.short[place] is .Some(known) { return known }
+    let c = named_char(table.fonts[f].glyphs, code)
+    n.short[place] = .Some(c)
+    c
+}
+
+priv fn named_char(g: GlyphLookup, code: u32) -> Option<u32> needs { PdfiumText } {
+    let cs = to_chars(resolve_glyph_name(g.name(code)?)?)
+    if cs.len() == 1 && !is_control(cs[0]) { .Some(cs[0]) } else { .None }
+}
+
 /// What a glyph is. In a font without a Unicode map the glyph's name tells: a Symbol font may
 /// have a "tau" where PDFium reads "t".
 priv fn read_tex_text(
-    mut table: FontTable, mut names: Map<(u64, u32), Option<u32>>, at: Option<u64>, font: TexFont, raw: RawChar,
+    mut table: FontTable, mut names: GlyphNames, none_garbage: Set<u64>, at: Option<u64>, font: TexFont, raw: RawChar,
 ) -> Option<TexText> needs { PdfiumText, GlyphShapes } {
     if font.needs_codes() { return .Some(.Code(raw.code)) }
-    if at is .Some(f) && !table.fonts[f].glyphs.has_unicode() {
-        let c: Option<u32> = .None
-        if names.lookup((f, raw.code)) is .Some(known) { c = known } else {
-            if table.fonts[f].glyphs.name(raw.code) is .Some(name) && resolve_glyph_name(name) is .Some(s) {
-                let cs = to_chars(s)
-                if cs.len() == 1 && !is_control(cs[0]) { c = .Some(cs[0]) }
-            }
-            names.insert((f, raw.code), c)
-        }
-        if c is .Some(u) { return .Some(.Char(u)) }
-    }
+    if at is .Some(f) && !table.fonts[f].glyphs.has_unicode() && names.char_of(table, f, raw.code) is .Some(u) { return .Some(.Char(u)) }
     // A shape would turn the codes that formulas are composed from into plain text.
-    if table.decode(at, Set.new(), !font.marks_tex(), raw, raw.unicode) is .Some(s) && !s.is_empty() { return .Some(.Char(to_chars(s)[0])) }
+    if table.decode(at, none_garbage, !font.marks_tex(), raw, raw.unicode) is .Some(s) && !s.is_empty() { return .Some(.Char(to_chars(s)[0])) }
     if raw.is_unmapped() || raw.unicode < 0x20 { return .Some(.Code(raw.code)) }
     if is_valid_char(raw.unicode) { .Some(.Char(raw.unicode)) } else { .None }
 }

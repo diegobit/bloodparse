@@ -96,5 +96,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - The program in the packages for Linux takes 5 to 10% less processor time on PDFs that have text, without OCR, and the one for
   macOS 4 to 9% less on all but very short ones
 - PDF to Markdown takes a tenth to a third less processor time, with the same output
+- PDFs with text then need another 3 to 17% fewer processor instructions, to Markdown and to plain text, with the same output,
+  counted on five of 16 to 121 pages
 - PDFs with text take 7 to 17% less processor time to plain text, measured on five of 71 to 849 pages, as most letters
   need fewer checks

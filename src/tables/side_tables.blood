@@ -83,7 +83,7 @@ priv fn repeat_cuts(rows: Vec<Vec<Cell>>, reach: Vec<Option<(f32, f32)>>) -> Vec
         let names = rows[r].map { c => lower_text(collapse_whitespace(c.text)) }
         if has_lone_value(rows[r]) { continue }
         for g in 2..=n / 2 {
-            if !repeats_after(names, g, g) || !is_first_name(rows, r, g) || (names[1..g].all { t => t.is_empty() || t == names[0] }) { continue }
+            if !repeats_after(names, g, g) || (names[1..g].all { t => t.is_empty() || t == names[0] }) || !is_first_name(rows, r, g) { continue }
             let cuts = [g].to_vec()
             while cuts[cuts.len() - 1] + 2 * g <= n && repeats_after(names, cuts[cuts.len() - 1], g) && repeats_after(names, cuts[cuts.len() - 1] + g, g) { cuts.push(cuts[cuts.len() - 1] + g) }
             let (least, most) = (std.f32.INFINITY, MIN_SIDE_GAP / SIDE_GAP)
@@ -108,8 +108,14 @@ priv fn repeats_after(names: Vec<str>, at: u64, g: u64) -> bool {
 priv fn is_first_name(rows: Vec<Vec<Cell>>, r: u64, g: u64) -> bool {
     let is_named = !is_blank(rows[r][0].text)
     [0u64, g].all { c =>
-        let texts = rows[r + 1..].to_vec().filter { row => !is_blank(row[c].text) }.map { row => row[c].text.clone() }
-        if is_named { !texts.is_empty() && !(texts.any { t => is_lone_value(t) && (t.contains(".") || t.contains("%") || t.contains("$")) }) } else { texts.len() >= 2 && !(texts.any { t => is_lone_value(t) }) }
+        let texts: u64 = 0
+        for k in r + 1..rows.len() {
+            let t: view str = rows[k][c].text
+            if is_blank(t) { continue }
+            texts += 1
+            if (!is_named || t.contains(".") || t.contains("%") || t.contains("$")) && is_lone_value(t) { return false }
+        }
+        texts >= (if is_named { 1 } else { 2 })
     }
 }
 

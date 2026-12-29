@@ -43,16 +43,16 @@ priv fn add_tex_glyph(mut p: TexGlyphs, text: str, font: str, size: f32, base: f
     let cs = to_chars(text)
     let f = TexFont.of(font)
     let (top, bottom) = (800.0 - (base + size * 0.75), 800.0 - (base - size * 0.25))
-    p.all.push(TexGlyph {
+    let g = TexGlyph {
         c: if cs.len() == 1 { cs[0] } else { 0 }
         font: f, role: f.role, size, base, x0, x1, top, bottom, loose_top: top, loose_bottom: bottom
-    })
-    p.parts.push(TexPart { tex: if cs.len() == 1 { "" } else { text.clone() } })
+    }
+    if cs.len() == 1 { p.all.push(g) } else { add_with_part(mut p, g, TexPart { tex: text.clone() }) }
 }
 
 /// A line of glyphs, each with its font, size, baseline, left and right edge.
 priv fn glyph_line(glyphs: [(str, str, f32, f32, f32, f32)]) -> TexGlyphs {
-    let p = TexGlyphs { all: [], parts: [] }
+    let p = empty_glyphs(0)
     for g in glyphs { add_tex_glyph(mut p, g.0, g.1, g.2, g.3, g.4, g.5) }
     p
 }
@@ -183,9 +183,9 @@ test "limits above and below a sum become its scripts" {
     ])
     p.all[0].top = 800.0 - 110.0
     p.all[0].bottom = 800.0 - 94.0
-    let live = fold_limits(mut p, all_places(p), 800.0)
+    let live = fold_limits(mut p, all_places(p), 800.0, 7.0)
     assert live.len() == 1
-    assert p.parts[live[0]].tex == r"\sum_{i=1}^{d}"
+    assert p.parts[p.all[live[0]].part].tex == r"\sum_{i=1}^{d}"
 }
 
 test "a formula's item stands between dollar signs" {
@@ -205,9 +205,9 @@ test "a rule between two rows is a fraction" {
         ("x", "CMMI", 10.0, 100.0, 40.0, 45.0)
     ])
     let rule = TexRule { x0: 19.0, x1: 26.0, y: 103.0 }
-    let live = fold_rules(mut p, all_places(p), [rule], 612.0, 800.0)
+    let live = fold_rules(mut p, all_places(p), [rule], 612.0, 800.0, 10.0)
     assert live.len() == 2
-    assert p.parts[live[1]].tex == r"\frac{a}{b}"
+    assert p.parts[p.all[live[1]].part].tex == r"\frac{a}{b}"
     // words above and below it are cells of a table
     let cells = glyph_line([
         ("o", "CMR", 10.0, 107.0, 20.0, 25.0)
@@ -215,7 +215,7 @@ test "a rule between two rows is a fraction" {
         ("e", "CMR", 10.0, 107.0, 30.0, 35.0)
         ("x", "CMMI", 10.0, 93.0, 25.0, 30.0)
     ])
-    assert fold_rules(mut cells, all_places(cells), [TexRule { x0: 19.0, x1: 36.0, y: 103.0 }], 612.0, 800.0).len() == 4
+    assert fold_rules(mut cells, all_places(cells), [TexRule { x0: 19.0, x1: 36.0, y: 103.0 }], 612.0, 800.0, 10.0).len() == 4
 }
 
 test "a rule from a radical sign is a root, and one over a letter an overline" {
@@ -224,12 +224,12 @@ test "a rule from a radical sign is a root, and one over a letter an overline" {
         ("x", "CMMI", 10.0, 100.0, 28.0, 33.0)
     ])
     let rule = TexRule { x0: 28.0, x1: 33.0, y: 108.0 }
-    let live = fold_rules(mut p, all_places(p), [rule], 612.0, 800.0)
+    let live = fold_rules(mut p, all_places(p), [rule], 612.0, 800.0, 10.0)
     assert live.len() == 1
-    assert p.parts[live[0]].tex == r"\sqrt{x}"
+    assert p.parts[p.all[live[0]].part].tex == r"\sqrt{x}"
     let letter = glyph_line([("x", "CMMI", 10.0, 100.0, 28.0, 33.0)])
-    let over = fold_rules(mut letter, [0], [rule], 612.0, 800.0)
-    assert letter.parts[over[0]].tex == r"\overline{x}"
+    let over = fold_rules(mut letter, [0], [rule], 612.0, 800.0, 10.0)
+    assert letter.parts[letter.all[over[0]].part].tex == r"\overline{x}"
 }
 
 test "an accent goes around the letter under it" {
@@ -244,7 +244,7 @@ test "how long a fraction's rule may be depends on the page, if it is wide" {
     // 402 points of 612 or 960, and 240 of a slide of 363
     for (width, end, left) in [(612.0f32, 420.0f32, 2u64), (960.0f32, 420.0f32, 1u64), (363.0f32, 258.0f32, 1u64)] {
         let p = glyph_line([("a", "CMMI", 10.0, 107.0, 20.0, end), ("b", "CMMI", 10.0, 93.0, 20.0, end)])
-        assert fold_rules(mut p, all_places(p), [TexRule { x0: 19.0, x1: end + 1.0, y: 103.0 }], width, 800.0).len() == left
+        assert fold_rules(mut p, all_places(p), [TexRule { x0: 19.0, x1: end + 1.0, y: 103.0 }], width, 800.0, 10.0).len() == left
     }
 }
 
@@ -298,13 +298,13 @@ test "only lines with a math font are kept, with the scripts nearest to them" {
         ("c", "CMR", 10.0, 60.0, 0.0, 5.0)
         ("d", "CMR", 10.0, 60.0, 5.0, 10.0)
     ])
-    assert tex_lines(mut p, all_places(p)) == [[2u64, 3, 4, 6, 7], [9u64]]
+    assert tex_lines(mut p, all_places(p), middle_size(p, all_places(p))) == [[2u64, 3, 4, 6, 7], [9u64]]
 }
 
 test "glyphs without a size make a line each" {
     let p = glyph_line([("a", "CMMI", 0.0, 100.0, 0.0, 5.0), ("b", "CMMI", 0.0, 100.0, 5.0, 10.0)])
     assert level_runs(p, [0, 1]) == [(0u64, 1u64), (1, 2)]
-    assert tex_lines(mut p, [0, 1]) == [[0u64], [1u64]]
+    assert tex_lines(mut p, [0, 1], middle_size(p, [0, 1])) == [[0u64], [1u64]]
     let sized = glyph_line([("a", "CMMI", 10.0, 100.0, 0.0, 5.0), ("b", "CMMI", 10.0, 100.0, 5.0, 10.0)])
     assert level_runs(sized, [0, 1]) == [(0u64, 2u64)]
     assert level_runs(sized, []).is_empty()
@@ -324,11 +324,62 @@ test "a second rule on a root folds nothing, and the formula stands for every gl
     ])
     for i in 0..3 { p.all[i].index = i + 40 }
     let rule = TexRule { x0: 28.0, x1: 38.0, y: 108.0 }
-    let live = fold_rules(mut p, all_places(p), [rule, rule], 612.0, 800.0)
+    let live = fold_rules(mut p, all_places(p), [rule, rule], 612.0, 800.0, 10.0)
     assert live == [3u64]
-    assert p.parts[3].tex == r"\sqrt{x2}"
+    assert p.parts[p.all[3].part].tex == r"\sqrt{x2}"
     let sources: Vec<u64> = []
     push_sources(mut sources, p, 3)
     push_sources(mut sources, p, 1)
     assert sources == [41u64, 42, 40, 41]
+}
+
+test "characters share an empty part, and one with an accent gets its own" {
+    let p = glyph_line([
+        ("ˆ", "CMR", 10.0, 100.0, 20.5, 24.5), ("x", "CMMI", 10.0, 100.0, 20.0, 25.0), ("y", "CMMI", 10.0, 100.0, 26.0, 31.0)
+        (r"\pm", "CMSY", 10.0, 100.0, 32.0, 37.0)
+    ])
+    assert p.parts.len() == 2
+    p.all[0].top = 790.0 - 100.0
+    let kept = attach_accents(mut p, all_places(p))
+    assert (p.all[1].part, p.all[2].part, p.all[3].part, p.parts.len()) == (2, 0, 1, 3)
+    assert build_tex(p, kept, 100.0, 10.0) == r"\hat{x}y\pm"
+}
+
+priv fn page_char(c: u32, font: str, size: f32, base: f32, x0: f32, index: u64) -> TexChar {
+    let box = RectF { left: x0, top: 800.0 - base - 0.75 * size, right: x0 + 5.0, bottom: 800.0 - base + 0.25 * size }
+    TexChar { index, text: .Char(c), font: TexFont.of(font), size, baseline: 800.0 - base, loose: box, ink: box }
+}
+
+test "glyphs folded by a rule change the middle size that lines are made with" {
+    // 17 small glyphs of 24, but 6 of 13 once the fraction is one. With the small size in the middle, the script would be a
+    // line of its own
+    let chars: Vec<TexChar> = []
+    for k in 0..6u32 {
+        chars.push(page_char('a' + k, "CMMI", 7.0, 105.0, 35.0 + 2.0 * k.to_f32(), 2 * k.to_u64()))
+        chars.push(page_char('g' + k, "CMMI", 7.0, 94.0, 35.0 + 2.0 * k.to_f32(), 2 * k.to_u64() + 1))
+    }
+    chars.push(page_char('x', "CMMI", 10.0, 100.0, 52.0, 12))
+    for k in 0..5u32 { chars.push(page_char('2' + k, "CMR", 7.0, 104.0, 57.0 + 5.0 * k.to_f32(), 13 + k.to_u64())) }
+    for k in 0..3u32 {
+        chars.push(page_char('+', "CMR", 10.0, 100.0, 83.0 + 12.0 * k.to_f32(), 18 + 2 * k.to_u64()))
+        chars.push(page_char('w' + k, "CMMI", 10.0, 100.0, 89.0 + 12.0 * k.to_f32(), 19 + 2 * k.to_u64()))
+    }
+    let spans = page_math(chars, [TexRule { x0: 35.0, x1: 50.0, y: 102.0 }], 612.0, 800.0) ?? []
+    assert spans.len() == 1
+    assert spans[0].tex == r"^{\frac{abcdef}{ghijkl}}x^{23456}+w+x+y"
+}
+
+test "a rule folds only what is in its width, also what a rule before it made" {
+    let p = glyph_line([
+        ("a", "CMMI", 10.0, 114.0, 21.0, 26.0), ("b", "CMMI", 10.0, 100.0, 21.0, 26.0), ("c", "CMMI", 10.0, 82.0, 20.0, 27.0)
+        ("z", "CMMI", 10.0, 82.0, 28.0, 33.0)
+    ])
+    // the glyph whose middle is just beside the rule is not in its column
+    let rule = TexRule { x0: 20.0, x1: 27.0, y: 97.0 }
+    let mids: Vec<f32> = []
+    for g in p.all { mids.push(tex_mid(g)) }
+    assert rule_column(mids, all_places(p), rule) == [0u64, 1, 2]
+    let live = fold_rules(mut p, all_places(p), [rule, TexRule { x0: 20.5, x1: 26.5, y: 110.0 }], 612.0, 800.0, 10.0)
+    assert live.len() == 2
+    assert p.parts[p.all[live[1]].part].tex == r"\frac{\frac{a}{b}}{c}"
 }

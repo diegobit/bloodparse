@@ -80,8 +80,12 @@ priv fn detect_tables_in(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>,
     let i: u64 = 0
     // where the table before ends, so that no header is taken from it
     let floor: u64 = 0
+    // what `starts_below` finds for the lines looked at, most of which `small_tables` looks at too
+    let starts: Vec<Option<Vec<f32>>> = Vec.filled(lines.len(), .None)
     while i < lines.len() {
-        let found = table_by_starts(lines, pieces, i, floor, false, false)
+        let own = starts_below(lines, pieces, i)
+        let found = table_from_starts(lines, pieces, i, floor, own, false, false)
+        starts[i] = .Some(own)
         if found.is_none() { found = table_by_first_row(lines, i, floor) }
         if found.is_none() && with_labels { found = label_list(lines, i) }
         if found is .Some(run) {
@@ -99,7 +103,7 @@ priv fn detect_tables_in(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>,
         merged = merge_table_clusters(move merged, lines)
         if merged.len() == before { break }
     }
-    let extra = small_tables(lines, pieces, merged)
+    let extra = small_tables(lines, pieces, starts, merged)
     with_extra(move merged, move extra)
 }
 
@@ -111,8 +115,8 @@ priv fn with_extra(move runs: Vec<TableRun>, move extra: Vec<TableRun>) -> Vec<T
 }
 
 /// Tables of a header and one row, and of right-aligned columns, where no other was found. Looking
-/// for them everywhere would take the header from a larger table.
-priv fn small_tables(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, runs: Vec<TableRun>) -> Vec<TableRun> {
+/// for them everywhere would take the header from a larger table. `starts` has what `starts_below` finds, where known.
+priv fn small_tables(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, starts: Vec<Option<Vec<f32>>>, runs: Vec<TableRun>) -> Vec<TableRun> {
     let out: Vec<TableRun> = []
     let from: u64 = 0
     for k in 0..=runs.len() {
@@ -120,7 +124,7 @@ priv fn small_tables(lines: Vec<ProjectedLine>, pieces: Vec<Vec<SpanPiece>>, run
         let i = from
         let floor = from
         while i < to {
-            let found = table_by_starts(lines, pieces, i, floor, true, false)
+            let found: Option<TableRun> = if starts[i] is .Some(own) { table_from_starts(lines, pieces, i, floor, own, true, false) } else { table_by_starts(lines, pieces, i, floor, true, false) }
             if found is .Some(run) && (run.end > to || run.start < from) { found = .None }
             if found.is_none() { found = gutter_table(lines, pieces, i, to) }
             if found is .Some(run) {
@@ -197,8 +201,12 @@ priv fn starts_below(lines: [ProjectedLine], pieces: [Vec<SpanPiece>], start: u6
 /// lie too close for `split_cells`. With `two_rows`, a header and one row are enough, if they look
 /// like a table; with `two_columns`, that many columns are.
 fn table_by_starts(lines: [ProjectedLine], pieces: [Vec<SpanPiece>], start: u64, floor: u64, two_rows: bool, two_columns: bool) -> Option<TableRun> {
+    table_from_starts(lines, pieces, start, floor, starts_below(lines, pieces, start), two_rows, two_columns)
+}
+
+/// The same with `starts`, where the columns begin as `starts_below` finds them.
+priv fn table_from_starts(lines: [ProjectedLine], pieces: [Vec<SpanPiece>], start: u64, floor: u64, starts: Vec<f32>, two_rows: bool, two_columns: bool) -> Option<TableRun> {
     let least_columns = if two_columns { 2 } else { TABLE_MIN_COLUMNS }
-    let starts = starts_below(lines, pieces, start)
     // no more columns than `table_by_first_row` finds
     if starts.len() < least_columns || starts.len() <= count_cells(lines[start]) { return .None }
     // the words of text start closer together than columns do

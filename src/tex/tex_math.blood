@@ -47,6 +47,8 @@ priv struct TexGlyph {
     stand_in: bool = false
     /// The page's character it is, if it is no stand-in.
     index: u64 = 0
+    /// The place of its `TexPart`, 0 for the empty one of plain characters.
+    part: u64 = 0
 }
 
 @derive(Default)
@@ -59,8 +61,29 @@ priv struct TexPart {
     sources: Vec<u64> = []
 }
 
-/// The page's glyphs; the other functions pass them around by their place here.
+/// The page's glyphs; the other functions pass them around by their place here. Most are plain characters, which share the
+/// first of the `parts`: it stays empty.
 priv struct TexGlyphs { all: Vec<TexGlyph>, parts: Vec<TexPart> }
+
+/// No glyphs yet, with room for `room`.
+priv fn empty_glyphs(room: u64) -> TexGlyphs { TexGlyphs { all: Vec.with_capacity(room), parts: [TexPart {}] } }
+
+/// Adds a glyph that has a part of its own.
+priv fn add_with_part(mut p: TexGlyphs, g: TexGlyph, move part: TexPart) {
+    let own = g
+    own.part = p.parts.len()
+    p.all.push(own)
+    p.parts.push(move part)
+}
+
+/// The place in `parts` of what glyph `i` has besides its character, made if it had nothing.
+priv fn own_part(mut p: TexGlyphs, i: u64) -> u64 {
+    if p.all[i].part == 0 {
+        p.all[i].part = p.parts.len()
+        p.parts.push(TexPart {})
+    }
+    p.all[i].part
+}
 
 /// Adds the page's characters that glyph `i` stands for.
 priv fn push_sources(mut out: Vec<u64>, p: TexGlyphs, i: u64) {
@@ -68,7 +91,7 @@ priv fn push_sources(mut out: Vec<u64>, p: TexGlyphs, i: u64) {
         out.push(p.all[i].index)
         return
     }
-    for s in p.parts[i].sources { out.push(s) }
+    for s in p.parts[p.all[i].part].sources { out.push(s) }
 }
 
 /// A formula within a line, with its box in viewport points.
@@ -125,9 +148,11 @@ const TEX_OPERATORS: [str; 35] = [
 const TEX_NAMED_OPERATORS: [str; 6] = ["diag", "rank", "span", "sgn", "Re", "Im"]
 
 priv fn is_tex_operator(word: str) -> bool {
-    // the shortest have two letters, the longest six
-    word.len() >= 2 && word.len() <= 6 && (TEX_OPERATORS.any { o => o == word })
+    may_name_operator(word.len()) && (TEX_OPERATORS.any { o => o == word })
 }
+
+/// Whether an operator's name can have that many letters: the shortest have two, the longest six.
+priv fn may_name_operator(letters: u64) -> bool { letters >= 2 && letters <= 6 }
 
 /// Whether `c` is one of the characters of `set`.
 priv fn is_one_of(c: u32, set: str) -> bool {
@@ -152,6 +177,12 @@ priv fn tex_mid(g: TexGlyph) -> f32 { (g.x0 + g.x1) / 2.0 }
 priv fn tex_word(p: TexGlyphs, gs: [u64]) -> str {
     let out: Vec<u32> = []
     for i in gs { out.push(p.all[i].c) }
+    from_chars(out)
+}
+
+priv fn glyph_letters(gs: [TexGlyph]) -> str {
+    let out: Vec<u32> = Vec.with_capacity(gs.len())
+    for g in gs { out.push(g.c) }
     from_chars(out)
 }
 
@@ -184,19 +215,21 @@ const MOST_COUNTED_SIZES: u64 = 32
 /// The `middle_value` of the glyphs' sizes. A page has few sizes, so they are counted, not sorted.
 priv fn middle_size(p: TexGlyphs, gs: [u64]) -> f32 {
     let counts: Vec<(f32, u64)> = []
-    let at: u64 = 0
-    for i in gs {
-        let size = p.all[i].size
-        if at >= counts.len() || total_cmp(counts[at].0, size) != .Equal {
-            at = counts.find_index({ c => total_cmp(c.0, size) == .Equal }) ?? counts.len()
-            if at == MOST_COUNTED_SIZES {
-                let sizes: Vec<f32> = []
-                for g in gs { sizes.push(p.all[g].size) }
-                return middle_value(move sizes)
-            }
-            if at == counts.len() { counts.push((size, 0)) }
+    let from: u64 = 0
+    while from < gs.len() {
+        // most glyphs have the size of the one before
+        let size = p.all[gs[from]].size
+        let to = from + 1
+        while to < gs.len() && p.all[gs[to]].size.to_bits() == size.to_bits() { to += 1 }
+        let at = counts.find_index({ c => total_cmp(c.0, size) == .Equal }) ?? counts.len()
+        if at == MOST_COUNTED_SIZES {
+            let sizes: Vec<f32> = []
+            for g in gs { sizes.push(p.all[g].size) }
+            return middle_value(move sizes)
         }
-        counts[at].1 += 1
+        if at == counts.len() { counts.push((size, 0)) }
+        counts[at].1 += to - from
+        from = to
     }
     if gs.is_empty() { return 0.0 }
     counts.sort_by { a, b => total_cmp(a.0, b.0) }
@@ -249,16 +282,20 @@ priv fn sort_by_left(p: TexGlyphs, mut gs: Vec<u64>) {
 /// The place after the last of the glyphs from `from` on that stand from left to right.
 priv fn sorted_until(p: TexGlyphs, gs: [u64], from: u64) -> u64 {
     if from >= gs.len() { return gs.len() }
-    let k = from + 1
-    while k < gs.len() && total_cmp(p.all[gs[k - 1]].x0, p.all[gs[k]].x0) != .Greater { k += 1 }
-    k
+    let last = total_key(p.all[gs[from]].x0)
+    for k in from + 1..gs.len() {
+        let key = total_key(p.all[gs[k]].x0)
+        if last > key { return k }
+        last = key
+    }
+    gs.len()
 }
 
 priv fn read_glyphs(chars: [TexChar], page_h: f32) -> TexGlyphs {
     // with some room for the stand-ins that fractions and the like become
-    let room = chars.len() + 64
-    let out = TexGlyphs { all: Vec.with_capacity(room), parts: Vec.with_capacity(room) }
-    for ch in chars {
+    let out = empty_glyphs(chars.len() + 64)
+    for i in 0..chars.len() {
+        let ch: view TexChar = chars[i]
         let role = ch.font.role
         let c: u32 = 0
         let tex = ""
@@ -266,7 +303,7 @@ priv fn read_glyphs(chars: [TexChar], page_h: f32) -> TexGlyphs {
             .Char(u) => {
                 if is_whitespace(u) { continue }
                 c = u
-                if tex_math_alphanumeric(u) is .Some(s) {
+                if u >= FIRST_MATH_ALPHANUMERIC && tex_math_alphanumeric(u) is .Some(s) {
                     if role.is_none() { role = .Some(.Letter) }
                     if s.starts_with("\\") {
                         c = 0
@@ -291,7 +328,7 @@ priv fn read_glyphs(chars: [TexChar], page_h: f32) -> TexGlyphs {
         }
         // upright Greek capitals are set in the text font
         if role.is_none() && ch.font.text_face && tex_greek(c).is_some() { role = .Some(.Letter) }
-        out.all.push(TexGlyph {
+        let g = TexGlyph {
             c
             font: ch.font
             role
@@ -304,8 +341,8 @@ priv fn read_glyphs(chars: [TexChar], page_h: f32) -> TexGlyphs {
             loose_top: ch.loose.top
             loose_bottom: ch.loose.bottom
             index: ch.index
-        })
-        out.parts.push(TexPart { tex })
+        }
+        if tex.is_empty() { out.all.push(g) } else { add_with_part(mut out, g, TexPart { tex }) }
     }
     out
 }
@@ -328,13 +365,16 @@ priv fn in_script_band(r: TexRow, y: f32) -> bool {
 }
 
 /// The glyphs in lines. Those of full size set the baselines; smaller ones, the scripts, join the
-/// nearest line they stand by.
-priv fn tex_lines(mut p: TexGlyphs, live: [u64]) -> Vec<Vec<u64>> {
+/// nearest line they stand by. `body` is the glyphs' `middle_size`.
+priv fn tex_lines(mut p: TexGlyphs, live: [u64], body: f32) -> Vec<Vec<u64>> {
     if live.is_empty() { return [] }
-    let body = middle_size(p, live)
-    let big: Vec<u64> = []
+    let big: Vec<u64> = Vec.with_capacity(live.len())
+    let small: Vec<u64> = []
+    let large: Vec<u64> = []
     for i in live {
-        if p.all[i].size >= 0.85 * body { big.push(i) }
+        let is_large = p.all[i].role == .Some(.Large)
+        if is_large { large.push(i) }
+        if p.all[i].size >= 0.85 * body { big.push(i) } else if !is_large { small.push(i) }
     }
     let runs = level_runs(p, big)
     runs.sort_by { a, b => total_cmp(p.all[big[b.0]].base, p.all[big[a.0]].base) }
@@ -352,9 +392,7 @@ priv fn tex_lines(mut p: TexGlyphs, live: [u64]) -> Vec<Vec<u64>> {
         let (x0, x1) = tex_extent(p, r.glyphs)
         r.reach = .Some((x0 - 1.0 * r.size, x1 + 1.5 * r.size))
     }
-    for i in live {
-        if p.all[i].role == .Some(.Large) { hang_large_glyph(mut p, mut rows, i) }
-    }
+    for i in large { hang_large_glyph(mut p, mut rows, i) }
     rows.retain { r => !r.glyphs.is_empty() }
     join_stray_scripts(p, mut rows)
     rows.retain { r => !r.glyphs.is_empty() }
@@ -363,9 +401,8 @@ priv fn tex_lines(mut p: TexGlyphs, live: [u64]) -> Vec<Vec<u64>> {
     // the lines whose scripts may stand as high as `high`; the scripts of a line often come one after another
     let near: Vec<u64> = []
     let high: Option<f32> = .None
-    for i in live {
+    for i in small {
         let g = p.all[i]
-        if g.size >= 0.85 * body || g.role == .Some(.Large) { continue }
         if high != .Some(g.base) {
             high = .Some(g.base)
             near.clear()
@@ -390,17 +427,20 @@ priv fn tex_lines(mut p: TexGlyphs, live: [u64]) -> Vec<Vec<u64>> {
 /// and the one after its last. Each glyph of a run belongs to the same line.
 priv fn level_runs(p: TexGlyphs, gs: [u64]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
+    if gs.is_empty() { return out }
     let from: u64 = 0
-    for n in 1..gs.len() + 1 {
-        if n < gs.len() {
-            let (a, b) = (p.all[gs[n - 1]], p.all[gs[n]])
-            let level = total_cmp(a.base, b.base) == .Equal && total_cmp(a.size, b.size) == .Equal
-            // a glyph without a size is not even near one on its own baseline
-            if level && (a.base - b.base).abs() < 0.25 * b.size { continue }
-        }
-        if !gs.is_empty() { out.push((from, n)) }
+    let (base, size) = (p.all[gs[0]].base, p.all[gs[0]].size)
+    for n in 1..gs.len() {
+        let g: view TexGlyph = p.all[gs[n]]
+        let level = total_cmp(base, g.base) == .Equal && total_cmp(size, g.size) == .Equal
+        // a glyph without a size is not even near one on its own baseline
+        if level && (base - g.base).abs() < 0.25 * size { continue }
+        out.push((from, n))
         from = n
+        base = g.base
+        size = g.size
     }
+    out.push((from, gs.len()))
     out
 }
 
@@ -484,10 +524,10 @@ priv fn split_rows(p: TexGlyphs, rows: [TexRow]) -> Vec<Vec<u64>> {
 priv fn has_math_font(p: TexGlyphs, gs: [u64]) -> bool { gs.any { i => p.all[i].role.is_some() } }
 
 priv fn glyph_accent(p: TexGlyphs, i: u64) -> Option<str> {
-    let g = p.all[i]
+    let g: view TexGlyph = p.all[i]
     if g.c == 0 {
-        if !p.parts[i].tex.starts_with("ACC:") { return .None }
-        return .Some(p.parts[i].tex.replace("ACC:", ""))
+        if !p.parts[g.part].tex.starts_with("ACC:") { return .None }
+        return .Some(p.parts[g.part].tex.replace("ACC:", ""))
     }
     if g.role.is_none() || (g.role == .Some(.Letter) && is_one_of(g.c, "˜¯˙¨ˆ\u{20D7}")) { tex_accent(g.c) } else { .None }
 }
@@ -528,8 +568,9 @@ priv fn attach_accents(mut p: TexGlyphs, span: [u64]) -> Vec<u64> {
             }
         }
         if under.is_empty() { continue }
-        p.parts[under[0]].before.push("\\$name{")
-        let last = under[under.len() - 1]
+        let first = own_part(mut p, under[0])
+        p.parts[first].before.push("\\$name{")
+        let last = own_part(mut p, under[under.len() - 1])
         p.parts[last].after = "}${p.parts[last].after}"
     }
     rest
@@ -541,11 +582,15 @@ priv fn with_command_space(s: str) -> str {
     if s.starts_with("\\") && is_alphabetic(cs[cs.len() - 1]) { "$s " } else { s.clone() }
 }
 
-priv fn glyph_tex(p: TexGlyphs, i: u64) -> str { "${p.parts[i].before}${bare_glyph_tex(p, i)}${p.parts[i].after}" }
+priv fn glyph_tex(p: TexGlyphs, i: u64) -> str {
+    let part = p.all[i].part
+    if part == 0 { return bare_glyph_tex(p, i) }
+    "${p.parts[part].before}${bare_glyph_tex(p, i)}${p.parts[part].after}"
+}
 
 priv fn bare_glyph_tex(p: TexGlyphs, i: u64) -> str {
     let g = p.all[i]
-    if g.c == 0 { return with_command_space(p.parts[i].tex) }
+    if g.c == 0 { return with_command_space(p.parts[g.part].tex) }
     let letter = from_chars([g.c])
     let greek = tex_greek(g.c)
     if !g.font.text_face || greek.is_none() {
@@ -638,7 +683,7 @@ priv fn leave_out_footnote_marks(gs: [TexGlyph], mut math: Vec<bool>, body: f32)
     let n = gs.len()
     let k: u64 = 1
     while k < n {
-        let prev = gs[k - 1]
+        let prev: view TexGlyph = gs[k - 1]
         let after_text = prev.role.is_none() && prev.size >= 0.85 * body && (is_alphabetic(prev.c) || is_one_of(prev.c, ".,;:"))
             && gs[k].x0 - prev.x1 < 0.3 * prev.size
         if !after_text || !is_raised(gs[k], prev, body) || !is_marker_char(gs[k].c, true) {
@@ -684,11 +729,9 @@ priv fn add_names(gs: [TexGlyph], mut math: Vec<bool>) {
         let bold = len == 1 && gs[i].font.bold
         let bold_argument = bold && i >= 2 && j < n && gs[i - 1].c == '(' && gs[j].c == ')'
             && (math[i - 2] || gs[i - 2].role.is_some()) && gs[i - 1].x0 - gs[i - 2].x1 < 0.35 * em
-        let word: Vec<u32> = []
-        for k in i..j { word.push(gs[k].c) }
-        let before_equals = len >= 2 && len <= 5 && (word.all { c => is_ascii_upper(c) }) && j < n && gs[j].c == '='
+        let before_equals = len >= 2 && len <= 5 && j < n && gs[j].c == '=' && (gs[i..j].all { g => is_ascii_upper(g.c) })
             && gap < 0.65 * em && ((j + 1 < n && math[j + 1]) || (j + 2 < n && math[j + 2]))
-        if (near && is_tex_operator(from_chars(word))) || (bold && (tight_left || tight_right)) || bold_argument
+        if (near && may_name_operator(len) && is_tex_operator(glyph_letters(gs[i..j]))) || (bold && (tight_left || tight_right)) || bold_argument
             || before_equals || (len >= 2 && tight_right && near) {
             for k in i..j { math[k] = true }
         }
@@ -755,7 +798,7 @@ priv fn build_tex(p: TexGlyphs, gs: [u64], base: f32, size: f32) -> str {
         let j = i
         if is_on_base(p.all[gs[i]], base, size) {
             while j < n && is_text_letter(p.all[gs[j]]) && is_on_base(p.all[gs[j]], base, size) { j += 1 }
-            let word = if j > i { tex_word(p, gs[i..j]) } else { "" }
+            let word = if may_name_operator(j - i) { tex_word(p, gs[i..j]) } else { "" }
             if is_tex_operator(word) {
                 if (TEX_NAMED_OPERATORS.any { o => o == word }) { out.push("\\operatorname{$word}") } else { out.push("\\$word ") }
                 i = j
@@ -851,12 +894,18 @@ pub fn page_math(chars: [TexChar], rules: [TexRule], page_w: f32, page_h: f32) -
     if !(p.all.any { g => g.font.marks_tex() }) {
         return .None
     }
-    let live: Vec<u64> = []
+    let live: Vec<u64> = Vec.with_capacity(p.all.len())
     for i in 0..p.all.len() { live.push(i) }
-    live = fold_rules(mut p, move live, rules, page_w, page_h)
-    live = fold_limits(mut p, move live, page_h)
+    // Whatever is folded adds a glyph, so without new ones the middle size is still the same.
+    let body = middle_size(p, live)
+    let count = p.all.len()
+    live = fold_rules(mut p, move live, rules, page_w, page_h, body)
+    if p.all.len() > count { body = middle_size(p, live) }
+    count = p.all.len()
+    live = fold_limits(mut p, move live, page_h, body)
+    if p.all.len() > count { body = middle_size(p, live) }
     let out: Vec<MathSpan> = []
-    for line in tex_lines(mut p, live) {
+    for line in tex_lines(mut p, live, body) {
         for span in spans_in_line(p, line) {
             let kept = attach_accents(mut p, span)
             if kept.is_empty() { continue }

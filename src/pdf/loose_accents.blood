@@ -51,9 +51,11 @@ priv fn stands_over(a: RawChar, b: RawChar, is_below: bool) -> bool {
 pub fn attach_loose_accents(mut p: PageSource, mut table: FontTable) needs { PdfiumText, GlyphShapes } {
     let loose: Vec<(u64, str)> = []
     for i in 0..p.chars.len() {
+        let sign = p.chars[i].unicode
+        // most characters: they can't be read as others, and `accent_letters` knows none of them
+        if sign >= 0x20 && sign < 0xA8 && sign != '`' { continue }
         let c = p.chars[i]
-        if c.is_generated() || is_ascii_alnum(c.unicode) || p.hidden.contains(i) { continue }
-        let sign = c.unicode
+        if c.is_generated() || p.hidden.contains(i) { continue }
         if is_suspicious_unicode(sign) && table.decode(p.fonts[i], p.garbage, false, c, sign) is .Some(s) { sign = first_char(s) }
         if accent_letters(sign) is .Some(letters) { loose.push((i, letters)) }
     }
@@ -77,7 +79,7 @@ priv fn letter_under(p: PageSource, mut table: FontTable, i: u64, letters: str, 
     let nearest = std.f64.INFINITY
     let sign = p.chars[i]
     for k in from..to {
-        let b = p.chars[k]
+        let b: view RawChar = p.chars[k]
         if k == i || !stands_over(sign, b, is_below) || p.accented.contains(k) || p.hidden.contains(k) { continue }
         let away = ((sign.left + sign.right) / 2.0 - (b.left + b.right) / 2.0).abs()
         if away >= nearest { continue }

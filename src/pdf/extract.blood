@@ -81,24 +81,23 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
     }
     if chars.is_empty() { return [] }
     let table = from.font_table()
-    let fonts: Vec<Option<u64>> = []
-    let composite: Vec<Option<u64>> = []
+    let fonts: Vec<Option<u64>> = Vec.with_capacity(chars.len())
     let odd = false
     let coded_needed = false
-    let (last_object, last_font) = (0u64, Option<u64>.None)
+    let (last_object, last_font, is_composite) = (0u64, Option<u64>.None, false)
     for i in 0..chars.len() {
-        if chars[i].object != last_object {
-            last_object = chars[i].object
+        let c: view RawChar = chars[i]
+        if c.object != last_object {
+            last_object = c.object
             last_font = from.font_of(mut table, i, last_object)
+            is_composite = has_composite_font(table, last_font)
         }
-        let f = last_font
-        fonts.push(f)
-        let is_composite = if f is .Some(at) { table.fonts[at].kind.is_composite() } else { false }
-        composite.push(if is_composite { f } else { .None })
-        if is_suspicious_unicode(chars[i].unicode) && !is_space_code(chars[i].unicode) { odd = true }
-        if is_composite && chars[i].is_unmapped() { coded_needed = true }
+        fonts.push(last_font)
+        if is_suspicious_unicode(c.unicode) && !is_space_code(c.unicode) { odd = true }
+        if is_composite && c.kind == CHAR_UNMAPPED { coded_needed = true }
     }
     let clips = if options.keep_clipped_text { ObjectClips {} } else { from.clips() }
+    let seen = seen_letters(chars)
     let source = PageSource {
         from: move from
         geometry
@@ -107,9 +106,9 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
         hidden: hidden_chars(chars, clips)
         tracking: find_tracking(chars)
         accented: Map.new()
-        skip_invisible: skips_invisible(chars)
+        skip_invisible: seen.skips_invisible()
         garbage: if odd { garbage_fonts(chars, fonts) } else { Set.new() }
-        coded: if coded_needed { unicode_coded_fonts(chars, composite) } else { Set.new() }
+        coded: if coded_needed { unicode_coded_fonts(chars, fonts.map { f => if has_composite_font(table, f) { f } else { Option<u64>.None } }) } else { Set.new() }
         icons: icon_fonts(chars, fonts, table)
         order: .None
         chars
@@ -143,9 +142,11 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
         items = extract_pass(source, mut table, mut actual, mut dropped, mut spaces)
     }
     for f in formulas { items.push(f.to_item()) }
-    if is_scan_text(source.chars) || source.from.is_under_picture(geometry) { for it in mut items { it.of_scan = true } }
+    if seen.is_scan_text() || source.from.is_under_picture(geometry) { for it in mut items { it.of_scan = true } }
     items
 }
+
+priv fn has_composite_font(table: FontTable, font: Option<u64>) -> bool { if font is .Some(at) { table.fonts[at].kind.is_composite() } else { false } }
 
 /// Sets `has_short_way` and `apart`, on a page without right-to-left letters.
 priv fn prepare_short_way(mut p: PageSource) {
@@ -291,7 +292,9 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
     }
     let decoded: Option<str> = if raw.is_generated() { .None } else { table.decode(p.fonts[i], p.garbage, true, raw, unicode) }
     let out = ReadChar { c: unicode, tail: [], recovered: decoded.is_some() }
-    if decoded is .Some(s) {
+    if decoded is .Some(s) && s.len() == 1 {
+        out.c = s.byte(0).to_u32()
+    } else if decoded is .Some(s) {
         let cs = to_chars(s)
         out.c = cs[0]
         for k in 1..cs.len() { out.tail.push(cs[k]) }

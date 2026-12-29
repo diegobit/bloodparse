@@ -206,6 +206,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       place of 3.0 and 10.7, and page 25 of the Llama 2 paper 0.45 s in place of 0.62. At 1,000 regions it saves 0.01 s
 - [x] Markdown blocks: rules that can fail at once do so before texts are taken apart, with the output unchanged: 5 to 11% fewer
       processor instructions for six documents to Markdown (counted before the letters of a page went faster)
+- [x] Letters, formulas and tables are read with less work once more, with the output unchanged: what a text object or a row
+      shares is looked up once, middle values are found without sorting, and most words need one look to tell that they are
+      no number. With our own reader 7 to 14% fewer processor instructions for five documents to Markdown and 8 to 17%
+      fewer to plain text; with PDFium 5 to 10% and 3 to 10% fewer for three of them
 - [x] Charts drawn with very many lines are read faster, with the output unchanged, as lines that are already joined to a
       figure aren't compared with each other again. A made-up page with 4,000 curves (196,000 lines) took 0.25 s of
       processor time instead of 9.2 s. Real papers gain where they have such charts: one with large network diagrams took

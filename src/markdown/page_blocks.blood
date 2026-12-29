@@ -305,7 +305,8 @@ pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec
     lines = without_lines(lines, learned.used)
     let words = if learned.used.is_empty() { settled_words(words_of_lines(all_words, kept), page_label(lines, page.page_width)) } else { page_words(lines, page.page_width) }
     let seen: Vec<SeenRegion> = []
-    let (found, before) = number_tables_of(page, lines, words, rules, options.image_mode, mut seen)
+    let parts = pages_of_words(words, page.page_width)
+    let (found, before) = number_tables_of(page, lines, parts, rules, options.image_mode, mut seen)
     let tables = std.mem.take(mut learned.found)
     let known_footers = footers.len()
     if !found.is_empty() {
@@ -314,7 +315,7 @@ pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec
         }
         // the page's number isn't in these tables, and what is left of the page could make one with it
         if page_label(lines, page.page_width) is .Some(i) { lines[i].region_path = [FOOTER_PATH] }
-        lines = lines_without_numbers(lines, words, found)
+        lines = lines_without_numbers(lines, parts[0].words, found)
         for line in lines { if is_foot(line) { footers.push(block_of_line(.Paragraph { text: line.text.clone(), bold: false, italic: false }, line)) } }
         lines.retain { l => !is_foot(l) }
         let drawn_before = rules.segs.raw_hs.len()
@@ -336,9 +337,8 @@ pub fn classify_page(mut page: ParsedPage, options: BlockOptions, all_words: Vec
 }
 
 /// The tables of numbers on the page that the other ways to find tables miss or read worse, and the page's blocks without
-/// them, if these were needed to tell. `words` are those of the lines, which the tables count. The regions read for it go to `seen`.
-priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, words: Vec<PageWord>, rules: PageRules, image_mode: ImageMode, mut seen: Vec<SeenRegion>) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
-    let parts = pages_of_words(words.clone(), page.page_width)
+/// them, if these were needed to tell. `parts` are the page or its halves, with the words of the lines, which the tables count. The regions read for it go to `seen`.
+priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, parts: Vec<NumberPage>, rules: PageRules, image_mode: ImageMode, mut seen: Vec<SeenRegion>) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
     let found: Vec<NumberTable> = []
     if may_have_columns(lines) {
         for part in parts {

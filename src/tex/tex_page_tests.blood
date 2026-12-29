@@ -1,0 +1,65 @@
+/// How the characters for formulas are read: what they share within a text object, and where they don't.
+/// Not from LiteParse's tests.
+namespace bloodparse;
+
+priv fn letter_of(object: u64, unicode: u32, code: u32, kind: i32 = 0) -> RawChar {
+    RawChar { object, unicode, code, kind, font_size: 10.0, render_mode: 0 }
+}
+
+/// A page of these characters. The odd runs stand upright and the even ones on their side; the forms they are in are
+/// on their side too. The first run's font has a map to Unicode, the third's only names.
+priv fn tex_source(chars: [RawChar], turned_spaces: [u64]) -> PageSource {
+    let names: Map<u32, str> = Map.new()
+    names.insert(1, "tau")
+    names.insert(300, "alpha")
+    let known = [KnownGlyphs { has_unicode: true }, KnownGlyphs { names }]
+    let fonts: Vec<PdfFont> = []
+    for k in known {
+        fonts.push(PdfFont {
+            glyphs: .Known(k.clone()), base_name: .Some("CMMI10"), kind: .Type1, embedded: false, buggy_name: false, space_width: .None
+            em_metrics: .None, info: .None, may_be_symbols: false, decoder: FontDecoder {}
+        })
+    }
+    let side = Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 }
+    let origins: Vec<(f32, f32)> = []
+    let places: Vec<u32> = []
+    for _ in chars { origins.push((1.0, 2.0)); places.push(0) }
+    let runs = [
+        RunFacts { meta: ObjTextMeta { font: .Some(0) }, matrix: Matrix { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 }, form: side }
+        RunFacts { meta: ObjTextMeta { font: .Some(0) }, matrix: side, angle: std.f32.PI / 2.0, form: side }
+        RunFacts { meta: ObjTextMeta { font: .Some(1) }, form: side }
+    ]
+    let letters = PageLetters { chars: chars.to_vec(), origins, turned_spaces: turned_spaces.to_vec() }
+    let box = RectF { left: 0.0, top: 800.0, right: 600.0, bottom: 0.0 }
+    PageSource {
+        from: .Own(OwnLetters { letters, places, runs: runs.to_vec(), fonts })
+        geometry: page_view_of(box, 0, 1.0).geometry
+        options: ExtractOptions {}, right_to_left: false, chars: chars.to_vec(), fonts: [], hidden: Set.new(), tracking: find_tracking([])
+        accented: Map.new(), skip_invisible: false, icons: Set.new(), garbage: Set.new(), coded: Set.new(), order: .None
+    }
+}
+
+test "characters share what their text object has, but for pieces of spaces PDFium made up" {
+    let source = tex_source([
+        // a piece stands as its form does, whether it comes first or in between
+        letter_of(1, 'p', 0, CHAR_PIECE)
+        letter_of(1, 'a', 0)
+        letter_of(1, ' ', 0)
+        letter_of(1, 'q', 0, CHAR_PIECE)
+        letter_of(1, 'b', 0)
+        letter_of(2, 'x', 0)
+        letter_of(3, 't', 1)
+        letter_of(3, 'u', 1)
+        letter_of(3, 'v', 2)
+        letter_of(3, 'w', 300)
+        letter_of(1, 'c', 0)
+        letter_of(1, 'd', 0, CHAR_GENERATED)
+    ], [0, 3])
+    source.hidden.insert(4)
+    provide { Pdfium, PdfiumText.Live, GlyphShapes.Unknown } {
+        let got: Vec<(u64, u32, f32)> = []
+        for c in read_tex_chars(source) { if c.text is .Char(u) { got.push((c.index, u, c.size)) } }
+        // the names of the third run's glyphs tell what they are, where they have one
+        assert got == [(1, 'a', 20.0), (6, 'τ', 10.0), (7, 'τ', 10.0), (8, 'v', 10.0), (9, 'α', 10.0), (10, 'c', 20.0)]
+    }
+}

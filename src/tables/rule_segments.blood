@@ -79,10 +79,37 @@ priv fn find_bucket(edges: Vec<f32>, v: f32) -> Option<u64> {
 
 /// The middle value, or the upper of the two.
 priv fn upper_median(values: Vec<f32>) -> Option<f32> {
-    if values.is_empty() { return .None }
-    let sorted = values.clone()
-    sorted.sort_by { a, b => total_cmp(a, b) }
-    .Some(sorted[sorted.len() / 2])
+    if values.is_empty() { .None } else { .Some(value_at(values, values.len() / 2)) }
+}
+
+/// The value that would be at `place` if these were sorted. It parts them into lower and higher ones, and goes on with the part that has the
+/// place, which takes less than to sort all.
+priv fn value_at(values: Vec<f32>, place: u64) -> f32 {
+    let all = values.clone()
+    let (from, to, looks) = (0u64, all.len(), 0u64)
+    while to - from > 1 {
+        looks += to - from
+        // an order made for it could take very long
+        if looks > 16 * all.len() {
+            all.sort_by { a, b => total_cmp(a, b) }
+            break
+        }
+        let part = total_key(all[place])
+        let (i, j) = (from, to)
+        while i < j {
+            while total_key(all[i]) < part { i += 1 }
+            while total_key(all[j - 1]) > part { j -= 1 }
+            if i >= j { break }
+            j -= 1
+            let low = all[j]
+            all[j] = all[i]
+            all[i] = low
+            i += 1
+        }
+        // those between are all the same
+        if place >= i { from = i } else if place < j { to = j } else { break }
+    }
+    all[place]
 }
 
 /// The space between each two neighbours in `edges`.

@@ -82,3 +82,19 @@ test "underlines within a known table leave, unless vertical rules touch it" {
     across.push(rule(172.0, 100.0, 172.0, 160.0))
     assert without_underlines_in(extract_rule_segments(across), [box]).hs.len() == 2
 }
+
+test "a value at a place is as if all were sorted" {
+    let nan = std.f32.INFINITY - std.f32.INFINITY
+    let lists: Vec<Vec<f32>> = [[4.0], [2.0, 1.0], [3.0, 1.0, 2.0], [2.0, 2.0, 2.0, 2.0], [5.0, 1.0, 5.0, 1.0, 5.0], [0.0, -0.0, 0.0, -0.0], [nan, 1.0, -nan, 3.0], [-1.0, 7.0, 0.0, 7.0, 3.0, 2.0]]
+    // up, down, and in no order
+    lists.push(Vec.from_fn(99) { i => i.to_f32() })
+    lists.push(Vec.from_fn(100) { i => 100.0 - i.to_f32() })
+    lists.push(Vec.from_fn(257) { i => (i * 7919 % 101).to_f32() })
+    for all in lists {
+        let sorted = all.clone()
+        sorted.sort_by { a, b => total_cmp(a, b) }
+        for k in 0..all.len() { assert value_at(all, k).to_bits() == sorted[k].to_bits() }
+        assert upper_median(all).unwrap_or(0.0).to_bits() == sorted[all.len() / 2].to_bits()
+    }
+    assert upper_median([]).is_none()
+}

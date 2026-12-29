@@ -20,6 +20,12 @@ priv struct PieceLine { mid: f32, high: f32, items: Vec<u64> }
 
 /// The lines that the pieces of text `own` make, from the top. Empty pieces are left out.
 priv fn lines_of_pieces(own: Vec<u64>, items: Vec<TextItem>) -> Vec<PieceLine> {
+    // most cells have one
+    if own.len() == 1 {
+        let i = own[0]
+        if i >= items.len() || is_blank(items[i].text) { return [] }
+        return [PieceLine { mid: items[i].y + items[i].height / 2.0, high: items[i].height, items: [i] }]
+    }
     let shown: Vec<u64> = []
     let seen: Set<u64> = Set.new()
     for i in own { if i < items.len() && !is_blank(items[i].text) && seen.insert(i) { shown.push(i) } }
@@ -281,11 +287,11 @@ priv fn by_side_columns(found: Vec<Vec<u64>>, items: Vec<TextItem>) -> Option<Ve
 /// Whether a text is a number, or several as in "70 / 75". One behind a "§" says where to read on.
 priv fn has_only_numbers(text: str) -> bool {
     let cs = to_chars(text)
-    is_lone_value(text) || (cs.any { x => is_ascii_digit(x) }) && !(cs.any { x => is_alphabetic(x) || x == 0xA7 })
+    (cs.any { x => is_ascii_digit(x) }) && !(cs.any { x => is_alphabetic(x) || x == 0xA7 }) || is_lone_value(text)
 }
 
 /// Whether most rows have a number in one of their cells.
-priv fn has_numbers(rows: Vec<Vec<Cell>>) -> bool { (rows.filter { r => r.any { c => has_only_numbers(without_marks_around(c.text)) } }).len() * 2 > rows.len() }
+priv fn has_numbers(rows: Vec<Vec<Cell>>) -> bool { (rows.count { r => r.any { c => has_only_numbers(without_marks_around(c.text)) } }) * 2 > rows.len() }
 
 /// The columns of texts to the left or right of a table, with a line for most of its rows, taken out of `blocks`. All of these texts
 /// but a line at the ends stand beside the table.

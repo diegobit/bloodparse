@@ -134,6 +134,8 @@ priv fn extend_run(
     let has_apart = !p.apart.is_empty()
     let font_size = seg.font_size
     let has_name = seg.font_name.is_some()
+    // of the font in `spaces.fonts`, once it is needed
+    let place: Option<u64> = .None
     let run_em: Option<f32> = if seg.font_height is .Some(h) { .Some(h.abs()) } else { .None }
     let box = RectF { left: seg.left, top: seg.top, right: seg.right, bottom: seg.bottom }
     let strict = seg.last_strict
@@ -143,6 +145,9 @@ priv fn extend_run(
     let after_alnum = is_ascii_alnum(last)
     let content = !(last == '.' || last == ' ' || last == 0xB7 || last == 0x2022) || seg.has_non_dot_content()
     let pending = false
+    let has_letter = false
+    // the open word: its box, and where in `seg.text` the letters begin that `seg.cur_word` doesn't have yet
+    let (word, has_word, word_from) = (seg.word_box, seg.word_has, seg.text.len())
     // the line box of the glyph before, as PDFium has it, and what it adds to the run
     let (raw_top, raw_bottom) = (std.f32.NAN, std.f32.NAN)
     let (top, bottom) = (0f32, 0f32)
@@ -163,18 +168,17 @@ priv fn extend_run(
         }
         let c = raw.unicode
         if raw.code == 0 { break }
-        let class = plain_class(c)
         if raw.kind != 0 && raw.kind != CHAR_PIECE && !raw.is_unmapped() { break }
+        let is_kept = true
         if untrusted || raw.is_unmapped() {
             let known = known_reading(mut table.fonts[run.font].decoder, raw.code)
             if known == LOOK || (known == KEEP && raw.is_unmapped()) { break }
             if known != KEEP {
                 c = known
-                class = plain_class(c)
-                if class == PLAIN_NINE { class = PLAIN_DIGIT }
-                if class == PLAIN_ODD_SIGN { class = PLAIN_SIGN }
+                is_kept = false
             }
         }
+        let class = plain_class(c)
         if class == PLAIN_SPACE {
             pending = true
             i += 1
@@ -182,7 +186,7 @@ priv fn extend_run(
         }
         if class == NOT_PLAIN { break }
         if class >= PLAIN_NINE {
-            if i + 1 < n && is_lowercase(p.chars[i + 1].unicode) { break }
+            if is_kept && i + 1 < n && is_lowercase(p.chars[i + 1].unicode) { break }
             class = if class == PLAIN_NINE { PLAIN_DIGIT } else { PLAIN_SIGN }
         }
         if c >= 0x80 { c = normalize_punct(c, p.options.preserve_punctuation) }
@@ -224,12 +228,19 @@ priv fn extend_run(
         if pending {
             if gap > average_width(count, text_width, box, height, font_size) * 2.2 { break }
             let width = ink.left - loose.right
-            if !spaces.seeded && between && width > 0.0 && has_name && spaces_place(mut seg, mut spaces) is .Some(at) {
+            let is_sample = !spaces.seeded && between && width > 0.0
+            if is_sample && has_name && place.is_none() { place = spaces_place(mut seg, mut spaces) }
+            if is_sample && place is .Some(at) {
                 spaces.fonts.fonts[at].push(width / em)
                 tried_em = std.f32.NAN
             }
-            if words { seg.break_word() }
+            if words {
+                seg.keep_word(word, has_word, word_from)
+                seg.break_word()
+                has_word = false
+            }
             seg.text.push(' ')
+            word_from = seg.text.len()
             pending = false
         } else {
             let space_w = run.space_width * em
@@ -239,7 +250,7 @@ priv fn extend_run(
                 if !((ink.left - loose.right).max(left - loose.right) <= least) { break }
             }
             if !spaces.tight && em != tried_em && has_name {
-                let place = spaces_place(mut seg, mut spaces)
+                if place.is_none() { place = spaces_place(mut seg, mut spaces) }
                 if font_space_threshold(spaces.fonts, place, space_w, em).1 { spaces.tight = true }
                 tried_em = em
             }
@@ -256,7 +267,17 @@ priv fn extend_run(
             box.top = box.top.min(add_top)
             box.bottom = box.bottom.max(add_bottom)
         }
-        if words { add_word_char(mut seg, c, RectF { left, top: add_top, right, bottom: add_bottom }) }
+        if words {
+            if !has_word {
+                word = RectF { left, top: add_top, right, bottom: add_bottom }
+                has_word = true
+            } else {
+                word.left = word.left.min(left)
+                word.right = word.right.max(right)
+                word.top = word.top.min(add_top)
+                word.bottom = word.bottom.max(add_bottom)
+            }
+        }
         box.left = box.left.min(left)
         box.right = box.right.max(right)
         seg.text.push(c)
@@ -265,8 +286,9 @@ priv fn extend_run(
         height = em
         count += 1
         text_width += table.advance(seg.font, raw.code, p.from.code_place(i), font_size)
-        if class == PLAIN_LETTER || class == PLAIN_ACCENTED { seg.dir_rtl = .Some(false) }
-        if seg.font_is_embedded && is_buggy_codepoint(raw.unicode) { seg.font_is_buggy = true }
+        if class == PLAIN_LETTER || class == PLAIN_ACCENTED { has_letter = true }
+        // one that is read as it is would not be plain
+        if !is_kept && seg.font_is_embedded && is_buggy_codepoint(raw.unicode) { seg.font_is_buggy = true }
         after_alnum = alnum
         i += 1
     }
@@ -279,6 +301,8 @@ priv fn extend_run(
     seg.last_height = height
     seg.char_count = count
     seg.text_width = text_width
+    if has_letter { seg.dir_rtl = .Some(false) }
+    if words { seg.keep_word(word, has_word, word_from) }
     if pending { seg.pending_space = true }
     i
 }

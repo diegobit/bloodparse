@@ -268,7 +268,13 @@ test "two columns joined are as if the space between them had not been found" {
             assert cells.rows() == 3 && cells.columns == 3 && !cells.has(1, 1) && cells.filled(1) == 2
             let left = spaces.clone()
             left.remove(c)?
-            join_columns(page, all, left, mut cells, c)
+            let inside = spaces_inside(page, cells)
+            join_columns(page, all, left, mut cells, c, mut inside)
+            // the spaces inside are the same, in some order
+            let other = spaces_inside(page, line_cells(page, all, left))
+            inside.sort_by { a, b => total_cmp(a, b) }
+            other.sort_by { a, b => total_cmp(a, b) }
+            assert inside == other
             assert cells_as_lists(cells) == cells_as_lists(line_cells(page, all, left))
         }
     }
@@ -276,6 +282,22 @@ test "two columns joined are as if the space between them had not been found" {
     let whole = cells_as_lists(cells)
     cells.keep_rows(1, 3)
     assert cells_as_lists(cells) == whole.slice(3, 9)
+}
+
+test "a word stands behind the spaces that end left of it and start left of its end" {
+    let page = number_pages([pieces_line(100.0, [("a", 10.0), ("b", 50.0), ("c", 90.0), ("d", 130.0)])], 612.0)[0].clone()
+    // one whose end is left of its start, as some fonts have them
+    page.words[2].right = 40.0
+    let lines = word_lines(page, Vec.filled(4, false))
+    let cells = line_cells(page, lines, [(20.0, 45.0), (60.0, 85.0), (100.0, 125.0)])
+    assert cells_as_lists(cells) == [[0], [1, 2], [], [3]] && cells.is_in_order
+    assert cells_as_lists(line_cells(page, lines, [(20.0, 30.0), (30.0, 35.0), (41.0, 45.0)])) == [[0], [], [2], [1, 3]]
+}
+
+test "marks of a list are a sign, or short with a point or bracket at the end" {
+    for text in ["1.", "(iv)", "(a)", "•", "-", "漢字漢字漢.", ")"] { assert is_entry_mark(text) }
+    for text in ["a", "7", "é", "漢", "--", "1234567.", "ab", "漢字漢字漢字."] { assert !is_entry_mark(text) }
+    assert is_entry("1. Name") && is_entry(" 12) Name") && !is_entry("1.") && !is_entry("a. Name") && !is_entry("") && !is_entry("1234. Name")
 }
 
 test "a space too narrow for any table is dropped, a wide one is kept" {
@@ -298,5 +320,5 @@ test "numbers of pages go up, and other numbers need not" {
 }
 
 test "letters that stand alone are counted" {
-    assert lone_letters("a b  cd é 1 -") == 3 && lone_letters("") == 0 && lone_letters("ab") == 0 && lone_letters(" x") == 1
+    assert lone_letters("a b  cd é 1 -") == 3 && lone_letters("") == 0 && lone_letters("ab") == 0 && lone_letters(" x") == 1 && lone_letters("漢 字x é2 é") == 2
 }

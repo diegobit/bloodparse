@@ -21,27 +21,31 @@ priv fn is_sentinel(u: u32) -> bool { u == 0 || u == 0xFFFE || u == 0xFFFF }
 
 priv fn is_space_code(u: u32) -> bool { u == 0x09 || u == 0x0A || u == 0x0D || u == 0x20 }
 
-/// Whether invisible text (render mode 3) is to be left out: only where visible text clearly
-/// makes up most of the page. Else it is what a scan's text recognition found, or half the text.
-priv fn skips_invisible(chars: [RawChar]) -> bool {
-    let visible: u64 = 0
-    let invisible: u64 = 0
-    for c in chars {
-        if is_sentinel(c.unicode) || c.is_generated() || is_whitespace(c.unicode) || is_control(c.unicode) { continue }
-        if c.render_mode == 3 { invisible += 1 } else { visible += 1 }
+/// How many of a page's letters are drawn, and how many are invisible (render mode 3).
+@derive(Copy)
+struct SeenLetters { visible: u64 = 0, invisible: u64 = 0 }
+
+/// Pages without invisible text only need to know that, so their letters aren't counted.
+priv fn seen_letters(chars: [RawChar]) -> SeenLetters {
+    let seen = SeenLetters {}
+    if !(chars.any { c => c.render_mode == 3 }) { return seen }
+    for i in 0..chars.len() {
+        let c: view RawChar = chars[i]
+        if is_sentinel(c.unicode) || c.kind == CHAR_GENERATED || is_whitespace(c.unicode) || is_control(c.unicode) { continue }
+        if c.render_mode == 3 { seen.invisible += 1 } else { seen.visible += 1 }
     }
-    visible > 0 && invisible > 0 && invisible.to_f64() / (visible + invisible).to_f64() < 0.3
+    seen
+}
+
+/// Whether the invisible text is to be left out: only where visible text clearly makes up most of the page. Else it is
+/// what a scan's text recognition found, or half the text.
+fn SeenLetters.skips_invisible(s: SeenLetters) -> bool {
+    s.visible > 0 && s.invisible > 0 && s.invisible.to_f64() / (s.visible + s.invisible).to_f64() < 0.3
 }
 
 /// Whether the page's text is what a scan's text recognition found: nearly all of it is invisible.
-priv fn is_scan_text(chars: [RawChar]) -> bool {
-    let (all, invisible) = (0u64, 0u64)
-    for c in chars {
-        if is_sentinel(c.unicode) || c.is_generated() || is_whitespace(c.unicode) || is_control(c.unicode) { continue }
-        all += 1
-        if c.render_mode == 3 { invisible += 1 }
-    }
-    invisible * 10 >= all * 9 && all > 0
+fn SeenLetters.is_scan_text(s: SeenLetters) -> bool {
+    s.invisible > 0 && s.invisible * 10 >= (s.visible + s.invisible) * 9
 }
 
 /// The fonts whose Unicode map is garbage: a tenth or more of at least 20 characters are
@@ -180,19 +184,26 @@ pub fn find_tracking(chars: [RawChar]) -> Tracking {
     t
 }
 
+/// The least gap between the glyphs of a line that is spaced out, per em.
+const MIN_TRACKING: f32 = 0.1
+
 /// The gap between a glyph and the next on its row, with the made-up space between them.
 @derive(Copy)
 priv struct GlyphGap { gap: f32, space: Option<u64>, em: f32 }
 
 priv fn track_line(chars: [RawChar], start: u64, end: u64, mut t: Tracking) {
     let gaps: Vec<GlyphGap> = []
+    // The gaps without a space, and those of them that are too small for a line that is spaced out. In most lines that is
+    // more than half, so the middle one, which counts below, is too small as well: then nothing is to be done. None of
+    // them is NaN.
+    let (all, close) = (0u64, 0u64)
     let last: Option<RectF> = .None
     let pending: Option<u64> = .None
     let drawn_space = false
     for k in start..end {
-        let c = chars[k]
+        let c: view RawChar = chars[k]
         if is_whitespace(c.unicode) {
-            if c.is_generated() { pending = .Some(k) } else { drawn_space = true }
+            if c.kind == CHAR_GENERATED { pending = .Some(k) } else { drawn_space = true }
             continue
         }
         let b = c.loose
@@ -201,7 +212,14 @@ priv fn track_line(chars: [RawChar], start: u64, end: u64, mut t: Tracking) {
             let em = p.tall().max(h)
             let same_row = ((p.top + p.bottom) / 2.0 - (b.top + b.bottom) / 2.0).abs() < 0.3 * em
             if same_row && b.left >= p.left && !drawn_space && h > 0.0 {
-                gaps.push(GlyphGap { gap: b.left - p.right, space: pending, em })
+                let gap = b.left - p.right
+                if pending.is_none() && gap.is_finite() {
+                    all += 1
+                    if gap / em < MIN_TRACKING { close += 1 }
+                    // there can't be more gaps than characters
+                    if close > (end - start) / 2 { return }
+                }
+                gaps.push(GlyphGap { gap, space: pending, em })
             } else if !same_row || b.left < p.left {
                 gaps.push(GlyphGap { gap: std.f32.INFINITY, space: .None, em: 0.0 })
             }
@@ -210,6 +228,7 @@ priv fn track_line(chars: [RawChar], start: u64, end: u64, mut t: Tracking) {
         pending = .None
         drawn_space = false
     }
+    if all >= 3 && close > all / 2 { return }
     let tight: Vec<f32> = []
     let spaced: Vec<f32> = []
     for g in gaps {
@@ -221,7 +240,7 @@ priv fn track_line(chars: [RawChar], start: u64, end: u64, mut t: Tracking) {
     if tight.len() < 3 { return }
     tight.sort_by { a, b => total_cmp(a, b) }
     let tracking = tight[tight.len() / 2]
-    if tracking < 0.1 { return }
+    if tracking < MIN_TRACKING { return }
     for g in gaps {
         if g.space is .Some(k) && g.gap.is_finite() && g.gap / g.em <= tracking + 0.12 { let _ = t.dropped.insert(k) }
     }

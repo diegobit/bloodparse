@@ -53,6 +53,7 @@ priv fn is_value_word(text: str) -> bool {
 
 /// Whether a word is a date as "23-Jan-07".
 priv fn is_short_date(cs: Vec<u32>) -> bool {
+    if cs.len() < 8 || (cs.count { c => c == '-' }) != 2 { return false }
     let parts: Vec<Vec<u32>> = [[]]
     for c in cs { if c == '-' { parts.push([]) } else { parts[parts.len() - 1].push(c) } }
     parts.len() == 3 && parts[1].len() == 3 && (parts[1].all { c => is_alphabetic(c) }) && !parts[0].is_empty() && parts[0].len() <= 2
@@ -61,10 +62,15 @@ priv fn is_short_date(cs: Vec<u32>) -> bool {
 
 /// Whether a word is a number as "2.9.1" that sections have, and no "6.301.974" or "24.12.2025".
 priv fn is_section_number(cs: Vec<u32>) -> bool {
-    if !(cs.all { c => is_ascii_digit(c) || c == '.' }) { return false }
-    let parts: Vec<u64> = [0]
-    for c in cs { if c == '.' { parts.push(0) } else { parts[parts.len() - 1] += 1 } }
-    parts.len() > 2 && parts[parts.len() - 1] < 3
+    // the points, and the digits behind the last
+    let (points, digits) = (0u64, 0u64)
+    for c in cs {
+        if c == '.' {
+            points += 1
+            digits = 0
+        } else if is_ascii_digit(c) { digits += 1 } else { return false }
+    }
+    points > 1 && digits < 3
 }
 
 /// Whether a value is a year or the years from one to another, as headers have them.
@@ -148,7 +154,9 @@ pub fn page_words(lines: Vec<ProjectedLine>, width: f32) -> Vec<PageWord> { sett
 
 /// The words of all lines but what is set sideways, each looked at on its own. `settled_words` makes a page's words of them.
 pub fn words_by_line(lines: Vec<ProjectedLine>) -> Vec<PageWord> {
-    let words: Vec<PageWord> = []
+    let count: u64 = 0
+    for l in lines { for it in l.spans { count += it.words.len() } }
+    let words: Vec<PageWord> = Vec.with_capacity(count)
     for i in 0..lines.len() {
         // the turned name of a group of rows may stand on the line of one of them
         let is_turned = is_rotated_line(lines[i])
@@ -185,7 +193,7 @@ pub fn words_by_line(lines: Vec<ProjectedLine>) -> Vec<PageWord> {
 
 /// The words of the lines `kept`, which are numbered from 0 on then.
 pub fn words_of_lines(words: Vec<PageWord>, kept: Vec<u64>) -> Vec<PageWord> {
-    let out: Vec<PageWord> = []
+    let out: Vec<PageWord> = Vec.with_capacity(words.len())
     let k: u64 = 0
     for w in words {
         while k < kept.len() && kept[k] < w.line { k += 1 }
@@ -354,7 +362,7 @@ priv fn may_have_one_width(words: Vec<PageWord>) -> bool {
     long >= 5
 }
 
-priv fn character_width(w: PageWord) -> f32 { (w.right - w.x) / text_size(w.text).chars.to_f32() }
+priv fn character_width(w: PageWord) -> f32 { (w.right - w.x) / w.text.char_count().to_f32() }
 
 /// The width of a character on a page in a typewriter's font, where all are as wide.
 priv fn one_width(words: Vec<PageWord>) -> Option<f32> {
@@ -384,6 +392,8 @@ priv fn is_flat_leader(w: PageWord) -> bool { w.bottom - w.top < FLAT_PT && w.te
 priv fn is_drawn_line(text: str) -> bool { has_only_strokes(text) && to_chars(text).len() > 3 }
 
 priv fn has_only_strokes(text: str) -> bool {
+    // most words start so
+    if !text.is_empty() && is_ascii_letter(text.byte(0).to_u32()) { return false }
     for c in text.chars() {
         let u: u32 = c
         if !(u == '-' || u == '=' || u == '_' || u == 0x2014) { return false }
@@ -420,12 +430,22 @@ priv fn page_rows(words: Vec<PageWord>, order: Vec<u64>) -> Vec<Vec<PagePiece>> 
         }
         if from < at.len() {
             let own = at[from..std.num.min(k, at.len())].to_vec()
-            own.sort_by { a, b => total_cmp(words[a].x, words[b].x) }
+            sort_from_left(mut own, words)
             rows.push(pieces_of_row(words, own))
         }
         from = k
     }
     rows
+}
+
+/// Sorts words by where they start. Most come so already.
+priv fn sort_from_left(mut own: Vec<u64>, words: Vec<PageWord>) {
+    for k in 1..own.len() {
+        if total_key(words[own[k - 1]].x) > total_key(words[own[k]].x) {
+            own.sort_by { a, b => total_cmp(words[a].x, words[b].x) }
+            return
+        }
+    }
 }
 
 /// Whether text of a row runs across `x`.
@@ -503,13 +523,13 @@ priv fn pieces_of_row(words: Vec<PageWord>, row: Vec<u64>) -> Vec<PagePiece> {
             continue
         }
         let is_value = w.is_value
-        if is_value && is_only_dashes(to_chars(w.text)) && k + 1 < row.len() && words[row[k + 1]].x - w.right < 2.0 * em { is_value = false }
+        if is_value && !has_digit(w.text) && is_only_dashes(to_chars(w.text)) && k + 1 < row.len() && words[row[k + 1]].x - w.right < 2.0 * em { is_value = false }
         if !out.is_empty() {
             let e = out.len() - 1
             let gap = w.x - out[e].right
             let closes = w.text == "%" || w.text == ")" || w.text == ")%" || w.text == "%)"
             // "30.2 (3.2)", "2.05 ± 0.5" and "24 ab" are one value
-            let spread = out[e].is_value && gap < w.space && ((is_value && (w.text.starts_with("(") || out[e].text.ends_with("±") || out[e].text.ends_with("+/-"))) || w.text == "±" || w.text == "+/-" || is_mark_word(to_chars(w.text)) || is_time_unit(w.text))
+            let spread = out[e].is_value && gap < w.space && ((is_value && (w.text.starts_with("(") || out[e].text.ends_with("±") || out[e].text.ends_with("+/-"))) || w.text == "±" || w.text == "+/-" || (w.text.len() <= 3 && is_mark_word(to_chars(w.text))) || is_time_unit(w.text))
             // "1111 0000" and "9 .0%" too, from one piece of text
             let before: view PageWord = words[row[k - 1]]
             let grouped = is_value && out[e].is_value && gap < 0.32 * em && before.line == w.line && before.span == w.span && !w.text.contains("$")
@@ -1297,10 +1317,13 @@ priv struct OldTable {
     left: u64
 }
 
+/// Whether a text has more than six words, which with the spaces between them take 13 bytes.
+priv fn has_many_words(text: str) -> bool { text.len() > 12 && words_of(text).len() > 6 }
+
 priv fn old_cells(block: Block) -> Vec<Vec<OldCell>> {
     match block {
-        .Table { header, rows } => table_rows(header.clone(), rows.clone()).map { row => row.map { c => OldCell { size: if is_blank(c.text) { 0 } else { c.text.len() }, columns: 1, items: c.text_item_indices.clone(), bare: without_tags(c.text).len(), is_lone: is_lone_value(c.text), is_long: words_of(c.text).len() > 6 } } }
-        .MergedTable { rows, .. } => rows.map { row => row.map { c => OldCell { size: if is_blank(c.text) { 0 } else { c.text.len() }, columns: c.colspan.to_u64(), items: c.text_item_indices.clone(), bare: without_tags(c.text).len(), is_lone: is_lone_value(c.text), is_long: words_of(c.text).len() > 6 } } }
+        .Table { header, rows } => table_rows(header.clone(), rows.clone()).map { row => row.map { c => OldCell { size: if is_blank(c.text) { 0 } else { c.text.len() }, columns: 1, items: c.text_item_indices.clone(), bare: without_tags(c.text).len(), is_lone: is_lone_value(c.text), is_long: has_many_words(c.text) } } }
+        .MergedTable { rows, .. } => rows.map { row => row.map { c => OldCell { size: if is_blank(c.text) { 0 } else { c.text.len() }, columns: c.colspan.to_u64(), items: c.text_item_indices.clone(), bare: without_tags(c.text).len(), is_lone: is_lone_value(c.text), is_long: has_many_words(c.text) } } }
         _ => []
     }
 }
@@ -1366,10 +1389,15 @@ priv fn old_table(block: Block, owners: Map<u64, Vec<u64>>) -> OldTable {
 
 priv fn lone_count(t: NumberTable) -> u64 {
     let n: u64 = 0
-    for row in old_cells(t.block.block) { n += (row.count { c => c.is_lone }) }
+    match t.block.block {
+        .Table { rows, .. } => { for row in rows { n += (row.count { c => is_lone_value(c.text) }) } }
+        .MergedTable { rows, .. } => { for row in rows { n += (row.count { c => is_lone_value(c.text) }) } }
+        _ => {}
+    }
     // a year below the name of its group is in one cell with it, before the headings are read anew; one of a date is no number
     if t.block.block is .Table { header: .Some(h), .. } {
         for c in h {
+            if is_lone_value(c.text) { n += 1 }
             let own = words_of(c.text)
             if own.len() > 1 && is_year_word(own[own.len() - 1]) && !(own[..own.len() - 1].any { w => to_chars(w).any { x => is_ascii_digit(x) } }) { n += 1 }
         }
@@ -1487,6 +1515,8 @@ priv fn filled_share(rows: Vec<Vec<Cell>>) -> f32 {
 }
 
 priv fn is_lone_value(text: str) -> bool {
+    // such a word is only "N/A" or the like, and marks don't start with a letter
+    if !text.is_empty() && is_ascii_letter(text.byte(0).to_u32()) && text.byte(0) != 'N' && text.byte(0) != 'n' { return false }
     // the old tables have marks around some text
     let plain = if text.contains("<u>") || text.contains("*") || text.contains("~~") { text.replace("<u>", "").replace("</u>", "").replace("*", "").replace("~~", "") } else { text }
     let words = words_of(plain).filter { w => w != "$" && w != "%" }

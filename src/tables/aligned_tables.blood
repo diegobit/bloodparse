@@ -17,7 +17,7 @@ priv fn word_lines(page: NumberPage, gone: Vec<bool>) -> Vec<WordLine> {
         let own: Vec<u64> = []
         for p in row { for w in p.words { if !gone[w] { own.push(w) } } }
         if own.is_empty() { continue }
-        own.sort_by { a, b => total_cmp(page.words[a].x, page.words[b].x) }
+        sort_from_left(mut own, page.words)
         let (top, bottom) = (std.f32.INFINITY, 0f32)
         for w in own {
             top = top.min(page.words[w].top)
@@ -127,56 +127,79 @@ fn LineCells.keep_rows(mut t: LineCells, from: u64, to: u64) {
 }
 
 priv fn line_cells(page: NumberPage, lines: [WordLine], spaces: Vec<(f32, f32)>) -> LineCells {
-    let out = LineCells { words: [], ends: [], columns: spaces.len() + 1, is_in_order: true }
+    let count: u64 = 0
+    for line in lines { count += line.words.len() }
+    let columns = spaces.len() + 1
+    let out = LineCells { words: Vec.with_capacity(count), ends: Vec.with_capacity(lines.len() * columns), columns, is_in_order: true }
     let column_of: Vec<u64> = []
     for line in lines {
         column_of.clear()
         let is_in_order = true
-        for w in line.words {
-            let (x, right) = (page.words[w].x + 0.1, page.words[w].right)
-            let c: u64 = 0
-            for s in spaces {
-                // those further right are no nearer
-                if !(s.1 <= x) { break }
-                if s.0 + 0.1 < right { c += 1 }
-            }
-            if !column_of.is_empty() && column_of[column_of.len() - 1] > c { is_in_order = false }
+        // how many spaces end left of the word: mostly as many as for the word before, or one more
+        let left: u64 = 0
+        let last: u64 = 0
+        for i in line.words {
+            let w: view PageWord = page.words[i]
+            let x = w.x + 0.1
+            while left < spaces.len() && spaces[left].1 <= x { left += 1 }
+            while left > 0 && !(spaces[left - 1].1 <= x) { left -= 1 }
+            let c = left
+            // the last of them starts furthest right
+            while c > 0 && !(spaces[c - 1].0 + 0.1 < w.right) { c -= 1 }
+            if c < last { is_in_order = false }
+            last = c
             column_of.push(c)
         }
-        let k: u64 = 0
-        for c in 0..out.columns {
-            if is_in_order {
-                while k < column_of.len() && column_of[k] == c {
-                    out.words.push(line.words[k])
-                    k += 1
+        if is_in_order {
+            let from = out.words.len()
+            let c: u64 = 0
+            for k in 0..column_of.len() {
+                while c < column_of[k] {
+                    out.ends.push(from + k)
+                    c += 1
                 }
-            } else { for i in 0..column_of.len() { if column_of[i] == c { out.words.push(line.words[i]) } } }
+            }
+            out.words.append_copy(line.words)
+            for _ in c..columns { out.ends.push(out.words.len()) }
+            continue
+        }
+        out.is_in_order = false
+        for c in 0..columns {
+            for i in 0..column_of.len() { if column_of[i] == c { out.words.push(line.words[i]) } }
             out.ends.push(out.words.len())
         }
-        if !is_in_order { out.is_in_order = false }
     }
     out
 }
 
-/// Makes column `c` and the next one, whose cells are `cells`, one: `spaces` no longer has the space between them.
-priv fn join_columns(page: NumberPage, lines: [WordLine], spaces: Vec<(f32, f32)>, mut cells: LineCells, c: u64) {
+/// Makes column `c` and the next one, whose cells are `cells`, one: `spaces` no longer has the space between them. That is then one of
+/// the spaces inside the cells, `inside`, which may stand in any order.
+priv fn join_columns(page: NumberPage, lines: [WordLine], spaces: Vec<(f32, f32)>, mut cells: LineCells, c: u64, mut inside: Vec<f32>) {
     if !cells.is_in_order {
         cells = line_cells(page, lines, spaces)
+        inside = spaces_inside(page, cells)
         return
     }
-    cells.ends = Vec.from_fn(cells.ends.len()) { k => k }.filter { k => k % cells.columns != c }.map { k => cells.ends[k] }
+    let ends: Vec<u64> = Vec.with_capacity(cells.ends.len())
+    for r in 0..cells.rows() {
+        if cells.has(r, c) && cells.has(r, c + 1) { inside.push(cells.space_after(page.words, r, c)) }
+        for k in 0..cells.columns { if k != c { ends.push(cells.ends[r * cells.columns + k]) } }
+    }
+    cells.ends = ends
     cells.columns -= 1
 }
 
 /// Whether a text only marks an entry of a list, as "1.", "(a)" or a bullet do.
 priv fn is_entry_mark(text: str) -> bool {
-    let cs = to_chars(text)
-    if cs.len() == 1 && !is_alphabetic(cs[0]) && !is_ascii_digit(cs[0]) { return true }
-    cs.len() <= 6 && (cs[cs.len() - 1] == '.' || cs[cs.len() - 1] == ')')
+    if text.ends_with(".") || text.ends_with(")") { return text.char_count() <= 6 }
+    // a character has four bytes at most
+    if text.len() > 4 || text.char_count() != 1 { return false }
+    !is_alphabetic(first_char(text)) && !is_ascii_digit(first_char(text))
 }
 
 /// Whether a text starts as an entry of a list does, with "1." or "12)".
 priv fn is_entry(text: str) -> bool {
+    if !is_ascii_digit(first_char(trim_front(text))) { return false }
     let words = words_of(text)
     if words.len() < 2 { return false }
     let cs = to_chars(words[0])
@@ -207,7 +230,7 @@ priv fn spaces_inside(page: NumberPage, cells: LineCells) -> Vec<f32> {
 /// it runs down through a text by chance.
 priv fn is_word_space(page: NumberPage, cells: LineCells, c: u64, inside: Vec<f32>) -> bool {
     if inside.is_empty() { return false }
-    let between: Vec<f32> = []
+    let between: Vec<f32> = Vec.with_capacity(cells.rows())
     for r in 0..cells.rows() { if cells.has(r, c) && cells.has(r, c + 1) { between.push(cells.space_after(page.words, r, c)) } }
     if between.is_empty() { return false }
     is_below_middle(middle_space(between), inside)
@@ -216,12 +239,16 @@ priv fn is_word_space(page: NumberPage, cells: LineCells, c: u64, inside: Vec<f3
 /// Whether `space` is below 1.7 times the middle one of `all`. To count those it isn't below for takes no sorting.
 priv fn is_below_middle(space: f32, all: Vec<f32>) -> bool {
     let over: u64 = 0
+    let half = all.len() / 2
     for a in all {
+        if space < 1.7 * a { continue }
         // these have no place among the others
         if a.is_nan() { return space < 1.7 * middle_space(all) }
-        if !(space < 1.7 * a) { over += 1 }
+        over += 1
+        // so the middle one is among them, whatever the rest are
+        if over > half { return false }
     }
-    over <= all.len() / 2
+    true
 }
 
 /// Whether a line of six words or more has no wider spaces between the columns than between its words.
@@ -238,11 +265,7 @@ priv fn is_line_of_text(page: NumberPage, cells: LineCells, r: u64) -> bool {
     is_below_middle(widest, gaps)
 }
 
-priv fn middle_space(all: Vec<f32>) -> f32 {
-    let s = all.clone()
-    s.sort_by { a, b => total_cmp(a, b) }
-    s[s.len() / 2]
-}
+priv fn middle_space(all: Vec<f32>) -> f32 { value_at(all, all.len() / 2) }
 
 /// Whether the texts of a column start, end or have their middle below each other.
 priv fn is_aligned(page: NumberPage, cells: LineCells, c: u64) -> bool {
@@ -340,6 +363,8 @@ priv fn has_page_numbers(rows: Vec<Vec<Cell>>, column: u64) -> bool {
 /// Whether a table is a list of contents: names, and the numbers of their pages.
 pub fn is_contents_list(t: NumberTable) -> bool {
     let .Table { header, rows } = t.block.block else { return false }
+    // most tables have more columns, which takes no copy to tell
+    if rows.any({ row => row.len() != 2 }) { return false }
     let all = table_rows(header.clone(), rows.clone())
     if all.len() < 6 || all[0].len() != 2 || (all.any { row => row.len() != 2 }) || !has_page_numbers(all, 1) { return false }
     let words: u64 = 0
@@ -380,15 +405,18 @@ pub fn joins_page_numbers(t: NumberTable, blocks: Vec<PositionedBlock>) -> bool 
 priv fn lone_letters(text: str) -> u64 {
     let (n, chars) = (0u64, 0u64)
     let is_letter = false
-    for c in text.chars() {
-        if c == ' ' {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // the other bytes of a character start with the bits 10
+        if b & 0xC0 == 0x80 { continue }
+        if b == ' ' {
             if is_letter { n += 1 }
             is_letter = false
             chars = 0
             continue
         }
         chars += 1
-        is_letter = chars == 1 && is_alphabetic(c)
+        is_letter = chars == 1 && is_alphabetic(if b < 0x80 { b.to_u32() } else { first_char(text[i..]) })
     }
     if is_letter { n + 1 } else { n }
 }
@@ -503,6 +531,7 @@ pub fn has_cut_lines(t: NumberTable) -> bool {
 priv fn is_reference_list(texts: Vec<str>) -> bool {
     let numbers: Vec<u64> = []
     for t in texts {
+        if !trim_front(t).starts_with("[") { continue }
         let cs = to_chars(trim_both(t))
         if cs.len() < 3 || cs[0] != '[' { continue }
         let n: u64 = 0
@@ -641,6 +670,8 @@ priv fn ends_in_signs(page: NumberPage, cells: LineCells, c: u64) -> bool {
 
 /// Whether a text has nothing but signs of currency.
 priv fn is_currency_text(text: str) -> bool {
+    // most words start so
+    if !text.is_empty() && is_ascii_letter(text.byte(0).to_u32()) { return false }
     for c in text.chars() { if !is_currency_sign(c) { return false } }
     true
 }
@@ -670,8 +701,8 @@ priv fn starts_as_sentence(page: NumberPage, cells: LineCells, r: u64) -> bool {
     first.len() > 2 && starts_lowercase(page.words[first[0]].text)
 }
 
-/// The table that lines `run` make, if they look like one.
-priv fn build_aligned_table(page: NumberPage, sizes: Vec<TextSize>, all: Vec<WordLine>, run: AlignedRun, may_have_text: bool) -> Option<NumberTable> {
+/// The table that lines `run` make, if they look like one. `has_signs` says whether the page has signs of currency on their own.
+priv fn build_aligned_table(page: NumberPage, sizes: Vec<TextSize>, has_signs: bool, all: Vec<WordLine>, run: AlignedRun, may_have_text: bool) -> Option<NumberTable> {
     let (from, to) = (run.from, run.to)
     let spaces = run.spaces.clone()
     let cells = line_cells(page, all.view_of()[from..to], spaces)
@@ -686,15 +717,12 @@ priv fn build_aligned_table(page: NumberPage, sizes: Vec<TextSize>, all: Vec<Wor
             own += 1
             if words.len() == 1 && is_entry_mark(page.words[words[0]].text) { marks += 1 }
         }
-        if marks * 10 < own * 7 && !ends_in_signs(page, cells, c) && !is_word_space(page, cells, c, inside) {
+        if marks * 10 < own * 7 && !(has_signs && ends_in_signs(page, cells, c)) && !is_word_space(page, cells, c, inside) {
             c += 1
             continue
         }
-        let kept = spaces[..c].to_vec()
-        for s in spaces[c + 1..] { kept.push(s) }
-        spaces = kept
-        join_columns(page, all.view_of()[from..to], spaces, mut cells, c)
-        inside = spaces_inside(page, cells)
+        let _ = spaces.try_remove(c)
+        join_columns(page, all.view_of()[from..to], spaces, mut cells, c, mut inside)
     }
     if spaces.is_empty() { return .None }
     // the lines of the table among `cells`
@@ -783,6 +811,7 @@ pub fn find_aligned_tables(page: NumberPage, gone: Vec<bool>, may_have_text: boo
     let looks: u64 = 0
     // needed for few pages
     let sizes: Vec<TextSize> = []
+    let has_signs = false
     let i: u64 = 0
     while i + 2 < lines.len() && looks < MOST_LOOKS {
         let own: view Vec<u64> = lines[i].words
@@ -797,12 +826,17 @@ pub fn find_aligned_tables(page: NumberPage, gone: Vec<bool>, may_have_text: boo
         if is_wide {
             let (run, seen) = aligned_run(page, lines, i)
             looks += seen
-            if sizes.is_empty() { sizes = page.words.map { w => text_size(w.text) } }
-            if run is .Some(found) && found.to - i >= 3 && build_aligned_table(page, sizes, lines, found, may_have_text) is .Some(t) {
-                // nor is any part of a text in columns a table
-                if !has_cut_lines(t) { out.push(t) }
-                i = found.to
-                continue
+            if run is .Some(found) && found.to - i >= 3 {
+                if sizes.is_empty() {
+                    sizes = page.words.map { w => text_size(w.text) }
+                    has_signs = page.words.any { w => is_currency_text(w.text) }
+                }
+                if build_aligned_table(page, sizes, has_signs, lines, found, may_have_text) is .Some(t) {
+                    // nor is any part of a text in columns a table
+                    if !has_cut_lines(t) { out.push(t) }
+                    i = found.to
+                    continue
+                }
             }
         }
         i += 1
