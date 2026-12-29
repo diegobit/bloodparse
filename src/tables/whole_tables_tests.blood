@@ -1,0 +1,296 @@
+/// Tests of our own, for tables of text that are read again as a whole. Characters are 5 points wide here.
+namespace bloodparse;
+
+/// A page being made: its lines with the height of each, their pieces, and the blocks that were found.
+priv struct WholeCase { ys: Vec<f32> = [], lines: Vec<Vec<(str, f32)>> = [], blocks: Vec<PositionedBlock> = [], items: Vec<TextItem> = [], y: f32 = 88.0 }
+
+/// Adds a line `gap` points below the one before.
+priv fn WholeCase.line(mut p: WholeCase, gap: f32, pieces: [(str, f32)]) {
+    p.y += gap
+    p.ys.push(p.y)
+    p.lines.push(pieces.to_vec())
+}
+
+/// Adds the lines `from` to before `to` as a table with a row for each line and columns at `xs`.
+priv fn WholeCase.table(mut p: WholeCase, from: u64, to: u64, xs: [f32]) {
+    let rows: Vec<Vec<Cell>> = []
+    let used: Vec<u64> = []
+    let right = 0.0f32
+    for l in from..to {
+        let row = Vec.from_fn(xs.len()) { _ => Cell {} }
+        for i in 0..p.lines[l].len() {
+            let (text, x) = p.lines[l][i].clone()
+            right = right.max(x + text.char_count().to_f32() * 5.0)
+            let item = p.ys[l].to_u64() * 10 + i
+            append_cell(mut row[(xs.to_vec().filter { s => s <= x + 1.0 }).len() - 1], Cell { text, text_item_indices: [item] })
+            used.push(item)
+        }
+        rows.push(row)
+    }
+    p.blocks.push(PositionedBlock { block: table_of(rows, true), bbox: .Some(Rect { x: xs[0], y: p.ys[from], width: right - xs[0], height: p.ys[to - 1] + 10.0 - p.ys[from] }), text_item_indices: used })
+}
+
+/// Adds the lines `from` to before `to` as a text.
+priv fn WholeCase.text(mut p: WholeCase, from: u64, to: u64) {
+    let said: Vec<str> = []
+    let used: Vec<u64> = []
+    for l in from..to { for i in 0..p.lines[l].len() {
+        said.push(p.lines[l][i].0.clone())
+        used.push(p.ys[l].to_u64() * 10 + i)
+    } }
+    p.blocks.push(PositionedBlock { block: .Paragraph { text: std.text.join(said, " "), bold: false, italic: false }, bbox: .Some(Rect { x: 72.0, y: p.ys[from], width: 450.0, height: p.ys[to - 1] + 10.0 - p.ys[from] }), text_item_indices: used })
+}
+
+/// The blocks after the tables were read again: the rows of a table as "a | b", any other as its text.
+priv fn WholeCase.read(p: WholeCase, graphics: Vec<GraphicPrimitive>) -> Vec<Vec<str>> {
+    let page = page_of(Vec.from_fn(p.lines.len()) { l => pieces_line(p.ys[l], p.lines[l]) })
+    page.graphics = graphics.clone()
+    page.text_items = p.items.clone()
+    let words = page_words(page.projected_lines, 612.0)
+    read_tables_whole(p.blocks.clone(), page, words).map { b =>
+        match b.block {
+            .Paragraph { text, .. } => [text.clone()].to_vec()
+            _ => (plain_rows(b.block) ?? []).map { row => std.text.join(row_of_texts(row), " | ") }
+        }
+    }
+}
+
+/// Terms with what they mean, in cells of several lines.
+priv fn terms_page() -> WholeCase {
+    let p = WholeCase {}
+    p.line(12.0, [("Aircraft", 72.0), ("means each of the aircraft that the buyer has listed in the first", 200.0)])
+    p.line(12.0, [("exhibit, with its engines and with all parts installed on it", 200.0)])
+    p.line(16.0, [("Excusable", 72.0), ("has the meaning that the fourth clause of this agreement gives it", 200.0)])
+    p.line(12.0, [("delay", 72.0), ("and no other, also where it is written without a capital letter", 200.0)])
+    p.line(16.0, [("Item", 72.0), ("means a spare part, a main element or any part of the stock that", 200.0)])
+    p.line(12.0, [("the seller keeps ready for the buyer under this agreement", 200.0)])
+    p
+}
+
+priv fn terms_rows() -> Vec<str> {
+    [
+        "Aircraft | means each of the aircraft that the buyer has listed in the first exhibit, with its engines and with all parts installed on it"
+        "Excusable delay | has the meaning that the fourth clause of this agreement gives it and no other, also where it is written without a capital letter"
+        "Item | means a spare part, a main element or any part of the stock that the seller keeps ready for the buyer under this agreement"
+    ].to_vec()
+}
+
+test "pieces of a table and the texts between them are one table" {
+    let p = terms_page()
+    p.table(0, 1, [72.0, 200.0])
+    p.text(1, 2)
+    p.table(2, 5, [72.0, 200.0])
+    p.text(5, 6)
+    assert p.read([]) == [terms_rows()]
+}
+
+test "rows that are lines of one cell are joined, and rows that were joined are parted" {
+    let p = terms_page()
+    p.table(0, 6, [72.0, 200.0])
+    assert p.read([]) == [terms_rows()]
+    let joined = terms_page()
+    joined.table(0, 6, [72.0, 200.0])
+    let .Table { header, rows } = joined.blocks[0].block.clone() else { return }
+    let all = table_rows(header, rows)
+    for r in 1..all.len() { for c in 0..2 { append_cell(mut all[0][c], all[r][c].clone()) } }
+    joined.blocks[0].block = table_of([all[0].clone()].to_vec(), true)
+    assert joined.read([]) == [terms_rows()]
+}
+
+test "a table that is right already stays" {
+    let p = WholeCase {}
+    p.line(12.0, [("Name", 72.0), ("Office", 200.0), ("Town", 340.0)])
+    p.line(14.0, [("Jo Smith", 72.0), ("President", 200.0), ("Portland", 340.0)])
+    p.line(14.0, [("Al Jones", 72.0), ("Director", 200.0), ("San Mateo", 340.0)])
+    p.line(14.0, [("Bo Lee", 72.0), ("Clerk", 200.0), ("Salem", 340.0)])
+    p.table(0, 4, [72.0, 200.0, 340.0])
+    assert p.read([]) == [["Name | Office | Town", "Jo Smith | President | Portland", "Al Jones | Director | San Mateo", "Bo Lee | Clerk | Salem"]]
+}
+
+test "each numbered text is a row, and a page's number is none" {
+    let p = WholeCase {}
+    p.line(12.0, [("(i)", 72.0), ("becomes insolvent;", 110.0)])
+    p.line(20.0, [("(ii)", 72.0), ("sells the greater part of its business to a third party that competes with", 110.0)])
+    p.line(12.0, [("the buyer in any market named in the second exhibit;", 110.0)])
+    p.line(20.0, [("(iii)", 72.0), ("fails to pay an amount that is due for more than thirty days after it has", 110.0)])
+    p.line(12.0, [("been told so in writing; or", 110.0)])
+    p.line(20.0, [("(iv)", 72.0), ("stops its work.", 110.0)])
+    p.line(560.0, [("-65-", 110.0)])
+    p.text(0, 1)
+    p.table(1, 2, [72.0, 110.0])
+    p.text(2, 3)
+    p.table(3, 4, [72.0, 110.0])
+    p.text(4, 6)
+    p.text(6, 7)
+    assert p.read([]) == [[
+        "(i) | becomes insolvent;"
+        "(ii) | sells the greater part of its business to a third party that competes with the buyer in any market named in the second exhibit;"
+        "(iii) | fails to pay an amount that is due for more than thirty days after it has been told so in writing; or"
+        "(iv) | stops its work."
+    ], ["-65-"]]
+}
+
+test "links and codes below each other are rows, however close they stand" {
+    let p = WholeCase {}
+    let names = ["Quora", "Covid questions", "Food prices", "Argument pairs", "Facts", "News"]
+    for n in 0..names.len() { p.line(11.0, [(names[n].clone(), 72.0), ("https://example.org/data/${n}", 200.0)]) }
+    p.table(0, 6, [72.0, 200.0])
+    let rows = p.read([])[0]
+    assert rows.len() == 6
+    assert rows[1] == "Covid questions | https://example.org/data/1"
+    let codes = WholeCase {}
+    for n in 0..8 { codes.line(11.0, [("wav2vec-base-${n}0h", 72.0), ("s2t-small-${n}0h-asr", 220.0)]) }
+    codes.table(0, 8, [72.0, 220.0])
+    assert codes.read([])[0].len() == 8
+}
+
+test "tables of numbers, and those with a line between all rows, are left alone" {
+    let p = WholeCase {}
+    p.line(12.0, [("Rent", 72.0), ("1,200", 200.0), ("1,250", 300.0)])
+    p.line(12.0, [("Repairs", 72.0), ("3,100", 200.0), ("4,150", 300.0)])
+    p.line(12.0, [("Heating", 72.0), ("8,200", 200.0), ("8,450", 300.0)])
+    p.table(0, 2, [72.0, 200.0, 300.0])
+    p.table(2, 3, [72.0, 200.0, 300.0])
+    assert p.read([]).len() == 2
+    let ruled = terms_page()
+    ruled.table(0, 6, [72.0, 200.0])
+    let lines: Vec<GraphicPrimitive> = []
+    for y in ruled.ys { lines.push(.Stroke { x1: 70.0, y1: y - 1.0, x2: 530.0, y2: y - 1.0, color: .Some("ff000000"), width: 0.5 }) }
+    assert ruled.read(lines)[0].len() == 6
+}
+
+test "a name of the first row is no part of the row below it, and one over two columns is in both" {
+    let p = WholeCase {}
+    p.line(12.0, [("Clause", 72.0), ("Date", 180.0), ("Title", 250.0)])
+    p.line(12.0, [("FAR 52.202-1", 72.0), ("Jul-04", 180.0), ("Definitions of the words that this part", 250.0)])
+    p.line(12.0, [("uses more than once", 250.0)])
+    p.line(16.0, [("FAR 52.203-3", 72.0), ("Apr-84", 180.0), ("Gratuities", 250.0)])
+    p.line(16.0, [("FAR 52.203-6", 72.0), ("Sep-06", 180.0), ("Limits on sales to the government that a", 250.0)])
+    p.line(12.0, [("supplier may agree to", 250.0)])
+    p.table(0, 6, [72.0, 180.0, 250.0])
+    assert p.read([])[0] == ["Clause | Date | Title", "FAR 52.202-1 | Jul-04 | Definitions of the words that this part uses more than once", "FAR 52.203-3 | Apr-84 | Gratuities", "FAR 52.203-6 | Sep-06 | Limits on sales to the government that a supplier may agree to"]
+}
+
+test "a table keeps its texts that the page's lines don't have" {
+    let p = terms_page()
+    p.table(0, 6, [72.0, 200.0])
+    p.blocks[0].text_item_indices.push(0)
+    p.items = [TextItem { text: "ZX-7" }]
+    assert p.read([])[0].len() == 6
+    p.items = [TextItem { text: "•" }]
+    assert p.read([])[0].len() == 3
+}
+
+test "long texts over the whole table, and the title of a table, are not taken into it" {
+    let words = page_words([pieces_line(100.0, [("Table 5: Where each of the data sets can be found", 72.0)])].to_vec(), 612.0)
+    let page = WholePage { words: words.clone(), own: [], space: 0.5, number_space: 0.4, lines: [], rules: [], down: [], looks: 0 }
+    let wide = PlacedCell { from: 0, to: 1, lines: [Vec.from_fn(words.len()) { w => w }] }
+    let reading = TextReading { rows: [[wide.clone()]], columns: 2, cost: 0.0, lines: 1, gutters: [], words: Vec.from_fn(100) { w => w }, high: 8.0 }
+    assert takes_prose(page, reading, [])
+    // it was in the table before
+    assert !takes_prose(page, reading, [FoundCell { table: 0, row: 0, from: 0, to: 1, text: "Table 5: Where", items: [] }])
+}
+
+test "tables with the same names are tables of their own" {
+    let cells = [FoundCell { table: 0, row: 0, from: 0, to: 0, text: "Method", items: [] }, FoundCell { table: 0, row: 0, from: 1, to: 1, text: "Recall", items: [] }]
+    let other = [FoundCell { table: 1, row: 0, from: 0, to: 0, text: "Method", items: [] }, FoundCell { table: 1, row: 0, from: 1, to: 1, text: "Recall", items: [] }]
+    let all = cells.to_vec()
+    all.append_cloned(other.to_vec())
+    assert have_same_names(all) && !have_same_names(cells.to_vec())
+}
+
+test "a short name with room below it is not joined to the first row" {
+    let p = WholeCase {}
+    for l in [("Index", "Market"), ("design", "member list, supply"), ("", "account plan"), ("vendor", "report on access"), ("supply", "plan of a report"), ("member", ""), ("access", ""), ("control", "index of the system"), ("design", "plan notice support"), ("", "member"), ("", "report service"), ("region", "index and service of"), ("", "office service")] {
+        let pieces: Vec<(str, f32)> = []
+        if !l.0.is_empty() { pieces.push((l.0.clone(), 72.0)) }
+        if !l.1.is_empty() { pieces.push((l.1.clone(), 142.0)) }
+        p.y += 12.0
+        p.ys.push(p.y)
+        p.lines.push(pieces)
+    }
+    p.table(0, 13, [72.0, 142.0])
+    assert p.read([])[0][0] == "Index | Market"
+}
+
+/// The page of a case and how its lines are read as one table.
+priv fn read_as_one(p: WholeCase) -> Option<(WholePage, TextReading)> {
+    let words = page_words(Vec.from_fn(p.lines.len()) { l => pieces_line(p.ys[l], p.lines[l]) }, 612.0)
+    let own = Vec.from_fn(words.len()) { w => w }
+    let (space, number_space) = usual_spaces(words, own)
+    let page = WholePage { words, own, space, number_space, lines: [], rules: [], down: [], looks: 0 }
+    let .Some(r) = read_whole(mut page, RectF { left: 0.0, top: 0.0, right: 612.0, bottom: 792.0 }) else { return .None }
+    .Some((page, r))
+}
+
+test "numbers of paragraphs are no columns, and neither are two columns of a text with a small table" {
+    let p = WholeCase {}
+    p.line(16.0, [("1.1.3", 72.0), ("Report", 110.0), ("1.1.4", 200.0), ("Frequency", 240.0)])
+    p.line(16.0, [("1.1.7", 72.0), ("Start of day", 110.0), ("1.1.8", 200.0), ("Daily", 240.0)])
+    p.line(16.0, [("1.1.11", 72.0), ("Open incidents", 110.0), ("1.1.12", 200.0), ("Monthly", 240.0)])
+    p.line(16.0, [("1.1.15", 72.0), ("Network use", 110.0), ("1.1.16", 200.0), ("Weekly", 240.0)])
+    let .Some((page, r)) = read_as_one(p) else { return assert false }
+    assert r.columns == 4 && parts_numbers(page, r)
+    let t = WholeCase {}
+    for _ in 0..12u64 { t.line(12.0, [("a line of the text on the left of the page", 72.0), ("and one of the text on the right of it", 320.0)]) }
+    t.table(5, 6, [72.0, 320.0])
+    let .Some((two, texts)) = read_as_one(t) else { return assert false }
+    assert is_of_texts(two, texts, found_cells(t.blocks[0].block, 0)) && !parts_numbers(two, texts)
+    t.table(0, 12, [72.0, 320.0])
+    assert !is_of_texts(two, texts, found_cells(t.blocks[1].block, 0))
+}
+
+test "wide spaces between all words are none between columns" {
+    let words = page_words(Vec.from_fn(3) { l => pieces_line(100.0 + l.to_f32() * 12.0, [("Certegy", 72.0), ("Inc.", 115.0), ("of", 143.0), ("Georgia", 161.0)]) }, 612.0)
+    for w in 1..words.len() { if words[w].line == words[w - 1].line { words[w].x = words[w - 1].right + 0.62 * (words[w].bottom - words[w].top) } }
+    assert usual_spaces(words, Vec.from_fn(words.len()) { w => w }).0 > 0.85
+}
+
+test "short names below each other are rows, also where the first column has one name for both" {
+    let p = WholeCase {}
+    p.line(12.0, [("Language", 72.0), ("Label", 130.0), ("Sentence", 200.0)])
+    p.line(13.0, [("English", 72.0), ("Sing", 130.0), ("The scheme makes money through sponsorship and advertising .", 200.0)])
+    p.line(12.0, [("Plur", 130.0), ("Still , there are questions left unanswered .", 200.0)])
+    p.line(13.0, [("Spanish", 72.0), ("Sing", 130.0), ("Eligio no ir tras un tercer periodo en el siguiente ciclo .", 200.0)])
+    p.line(12.0, [("Plur", 130.0), ("Todavia quedan preguntas sin responder .", 200.0)])
+    let .Some((_, r)) = read_as_one(p) else { assert false; return }
+    assert r.rows.len() == 5
+}
+
+test "a name beside several rows stays in each of them" {
+    let p = WholeCase {}
+    p.line(12.0, [("Model", 72.0), ("Attack", 140.0), ("Threat", 260.0)])
+    p.line(16.0, [("Template", 140.0), ("Greybox", 260.0)])
+    p.line(16.0, [("Pro", 72.0), ("Transfer", 140.0), ("Blackbox", 260.0)])
+    p.line(16.0, [("Mutations", 140.0), ("Whitebox", 260.0)])
+    p.table(0, 4, [72.0, 140.0, 260.0])
+    let .Some((page, r)) = read_as_one(p) else { assert false; return }
+    let cells = found_cells(p.blocks[0].block, 0)
+    let pro = cells.find({ c => c.text == "Pro" })
+    let .Some(name) = pro else { assert false; return }
+    assert (with_repeated_names(page, r.clone(), cells).rows.filter { row => row[0].from == 0 }).len() == 2
+    for k in 0..cells.len() { if cells[k].from == 0 && cells[k].row > 0 { cells[k].items = name.items.clone() } }
+    assert (with_repeated_names(page, r, cells).rows.filter { row => row[0].from == 0 }).len() == 4
+}
+
+test "what is a value, a row's number or a page's number" {
+    for text in ["1,204.5", "7.7 Billion", "1.8e+19", "n/a", "x", "FAR 52.203-3", "Jul-04", "https://example.org"] { assert is_cell_value(text) }
+    for text in ["", "Director", "4 lines of a text", "Section"] { assert !is_cell_value(text) }
+    for text in ["(iv)", "3.", "a)", "o", "10.4."] { assert is_row_number(text) }
+    for text in ["(PT)", "Inc.", "By:", "(see", "I"] { assert !is_row_number(text) }
+    for text in ["17", "-65-", "iv", "Page 3"] { assert is_lone_page_number(text) }
+    for text in ["Page 3 of the lease", "mix of 4", "By:"] { assert !is_lone_page_number(text) }
+    assert without_last_dots("Notice and Payment of Claims.......") == "Notice and Payment of Claims"
+}
+
+test "a page that asks for too much work stays as it was" {
+    let p = terms_page()
+    p.table(0, 6, [72.0, 200.0])
+    let words = page_words(Vec.from_fn(6) { l => pieces_line(p.ys[l], p.lines[l]) }, 612.0)
+    let own = Vec.from_fn(words.len()) { w => w }
+    let page = WholePage { words, own, space: 0.6, number_space: 0.5, lines: [], rules: [], down: [], looks: 0 }
+    let box = RectF { left: 0.0, top: 0.0, right: 612.0, bottom: 792.0 }
+    assert read_whole(mut page, box).is_some()
+    page.looks = MOST_WHOLE_LOOKS
+    assert read_whole(mut page, box).is_none()
+}

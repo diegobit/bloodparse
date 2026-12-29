@@ -54,7 +54,11 @@ Pages with fewer than 50 letters in the file. Only bloodparse and LiteParse have
 
   Since then `table_repairs.blood` was added, looking at the same used pages and at 184 pages from other documents. It gives 0.3 more
   on ParseBench and 0.3 on olmOCR-bench on the pages set aside, scored once for it, 0.3 and 0.0 on the used ones, and changes nothing on
-  opendataloader-bench or in the order of any set. The tables on this page don't have that yet.
+  opendataloader-bench or in the order of any set. After it came `whole_tables.blood`, for tables of text, which these sets have few of.
+  On the pages set aside it gives 0.3 more on ParseBench (3 pages better, 1 worse) and 1.1 less on olmOCR-bench (1 page of 76), and
+  0.0, 0.2 and 0.6 more on the used ones of ParseBench, olmOCR-bench and opendataloader-bench. It was kept for what it does to
+  contracts and to pages of web tables: on 46 of those that weren't looked at, the score went from 61.8 to 68.3. The tables on this
+  page don't have these two steps yet.
 
 - **In order it is ahead of pdfblood on olmOCR-bench** (88.6 to 85.3), and about level on the others: 77.9 to 76.4 on ParseBench and
   98.4 to 98.9 on opendataloader-bench. The last two differences may be chance.

@@ -131,6 +131,11 @@ A second round, for Markdown and `--extract-blocks`:
   right beside a table of numbers, a line for each row, become a column of it, or several. Labels and values
   at the top of a form, such as "State: Texas Filing Company:", are lines of text, but not where two parties sign beside each
   other. LiteParse's rules leave all of these as they found them.
+- **Tables of text are read again as a whole** (`whole_tables.blood`), if fewer than four in ten of their cells are numbers. Every way
+  to part the region into rows and columns has a cost, such as for a cell without text, a line of a cell that had room in the line
+  before, or a drawn line within a row. The cheapest one replaces the tables found there if it is clearly better than they are by
+  the same sum. So a table that was cut in pieces is one again, and a cell of several lines is one cell. It stays as found
+  where the new reading would lose text, take in a text beside the table, or part what drawn lines hold together.
 - **Charts** whose axis was read as a table, such as "80% | 60% | 40%" below each other, are written as lines of text.
 - **Links in cells** are written in Markdown, and as `<a>` in tables written as HTML (`cell_links.blood`). LiteParse drops them. In
   the layout blocks, cells are plain text still.

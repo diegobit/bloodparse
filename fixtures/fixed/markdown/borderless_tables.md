@@ -467,12 +467,12 @@ Rate Nameward
 
 -----
 
-|  |  | Q1 | Q1 |  |
+|  | EFETIVO |  | Q1 |  |
 |---|---|---|---|---|
-|  |  | 2023 | 2023 | 2023 |
-| Date | EFETIVO Q1 2.1 | price | income model model unit; | Name |
+|  | Q1 |  | 2023 |  |
+| Date | 2.1 | price | income model model unit; | Name |
 | the | Note. Bold é | city | Small of date city in | - |
-| ENFERMARIA 1. | in | capita 1,240 of per Rate |  |  |
+| ENFERMARIA 1. in capita 1,240 of per Rate |  |  |  |  |
 
 10 Total due
 
@@ -517,9 +517,10 @@ Rate Nameward
 
 SD Mean with price 12
 
-| Ref. model. | Yes |
-|---|---|
-| unit value. | Q1 Description Item Mean Section South value Terms city |
+| Ref. | model. | Yes |
+|---|---|---|
+| unit | value. | Q1 |
+|  |  | Description Item Mean Section South value Terms city |
 
 Terms Hospital Section Item Meancity Year Name Item Amountbaseline NameRef. Ref. Rate Year RevenueAssets:2023 unit, Assets QUARTO
 

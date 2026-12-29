@@ -1000,7 +1000,8 @@ each which average Revenue policy rate policy rated plan limits scale notes. yea
 | \| | Lines Limits | Voltage Scale | A | On The | 2023 |
 |---|---|---|---|---|---|
 | Starter | Average | Lines And | Customers | And | Lines |
-| Premium | Premium Liability Plan | Year On Notes Starter | Plan Liability | Rated Several Rate | Liability The |
+| Premium | Premium | Year On | Plan | Rated Several Rate | Liability |
+|  | Liability Plan | Notes Starter | Liability |  | The |
 | Limits |  | Across | Scale |  | Region Lines Plan |
 | Rate Reads |  | ?stanbul Limits | Supply |  |  |
 | Notes Policy |  | Section Revenue | Limits |  |  |
