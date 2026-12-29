@@ -46,6 +46,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 ### Speed
 - On Linux the program starts about a millisecond sooner: PDFium is loaded only for files that need it. Small Office files take
   a bit more than half the time
+- On a Mac the program starts about 2 milliseconds sooner in the same way: small Office files take about 40% less time, and small PDFs
+  half a millisecond more
 - PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
   timed on. That was on one machine
 - The built-in OCR takes about half the time, with the same words

@@ -105,4 +105,8 @@ On Linux it then runs `build_start_libraries.sh`, or goes on without it where th
 here are linked with first, so that a small Office file isn't kept waiting for what only PDFs need. PDFium and libm are loaded at the
 first call of one of their functions (`start/late_library.S`, `start/late_library.c`), and Tesseract and the C++ library prepare
 themselves in `TessBaseAPICreate` (`start/tesseract_start.c`), so no C++ code may run before that. `readelf -d bp` should name only
-`libc` and `ld-linux`. After a change to `build_tesseract.sh` or `start`, run `setup.sh` again. A Mac loads everything at the start.
+`libc` and `ld-linux`. After a change to `build_tesseract.sh` or `start`, run `setup.sh` again.
+
+On a Mac it runs `build_start_library_mac.sh`, which only makes PDFium load late (`start_mac`): that is what takes long there, as
+PDFium brings some 600 of the system's libraries with it. `otool -L bp` should name only `libc++` and `libSystem`. The program looks for
+`libpdfium.dylib` beside itself first, and then in the `vendor/lib` that it was built with, which `build_packages.sh` takes out.

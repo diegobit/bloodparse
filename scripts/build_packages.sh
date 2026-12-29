@@ -29,11 +29,25 @@ for package in packages/python/bloodparse packages/node; do
   if [ -n "$patchelf" ]; then
     $tools/bin/patchelf --set-rpath '$ORIGIN' "$engine/bloodparse"
   else
-    # it says nothing when there is no such path to change, so look at both sides of it
     built_with=$(otool -L "$engine/bloodparse" | awk -v name="$pdfium" 'NR > 1 && index($0, name) { sub(/^[ \t]+/, ""); sub(/ \(compatibility.*/, ""); print }')
-    install_name_tool -change "$built_with" "@loader_path/$pdfium" "$engine/bloodparse"
-    [ "$(otool -L "$engine/bloodparse" | grep -F "$pdfium" | sed 's/ (compatibility.*//' | tr -d '\t')" = "@loader_path/$pdfium" ] ||
-      { echo "$engine/bloodparse would load PDFium from elsewhere" >&2; exit 1; }
+    if [ -n "$built_with" ]; then # without vendor/start
+      # it says nothing when there is no such path to change, so look at both sides of it
+      install_name_tool -change "$built_with" "@loader_path/$pdfium" "$engine/bloodparse"
+      [ "$(otool -L "$engine/bloodparse" | grep -F "$pdfium" | sed 's/ (compatibility.*//' | tr -d '\t')" = "@loader_path/$pdfium" ] ||
+        { echo "$engine/bloodparse would load PDFium from elsewhere" >&2; exit 1; }
+    else
+      # it looks beside itself first, and then where it was built, which is taken out (start_mac/late_library.c)
+      python3 - "$engine/bloodparse" <<'PYTHON'
+import re, sys
+program = open(sys.argv[1], "rb").read()
+mark = rb"(bloodparse looks for PDFium in:)(/[^\0]*/libpdfium\.dylib)\0"
+program, count = re.subn(mark, lambda m: m[1] + bytes(len(m[2]) + 1), program)
+if count != 1:
+    sys.exit(f"{sys.argv[1]} says {count} times where PDFium is, not once")
+with open(sys.argv[1], "r+b") as file:
+    file.write(program)
+PYTHON
+    fi
     install_name_tool -id "@loader_path/$pdfium" "$engine/$pdfium"
     codesign --force --sign - "$engine/$pdfium" "$engine/bloodparse" # only so that they start: signed by nobody
   fi

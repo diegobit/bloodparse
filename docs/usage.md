@@ -176,8 +176,9 @@ command fails as before, with "invalid PDF format".
 ## On a Mac
 `scripts/setup.sh` needs Apple's command line tools, CMake and Rust. If the libraries of Tesseract don't build because an
 older Xcode can't read the newer SDK of the command line tools, use those alone:
-`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`. What is built is for macOS 15 or later. `bp` finds PDFium by the
-full path of `vendor/lib`, so run `scripts/setup.sh` and `blood build -o ./bp` again after moving the folder.
+`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`. What is built is for macOS 15 or later. `bp` looks for
+`libpdfium.dylib` beside itself, and then in `vendor/lib` by its full path, so run `scripts/setup.sh` and
+`blood build -o ./bp` again after moving the folder.
 
 For text whose font isn't in the PDF, PDFium takes a font of the system, and a Mac has many. So sizes and positions of such
 text, and sometimes its spaces and line breaks, differ from those on a Linux computer without these fonts. LiteParse does

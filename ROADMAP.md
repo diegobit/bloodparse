@@ -247,6 +247,9 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       tests, Markdown took 1.7 ms at the median, where it took 3.1 before. The Blood program bloodling takes 1.9 ms as released
       (0.1.0-beta.1) and 1.8 built from its source of 2026-12-28, so the two are close. That was on one machine; on others the
       times and the gaps differ. What bloodparse gives didn't change
+- [x] A faster start on a Mac: PDFium is only loaded for files that need it, as it brings some 600 of the system's libraries. On one
+      Mac (M2 Pro) ten small Word files took 38 ms, where they took 63 before, one run of the program each. Loading PDFium later
+      takes a little longer: a one-page PDF went from 8.7 to 9.2 ms. What bloodparse gives didn't change
 - [x] A test of accuracy: words, reading order and tables on 1,788 real pages with known answers, for bloodparse, LiteParse
       and four other programs (`scripts/accuracy.py`, [docs/accuracy.md](docs/accuracy.md)). It finds the most words, and
       scored the same as LiteParse then. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns
