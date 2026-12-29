@@ -1,0 +1,610 @@
+/// Reads a PowerPoint presentation (.pptx, .pptm) straight from its file, without LibreOffice: each slide as a page, with
+/// its title, text, lists, tables, the numbers of its charts, the words of its diagrams, its notes and comments.
+namespace bloodparse;
+
+/// How deep groups of shapes may lie within each other. Shapes of deeper ones are read as if they had no group.
+priv const MOST_GROUPS: u64 = 40
+/// How many places for text all layouts and masters together may have. Real files have some thousands.
+priv const MOST_PLACEHOLDERS: u64 = 200_000
+/// How many pairs of shapes are compared to find their order. After that, shapes stay in the order of the file.
+priv const MOST_COMPARED: u64 = 50_000_000
+
+priv struct SlideReader {
+    options: OfficeOptions
+    /// Layouts and masters, and where they are by their parts.
+    looks: Vec<SlideLook> = []
+    look_places: Map<str, u64> = Map.new()
+    /// The layout of the slide that is read.
+    layout: Option<u64> = .None
+    /// Those of the part that is read.
+    relations: Map<str, Relation> = Map.new()
+    links: Vec<str> = []
+    /// How many bytes all links took so far.
+    linked: u64 = 0
+    /// The font of the text that is read, if it is one of signs.
+    sign_font: str = ""
+    line: OfficeLine = OfficeLine {}
+    title: OfficeOut = OfficeOut {}
+    /// Texts at the foot of slides, which mostly are the same on each.
+    footers: Set<str> = Set.new()
+    in_notes: bool = false
+    written: u64 = 0
+    compared: u64 = 0
+    /// The places for text on all layouts and masters.
+    placeholders: u64 = 0
+    hidden_shapes: u64 = 0
+    /// Charts, diagrams, notes and comments that a slide names, but the file doesn't have.
+    missing_parts: u64 = 0
+}
+
+/// What a shape or a group shows, and where.
+priv struct SlidePiece { place: Option<ShapeBox>, text: OfficeOut }
+
+/// Reads the presentation whose main part is `main`, with the text `s`.
+fn read_presentation(mut z: ZipPackage, d: [u8], main: str, s: [u8], options: OfficeOptions) -> OfficeDocument fails { OfficeError } {
+    let relations = read_relations(mut z, d, main)?
+    let by_id = relations_by_id(relations)
+    let slides: Vec<Option<str>> = []
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                // PowerPoint lists all slides once more by their sections
+                if x.is(s, "extLst") || x.is(s, "sectionLst") { x.skip(s) }
+                if !x.is(s, "sldId") { continue }
+                if slides.len() == MOST_PAGES { fail .TooLarge("the file has more than $MOST_PAGES slides") }
+                let part: Option<str> = .None
+                if by_id.lookup_bytes(x.relation_id(s) ?? b"") is .Some(to) && !to.external { part = .Some(to.target.clone()) }
+                slides.push(part)
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    let people = read_slide_people(mut z, d, relations)?
+    let r = SlideReader { options }
+    let out = OfficeDocument {}
+    let (hidden, missing) = (0u64, 0u64)
+    for i in 0..slides.len() {
+        if out.pages.len() >= options.max_pages { break }
+        let t: Option<Vec<u8>> = .None
+        let part = slides[i].clone() ?? ""
+        if !part.is_empty() { t = z.read_xml(d, part)? }
+        let .Some(slide) = t else {
+            missing += 1
+            continue
+        }
+        let y = XmlScan {}
+        if y.next_element(slide) && y.attribute(slide, "show") is .Some(v) && (v == b"0" || v == b"false") && !options.hidden {
+            hidden += 1
+            continue
+        }
+        let content = read_slide(mut r, mut z, d, part, slide, i + 1, people)?
+        out.pages.push(OfficePage { content })
+    }
+    out.total_pages = slides.len() - hidden - missing
+    if hidden > 0 { out.notes.push("$hidden hidden ${if hidden == 1 { "slide was" } else { "slides were" }} left out (--include-hidden shows them)") }
+    if missing > 0 { out.notes.push("$missing ${if missing == 1 { "slide is" } else { "slides are" }} missing from the file") }
+    if r.hidden_shapes > 0 { out.notes.push("${r.hidden_shapes} hidden ${if r.hidden_shapes == 1 { "shape was" } else { "shapes were" }} left out (--include-hidden shows them)") }
+    if r.missing_parts > 0 { out.notes.push("the file doesn't have ${r.missing_parts} of its charts, diagrams, speaker notes and comments") }
+    out
+}
+
+/// The names of those who wrote comments, by their ids.
+priv fn read_slide_people(mut z: ZipPackage, d: [u8], relations: [Relation]) -> Map<str, str> fails { OfficeError } {
+    let out: Map<str, str> = Map.new()
+    for r in relations {
+        if r.external || r.kind != "commentAuthors" && r.kind != "authors" { continue }
+        let .Some(s) = z.read_xml(d, r.target)? else { continue }
+        let x = XmlScan {}
+        while true {
+            match x.next(s) {
+                .Done => break
+                .Start => if x.is(s, "cmAuthor") || x.is(s, "author") { out.insert(x.text_of(s, "id"), short_name(x.text_of(s, "name").trim())) }
+                _ => {}
+            }
+        }
+        if x.broken { fail damaged_part() }
+    }
+    out
+}
+
+/// Reads a layout or a master once, and gives its place among all looks.
+priv fn SlideReader.look_of_part(mut r: SlideReader, mut z: ZipPackage, d: [u8], part: str, is_layout: bool) -> Option<u64> fails { OfficeError } {
+    if r.look_places.lookup(part) is .Some(k) { return .Some(k) }
+    let .Some(s) = z.read_xml(d, part)? else { return .None }
+    let look = read_slide_look(s)?
+    r.placeholders += look.placeholders.len()
+    if r.placeholders > MOST_PLACEHOLDERS { fail .TooLarge("the layouts of the file have more than $MOST_PLACEHOLDERS placeholders") }
+    if is_layout && first_of_kind(read_relations(mut z, d, part)?, "slideMaster") is .Some(m) { look.master = r.look_of_part(mut z, d, m, false)? }
+    let k = r.looks.len()
+    r.looks.push(look)
+    r.look_places.insert(part.clone(), k)
+    .Some(k)
+}
+
+/// The text of slide number `number`, whose part has the text `s`.
+priv fn read_slide(mut r: SlideReader, mut z: ZipPackage, d: [u8], part: str, s: [u8], number: u64, people: Map<str, str>) -> str fails { OfficeError } {
+    let relations = read_relations(mut z, d, part)?
+    r.layout = .None
+    if first_of_kind(relations, "slideLayout") is .Some(p) { r.layout = r.look_of_part(mut z, d, p, true)? }
+    r.relations = relations_by_id(relations)
+    r.links.clear()
+    r.title = OfficeOut {}
+    let body = OfficeOut {}
+    read_slide_tree(mut r, mut z, d, s, mut body)?
+    let markdown = r.options.markdown
+    let out = std.mem.replace(mut r.title, OfficeOut {})
+    if out.text.is_empty() && markdown {
+        out.begin(.Block)
+        out.text.push_str("## Slide $number\n")
+    }
+    append_blocks(mut out, body)
+    if first_of_kind(relations, "notesSlide") is .Some(p) && r.part_text(mut z, d, p)? is .Some(t) {
+        r.relations = relations_by_id(read_relations(mut z, d, p)?)
+        r.links.clear()
+        r.layout = .None
+        r.in_notes = true
+        let notes = OfficeOut {}
+        read_slide_tree(mut r, mut z, d, t, mut notes)?
+        r.in_notes = false
+        if !notes.text.is_empty() {
+            out.begin(.Block)
+            out.text.push_str(if markdown { "### Notes\n" } else { "Notes:\n" })
+            append_blocks(mut out, notes)
+        }
+    }
+    for c in relations { if c.kind == "comments" && !c.external && r.part_text(mut z, d, c.target)? is .Some(t) { r.push_slide_comments(t, people, mut out)? } }
+    (move out.text).into_str_lossy()
+}
+
+/// The text of a part that a slide names, and counts it if there is none.
+priv fn SlideReader.part_text(mut r: SlideReader, mut z: ZipPackage, d: [u8], part: str) -> Option<Vec<u8>> fails { OfficeError } {
+    let out = z.read_xml(d, part)?
+    if out.is_none() { r.missing_parts += 1 }
+    out
+}
+
+/// The same by the id of its relation.
+priv fn SlideReader.related_text(mut r: SlideReader, mut z: ZipPackage, d: [u8], id: [u8]) -> Option<Vec<u8>> fails { OfficeError } {
+    if r.relations.lookup_bytes(id) is .Some(to) && !to.external { return r.part_text(mut z, d, to.target)? }
+    r.missing_parts += 1
+    .None
+}
+
+/// Reads the shapes of a slide or of its notes.
+priv fn read_slide_tree(mut r: SlideReader, mut z: ZipPackage, d: [u8], s: [u8], mut out: OfficeOut) fails { OfficeError } {
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => if x.is(s, "spTree") { let _ = read_slide_shapes(mut r, mut z, d, s, mut x, 0, mut out)? }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+}
+
+/// Reads the shapes in the group that just started, and gives its place.
+priv fn read_slide_shapes(mut r: SlideReader, mut z: ZipPackage, d: [u8], s: [u8], mut x: XmlScan, nested: u64, mut out: OfficeOut) -> Option<ShapeBox> fails { OfficeError } {
+    let place: Option<ShapeBox> = .None
+    let pieces: Vec<SlidePiece> = []
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "grpSp") && nested < MOST_GROUPS {
+                    let text = OfficeOut {}
+                    let at = read_slide_shapes(mut r, mut z, d, s, mut x, nested + 1, mut text)?
+                    if !text.text.is_empty() { pieces.push(SlidePiece { place: at, text }) }
+                } else if x.is(s, "sp") || x.is(s, "pic") || x.is(s, "graphicFrame") {
+                    let text = OfficeOut {}
+                    let at = read_slide_shape(mut r, mut z, d, s, mut x, mut text)?
+                    if !text.text.is_empty() { pieces.push(SlidePiece { place: at, text }) }
+                } else if x.is(s, "cxnSp") || x.is(s, "Fallback") || x.is(s, "extLst") { x.skip(s) }
+                else {
+                    // these come before the shapes
+                    if x.is(s, "cNvPr") && nested > 0 && depth >= 2 && !r.options.hidden && x.is_on(s, "hidden") {
+                        // to the end of this element, the one around it and the group
+                        for _ in 0..3u64 { x.skip(s) }
+                        depth -= 2
+                        r.hidden_shapes += 1
+                        continue
+                    }
+                    if x.is(s, "xfrm") {
+                        place = read_shape_box(s, mut x)
+                        continue
+                    }
+                    depth += 1
+                }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    let boxes: Vec<Option<ShapeBox>> = []
+    for p in pieces { boxes.push(p.place) }
+    r.compared += boxes.len() * boxes.len()
+    if r.compared > MOST_COMPARED { for i in 0..boxes.len() { boxes[i] = .None } }
+    for i in shape_order(boxes) { append_blocks(mut out, pieces[i].text) }
+    place
+}
+
+/// Reads the shape, picture or frame that just started, and gives its place.
+priv fn read_slide_shape(mut r: SlideReader, mut z: ZipPackage, d: [u8], s: [u8], mut x: XmlScan, mut out: OfficeOut) -> Option<ShapeBox> fails { OfficeError } {
+    let place: Option<ShapeBox> = .None
+    let about = ""
+    let named = false
+    let kind: Option<str> = .None
+    let look = InheritedLook {}
+    let picture = x.is(s, "pic")
+    let object = false
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "Fallback") || x.is(s, "extLst") || x.is(s, "style") {
+                    x.skip(s)
+                    continue
+                }
+                if x.is(s, "xfrm") {
+                    let own = read_shape_box(s, mut x)
+                    if place.is_none() { place = own }
+                    continue
+                }
+                if x.is(s, "txBody") {
+                    if kind == .Some("title") || kind == .Some("ctrTitle") {
+                        if r.title.text.is_empty() && !r.in_notes {
+                            r.read_slide_title(s, mut x)?
+                            continue
+                        }
+                    }
+                    let text = OfficeOut {}
+                    r.read_slide_text(s, mut x, look.levels, mut text)?
+                    if kind == .Some("ftr") {
+                        let t = std.text.from_utf8_lossy(text.text)
+                        if r.in_notes || r.footers.contains(t) { continue }
+                        r.footers.insert(t)
+                    }
+                    append_blocks(mut out, text)
+                    continue
+                }
+                if x.is(s, "tbl") {
+                    r.read_slide_table(s, mut x, mut out)?
+                    continue
+                }
+                depth += 1
+                if x.is(s, "cNvPr") {
+                    if !named && !r.options.hidden && x.is_on(s, "hidden") {
+                        // to the end of the whole shape
+                        while depth > 0 {
+                            x.skip(s)
+                            depth -= 1
+                        }
+                        r.hidden_shapes += 1
+                        return .None
+                    }
+                    named = true
+                    let more = x.text_of(s, "descr")
+                    if more.is_empty() { more = x.text_of(s, "title") }
+                    if !more.is_empty() { about = more }
+                } else if x.is(s, "ph") {
+                    let k = placeholder_kind(s, x)
+                    if k == "sldNum" || k == "dt" || k == "hdr" {
+                        while depth > 0 {
+                            x.skip(s)
+                            depth -= 1
+                        }
+                        return .None
+                    }
+                    look = inherited_look(r.looks, r.layout, k, x.number_of(s, "idx") ?? 0)
+                    kind = .Some(k)
+                } else if x.is(s, "oleObj") { object = true }
+                else if x.is(s, "chart") { r.push_slide_chart(mut z, d, s, x, about, mut out)? }
+                else if x.is(s, "relIds") {
+                    if r.related_text(mut z, d, x.attribute(s, "dm") ?? b"")? is .Some(c) {
+                        let from = out.text.len()
+                        let y = XmlScan {}
+                        let _ = y.next_element(c)
+                        for w in read_drawn_text(c, mut y) {
+                            out.begin(.Block)
+                            out.text.push_str(if r.options.markdown { escape_paragraph(w) } else { w.clone() })
+                            out.text.push_byte('\n')
+                        }
+                        r.count(out.text.len() - from)?
+                    }
+                }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    if picture || object { r.push_slide_picture(if picture { "Picture" } else { "Object" }, about, mut out)? }
+    if place.is_none() { look.place } else { place }
+}
+
+/// Counts text that was written.
+priv fn SlideReader.count(mut r: SlideReader, n: u64) fails { OfficeError } {
+    r.written += n
+    check_written(r.written)?
+}
+
+priv fn SlideReader.push_slide_picture(mut r: SlideReader, kind: str, about: str, mut out: OfficeOut) fails { OfficeError } {
+    let line = std.bytes.Bytes.new()
+    push_picture(mut line, kind, about, r.options)
+    let t = std.text.from_utf8_lossy(line).trim().clone()
+    if t.is_empty() { return }
+    out.begin(.Block)
+    out.text.push_str(t)
+    out.text.push_byte('\n')
+    r.count(t.len())?
+}
+
+/// Adds the name of the chart in the element that just started, and its numbers.
+priv fn SlideReader.push_slide_chart(mut r: SlideReader, mut z: ZipPackage, d: [u8], s: [u8], x: XmlScan, about: str, mut out: OfficeOut) fails { OfficeError } {
+    let part = r.related_text(mut z, d, x.attribute(s, "id") ?? b"")?
+    let title = if part is .Some(c) { chart_title(c) } else { "" }
+    r.push_slide_picture("Chart", if title.is_empty() { about.clone() } else { title }, mut out)?
+    let .Some(c) = part else { return }
+    let from = out.text.len()
+    push_chart_data(mut out, c, r.options.markdown)?
+    r.count(out.text.len() - from)?
+}
+
+/// Reads the text element that just started as the title of the slide.
+priv fn SlideReader.read_slide_title(mut r: SlideReader, s: [u8], mut x: XmlScan) fails { OfficeError } {
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if !x.is(s, "p") {
+                    x.skip(s)
+                    continue
+                }
+                if !r.line.text.is_empty() { r.line.text.push_byte('\n') }
+                let _ = r.read_slide_paragraph(s, mut x, true)?
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    let title = OfficeOut {}
+    title.write_line(mut r.line, r.links, ParagraphLook { outline: .Some(2) }, .None, r.options.markdown)?
+    r.count(title.text.len())?
+    r.title = title
+}
+
+/// The numbers of a list at one level, while they go on.
+priv struct SlideCount { format: str, start: u64, last: u64 }
+
+/// Reads the text element that just started. `levels` say which paragraphs have marks, from the nearest to the farthest.
+priv fn SlideReader.read_slide_text(mut r: SlideReader, s: [u8], mut x: XmlScan, levels: [SlideLevels], mut out: OfficeOut) fails { OfficeError } {
+    let own = SlideLevels {}
+    let counts: Vec<Option<SlideCount>> = Vec.filled(SLIDE_LEVELS, .None)
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "lstStyle") { own = read_slide_levels(s, mut x) }
+                else if x.is(s, "p") {
+                    let (level, look) = r.read_slide_paragraph(s, mut x, false)?
+                    if r.line.is_blank() {
+                        r.line.clear()
+                        continue
+                    }
+                    if look.mark == .Unsaid {
+                        let found = own.at(level)
+                        for l in levels { if found.is_none() { found = l.at(level) } }
+                        if found is .Some(f) { look = f }
+                    }
+                    for k in level + 1..SLIDE_LEVELS { counts[k] = .None }
+                    let mark: Option<ListMark> = .None
+                    if look.mark == .Number {
+                        let n = look.start
+                        if counts[level] is .Some(c) && c.format == look.format && c.start == look.start { n = c.last + 1 }
+                        counts[level] = .Some(SlideCount { format: look.format.clone(), start: look.start, last: n })
+                        let label = slide_number(n, look.format)
+                        let plain = label.byte(0) >= '0' && label.byte(0) <= '9' && (label.ends_with(".") || label.ends_with(")"))
+                        mark = .Some(ListMark { label, plain })
+                    } else {
+                        counts[level] = .None
+                        if look.mark == .Bullet { mark = .Some(ListMark { label: "", plain: false }) }
+                    }
+                    let from = out.text.len()
+                    out.write_line(mut r.line, r.links, ParagraphLook { level: .Some(level) }, mark, r.options.markdown)?
+                    r.count(out.text.len() - from)?
+                } else { x.skip(s) }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+}
+
+/// Reads the paragraph that just started into the line, and gives its level and what it says about its mark.
+priv fn SlideReader.read_slide_paragraph(mut r: SlideReader, s: [u8], mut x: XmlScan, title: bool) -> (u64, SlideLevel) fails { OfficeError } {
+    let level: u64 = 0
+    let mark = SlideLevel {}
+    let look = TextLook {}
+    let in_look = false
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "t") {
+                    let from = r.line.text.len()
+                    while x.next(s) == .Text { push_xml_text(mut r.line.text, s[x.from..x.to], x.raw) }
+                    replace_font_signs(mut r.line.text, from, r.sign_font)
+                    r.line.mark(look)
+                    continue
+                }
+                if x.is(s, "rPr") {
+                    look = r.read_slide_run(s, mut x, title)?
+                    continue
+                }
+                if x.is(s, "br") {
+                    x.skip(s)
+                    r.line.text.push_byte('\n')
+                    r.line.mark(TextLook {})
+                    continue
+                }
+                if x.is(s, "oMathPara") || x.is(s, "oMath") {
+                    r.line.push_equation_of(s, mut x, r.options.markdown)
+                    continue
+                }
+                if x.is(s, "Fallback") || x.is(s, "endParaRPr") {
+                    x.skip(s)
+                    continue
+                }
+                depth += 1
+                if x.is(s, "pPr") && depth == 2 {
+                    level = std.num.min(x.number_of(s, "lvl") ?? 0, SLIDE_LEVELS - 1)
+                    in_look = true
+                } else if in_look { mark.take(s, x) }
+            }
+            .End => {
+                depth -= 1
+                if depth == 1 {
+                    in_look = false
+                    look = TextLook {}
+                    if !r.sign_font.is_empty() { r.sign_font = "" }
+                }
+            }
+            .Text => {}
+            .Done => break
+        }
+    }
+    (level, mark)
+}
+
+/// Reads how a piece of text looks, in the `rPr` element that just started.
+priv fn SlideReader.read_slide_run(mut r: SlideReader, s: [u8], mut x: XmlScan, title: bool) -> TextLook fails { OfficeError } {
+    let look = TextLook { bold: !title && x.is_on(s, "b"), italic: x.is_on(s, "i") }
+    if x.attribute(s, "strike") is .Some(v) && v != b"noStrike" { look.strike = true }
+    if x.attribute(s, "baseline") is .Some(v) && !v.is_empty() && v != b"0" && v != b"0%" { look.script = if v[0] == '-' { 2 } else { 1 } }
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                depth += 1
+                if (x.is(s, "latin") || x.is(s, "sym")) && is_sign_font(x.attribute(s, "typeface") ?? b"") { r.sign_font = x.text_of(s, "typeface") }
+                if !x.is(s, "hlinkClick") || !r.options.links || !r.options.markdown { continue }
+                if r.relations.lookup_bytes(x.attribute(s, "id") ?? b"") is .Some(to) && to.external && !to.target.is_empty() {
+                    let n = r.links.len()
+                    if n == 0 || r.links[n - 1] != to.target {
+                        // two addresses may take turns any number of times
+                        r.linked += to.target.len()
+                        check_written(r.linked)?
+                        r.links.push(to.target.clone())
+                    }
+                    look.link = r.links.len().to_u32()
+                }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    look
+}
+
+/// Reads the table that just started. A merged cell has its text where it starts.
+priv fn SlideReader.read_slide_table(mut r: SlideReader, s: [u8], mut x: XmlScan, mut out: OfficeOut) fails { OfficeError } {
+    // a box around text
+    let single = has_one_cell(s, x)
+    let cells: Vec<OfficeCell> = []
+    let text = std.bytes.Bytes.new()
+    let row: u64 = 0
+    let column: u64 = 0
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                if x.is(s, "txBody") {
+                    if single {
+                        r.read_slide_text(s, mut x, [], mut out)?
+                        continue
+                    }
+                    let cell = OfficeOut { cell: true }
+                    r.read_slide_text(s, mut x, [], mut cell)?
+                    let from = text.len()
+                    text.push_bytes(cell.text)
+                    if text.len() > from { cells.push(OfficeCell { row, column, from, to: text.len() }) }
+                    continue
+                }
+                if x.is(s, "tblPr") || x.is(s, "tblGrid") || x.is(s, "tcPr") || x.is(s, "extLst") {
+                    x.skip(s)
+                    continue
+                }
+                if x.is(s, "tr") {
+                    row += 1
+                    column = 0
+                } else if x.is(s, "tc") {
+                    column += 1
+                    if x.is_on(s, "hMerge") || x.is_on(s, "vMerge") {
+                        x.skip(s)
+                        continue
+                    }
+                }
+                depth += 1
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    let from = out.text.len()
+    push_office_table(mut out, cells, text, r.options.markdown)
+    // the text of its cells was counted before
+    r.count(std.u64.saturating_sub(out.text.len() - from, text.len()))?
+}
+
+/// Adds the comments on a slide, each before its answers.
+priv fn SlideReader.push_slide_comments(mut r: SlideReader, s: [u8], people: Map<str, str>, mut out: OfficeOut) fails { OfficeError } {
+    let markdown = r.options.markdown
+    let all: Vec<(str, str)> = []
+    // the comments that are read; the answers to one stand before its own text
+    let open: Vec<u64> = []
+    let size: u64 = 0
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "cm") || x.is(s, "reply") {
+                    open.push(all.len())
+                    let by = people.lookup(x.text_of(s, "authorId")) ?? ""
+                    // each comment has a copy of the name
+                    size += by.len()
+                    check_written(size)?
+                    all.push((by, ""))
+                } else if x.is(s, "text") || x.is(s, "txBody") {
+                    let words = ""
+                    if x.is(s, "txBody") { words = std.text.join(read_drawn_text(s, mut x), " ") } else {
+                        let t = std.bytes.Bytes.new()
+                        while x.next(s) == .Text { push_xml_text(mut t, s[x.from..x.to], x.raw) }
+                        words = std.text.from_utf8_lossy(t)
+                    }
+                    if !open.is_empty() { all[open[open.len() - 1]].1 = one_line(words) }
+                }
+            }
+            .End => if x.is(s, "cm") || x.is(s, "reply") { let _ = try open.pop() }
+            .Text => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    for (by, words) in all {
+        if words.is_empty() { continue }
+        out.begin(.Item)
+        let from = out.text.len()
+        out.text.push_str(if markdown { "- Comment" } else { "Comment" })
+        if !by.is_empty() { out.text.push_str(" by ${if markdown { escape_tags(escape_inline(by)) } else { by.clone() }}") }
+        out.text.push_str(": ${if markdown { escape_tags(escape_inline(words)) } else { words.clone() }}\n")
+        r.count(out.text.len() - from)?
+    }
+}

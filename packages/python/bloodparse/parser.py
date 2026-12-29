@@ -218,13 +218,13 @@ class LiteParse:
             svg_linked_pictures: Let SVG files show pictures out of other files
                 on this computer. Only for SVG files you trust. LiteParse
                 always shows them. Default False.
-            office_reader: What reads Word and Excel files. ``"auto"`` reads them
+            office_reader: What reads Word, Excel and PowerPoint files. ``"auto"`` reads them
                 directly for Markdown and text, with one page for a document,
                 a page for each sheet and no places on it, and has LibreOffice make a PDF for JSON and
                 whatever needs pages. ``"direct"`` never uses LibreOffice, and
                 ``"libreoffice"`` always does, as LiteParse. Default ``"auto"``.
             include_hidden_cells: Also read hidden sheets, rows and columns of
-                Excel files, and hidden text of Word files. Default False.
+                Excel files, hidden text of Word files, and hidden slides. Default False.
             pool_size: Route :meth:`parse` through a pool of this many
                 persistent worker processes instead of starting one each time.
                 Call :meth:`close` (or use ``with``) to shut workers down.

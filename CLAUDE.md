@@ -116,8 +116,8 @@ the short version.
   packages (`_config.py`, `parser.py`, `types.py`, `_results.py`; `types.ts`, `config.ts`, `convert.ts`).
 
 ## Office files
-- Word and Excel files are read without LibreOffice for Markdown and text (`office_direct.blood` decides, `word_document.blood`
-  and `workbook.blood` read), unless an option needs pages. Pass `--office-reader libreoffice` to compare them with LiteParse. Its output has no LiteParse to
+- Word, Excel and PowerPoint files are read without LibreOffice for Markdown and text (`office_direct.blood` decides,
+  `word_document.blood`, `workbook.blood` and `slides.blood` read), unless an option needs pages. Pass `--office-reader libreoffice` to compare them with LiteParse. Its output has no LiteParse to
   match: its tests and [ARCHITECTURE.md](ARCHITECTURE.md) say what it should be.
 - These files may come from anyone. Everything unpacked is counted by `ZipPackage.spend`, and work that grows with the
   square of a sheet's size needs a limit. A file that isn't understood is `Unreadable`, and LibreOffice tries it.

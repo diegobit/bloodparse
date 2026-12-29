@@ -1,0 +1,267 @@
+/// Small PowerPoint presentations made up here.
+namespace bloodparse;
+
+priv const SLIDE_LAYOUT: str = """
+    <p:sldLayout><p:cSld><p:spTree>
+    <p:sp><p:nvPr><p:ph type="title"/></p:nvPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="900" cy="100"/></a:xfrm></p:sp>
+    <p:sp><p:nvPr><p:ph type="body" idx="1"/></p:nvPr><a:xfrm><a:off x="0" y="200"/><a:ext cx="400" cy="500"/></a:xfrm></p:sp>
+    <p:sp><p:nvPr><p:ph type="body" idx="2"/></p:nvPr><a:xfrm><a:off x="500" y="200"/><a:ext cx="400" cy="500"/></a:xfrm>
+    <p:txBody><a:lstStyle><a:lvl1pPr><a:buNone/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>
+    """
+priv const SLIDE_MASTER: str = """
+    <p:sldMaster><p:cSld><p:spTree><p:sp><p:nvPr><p:ph type="body"/></p:nvPr></p:sp></p:spTree></p:cSld>
+    <p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char="•"/></a:lvl1pPr><a:lvl2pPr><a:buAutoNum type="alphaLcParenR"/></a:lvl2pPr></p:bodyStyle></p:txStyles></p:sldMaster>
+    """
+
+/// The presentation with these slides, and with other parts of the first one and what they are to it.
+priv fn made_slides(slides: [str], more: [(str, str, str)]) -> Vec<u8> { made_presentation(slides, more, "") }
+
+/// The same with `after` behind the list of slides.
+priv fn made_presentation(slides: [str], more: [(str, str, str)], after: str) -> Vec<u8> {
+    let parts: Vec<(str, str)> = [
+        ("_rels/.rels", "<Relationships><Relationship Id='1' Type='x/officeDocument' Target='ppt/presentation.xml'/></Relationships>")
+        ("ppt/layouts/l.xml", SLIDE_LAYOUT)
+        ("ppt/layouts/_rels/l.xml.rels", "<Relationships><Relationship Id='m' Type='x/slideMaster' Target='../m.xml'/></Relationships>")
+        ("ppt/m.xml", SLIDE_MASTER)
+        ("ppt/people.xml", "<p:cmAuthorLst><p:cmAuthor id='0' name='Ann'/><p:cmAuthor id='1' name='Bob *'/></p:cmAuthorLst>")
+    ]
+    let list = ""
+    let links = "<Relationship Id='a' Type='x/commentAuthors' Target='people.xml'/>"
+    for i in 0..slides.len() {
+        // the id of a slide is no id of a relation
+        list.push("<p:sldId id='r0' r:id='r$i'/>")
+        links.push("<Relationship Id='r$i' Type='x/slide' Target='slides/s$i.xml'/>")
+        parts.push(("ppt/slides/s$i.xml", slides[i].clone()))
+        let relations = "<Relationship Id='l' Type='x/slideLayout' Target='../layouts/l.xml'/>"
+        for (kind, name, text) in more {
+            if i > 0 { continue }
+            if text.is_empty() {
+                relations.push("<Relationship Id='$kind' Type='x/hyperlink' TargetMode='External' Target='$name'/>")
+                continue
+            }
+            relations.push("<Relationship Id='$name' Type='x/$kind' Target='$name.xml'/>")
+            parts.push(("ppt/slides/$name.xml", text.clone()))
+        }
+        parts.push(("ppt/slides/_rels/s$i.xml.rels", "<Relationships>$relations</Relationships>"))
+    }
+    parts.push(("ppt/presentation.xml", "<p:presentation xmlns:p='p'><p:sldIdLst>$list</p:sldIdLst>$after</p:presentation>"))
+    parts.push(("ppt/_rels/presentation.xml.rels", "<Relationships>$links</Relationships>"))
+    made_zip(parts, true)
+}
+
+priv fn slide_with(shapes: str) -> str { "<p:sld><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id='1' name=''/></p:nvGrpSpPr><p:grpSpPr/>$shapes</p:spTree></p:cSld></p:sld>" }
+
+priv fn slide_text(shapes: str, more: [(str, str, str)], options: OfficeOptions) -> str {
+    let r: Result<OfficeDocument, OfficeError> = try read_office(made_slides([slide_with(shapes)], more), options)
+    match r {
+        .Ok(doc) => doc.pages[0].content.clone()
+        .Err(e) => e.message()
+    }
+}
+
+priv fn read_slides(data: [u8], options: OfficeOptions) -> OfficeDocument {
+    let r: Result<OfficeDocument, OfficeError> = try read_office(data, options)
+    match r {
+        .Ok(doc) => doc
+        .Err(e) => OfficeDocument { notes: [e.message()] }
+    }
+}
+
+priv fn slide_markdown(shapes: str) -> str { slide_text(shapes, [], OfficeOptions {}) }
+
+/// A shape that is a placeholder of this kind, or none with "".
+priv fn slide_shape(holder: str, paragraphs: str) -> str {
+    let ph = if holder.is_empty() { "" } else { "<p:ph $holder/>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id='2' name='x'/><p:nvPr>$ph</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>$paragraphs</p:txBody></p:sp>"
+}
+
+priv fn slide_paragraph(look: str, text: str) -> str { "<a:p><a:pPr $look/><a:r><a:t>$text</a:t></a:r></a:p>" }
+
+/// A shape with text at this place.
+priv fn placed_shape(x: i64, y: i64, wide: u64, high: u64, text: str) -> str {
+    "<p:sp><p:spPr><a:xfrm><a:off x='$x' y='$y'/><a:ext cx='$wide' cy='$high'/></a:xfrm></p:spPr><p:txBody>${slide_paragraph("", text)}</p:txBody></p:sp>"
+}
+
+priv fn slide_cell(t: str) -> str { "<a:tc><a:txBody>${slide_paragraph("", t)}</a:txBody><a:tcPr/></a:tc>" }
+priv fn chart_words(t: str) -> str { "<c:strRef><c:f>A1</c:f><c:strCache>$t</c:strCache></c:strRef>" }
+priv fn chart_point(i: u64, t: str) -> str { "<c:pt idx='$i'><c:v>$t</c:v></c:pt>" }
+priv fn slide_picture(about: str) -> str { "<p:pic><p:nvPicPr><p:cNvPr id='5' name='n' descr='$about'/></p:nvPicPr><p:blipFill/></p:pic>" }
+
+test "titles come first, and slides without one have their number" {
+    let title = slide_shape("type='title'", "${slide_paragraph("", "Our")}<a:p><a:r><a:rPr b='1'/><a:t>plan</a:t></a:r><a:br/><a:r><a:t>&amp; more</a:t></a:r></a:p>")
+    let doc = "${slide_shape("", slide_paragraph("", "# text"))}$title"
+    assert slide_markdown(doc) == "## Our plan & more\n\n\\# text\n"
+    assert slide_text(doc, [], OfficeOptions { markdown: false }) == "Our plan & more\n\n# text\n"
+    assert slide_markdown(slide_shape("", slide_paragraph("", "a"))) == "## Slide 1\n\na\n"
+    assert slide_markdown("") == "## Slide 1\n"
+    assert slide_text("", [], OfficeOptions { markdown: false }) == ""
+}
+
+test "bullets and numbers come from the slide, its layout or its master" {
+    let lines = "${slide_paragraph("", "a")}${slide_paragraph("lvl='1'", "b")}${slide_paragraph("lvl='1'", "c")}<a:p/>${slide_paragraph("", "d")}${slide_paragraph("lvl='1'", "e")}<a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>f</a:t></a:r></a:p>"
+    assert slide_markdown(slide_shape("type='body' idx='1'", lines)) == "## Slide 1\n\n- a\n  - a) b\n  - b) c\n- d\n  - a) e\n\nf\n"
+    // the layout takes the bullets away for the first level only
+    assert slide_markdown(slide_shape("idx='2'", lines)) == "## Slide 1\n\na\n\n- a) b\n- b) c\n\nd\n\n- a) e\n\nf\n"
+    assert slide_markdown(slide_shape("", slide_paragraph("", "none"))) == "## Slide 1\n\nnone\n"
+    let own = "<a:lstStyle><a:lvl1pPr><a:buAutoNum type='arabicPeriod' startAt='4'/></a:lvl1pPr></a:lstStyle>"
+    assert slide_markdown(slide_shape("", "$own${slide_paragraph("", "x")}${slide_paragraph("", "y")}")) == "## Slide 1\n\n4. x\n5. y\n"
+}
+
+test "numbers of slides are written in their formats" {
+    assert slide_number(3, "arabicPeriod") == "3." && slide_number(3, "arabicParenR") == "3)" && slide_number(3, "arabicPlain") == "3"
+    assert slide_number(2, "alphaUcParenBoth") == "(B)" && slide_number(4, "romanLcPeriod") == "iv." && slide_number(9, "romanUcParenR") == "IX)"
+    assert slide_number(1, "") == "1."
+}
+
+test "shapes are read from the top and from the left, but otherwise in the order of the file" {
+    let last = placed_shape(0, 500, 900, 50, "last")
+    let right = placed_shape(500, 100, 300, 300, "right")
+    let left = placed_shape(0, 100, 300, 300, "left")
+    let first = placed_shape(0, 0, 900, 50, "first")
+    assert slide_markdown("$last$right$left$first") == "## Slide 1\n\nfirst\n\nleft\n\nright\n\nlast\n"
+    // a column stays together
+    let columns = "${placed_shape(0, 0, 300, 50, "a")}${placed_shape(0, 100, 300, 50, "b")}${placed_shape(500, 0, 300, 50, "c")}${placed_shape(500, 100, 300, 50, "d")}"
+    assert slide_markdown(columns) == "## Slide 1\n\na\n\nb\n\nc\n\nd\n"
+    // places from the layout count too, and a group stays together
+    assert slide_markdown("${slide_shape("idx='2'", slide_paragraph("", "two"))}${slide_shape("idx='1'", slide_paragraph("", "one"))}") == "## Slide 1\n\n- one\n\ntwo\n"
+    let group = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id='3'/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x='0' y='0'/><a:ext cx='100' cy='100'/><a:chOff x='0' y='900'/></a:xfrm></p:grpSpPr>${placed_shape(0, 950, 50, 10, "in 2")}${placed_shape(0, 900, 50, 10, "in 1")}</p:grpSp>"
+    assert slide_markdown("${placed_shape(0, 200, 100, 50, "out")}$group") == "## Slide 1\n\nin 1\n\nin 2\n\nout\n"
+}
+
+test "shapes over each other are all read" {
+    let same: Option<ShapeBox> = .Some(ShapeBox { left: 0, top: 0, right: 10, bottom: 10 })
+    assert shape_order([same, .None, same]) == [0u64, 1, 2]
+    let a: Option<ShapeBox> = .Some(ShapeBox { left: 0, top: 10, right: 10, bottom: 20 })
+    assert shape_order([a, .None, same]) == [1u64, 2, 0]
+    assert shape_order([]).is_empty()
+}
+
+test "looks and links of text on slides" {
+    let text = "<a:p><a:r><a:rPr b='1'><a:hlinkClick r:id='web'/></a:rPr><a:t>site</a:t></a:r><a:r><a:rPr i='1'/><a:t> it</a:t></a:r><a:r><a:rPr baseline='30000'/><a:t>2</a:t></a:r><a:r><a:rPr strike='sngStrike' b='0'/><a:t>no</a:t></a:r><a:fld><a:rPr/><a:t> 7</a:t></a:fld><a:endParaRPr b='1'/></a:p>"
+    let web: (str, str, str) = ("web", "http://e.org/a b", "")
+    assert slide_text(slide_shape("", text), [web.clone()], OfficeOptions {}) == "## Slide 1\n\n[**site**](<http://e.org/a b>) *it*<sup>2</sup>~~no~~ 7\n"
+    assert slide_text(slide_shape("", text), [web], OfficeOptions { links: false, markdown: false }) == "site it2no 7\n"
+}
+
+test "tables on slides" {
+    let table = "<p:graphicFrame><a:tbl><a:tblPr/><a:tblGrid><a:gridCol/></a:tblGrid><a:tr>${slide_cell("a|b")}${slide_cell("c")}${slide_cell("d")}</a:tr><a:tr><a:tc gridSpan='2'><a:txBody>${slide_paragraph("", "wide")}${slide_paragraph("", "two")}</a:txBody></a:tc><a:tc hMerge='1'><a:txBody>${slide_paragraph("", "not shown")}</a:txBody></a:tc>${slide_cell("e")}</a:tr></a:tbl></p:graphicFrame>"
+    assert slide_markdown(table) == "## Slide 1\n\n| a\\|b | c | d |\n|---|---|---|\n| wide<br>two |  | e |\n"
+    assert slide_text(table, [], OfficeOptions { markdown: false }) == "a|b\tc\td\nwide two\t\te\n"
+    assert slide_markdown("<p:graphicFrame><a:tbl><a:tr>${slide_cell("box")}</a:tr></a:tbl></p:graphicFrame>") == "## Slide 1\n\nbox\n"
+}
+
+test "charts have their numbers" {
+    let places = "<c:cat>${chart_words("${chart_point(0, "East")}${chart_point(1, "West")}")}</c:cat>"
+    let chart = "<c:chartSpace><c:chart><c:title><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:title><c:plotArea><c:barChart><c:ser><c:tx>${chart_words(chart_point(0, "Rev"))}</c:tx>$places<c:val><c:numRef><c:numCache><c:formatCode>0.0%</c:formatCode>${chart_point(1, "0.5")}${chart_point(0, "0.25")}</c:numCache></c:numRef></c:val></c:ser><c:ser>$places<c:val><c:numCache>${chart_point(1, "7")}</c:numCache></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    let part: (str, str, str) = ("chart", "c1", chart)
+    let frame = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='4' descr='About'/></p:nvGraphicFramePr><c:chart r:id='c1'/></p:graphicFrame>"
+    let table = "|  | Rev | Series 2 |\n|---|---|---|\n| East | 25.0% |  |\n| West | 50.0% | 7 |\n"
+    assert slide_text(frame, [part.clone()], OfficeOptions {}) == "## Slide 1\n\n*Chart: Sales*\n\n$table"
+    assert slide_text(frame, [part], OfficeOptions { markdown: false }) == "Chart: Sales\n\n\tRev\tSeries 2\nEast\t25.0%\nWest\t50.0%\t7\n"
+    assert slide_markdown(frame) == "## Slide 1\n\n*Chart: About*\n"
+}
+
+test "diagrams, pictures and objects" {
+    let points = "<dgm:dataModel><dgm:ptLst><dgm:pt><dgm:t><a:bodyPr/><a:p><a:r><a:t>Plan</a:t></a:r></a:p></dgm:t></dgm:pt>\n<dgm:pt><dgm:t>\n<a:p><a:r><a:t>Do</a:t></a:r><a:r><a:t/></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>"
+    let part: (str, str, str) = ("diagramData", "d1", points)
+    assert slide_text("<p:graphicFrame><dgm:relIds r:dm='d1' r:lo='x'/></p:graphicFrame>", [part], OfficeOptions {}) == "## Slide 1\n\nPlan\n\nDo\n"
+    assert slide_markdown("${slide_picture("A cat")}${slide_picture("IMG_1.JPG")}${slide_picture("C:\\my pictures\\a.png")}") == "## Slide 1\n\n*Picture: A cat*\n\n*Picture*\n\n*Picture*\n"
+    assert slide_text(slide_picture("a.png"), [], OfficeOptions { markdown: false }) == ""
+    assert slide_markdown("<p:graphicFrame><mc:AlternateContent><mc:Choice><p:oleObj progId='x'/></mc:Choice><mc:Fallback><p:oleObj><p:pic/></p:oleObj></mc:Fallback></mc:AlternateContent></p:graphicFrame>") == "## Slide 1\n\n*Object*\n"
+}
+
+test "notes and comments on slides" {
+    let notes: (str, str, str) = ("notesSlide", "n1", slide_with("${slide_shape("type='sldImg'", "")}${slide_shape("type='body' idx='1'", slide_paragraph("", "Say this"))}${slide_shape("type='sldNum'", slide_paragraph("", "1"))}"))
+    let old: (str, str, str) = ("comments", "k1", "<p:cmLst><p:cm authorId='1'><p:pos x='1'/><p:text>Why\n<b>?</p:text></p:cm></p:cmLst>".replace("<b>", "&lt;b>"))
+    let threads: (str, str, str) = ("comments", "k2", "<cmLst><cm authorId='0'><replyLst><reply authorId='9'><txBody><a:p><a:r><a:t>yes</a:t></a:r></a:p></txBody></reply></replyLst><txBody><a:p><a:r><a:t>ok?</a:t></a:r></a:p></txBody></cm></cmLst>")
+    let shape = slide_shape("type='title'", slide_paragraph("", "T"))
+    assert slide_text(shape, [notes.clone(), old.clone(), threads], OfficeOptions {}) == "## T\n\n### Notes\n\nSay this\n\n- Comment by Bob \\*: Why \\<b>?\n- Comment by Ann: ok?\n- Comment: yes\n"
+    assert slide_text(shape, [notes, old], OfficeOptions { markdown: false }) == "T\n\nNotes:\n\nSay this\n\nComment by Bob *: Why <b>?\n"
+}
+
+test "numbers and dates of slides are left out, and each footer comes once" {
+    let foot = slide_with("${slide_shape("type='ftr'", slide_paragraph("", "ACME"))}${slide_shape("type='sldNum'", slide_paragraph("", "7"))}${slide_shape("type='dt'", slide_paragraph("", "May"))}")
+    let doc = read_slides(made_slides([foot.clone(), foot], []), OfficeOptions {})
+    assert doc.pages[0].content == "## Slide 1\n\nACME\n" && doc.pages[1].content == "## Slide 2\n"
+}
+
+test "hidden slides and shapes" {
+    let shape = "<p:sp><p:nvSpPr><p:cNvPr id='1' hidden='1'/></p:nvSpPr><p:txBody>${slide_paragraph("", "secret")}</p:txBody></p:sp>"
+    let group = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id='1' hidden='1'/></p:nvGrpSpPr>${slide_shape("", slide_paragraph("", "in"))}</p:grpSp>"
+    let open = slide_with("$shape$group${slide_shape("", slide_paragraph("", "seen"))}")
+    let data = made_slides([open.replace("<p:sld>", "<p:sld show='0'>"), open], [])
+    let doc = read_slides(data, OfficeOptions {})
+    assert doc.pages.len() == 1 && doc.total_pages == 1 && doc.pages[0].content == "## Slide 2\n\nseen\n"
+    assert doc.notes == ["1 hidden slide was left out (--include-hidden shows them)", "2 hidden shapes were left out (--include-hidden shows them)"]
+    // a hidden title or footer in a group doesn't take the place of a shown one
+    let inner = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id='1' hidden='1'/></p:nvGrpSpPr><p:grpSp>${slide_shape("type='title'", slide_paragraph("", "no"))}${slide_shape("type='ftr'", slide_paragraph("", "foot"))}</p:grpSp></p:grpSp>"
+    let mixed = read_slides(made_slides([slide_with("$shape$inner${slide_shape("type='title'", slide_paragraph("", "yes"))}${slide_shape("type='ftr'", slide_paragraph("", "foot"))}")], []), OfficeOptions {})
+    assert mixed.pages[0].content == "## yes\n\nfoot\n"
+    assert mixed.notes == ["2 hidden shapes were left out (--include-hidden shows them)"]
+    let whole = read_slides(data, OfficeOptions { hidden: true })
+    assert whole.pages.len() == 2 && whole.notes.is_empty() && whole.pages[0].content == "## Slide 1\n\nsecret\n\nin\n\nseen\n"
+}
+
+test "the list of sections is no list of slides" {
+    let sections = "<p:extLst><p:ext><p14:sectionLst><p14:section name='One'><p14:sldIdLst><p14:sldId id='256'/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>"
+    let doc = read_slides(made_presentation([slide_with("")], [], sections), OfficeOptions {})
+    assert doc.pages.len() == 1 && doc.total_pages == 1 && doc.notes.is_empty()
+}
+
+test "what slides name but the file doesn't have is said" {
+    let shapes = "<p:graphicFrame><c:chart r:id='c1'/></p:graphicFrame><p:graphicFrame><dgm:relIds r:dm='d1'/></p:graphicFrame>"
+    let more: Vec<(str, str, str)> = [("chart", "c1", "<c/>"), ("diagramData", "d1", "<d/>"), ("notesSlide", "n1", "<n/>"), ("comments", "k1", "<k/>")]
+    let whole = made_slides([slide_with(shapes)], more)
+    assert read_slides(whole, OfficeOptions {}).notes.is_empty()
+    // another name in the list of parts
+    let data = whole.clone()
+    for name in ["c1", "d1", "n1", "k1"] {
+        let n = std.bytes.of_str("ppt/slides/$name.xml")
+        for i in 0..data.len() - n.len() { if data[i..i + n.len()] == n { data[i] = 'q' } }
+    }
+    assert read_slides(data, OfficeOptions {}).notes == ["the file doesn't have 4 of its charts, diagrams, speaker notes and comments"]
+}
+
+test "thousands of layouts can't fill the memory" {
+    let (list, links) = ("", "")
+    let parts: Vec<(str, str)> = [("_rels/.rels", "<Relationships><Relationship Id='1' Type='x/officeDocument' Target='p.xml'/></Relationships>")]
+    let layout = "<l>${std.text.repeat("<ph/>", 1000)}</l>"
+    for i in 0..201u64 {
+        list.push("<sldId r:id='s$i'/>")
+        links.push("<Relationship Id='s$i' Type='x/slide' Target='s$i.xml'/>")
+        parts.push(("s$i.xml", "<sld/>"))
+        parts.push(("_rels/s$i.xml.rels", "<Relationships><Relationship Id='l' Type='x/slideLayout' Target='l$i.xml'/></Relationships>"))
+        parts.push(("l$i.xml", layout.clone()))
+    }
+    parts.push(("p.xml", "<presentation>$list</presentation>"))
+    parts.push(("_rels/p.xml.rels", "<Relationships>$links</Relationships>"))
+    let data = made_zip(parts, true)
+    assert read_slides(data, OfficeOptions {}).notes == ["the layouts of the file have more than 200000 placeholders"]
+    assert read_slides(data, OfficeOptions { max_pages: 200 }).pages.len() == 200
+}
+
+test "limits and damage in presentations" {
+    let deep = "${std.text.repeat("<p:grpSp>", 5000)}${slide_shape("", slide_paragraph("", "deep"))}${std.text.repeat("</p:grpSp>", 5000)}"
+    assert slide_markdown(deep) == "## Slide 1\n\ndeep\n"
+    let far: (str, str, str) = ("far", "http://${std.text.repeat("x", 8000)}", "")
+    let linked = "<a:p>${std.text.repeat("<a:r><a:rPr><a:hlinkClick r:id='far'/></a:rPr><a:t>a</a:t></a:r><a:r><a:t>b</a:t></a:r>", 40_000)}</a:p>"
+    assert slide_text(slide_shape("", linked), [far], OfficeOptions {}).contains("would take more than 256 MB")
+    let cut: (str, str, str) = ("notesSlide", "n", "<a")
+    assert slide_text("", [cut], OfficeOptions {}) == damaged_part().message()
+    let turns = std.text.repeat("<a:r><a:rPr><a:hlinkClick r:id='far'/></a:rPr><a:t/></a:r><a:r><a:rPr><a:hlinkClick r:id='near'/></a:rPr><a:t/></a:r>", 40_000)
+    let near: (str, str, str) = ("near", "http://${std.text.repeat("y", 8000)}", "")
+    let one: (str, str, str) = ("far", "http://${std.text.repeat("x", 8000)}", "")
+    assert slide_text(slide_shape("", "<a:p>$turns</a:p>"), [one, near], OfficeOptions {}).contains("would take more than 256 MB")
+    // one part that many charts name is read again only so often
+    let chart: (str, str, str) = ("chart", "c", "<c:chart>${std.text.repeat("<x/>", 1_000_000)}</c:chart>")
+    let charts = std.text.repeat("<p:graphicFrame><c:chart r:id='c'/></p:graphicFrame>", 200)
+    assert slide_text(charts, [chart], OfficeOptions {}).contains("uses the same parts too often")
+    let three = made_slides([slide_with(""), slide_with(""), slide_with("")], [])
+    let doc = read_slides(three, OfficeOptions { max_pages: 2 })
+    assert doc.pages.len() == 2 && doc.total_pages == 3
+}
+
+test "signs of fonts on slides" {
+    let text = "<a:p><a:r><a:rPr><a:latin typeface='Wingdings'/></a:rPr><a:t>&#xF0FC;</a:t></a:r><a:r><a:t>&#xF0B7; a</a:t></a:r></a:p>"
+    assert slide_markdown(slide_shape("", text)) == "## Slide 1\n\n✓• a\n"
+}

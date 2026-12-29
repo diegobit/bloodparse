@@ -9,8 +9,8 @@ The options are LiteParse's: `--target-pages 1-5,10`, `--max-pages`, `--password
 `-o FILE` and more (`./bp parse --help`). An option that needs a part not ported yet stops with a message.
 
 ## Office files
-Word and Excel files (`.docx`, `.docm`, `.xlsx`, `.xlsm`) are read straight from the file for Markdown and text, without
-LibreOffice and in milliseconds.
+Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`) are read straight from the file for
+Markdown and text, without LibreOffice and in milliseconds.
 
 JSON has a place for each word, so there LibreOffice makes a PDF first, as for [all others](#all-others). So it does with an option
 about pages, such as `--target-pages` or `--extract-images`, and for a file with a password or one that is damaged.
@@ -20,7 +20,7 @@ A file whose text would take more than 256 MB is not read.
 ### Word
 The whole document is one page, as the file doesn't say where its pages end. Headings come from the styles, lists have the
 numbers that Word gives them, and tables, links, quotes, bold and italic text are there too. Equations become LaTeX in Markdown.
-Text boxes come after the paragraph they belong to. Each header comes once, at the start, and each footer once after the text,
+Text boxes and the numbers of charts come after the paragraph they belong to. Each header comes once, at the start, and each footer once after the text,
 without page numbers. Then come footnotes and endnotes, and comments with the words they are about.
 
 Changes that are tracked are read as accepted. Hidden text is left out; `--include-hidden` reads it.
@@ -36,8 +36,17 @@ printing are left out.
 Files written by a program other than a spreadsheet, such as a script, often have formulas without results. If LibreOffice is
 installed, it reads them, as it works the results out. If not, the formulas themselves are shown, with a message that says so.
 
+### PowerPoint
+Each slide is a page. Its title is a heading; a slide without one is called "Slide 7" in Markdown. Then come its texts, from the
+top and from the left, with bullets and numbers as the slide, its layout or its master has them, and tables, links and equations.
+A chart comes with its numbers as a table, and a diagram (SmartArt) with its words. Speaker notes follow under a heading of
+their own, then comments with who wrote them.
+
+The number and date of each slide are left out, and a footer comes only once. Hidden slides are left out with a note that says so,
+and so are hidden shapes; `--include-hidden` reads both.
+
 ### All others
-LibreOffice makes a PDF of a PowerPoint, OpenDocument, RTF, CSV or older Word or Excel file first, as in LiteParse. Install it with
+LibreOffice makes a PDF of an OpenDocument, RTF, CSV or older Word, Excel or PowerPoint file first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
 one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
 other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.

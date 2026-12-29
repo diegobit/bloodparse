@@ -1,0 +1,123 @@
+/// The numbers of a chart, as a table: a row for each category and a column for each series. They stand in the chart's part
+/// of a Word or PowerPoint file, as it was last drawn.
+namespace bloodparse;
+
+priv struct ChartPoint { index: u64, column: u64, text: str }
+
+/// Reads the values of the `cat`, `val`, `xVal` or `yVal` element that just started, by their places.
+priv fn read_chart_values(s: [u8], mut x: XmlScan) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let format: Option<NumberFormat> = .None
+    let index: u64 = 0
+    let levels: u64 = 0
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                // of categories within categories, the innermost come first
+                if x.is(s, "lvl") {
+                    levels += 1
+                    if levels > 1 {
+                        x.skip(s)
+                        continue
+                    }
+                }
+                if x.is(s, "formatCode") {
+                    let code = std.bytes.Bytes.new()
+                    while x.next(s) == .Text { push_xml_text(mut code, s[x.from..x.to], x.raw) }
+                    // as in Excel, no longer ones
+                    if code.len() <= 255 { format = .Some(NumberFormat.parse(std.text.from_utf8_lossy(code))) }
+                    continue
+                }
+                if x.is(s, "v") {
+                    let raw = std.bytes.Bytes.new()
+                    while x.next(s) == .Text { push_xml_text(mut raw, s[x.from..x.to], x.raw) }
+                    let shown = std.bytes.Bytes.new()
+                    if format is .Some(f) { f.push_number(mut shown, raw.view_of().trim_ascii(), false) } else { shown.push_bytes(raw) }
+                    out.push((index, one_line(std.text.from_utf8_lossy(shown))))
+                    continue
+                }
+                depth += 1
+                if x.is(s, "pt") { index = x.number_of(s, "idx") ?? 0 }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    out
+}
+
+priv struct ChartSeries { name: str = "", places: Vec<(u64, str)> = [], values: Vec<(u64, str)> = [] }
+
+priv fn read_chart_series(s: [u8]) -> Vec<ChartSeries> {
+    let out: Vec<ChartSeries> = []
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if !x.is(s, "ser") { continue }
+                let one = ChartSeries {}
+                let depth: u64 = 1
+                while depth > 0 {
+                    match x.next(s) {
+                        .Start => {
+                            if x.is(s, "tx") {
+                                let name = read_chart_values(s, mut x)
+                                if !name.is_empty() { one.name = name[0].1.clone() }
+                            } else if x.is(s, "cat") || x.is(s, "xVal") { one.places = read_chart_values(s, mut x) }
+                            else if x.is(s, "val") || x.is(s, "yVal") { one.values = read_chart_values(s, mut x) }
+                            else if x.is(s, "dLbls") || x.is(s, "spPr") || x.is(s, "extLst") { x.skip(s) }
+                            else { depth += 1 }
+                        }
+                        .End => depth -= 1
+                        .Text => {}
+                        .Done => break
+                    }
+                }
+                if !one.values.is_empty() { out.push(one) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Adds the numbers of the chart whose part is `s`. Series with places of their own, as in a scatter chart, get tables of
+/// their own.
+fn push_chart_data(mut out: OfficeOut, s: [u8], markdown: bool) fails { OfficeError } {
+    let all = read_chart_series(s)
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i + 1
+        while end < all.len() && (all[end].places.is_empty() || all[end].places == all[i].places) { end += 1 }
+        push_series(mut out, all.view_of()[i..end], markdown)?
+        i = end
+    }
+}
+
+priv fn push_series(mut out: OfficeOut, all: [ChartSeries], markdown: bool) fails { OfficeError } {
+    let points: Vec<ChartPoint> = []
+    for (index, text) in all[0].places { points.push(ChartPoint { index, column: 0, text: text.clone() }) }
+    for k in 0..all.len() { for (index, text) in all[k].values { points.push(ChartPoint { index, column: k + 1, text: text.clone() }) } }
+    points.sort_by_key({ p => (p.index, p.column) })
+    let text = std.bytes.Bytes.new()
+    let cells: Vec<OfficeCell> = []
+    let row: u64 = 1
+    // PowerPoint's own name for a series without one
+    for k in 0..all.len() { push_chart_cell(mut text, mut cells, row, k + 1, if all[k].name.is_empty() { "Series ${k + 1}" } else { all[k].name.clone() }, markdown) }
+    for i in 0..points.len() {
+        if i == 0 || points[i].index != points[i - 1].index { row += 1 }
+        push_chart_cell(mut text, mut cells, row, points[i].column, points[i].text, markdown)
+    }
+    push_office_table(mut out, cells, text, markdown)
+    check_written(out.text.len())?
+}
+
+priv fn push_chart_cell(mut text: std.bytes.Bytes, mut cells: Vec<OfficeCell>, row: u64, column: u64, t: str, markdown: bool) {
+    if t.is_empty() { return }
+    let from = text.len()
+    text.push_str(if markdown { escape_tags(escape_inline(t)) } else { t.clone() })
+    cells.push(OfficeCell { row, column, from, to: text.len() })
+}

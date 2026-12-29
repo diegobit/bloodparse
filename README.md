@@ -76,8 +76,8 @@ OCR is on by default, for the pages that need it. The first time, it downloads 1
 | **PDF** | PDFium |
 | **Scans**, and pages without usable text | OCR: the built-in Tesseract, or [a server of yours](docs/usage.md#with-a-server) |
 | **PNG, JPEG, GIF, BMP, TIFF, WebP, SVG** | OCR, as a PDF of one page |
-| **Word** (.docx) and **Excel** (.xlsx) as Markdown or text | Nothing else: they are read [directly](docs/usage.md#office-files) |
-| **PowerPoint, OpenDocument, RTF, CSV**, and Word and Excel as JSON | LibreOffice, if it is [installed](docs/usage.md#all-others) |
+| **Word** (.docx), **Excel** (.xlsx) and **PowerPoint** (.pptx) as Markdown or text | Nothing else: they are read [directly](docs/usage.md#office-files) |
+| **OpenDocument, RTF, CSV**, older Office files, and those above as JSON | LibreOffice, if it is [installed](docs/usage.md#all-others) |
 
 | Out | What you get |
 |:---|:---|

@@ -1,0 +1,46 @@
+/// In which order the shapes of a slide are read.
+namespace bloodparse;
+
+/// With more shapes the order of the file is taken as it is.
+priv const MOST_ORDERED: u64 = 1500
+
+/// Whether `a` ends before `b` starts, but for a small overlap, as frames are often larger than their text.
+@inline
+priv fn ends_before(a_from: i64, a_to: i64, b_from: i64, b_to: i64) -> bool {
+    a_from < b_from && a_to - b_from <= std.num.min(a_to - a_from, b_to - b_from) / 4
+}
+
+@inline
+priv fn lie_beside(a_from: i64, a_to: i64, b_from: i64, b_to: i64) -> bool { a_from < b_to && b_from < a_to }
+
+/// Whether `a` has to be read before `b`: it is above it, or left of it at the same height.
+priv fn comes_first(a: ShapeBox, b: ShapeBox) -> bool {
+    if lie_beside(a.left, a.right, b.left, b.right) && ends_before(a.top, a.bottom, b.top, b.bottom) { return true }
+    lie_beside(a.top, a.bottom, b.top, b.bottom) && ends_before(a.left, a.right, b.left, b.right) && !ends_before(b.top, b.bottom, a.top, a.bottom)
+}
+
+/// The order in which to read shapes: that of the file, which is what PowerPoint gives to screen readers, but none before
+/// one that is above it or left of it.
+fn shape_order(boxes: [Option<ShapeBox>]) -> Vec<u64> {
+    let n = boxes.len()
+    let out: Vec<u64> = []
+    if n > MOST_ORDERED {
+        for i in 0..n { out.push(i) }
+        return out
+    }
+    // how many have to come before each
+    let waits: Vec<u64> = Vec.filled(n, 0)
+    for b in 0..n { for a in 0..n { if a != b && boxes[a] is .Some(p) && boxes[b] is .Some(q) && comes_first(p, q) { waits[b] += 1 } } }
+    let done: Vec<bool> = Vec.filled(n, false)
+    for _ in 0..n {
+        let next: Option<u64> = .None
+        for i in 0..n { if next.is_none() && !done[i] && waits[i] == 0 { next = .Some(i) } }
+        // shapes that lie over each other may wait for each other
+        for i in 0..n { if next.is_none() && !done[i] { next = .Some(i) } }
+        let .Some(k) = next else { break }
+        done[k] = true
+        out.push(k)
+        if boxes[k] is .Some(p) { for i in 0..n { if !done[i] && waits[i] > 0 && boxes[i] is .Some(q) && comes_first(p, q) { waits[i] -= 1 } } }
+    }
+    out
+}

@@ -161,13 +161,13 @@ export interface LiteParseConfig {
    */
   svgLinkedPictures: boolean;
   /**
-   * What reads Word and Excel files. `auto` reads them directly for Markdown and text,
+   * What reads Word, Excel and PowerPoint files. `auto` reads them directly for Markdown and text,
    * with one page for a document, a page for each sheet and no places on it, and has LibreOffice make a
    * PDF for JSON and whatever needs pages. `direct` never uses LibreOffice, and
    * `libreoffice` always does, as LiteParse. Default `auto`.
    */
   officeReader: "auto" | "direct" | "libreoffice";
-  /** Also read hidden sheets, rows and columns of Excel files, and hidden text of Word files. Default false. */
+  /** Also read hidden sheets, rows and columns of Excel files, hidden text of Word files, and hidden slides. Default false. */
   includeHiddenCells: boolean;
 }
 

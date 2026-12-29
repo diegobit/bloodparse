@@ -229,11 +229,20 @@ priv fn push_drawing(mut z: ZipPackage, d: [u8], part: str, options: OfficeOptio
     }
 }
 
+/// Whether this is only the name of a picture's file, such as "IMG_0042.jpg" or "C:\\My Pictures\\cat.png".
+priv fn is_file_name(t: str) -> bool {
+    let dot = t.len()
+    for i in 0..t.len() { if t.byte(i) == '.' { dot = i } }
+    if dot == t.len() || t.contains(" ") && !t.contains(":\\") { return false }
+    let end = t[dot + 1..].lower()
+    end == "wmf" || end == "emf" || end == "bmp" || IMAGE_EXTENSIONS.any { e => e == end }
+}
+
 /// Shows where a picture or a chart is. Without any words about it, plain text has nothing to say.
 fn push_picture(mut out: std.bytes.Bytes, kind: str, about: str, options: OfficeOptions) {
     let words = about.replace("\r", "").replace("\n", " ").trim().clone()
     // programs fill in where the picture came from
-    if !words.contains(" ") && (words.contains("://") || words.contains(":\\")) { words = "" }
+    if words.contains(":\\") && !words.contains(" ") || words.contains("://") && !words.contains(" ") || is_file_name(words) { words = "" }
     if !options.markdown {
         if !words.is_empty() { out.push_str("$kind: $words\n") }
         return

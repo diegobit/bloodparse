@@ -1,0 +1,204 @@
+/// What the layouts and masters of a presentation say about the shapes of a slide: which paragraphs have bullets or
+/// numbers, and where a shape is that doesn't say so itself.
+namespace bloodparse;
+
+/// Where a shape is, in the units of the file.
+@derive(Copy)
+struct ShapeBox { left: i64, top: i64, right: i64, bottom: i64 }
+
+@derive(Copy, Eq)
+enum LevelMark { Unsaid, Plain, Bullet, Number }
+
+/// What stands in front of paragraphs of one level.
+struct SlideLevel {
+    mark: LevelMark = .Unsaid
+    /// Such as "arabicPeriod".
+    format: str = ""
+    start: u64 = 1
+}
+
+/// The levels of a list, from the outermost on. Those after the last have no look of their own.
+struct SlideLevels { all: Vec<SlideLevel> = [] }
+
+priv const SLIDE_LEVELS: u64 = 9
+/// Word and PowerPoint write no number format with a longer name.
+priv const MOST_FORMAT_NAME: u64 = 40
+
+/// A place for text that a layout or a master has, for the slides made from it.
+struct Placeholder {
+    /// Such as "title", "body" or "" for any content.
+    kind: str
+    index: u64
+    place: Option<ShapeBox> = .None
+    levels: SlideLevels = SlideLevels {}
+}
+
+/// A layout or a master.
+struct SlideLook {
+    placeholders: Vec<Placeholder> = []
+    titles: SlideLevels = SlideLevels {}
+    bodies: SlideLevels = SlideLevels {}
+    others: SlideLevels = SlideLevels {}
+    /// The master of a layout, by its place among all looks.
+    master: Option<u64> = .None
+}
+
+fn SlideLevels.at(l: SlideLevels, level: u64) -> Option<SlideLevel> { if level < l.all.len() && l.all[level].mark != .Unsaid { .Some(l.all[level].clone()) } else { .None } }
+
+/// A whole number, which may be negative, but not so large that adding some could overflow.
+priv fn slide_units(v: [u8]) -> i64 {
+    let negative = v.starts_with(b"-")
+    let n = std.num.min(whole_number(if negative { v[1..] } else { v }) ?? 0, 1_000_000_000_000).to_i64()
+    if negative { -n } else { n }
+}
+
+/// Reads the `xfrm` element that just started.
+fn read_shape_box(s: [u8], mut x: XmlScan) -> Option<ShapeBox> {
+    let (left, top, wide, high) = (0i64, 0i64, 0i64, 0i64)
+    let known = false
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                depth += 1
+                if x.is(s, "off") {
+                    left = slide_units(x.attribute(s, "x") ?? b"")
+                    top = slide_units(x.attribute(s, "y") ?? b"")
+                    known = true
+                } else if x.is(s, "ext") {
+                    wide = slide_units(x.attribute(s, "cx") ?? b"")
+                    high = slide_units(x.attribute(s, "cy") ?? b"")
+                }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    if known { .Some(ShapeBox { left, top, right: left + std.num.max(wide, 0), bottom: top + std.num.max(high, 0) }) } else { .None }
+}
+
+/// Takes what the element that just started says about the mark of a paragraph. Another one is left alone.
+fn SlideLevel.take(mut l: SlideLevel, s: [u8], x: XmlScan) {
+    if x.is(s, "buNone") { l.mark = .Plain }
+    else if x.is(s, "buChar") || x.is(s, "buBlip") { l.mark = .Bullet }
+    else if x.is(s, "buAutoNum") {
+        l.mark = .Number
+        l.format = x.text_of(s, "type")
+        if l.format.len() > MOST_FORMAT_NAME { l.format = "" }
+        l.start = std.num.clamp(x.number_of(s, "startAt") ?? 1, 1, 1_000_000)
+    }
+}
+
+/// Reads a list of levels, such as the `lstStyle` element that just started.
+fn read_slide_levels(s: [u8], mut x: XmlScan) -> SlideLevels {
+    let out = SlideLevels {}
+    let level: Option<u64> = .None
+    let depth: u64 = 1
+    while depth > 0 {
+        match x.next(s) {
+            .Start => {
+                depth += 1
+                let name = s[x.from..x.to]
+                if name.len() == 7 && name.starts_with(b"lvl") && name[4..] == b"pPr" && name[3] >= '1' && name[3] <= '9' {
+                    level = .Some((name[3] - '1').to_u64())
+                } else if level is .Some(k) && name.starts_with(b"bu") {
+                    while out.all.len() <= k { out.all.push(SlideLevel {}) }
+                    out.all[k].take(s, x)
+                }
+            }
+            .End => depth -= 1
+            .Text => {}
+            .Done => break
+        }
+    }
+    out
+}
+
+/// Such as "ctrTitle". It is copied for each shape, and no real one is longer.
+fn placeholder_kind(s: [u8], x: XmlScan) -> str {
+    let k = x.text_of(s, "type")
+    if k.len() > 20 { "" } else { k }
+}
+
+/// Reads a layout or a master.
+fn read_slide_look(s: [u8]) -> SlideLook fails { OfficeError } {
+    let out = SlideLook {}
+    // the shape that is read, if it is a placeholder
+    let holder: Option<u64> = .None
+    let x = XmlScan {}
+    while true {
+        match x.next(s) {
+            .Done => break
+            .Start => {
+                if x.is(s, "sp") { holder = .None }
+                else if x.is(s, "ph") {
+                    if out.placeholders.len() == 1000 { fail .TooLarge("a layout has more than 1000 placeholders") }
+                    holder = .Some(out.placeholders.len())
+                    out.placeholders.push(Placeholder { kind: placeholder_kind(s, x), index: x.number_of(s, "idx") ?? 0 })
+                } else if x.is(s, "xfrm") { if holder is .Some(k) { out.placeholders[k].place = read_shape_box(s, mut x) } else { x.skip(s) } }
+                else if x.is(s, "lstStyle") { if holder is .Some(k) { out.placeholders[k].levels = read_slide_levels(s, mut x) } else { x.skip(s) } }
+                else if x.is(s, "titleStyle") { out.titles = read_slide_levels(s, mut x) }
+                else if x.is(s, "bodyStyle") { out.bodies = read_slide_levels(s, mut x) }
+                else if x.is(s, "otherStyle") { out.others = read_slide_levels(s, mut x) }
+            }
+            _ => {}
+        }
+    }
+    if x.broken { fail damaged_part() }
+    out
+}
+
+/// The kind that a master has in place of one that only layouts and slides have.
+priv fn master_kind(kind: str) -> str {
+    match kind {
+        "ctrTitle" => "title"
+        "title" | "dt" | "ftr" | "sldNum" | "hdr" => kind.clone()
+        _ => "body"
+    }
+}
+
+/// The placeholder of a layout that one of a slide is made from.
+fn SlideLook.for_slide(l: SlideLook, kind: str, index: u64) -> Option<u64> {
+    let same_kind: Option<u64> = .None
+    for i in 0..l.placeholders.len() {
+        if index != 0 && l.placeholders[i].index == index { return .Some(i) }
+        if same_kind.is_none() && l.placeholders[i].kind == kind { same_kind = .Some(i) }
+    }
+    same_kind
+}
+
+/// What a slide's layout and master say about one of its placeholders.
+struct InheritedLook {
+    place: Option<ShapeBox> = .None
+    /// From the nearest to the farthest.
+    levels: Vec<SlideLevels> = []
+}
+
+fn inherited_look(looks: [SlideLook], layout: Option<u64>, kind: str, index: u64) -> InheritedLook {
+    let out = InheritedLook {}
+    let .Some(k) = layout else { return out }
+    let own_kind = kind.clone()
+    if looks[k].for_slide(kind, index) is .Some(i) {
+        out.place = looks[k].placeholders[i].place
+        out.levels.push(looks[k].placeholders[i].levels.clone())
+        if own_kind.is_empty() { own_kind = looks[k].placeholders[i].kind.clone() }
+    }
+    let .Some(m) = looks[k].master else { return out }
+    let far = master_kind(own_kind)
+    for p in looks[m].placeholders {
+        if p.kind != far { continue }
+        if out.place.is_none() { out.place = p.place }
+        out.levels.push(p.levels.clone())
+        break
+    }
+    out.levels.push(if far == "title" { looks[m].titles.clone() } else if far == "body" { looks[m].bodies.clone() } else { looks[m].others.clone() })
+    out
+}
+
+/// The number `n` as PowerPoint writes it in this format, such as "alphaLcParenR".
+fn slide_number(n: u64, format: str) -> str {
+    let digits = if format.starts_with("alphaLc") { "lowerLetter" } else if format.starts_with("alphaUc") { "upperLetter" } else if format.starts_with("romanLc") { "lowerRoman" } else if format.starts_with("romanUc") { "upperRoman" } else { "decimal" }
+    let t = number_as(n, digits)
+    if format.ends_with("ParenBoth") { "($t)" } else if format.ends_with("ParenR") { "$t)" } else if format.ends_with("Plain") { t } else { "$t." }
+}

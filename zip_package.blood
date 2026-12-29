@@ -20,6 +20,8 @@ pub fn OfficeError.message(e: OfficeError) -> str {
 /// The most bytes that all parts of a file together may unpack to, and how many parts there may be.
 priv const MOST_UNPACKED: u64 = 4 * 1024 * 1024 * 1024
 priv const MOST_PARTS: u64 = 100_000
+/// The same for all that is unpacked once more, such as a part that thousands of slides name: a small file could take long.
+priv const MOST_UNPACKED_AGAIN: u64 = 512 * 1024 * 1024
 /// The most for a part that is unpacked as a whole. Only the cells of a sheet are read piece by piece.
 priv const MOST_PART: u64 = 1024 * 1024 * 1024
 /// The same for a part that isn't a sheet or the text of a document.
@@ -43,6 +45,9 @@ pub struct ZipPackage {
     places: Map<str, u64>
     /// How many bytes may still be unpacked.
     left: u64 = MOST_UNPACKED
+    left_again: u64 = MOST_UNPACKED_AGAIN
+    /// Where the parts start that were unpacked already.
+    unpacked: Map<u64, bool>
 }
 
 priv fn bad_package() -> OfficeError { .Unreadable("the file is damaged, or no Word, Excel or PowerPoint file") }
@@ -92,7 +97,7 @@ pub fn ZipPackage.open(d: [u8]) -> ZipPackage fails { OfficeError } {
         parts.push(part)
         i = next
     }
-    ZipPackage { parts, places }
+    ZipPackage { parts, places, unpacked: Map.new() }
 }
 
 /// Sizes and places of 4 GB and more stand in an extra field, and only those.
@@ -138,17 +143,20 @@ priv fn packed_bytes(d: [u8], p: ZipPart) -> [u8] fails { OfficeError } {
     d[from..from + p.packed]
 }
 
-/// Takes `n` bytes off what may still be unpacked.
-fn ZipPackage.spend(mut z: ZipPackage, n: u64) fails { OfficeError } {
-    if n > z.left { fail .TooLarge("the file unpacks to more than ${MOST_UNPACKED >> 30} GB") }
-    z.left -= n
+/// Takes the bytes of a part off what may still be unpacked.
+fn ZipPackage.spend(mut z: ZipPackage, p: ZipPart) fails { OfficeError } {
+    if p.size > z.left { fail .TooLarge("the file unpacks to more than ${MOST_UNPACKED >> 30} GB") }
+    z.left -= p.size
+    if !z.unpacked.contains(p.at) { z.unpacked.insert(p.at, true); return }
+    if p.size > z.left_again { fail .TooLarge("the file uses the same parts too often") }
+    z.left_again -= p.size
 }
 
 /// A whole part, unpacked and checked.
 pub fn ZipPackage.read(mut z: ZipPackage, d: [u8], p: ZipPart) -> Vec<u8> fails { OfficeError } {
     let raw = packed_bytes(d, p)?
     if p.size > MOST_PART { fail .TooLarge("a part of the file unpacks to more than ${MOST_PART >> 30} GB") }
-    z.spend(p.size)?
+    z.spend(p)?
     let out: Vec<u8> = []
     if p.method == 0 { out = raw.to_vec() }
     else if p.method == 8 {
@@ -223,7 +231,7 @@ priv const PACKED_STEP: u64 = 64 * 1024
 fn ZipPackage.stream(mut z: ZipPackage, d: [u8], p: ZipPart) -> Option<PartStream> fails { OfficeError } {
     if p.method != 8 || p.size < 2 * STREAM_STEP { return .None }
     let raw = packed_bytes(d, p)?
-    z.spend(p.size)?
+    z.spend(p)?
     let raw_from = p.at + 30 + le16(d, p.at + 26) + le16(d, p.at + 28)
     // the same data with another header around it is a gzip file
     let options = std.compress.gzip.Options.standard()

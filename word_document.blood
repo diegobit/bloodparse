@@ -270,14 +270,7 @@ priv fn WordReader.link_to(mut r: WordReader, url: str) -> u32 fails { OfficeErr
     r.links.len().to_u32()
 }
 
-priv fn WordReader.push_equation(mut r: WordReader, s: [u8], mut x: XmlScan) {
-    let whole = x.is(s, "oMathPara")
-    let t = read_office_math(s, mut x, r.options.markdown)
-    if t.is_empty() { return }
-    let sign = if !r.options.markdown { "" } else if whole { "$$$$" } else { "$$" }
-    r.line.text.push_str("$sign$t$sign")
-    r.line.mark(TextLook { ready: r.options.markdown })
-}
+priv fn WordReader.push_equation(mut r: WordReader, s: [u8], mut x: XmlScan) { r.line.push_equation_of(s, mut x, r.options.markdown) }
 
 priv fn read_word_paragraph(mut r: WordReader, mut z: ZipPackage, d: [u8], s: [u8], mut x: XmlScan, mut out: OfficeOut) fails { OfficeError } {
     let p = r.usual_paragraph()
@@ -612,11 +605,16 @@ priv fn read_word_drawing(mut r: WordReader, mut z: ZipPackage, d: [u8], s: [u8]
                 else if x.is(s, "textpath") { if !r.in_header { push_word_words(mut r, mut out, [x.text_of(s, "string")])? } }
                 else if x.is(s, "chart") {
                     let title = about.clone()
-                    if r.relations.lookup_bytes(x.attribute(s, "id") ?? b"") is .Some(to) && !to.external && z.read_xml(d, to.target)? is .Some(c) {
+                    let part: Option<Vec<u8>> = .None
+                    if r.relations.lookup_bytes(x.attribute(s, "id") ?? b"") is .Some(to) && !to.external { part = z.read_xml(d, to.target)? }
+                    if part is .Some(c) {
                         let own = chart_title(c)
                         if !own.is_empty() { title = own }
                     }
                     push_word_picture(mut r, mut out, "Chart", title)?
+                    let from = out.text.len()
+                    if part is .Some(c) { push_chart_data(mut out, c, r.options.markdown)? }
+                    r.count(out.text.len() - from)?
                 } else if x.is(s, "relIds") {
                     if r.relations.lookup_bytes(x.attribute(s, "dm") ?? b"") is .Some(to) && !to.external && z.read_xml(d, to.target)? is .Some(c) {
                         let y = XmlScan {}

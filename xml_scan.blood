@@ -161,7 +161,13 @@ pub fn XmlScan.is(x: XmlScan, s: [u8], name: str) -> bool {
 }
 
 /// The value of an attribute as it stands in the file, or nothing. `name` has no prefix.
-pub fn XmlScan.attribute(x: XmlScan, s: [u8], name: str) -> Option<[u8]> {
+@inline
+pub fn XmlScan.attribute(x: XmlScan, s: [u8], name: str) -> Option<[u8]> { x.find_attribute(s, name, false) }
+
+/// The id of a relation, such as `r:id`, in an element that also has an `id` of its own.
+fn XmlScan.relation_id(x: XmlScan, s: [u8]) -> Option<[u8]> { x.find_attribute(s, "id", true) }
+
+priv fn XmlScan.find_attribute(x: XmlScan, s: [u8], name: str, prefixed: bool) -> Option<[u8]> {
     let n: [u8] = name
     let i = x.to
     while i < x.attributes_to {
@@ -169,6 +175,7 @@ pub fn XmlScan.attribute(x: XmlScan, s: [u8], name: str) -> Option<[u8]> {
             i += 1
             continue
         }
+        let start = i
         let from = i
         while i < x.attributes_to && s[i] != '=' {
             if s[i] == ':' { from = i + 1 }
@@ -180,7 +187,7 @@ pub fn XmlScan.attribute(x: XmlScan, s: [u8], name: str) -> Option<[u8]> {
         while i < x.attributes_to && is_xml_space(s[i]) { i += 1 }
         if i >= x.attributes_to || (s[i] != '"' && s[i] != '\'') { return .None }
         let end = std.num.min(find_byte(s, i + 1, s[i]), x.attributes_to)
-        if s[from..to] == n { return .Some(s[i + 1..end]) }
+        if s[from..to] == n && (!prefixed || from > start) { return .Some(s[i + 1..end]) }
         i = end + 1
     }
     .None

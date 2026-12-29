@@ -221,7 +221,7 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       close together read across
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
-- [ ] Our own reader for Office files, faster and with less lost than LibreOffice's PDF of them gives, for Markdown and text.
+- [x] Our own reader for Office files, faster and with less lost than LibreOffice's PDF of them gives, for Markdown and text.
       JSON, pictures of pages and options that need pages still go through LibreOffice.
   - [x] Excel (`.xlsx`, `.xlsm`): sheet names, tables, numbers as Excel shows them, merged cells, links, comments, text
         boxes and titles of charts. Hidden sheets, rows and columns are left out unless asked for. Tried on 373 files from
@@ -229,4 +229,6 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
   - [x] Word (`.docx`, `.docm`): headings, lists with their numbers, tables, links, equations as LaTeX, text boxes, notes,
         comments, and headers and footers once. Tried on 131 files from Apache POI's tests: 116 are read, and the 15 others
         are damaged or protected
-  - [ ] PowerPoint (`.pptx`)
+  - [x] PowerPoint (`.pptx`, `.pptm`): titles, lists with their bullets and numbers, tables, links, charts with their numbers,
+        the words of diagrams, speaker notes and comments. Tried on 99 files from Apache POI's tests: 87 are read, and the
+        12 others are damaged or made to do harm
