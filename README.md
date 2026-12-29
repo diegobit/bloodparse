@@ -124,8 +124,9 @@ checked against them.
 
 - **Don't send documents that matter to an `https` OCR server.** Blood's TLS package is unaudited.
   [Use a tunnel instead](docs/usage.md#with-a-server).
-- **Limit time and memory for SVG files from strangers.** Some made-up ones never finish or fill the memory.
-  [More on pictures](docs/usage.md#pictures).
+- **Set limits on time and memory for files from strangers.** bloodparse has none that hold for all files. A made-up PDF of 2 KB
+  or an SVG file can keep it busy without end, or fill the memory until the program is ended.
+  [How to run it safely](SECURITY.md#if-you-read-files-from-strangers).
 
 ## Give blood
 

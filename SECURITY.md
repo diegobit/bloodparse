@@ -26,7 +26,9 @@ These aren't secrets, so an ordinary issue is fine for them:
 - **`https` to an OCR server relies on Blood's TLS package, which is unaudited.** So do the downloads of language data, whose
   checksums are checked. [docs/usage.md](docs/usage.md#with-a-server) says what to do instead.
 - **A document can take very much time or memory, or end the program.** Some made-up SVG files do
-  ([docs/usage.md](docs/usage.md#pictures)).
+  ([docs/usage.md](docs/usage.md#pictures)), and so do some PDFs. PDFium has no limit on how much a page may draw, so one of 2 KB
+  can take all the memory, while its text is read, too. `--pdf-reader auto` doesn't help, as it leaves such pages to PDFium.
+  Nothing of the document comes out then, and a batch of one job ends there.
 - **Programs and libraries that you name are run as they are:** LibreOffice, ONNX Runtime and the models beside it.
 
 ## If you read files from strangers
