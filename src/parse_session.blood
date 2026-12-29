@@ -17,6 +17,7 @@ pub struct ParseSession {
     next_page: u32
     batch_size: u64
     bookmarks: Vec<Bookmark>
+    damage: DamageReport
 }
 
 pub struct ParseBatch {
@@ -64,7 +65,10 @@ priv fn without_metadata(config: LiteParseConfig) -> LiteParseConfig {
 
 priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseConfig, batch_size: u64) -> ParseSession needs { Pdfium, std.sys.Fs } fails { ParseError } {
     check_ported(config)?
-    let (total_pages, bookmarks) = read_overview(if data is .Some(d) { .Bytes(d) } else { .File(path.clone()) }, config)?
+    let overview = read_overview(if data is .Some(d) { .Bytes(d) } else { .File(path.clone()) }, config)?
+    let damage = overview.damage
+    if damage.rebuilt.take() is .Some(rebuilt) { data = .Some(rebuilt) }
+    let total_pages = overview.total_pages
     ParseSession {
         path: path.clone()
         data
@@ -73,18 +77,34 @@ priv fn start_session(path: str, move data: Option<Vec<u8>>, config: LiteParseCo
         page_limit: std.num.min(total_pages.to_u64(), config.max_pages).to_u32()
         next_page: 1
         batch_size
-        bookmarks
+        bookmarks: overview.bookmarks
+        damage
     }
 }
 
-/// How many pages the PDF has, and its bookmarks.
-fn read_overview(input: PdfInput, config: LiteParseConfig) -> (u32, Vec<Bookmark>) needs { Pdfium, std.sys.Fs } fails { ParseError } {
+/// What is read when a document is opened for batches.
+struct DocumentOverview { total_pages: u32, bookmarks: Vec<Bookmark>, damage: DamageReport = DamageReport {} }
+
+/// How many pages the PDF has, its bookmarks and what is damaged in it. They are those of the rebuilt file if there is one.
+fn read_overview(input: PdfInput, config: LiteParseConfig) -> DocumentOverview needs { Pdfium, std.sys.Fs } fails { ParseError } {
+    let first = try overview_of(input, config)
+    let has_failed = first is .Err(e) && is_damage(e)
+    if first is .Err(_) && !has_failed { return first? }
+    if checked_scan(input) is .Some(scan) && (has_failed || scan.is_suspicious()) {
+        let damage = damage_report(input, scan, has_failed, config.password)
+        if damage.rebuilt is .Some(data) { first = try overview_of(.Bytes(data), config) }
+        return DocumentOverview { damage, ..first? }
+    }
+    first?
+}
+
+priv fn overview_of(input: PdfInput, config: LiteParseConfig) -> DocumentOverview needs { Pdfium, std.sys.Fs } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     Pdfium.init()
     let doc = open_document(input, config)?
     defer Pdfium.close(doc)
-    (std.num.max(Pdfium.page_count(doc), 0).to_u32(), document_bookmarks(doc, input, config))
+    DocumentOverview { total_pages: std.num.max(Pdfium.page_count(doc), 0).to_u32(), bookmarks: document_bookmarks(doc, input, config) }
 }
 
 /// The next batch, or `.None` after the last one. `net` is the table model.
@@ -93,7 +113,7 @@ pub fn ParseSession.next_batch(mut s: ParseSession, net: Option<TableNet>) -> Op
     let first = s.next_page
     let left = (s.page_limit - first).to_u64()
     let last = first + std.num.min(s.batch_size - 1, left).to_u32()
-    let result = parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone() }))?
+    let result = parse_part(s.input(), s.config, net, .Some(PageRange { first, last, bookmarks: s.bookmarks.clone(), damage: s.damage.within(first, last) }))?
     // a batch that failed is tried again by the next call, as in LiteParse
     s.next_page = last + 1
     .Some(ParseBatch { start_page: first, end_page: last, result })

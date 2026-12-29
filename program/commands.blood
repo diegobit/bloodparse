@@ -231,6 +231,8 @@ struct DumpCommand {
     svg_linked_pictures: bool
     /// What the OCR engine ocria-nano reads in pictures (P6 or P5, 8 bits), which the file has one after another
     ocria: bool
+    /// What is damaged in a PDF, read without PDFium
+    damage: bool
     /// With --ocria: read large pictures in tiles
     with_tiling: bool
     /// With --ocria: say that the page has text of its own
@@ -248,6 +250,10 @@ struct OcrPixelFacts { page: u32, width: u32, height: u32, dpi: f32, gray: str, 
 
 @derive(std.Json)
 struct DocumentFacts { creator: Option<str>, producer: Option<str>, meta: Option<DocumentMetadata> }
+
+/// What `dump --damage` says of a PDF.
+@derive(std.Json)
+struct DamageFacts { objects: u64, has_junk: bool, is_cut: bool, is_encrypted: bool, has_wrong_places: bool, broken_off: u64, damaged: Vec<u32> }
 
 /// Why a command stopped. A usage error exits with 2, as an unknown option does.
 @derive(Show)
@@ -422,6 +428,7 @@ fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntim
         try { parse_file(c.file, config)? } catch { e => fail failed(e) }
     }
     warn_page_errors(result, "")
+    let code = if result.warnings.is_empty() { 0u8 } else { DAMAGED_EXIT }
     let out = format_result(move result, config)
     if c.output is .Some(path) {
         write_file(path, out)?
@@ -430,8 +437,11 @@ fn run_parse(c: ParseCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntim
         out.push("\n")
         try { std.sys.Stdio.write_out(out)? } catch { e => fail io_failed(e) }
     }
-    0
+    code
 }
+
+/// What `parse` ends with where the PDF is damaged and some text could be read. A file with nothing left still gives 1.
+priv const DAMAGED_EXIT: u8 = 0
 
 priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { CommandError } {
     let data = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail io_failed(e) }
@@ -449,12 +459,13 @@ fn format_result(move result: ParseResult, config: LiteParseConfig) -> str {
     }
 }
 
-/// Says which pages were skipped, also with `--quiet`: text output doesn't show it.
+/// Says which pages were skipped or damaged, also with `--quiet`: text output doesn't show it.
 priv fn warn_page_errors(result: ParseResult, file: str) needs { std.sys.Stdio } {
     let of_file = if file.is_empty() { "" } else { "$file: " }
     for e in result.page_errors {
         std.sys.Stdio.eprintln("$LOG_PREFIX ${of_file}page ${e.page_number} failed to extract and was skipped: ${e.message}")
     }
+    for w in summed_up(result.warnings) { std.sys.Stdio.eprintln("$LOG_PREFIX warning: $of_file$w") }
 }
 
 /// Writes in place, so that a device such as /dev/stdout works too.
@@ -629,6 +640,23 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime,
         let config = LiteParseConfig { quiet: true, ocr_enabled: false, extract_document_metadata: true, extract_form_fields: true }
         let r = try { parse_file(c.file, config)? } catch { e => fail failed(e) }
         let line = std.json.encode(DocumentFacts { creator: r.creator.clone(), producer: r.producer.clone(), meta: r.doc_meta.clone() })
+        try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
+        return 0
+    }
+    if c.damage {
+        let start = std.sys.Clock.now()
+        let s = try { scan_pdf(.File(c.file.clone()), true)? } catch { e => fail io_failed(e) }
+        let took = std.sys.Clock.now() - start
+        let line = std.json.encode(DamageFacts {
+            objects: s.objects.len()
+            has_junk: s.has_junk()
+            is_cut: s.is_cut
+            is_encrypted: s.is_encrypted
+            has_wrong_places: s.has_wrong_places()
+            broken_off: s.objects.filter({ o => !o.is_whole }).len()
+            damaged: s.damaged.map { i => s.objects[i].num }
+        })
+        std.sys.Stdio.eprintln("${millis(took)}ms")
         try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
         return 0
     }

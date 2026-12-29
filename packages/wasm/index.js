@@ -131,13 +131,13 @@ export class ParseSession {
   }
 
   async #parseNext() {
-    const { total_pages, bookmarks } = this.#open();
+    const { total_pages, bookmarks, is_damaged } = this.#open();
     const limit = Math.min(total_pages, this.#config.max_pages);
     const first = this.#next;
     if (first > limit) return undefined;
     const last = Math.min(first + this.#size - 1, limit);
     return named("batch parse", async () => {
-      const range = { first, last, bookmarks };
+      const range = { first, last, bookmarks, is_damaged };
       const { result, files } = await parseWith(this.#config, this.#engine, this.#data, range);
       // a batch that failed is tried again by the next call
       this.#next = last + 1;

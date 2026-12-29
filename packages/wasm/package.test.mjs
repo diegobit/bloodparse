@@ -165,6 +165,28 @@ test("batches", async () => {
   assert.throws(() => new ParseSession(), /openBatchSession/);
 });
 
+test("a damaged file has warnings", async () => {
+  const whole = fixture("pdf/outline");
+  const parser = new LiteParse({ ocrEnabled: false });
+  assert.deepEqual((await parser.parse(whole)).warnings, []);
+  const cut = whole.subarray(0, Buffer.from(whole).indexOf("9 0 obj"));
+  const result = await parser.parse(cut);
+  assert.deepEqual(result.pages.map((p) => p.text.trim()), ["First page", ""]);
+  assert.deepEqual(result.warnings, [{ pageNum: 2, message: "the file is damaged, so text may be missing or wrong" }]);
+  const session = await parser.openBatchSession(cut, 1);
+  const batches = [await session.nextBatch(), await session.nextBatch()];
+  assert.deepEqual(batches.map((b) => b.result.warnings), [[], result.warnings]);
+  session.free();
+  // the pictures for OCR come from the file as it was rebuilt
+  const scan = Buffer.from(scans);
+  const end = scan.indexOf("xref\n");
+  const lost = scan.subarray(0, end);
+  lost.write("/Typo", lost.indexOf("/Type /Pages"));
+  const seen = await new LiteParse({ ocrEnabled: true, ocrEngine: { recognize: async () => read } }).parse(lost);
+  assert.equal(seen.pages.length, 3);
+  assert.ok(seen.warnings.length > 0 && seen.pages[0].text.includes("Read by an engine"));
+});
+
 test("search", () => {
   const item = (text, x, y) => ({ text, x, y, width: 40, height: 10, fontSize: 10, fontName: "F" });
   const items = [item("Total", 0, 0), item("amount", 50, 0), item("du", 100, 0), item("e", 141, 0), item("Total", 0, 20)];

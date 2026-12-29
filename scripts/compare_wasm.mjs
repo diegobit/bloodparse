@@ -55,8 +55,8 @@ function plain(value, name) {
   if (typeof value !== "object" || value === null) return value;
   if (Array.isArray(value)) return value.map((v) => plain(v));
   const entries = value instanceof Map ? [["is", "Map"], ...value] : Object.entries(value);
-  // LiteParse's package can't read a document's XMP, and ours can
-  const kept = entries.filter(([key]) => key !== "xmp" && key !== "xmpTruncated");
+  // LiteParse's package can't read a document's XMP, and ours can. Only ours has warnings, and none for these documents
+  const kept = entries.filter(([key, v]) => key !== "xmp" && key !== "xmpTruncated" && !(key === "warnings" && v.length === 0));
   return Object.fromEntries(kept.sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, v]) => [key, plain(v, key)]));
 }
 

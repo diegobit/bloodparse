@@ -1,0 +1,492 @@
+/// Fonts in place of those that a damaged PDF has lost. Without its font, text is only numbers: PDFium then takes each
+/// byte for a letter, which is right for most fonts with codes of one byte and nonsense for those with two.
+///
+/// Fonts with two bytes are mostly TrueType fonts whose glyphs keep the numbers they had in the whole font, and most
+/// fonts start with the same letters in the same order, the space being glyph 3. So a guess at the letters can be made,
+/// and checked by what the text looks like. After the tilde, fonts like Arial go on as the Macintosh character set does,
+/// others, such as Liberation and DejaVu, as Unicode does.
+namespace bloodparse;
+
+/// What is shown with a lost font.
+struct ShownText {
+    /// How often each byte comes, and each code of two bytes below 256.
+    single: Vec<u64> = Vec.filled(256, 0)
+    double: Vec<u64> = Vec.filled(256, 0)
+    count: u64 = 0
+    pairs: u64 = 0
+    /// Pairs whose first byte is 0.
+    low_pairs: u64 = 0
+    has_odd_length: bool = false
+}
+
+/// Where a lost font belongs: it was the object `num`, or its name is all that is known of it, as the dictionary with
+/// the page's fonts is lost as well.
+@derive(Eq)
+struct FontSlot { num: Option<u32> = .None, dict: LostDict = LostDict {}, name: Vec<u8> = [] }
+
+/// A dictionary of fonts that is lost, or one with everything that a page uses.
+@derive(Copy, Eq)
+struct LostDict { num: u32 = 0, is_resources: bool = false }
+
+/// The order of a font's glyphs.
+@derive(Copy, Eq, Show)
+enum FontGlyphs { Unknown, Macintosh, Unicode }
+
+/// A font for a lost one. One without `simple` has codes of two bytes.
+struct StandInFont { slot: FontSlot, simple: Option<str> = .None, order: FontGlyphs = .Unknown }
+
+/// The fonts that a page has lost, by their names there.
+priv struct PageFonts { names: Vec<(Vec<u8>, u64)> = [], dict: Option<LostDict> = .None }
+
+/// More lost fonts than this are left alone.
+priv const MOST_LOST_FONTS: u64 = 4096
+priv const MOST_CHANGED_FONTS: u64 = 256
+priv const MOST_LOST_NAMES: u64 = 256
+/// How far into its text a font is looked at.
+priv const ENOUGH_SHOWN: u64 = 100_000
+/// The most of all pages' contents that is unpacked to look for text.
+priv const FONT_UNPACK_LIMIT: u64 = 64 * 1024 * 1024
+
+/// The glyphs from 98 on in fonts like Arial.
+priv const MAC_LETTERS: str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…ÀÃÕŒœ–—“”‘’÷◊ÿ"
+/// Glyphs further on in Liberation Sans and Serif, with their letters.
+priv const LATER_LETTERS: [(u32, u32); 8] = [(2015, 0x2013), (2016, 0x2014), (2020, 0x2018), (2021, 0x2019), (2024, 0x201C), (2025, 0x201D), (2030, 0x2022), (2031, 0x2026)]
+/// How wide Helvetica's letters are, from the space to the tilde.
+priv const LETTER_WIDTHS: str = "278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584"
+
+/// Where a value is: whether in what was unpacked, and from where.
+@derive(Copy)
+priv struct ValuePlace { is_unpacked: bool, from: u64, to: u64 }
+
+priv fn PdfRemains.part(r: PdfRemains, data: [u8], is_unpacked: bool) -> [u8] from { r, data } {
+    if is_unpacked { r.unpacked } else { data }
+}
+
+/// The value of `key` in the dictionary at `of`, or of the object it refers to.
+priv fn PdfRemains.value_of(r: PdfRemains, data: [u8], of: ValuePlace, key: [u8]) -> Option<ValuePlace> {
+    let d = r.part(data, of.is_unpacked)
+    let v = dict_value(d, of.from, key)?
+    let .Some(n) = read_numbered(d, v.0, "R") else { return .Some(ValuePlace { is_unpacked: of.is_unpacked, from: v.0, to: v.1 }) }
+    let place = r.places[r.find(n.0)?]
+    .Some(ValuePlace { is_unpacked: place.is_unpacked, from: place.from, to: place.to })
+}
+
+/// The fonts of the page at `at` that are lost. Those that aren't in `slots` yet are added.
+priv fn PdfRemains.lost_fonts(r: PdfRemains, data: [u8], at: u64, mut slots: Vec<FontSlot>, mut by_num: Map<u32, u64>) -> PageFonts {
+    let out = PageFonts {}
+    let node: Option<u64> = .Some(at)
+    for _ in 0..DEEPEST_PAGE_TREE {
+        let .Some(i) = node else { return out }
+        let place = r.places[i]
+        let of = ValuePlace { is_unpacked: place.is_unpacked, from: place.from, to: place.to }
+        if dict_value(r.bytes(data, place), place.from, "Resources").is_some() {
+            let .Some(resources) = r.value_of(data, of, "Resources") else {
+                if ref_value(r.bytes(data, place), place.from, "Resources") is .Some(num) { out.dict = .Some(LostDict { num, is_resources: true }) }
+                return out
+            }
+            let .Some(fonts) = r.value_of(data, resources, "Font") else {
+                if ref_value(r.part(data, resources.is_unpacked), resources.from, "Font") is .Some(num) { out.dict = .Some(LostDict { num }) }
+                return out
+            }
+            let d = r.part(data, fonts.is_unpacked)
+            for e in dict_parts(d, fonts.from) {
+                let .Some(n) = read_numbered(d, e.from, "R") else { continue }
+                if r.find(n.0).is_some() || out.names.len() >= MOST_LOST_NAMES { continue }
+                if !by_num.contains(n.0) {
+                    if slots.len() >= MOST_LOST_FONTS { continue }
+                    by_num.insert(n.0, slots.len())
+                    slots.push(FontSlot { num: .Some(n.0) })
+                }
+                if by_num.get_view(n.0) is .Some(slot) { out.names.push((d[e.key_from..e.key_to].to_vec(), slot)) }
+            }
+            return out
+        }
+        node = .None
+        if ref_value(r.bytes(data, place), place.from, "Parent") is .Some(parent) { node = r.find(parent) }
+    }
+    out
+}
+
+/// Fonts for those that `pages` use and that are lost.
+fn PdfRemains.stand_in_fonts(r: PdfRemains, data: [u8], pages: [RemainingPage]) -> Vec<StandInFont> {
+    let slots: Vec<FontSlot> = []
+    let by_num: Map<u32, u64> = Map.new()
+    let shown: Vec<ShownText> = []
+    let left = FONT_UNPACK_LIMIT
+    for page in pages {
+        let .Some(at) = page.place else { continue }
+        let fonts = r.lost_fonts(data, at, mut slots, mut by_num)
+        while shown.len() < slots.len() { shown.push(ShownText {}) }
+        if fonts.dict.is_none() && !(fonts.names.any { n => shown[n.1].count < ENOUGH_SHOWN }) { continue }
+        let content: Vec<u8> = []
+        for num in r.listed(data, r.places[at], "Contents") {
+            let .Some(i) = r.find(num) else { continue }
+            let place = r.places[i]
+            let o = r.scan.objects[place.found]
+            if place.is_unpacked || o.stream_to <= o.stream_from { continue }
+            content.append_copy(object_stream_bytes(data, o, mut left))
+            content.push('\n')
+        }
+        note_shown(content, mut fonts, mut slots, mut shown)
+    }
+    // short texts don't tell what they are, so they go by the others
+    let all = ShownText {}
+    for s in shown {
+        if !s.has_two_bytes() { continue }
+        all.pairs += s.pairs
+        for g in 0..256 { all.double[g] += s.double[g] }
+    }
+    let order = all.glyph_order()
+    let is_readable = all.reads_as_text()
+    let out: Vec<StandInFont> = []
+    for i in 0..slots.len() {
+        let s = shown[i]
+        if s.count == 0 { continue }
+        if s.has_two_bytes() {
+            out.push(StandInFont { slot: slots[i].clone(), order: if if s.pairs >= 100 { s.reads_as_text() } else { is_readable } { order } else { .Unknown } })
+        } else if s.is_prose() && s.tex_letters() is .Some(letters) {
+            out.push(StandInFont { slot: slots[i].clone(), simple: .Some("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Type/Encoding/BaseEncoding/WinAnsiEncoding/Differences[$letters]>>>>") })
+        }
+    }
+    out
+}
+
+/// A font to write anew into the rebuilt file. With `letters`, it is one without letters, whose dictionary
+/// still has to be closed.
+struct NewFont { num: u32, gen: u16, text: Vec<u8>, letters: Option<FontLetters> }
+
+/// What the codes of a font without letters stand for: `.None` where it has that itself.
+struct FontLetters { map: Option<str> = .None }
+
+/// The letters that a font's encoding names, by their codes.
+priv struct NamedLetters { letters: Vec<str> = Vec.filled(256, ""), has_symbols: bool = false }
+
+priv const CMAP_START: str = "/CIDInit/ProcSet findresource begin 12 dict begin begincmap/CMapType 2 def 1 begincodespacerange"
+/// A letter that isn't drawn but takes up space, as PDFium leaves out those without an outline.
+const EMPTY_LETTER: str = "500 0 0 0 500 700 d1"
+
+/// The fonts whose program, the outlines of their letters, is damaged or lost, without that program. PDFium leaves
+/// out letters that it finds no outline for, but knows them by the font's encoding once there is no program at all.
+/// Helvetica then takes the place of most fonts. Those with other symbols become fonts whose letters are empty.
+fn PdfRemains.fonts_without_programs(r: PdfRemains, data: [u8]) -> Vec<NewFont> {
+    let out: Vec<NewFont> = []
+    if r.scan.is_encrypted || r.scan.has_security { return out }
+    let is_damaged = r.damaged_objects()
+    let left = FONT_UNPACK_LIMIT
+    for place in r.places {
+        if place.kind != .Other { continue }
+        let d = r.bytes(data, place)
+        let .Some(kind) = dict_value(d, place.from, "Type") else { continue }
+        if !is_text(d, kind.0, kind.1, "/Font") { continue }
+        let .Some(sub) = dict_value(d, place.from, "Subtype") else { continue }
+        let is_type1 = is_text(d, sub.0, sub.1, "/Type1") || is_text(d, sub.0, sub.1, "/MMType1")
+        // the part with the letters of a font with two bytes for each; what they mean is said by the font that has it
+        let is_part = is_text(d, sub.0, sub.1, "/CIDFontType0") || is_text(d, sub.0, sub.1, "/CIDFontType2")
+        if !is_type1 && !is_part && !is_text(d, sub.0, sub.1, "/TrueType") { continue }
+        let of = ValuePlace { is_unpacked: place.is_unpacked, from: place.from, to: place.to }
+        let descriptor = r.value_of(data, of, "FontDescriptor")
+        // the program's place in `places`
+        let at: Option<u64> = .None
+        if descriptor is .Some(v) {
+            let program: Option<u32> = .None
+            for key in ["FontFile", "FontFile2", "FontFile3"] {
+                if ref_value(r.part(data, v.is_unpacked), v.from, std.bytes.of_str(key)) is .Some(num) { program = .Some(num) }
+            }
+            let .Some(num) = program else { continue }
+            at = r.find(num)
+            if at is .Some(i) && r.places[i].is_whole && !is_damaged[r.places[i].found] { continue }
+        } else if dict_value(d, place.from, "FontDescriptor").is_none() { continue }
+        if out.len() >= MOST_CHANGED_FONTS { break }
+        let encoding = ""
+        let letters = NamedLetters {}
+        if r.value_of(data, of, "Encoding") is .Some(e) {
+            let holds = r.part(data, e.is_unpacked)
+            if dict_value(holds, e.from, "Differences") is .Some(v) { letters = named_letters(holds, v.0, v.1) }
+        } else if is_type1 && at is .Some(i) && !r.places[i].is_unpacked {
+            // the program says which letters its codes are, mostly at its start
+            encoding = own_encoding(object_stream_bytes(data, r.scan.objects[r.places[i].found], mut left))
+            let e = std.bytes.of_str(encoding)
+            letters = named_letters(e, 0, e.len())
+        }
+        let has_encoding = is_part || encoding != "" || dict_value(d, place.from, "Encoding").is_some()
+        let has_map = r.value_of(data, of, "ToUnicode").is_some()
+        if !has_encoding && !has_map { continue }
+        let text = std.bytes.Bytes.new()
+        text.push_str("<<")
+        let closing: Option<FontLetters> = .None
+        if has_encoding && !letters.has_symbols {
+            text.push_str(encoding)
+            push_parts(mut text, d, place.from, ["FontDescriptor", "CIDToGIDMap"])
+            text.push_str("/FontDescriptor<<")
+            if descriptor is .Some(v) { push_parts(mut text, r.part(data, v.is_unpacked), v.from, ["FontFile", "FontFile2", "FontFile3"]) }
+            text.push_str(">>>>")
+        } else {
+            push_parts(mut text, d, place.from, ["FontDescriptor", "Subtype", "Encoding"])
+            text.push_str("/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[.001 0 0 .001 0 0]/Resources<<>>")
+            closing = .Some(FontLetters { map: if has_map { .None } else { .Some(letters.map()) } })
+        }
+        out.push(NewFont { num: place.num, gen: if place.is_unpacked { 0 } else { place.gen }, text: std.bytes.Bytes.into_vec(move text), letters: closing })
+    }
+    out
+}
+
+/// The letters that the list of an encoding from `from` to `to` names, over those of plain text.
+priv fn named_letters(d: [u8], from: u64, to: u64) -> NamedLetters {
+    let out = NamedLetters {}
+    for c in 32..127 { out.letters[c] = std.text.from_scalar(c.to_u32()) }
+    let code: u64 = 0
+    let p = from
+    while p < to {
+        if is_digit(d[p]) && read_number(d, p) is .Some((n, end)) {
+            code = n
+            p = end
+            continue
+        }
+        if d[p] != '/' {
+            p += 1
+            continue
+        }
+        let end = p + 1
+        while end < to && is_pdf_regular(d[end]) && d[end] > 32 && d[end] < 127 { end += 1 }
+        if code < 256 {
+            let name = std.text.from_utf8_lossy(d[p + 1..end])
+            let letter = letter_named(name) ?? ""
+            out.letters[code] = letter.clone()
+            if letter == "" && name != ".notdef" { out.has_symbols = true }
+            // Helvetica has fi and fl, but no other letters that are drawn as one
+            if letter != "fi" && letter != "fl" && to_chars(letter).len() > 1 { out.has_symbols = true }
+            for c in to_chars(letter) {
+                let is_common = c < 0x100 || (c >= 0x2010 && c <= 0x2026) || c == 0x20AC || c == 0x2122
+                if !is_common { out.has_symbols = true }
+            }
+        }
+        code += 1
+        p = std.num.max(end, p + 1)
+    }
+    out
+}
+
+/// The stream that says what each code is in Unicode.
+priv fn NamedLetters.map(n: NamedLetters) -> str {
+    let map = "${CMAP_START}<00><FF>endcodespacerange\n"
+    for code in 0..256 {
+        let units = ""
+        for c in to_chars(n.letters[code]) { if c <= 0xFFFF { units.push(four_hex(c)) } }
+        // a letter that isn't known
+        if units == "" { units = "FFFD" }
+        map.push("1 beginbfchar<${four_hex(code.to_u32())[2..4]}><$units>endbfchar\n")
+    }
+    "${map}endcmap end end"
+}
+
+/// What a glyph's name stands for, also where the name says how large it is, as in TeX's fonts.
+priv fn letter_named(name: str) -> Option<str> {
+    if resolve_glyph_name(name) is .Some(s) { return .Some(s) }
+    for end in ["Bigg", "bigg", "Big", "big", "display", "text"] {
+        if name.ends_with(end) { return resolve_glyph_name(name[..name.len() - end.len()]) }
+    }
+    .None
+}
+
+/// The encoding that the font program `d` has, as an entry for the font's dictionary; empty if it isn't found.
+priv fn own_encoding(d: [u8]) -> str {
+    let p = std.bytes.find(d, 0, d.len(), b"/Encoding")
+    let end = std.bytes.find(d, p, d.len(), b"readonly")
+    let out = "/Encoding<</Type/Encoding/Differences["
+    let is_found = false
+    while p < end {
+        p = std.bytes.find(d, p, end, b"dup ")
+        if p >= end { break }
+        p += 4
+        let .Some((code, q)) = read_number(d, skip_space(d, p)) else { continue }
+        let from = skip_space(d, q)
+        if code > 255 || from >= end || d[from] != '/' { continue }
+        let to = from + 1
+        while to < end && is_pdf_regular(d[to]) && d[to] < 127 && d[to] > 32 { to += 1 }
+        out.push("$code ${std.text.from_utf8_lossy(d[from..to])} ")
+        is_found = true
+        p = to
+    }
+    if is_found { "$out]>>" } else { "" }
+}
+
+/// The place in `slots` of the font that the page calls `name`, if it is lost.
+priv fn PageFonts.find(mut f: PageFonts, name: [u8], mut slots: Vec<FontSlot>, mut shown: Vec<ShownText>) -> Option<u64> {
+    for n in f.names { if std.bytes.eq(n.0, name) { return .Some(n.1) } }
+    let dict = f.dict?
+    if f.names.len() >= MOST_LOST_NAMES || slots.len() >= MOST_LOST_FONTS || name.is_empty() { return .None }
+    let slot = FontSlot { dict, name: name.to_vec() }
+    let i = slots.find_index { s => s == slot } ?? slots.len()
+    if i == slots.len() {
+        slots.push(slot)
+        shown.push(ShownText {})
+    }
+    f.names.push((name.to_vec(), i))
+    .Some(i)
+}
+
+/// Whether the font has two bytes for each letter.
+fn ShownText.has_two_bytes(s: ShownText) -> bool { !s.has_odd_length && s.pairs > 0 && s.low_pairs * 10 >= s.pairs * 9 }
+
+/// Which of the two orders fits what is shown beyond the tilde.
+fn ShownText.glyph_order(s: ShownText) -> FontGlyphs {
+    // bullet, dashes and quotation marks, é
+    let mac = s.double[112] + s.double[135]
+    for g in 177..183 { mac += s.double[g] }
+    // the space that keeps words together, §, à, è, é
+    let unicode = s.double[98] + s.double[105] + s.double[162] + s.double[170] + s.double[171]
+    if unicode > mac { .Unicode } else { .Macintosh }
+}
+
+/// Whether the glyphs read as text when the space is glyph 3.
+fn ShownText.reads_as_text(s: ShownText) -> bool {
+    let letters: u64 = 0
+    for g in 0..256 {
+        let c = g + 29
+        if c == 32 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 44 || c == 46 { letters += s.double[g] }
+    }
+    letters * 10 >= s.pairs * 8
+}
+
+/// Whether text of one-byte codes is that of a language, not of formulas.
+fn ShownText.is_prose(s: ShownText) -> bool {
+    let kinds: u64 = 0
+    for c in 97..123 { if s.single[c] > 0 { kinds += 1 } }
+    kinds >= 10 && s.single[101] * 20 >= s.count
+}
+
+/// What codes below the space are in TeX's fonts, if this may be one of them.
+fn ShownText.tex_letters(s: ShownText) -> Option<str> {
+    // TeX's newer encoding has its ligatures from 27 on, the older one from 11 on
+    for c in 27..30 { if s.single[c] > 0 { return .Some("16/quotedblleft/quotedblright 19/guillemotleft/guillemotright/endash/emdash 27/ff/fi/fl/ffi/ffl") } }
+    for c in 11..16 { if s.single[c] > 0 { return .Some("11/ff/fi/fl/ffi/ffl 34/quotedblright 92/quotedblleft 123/endash/emdash") } }
+    // Adobe's fonts as TeX sets them up
+    if s.single[2] + s.single[3] > 0 { return .Some("1/dotaccent/fi/fl/fraction") }
+    .None
+}
+
+/// A font of two-byte codes, whose letters the object `map` tells.
+fn two_byte_font(map: u32) -> str {
+    "<</Type/Font/Subtype/Type0/BaseFont/Helvetica/Encoding/Identity-H/ToUnicode $map 0 R/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/Helvetica/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 556/W[3[$LETTER_WIDTHS]]>>]>>"
+}
+
+/// The stream that says which letter each glyph is, none if the order is unknown.
+fn letter_map(order: FontGlyphs) -> str {
+    let map = "${CMAP_START}<0000><FFFF>endcodespacerange\n"
+    if order != .Unknown { map.push("1 beginbfrange<0003><0061><0020>endbfrange\n") }
+    if order == .Unicode { map.push("1 beginbfrange<0062><00C1><00A0>endbfrange\n") }
+    if order != .Unknown {
+        for (g, c) in LATER_LETTERS { map.push("1 beginbfchar<${four_hex(g)}><${four_hex(c)}>endbfchar\n") }
+    }
+    if order == .Macintosh {
+        let g: u32 = 98
+        for c in MAC_LETTERS.chars() {
+            map.push("1 beginbfchar<${four_hex(g)}><${four_hex(c)}>endbfchar\n")
+            g += 1
+        }
+    }
+    map.push("endcmap end end")
+    map
+}
+
+priv fn four_hex(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for shift in [12u32, 8, 4, 0] {
+        let at = ((n >> shift) & 15).to_u64()
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+/// Adds the text that the page contents `d` show with lost fonts to `shown`.
+priv fn note_shown(d: [u8], mut fonts: PageFonts, mut slots: Vec<FontSlot>, mut shown: Vec<ShownText>) {
+    let p: u64 = 0
+    // the last name, and the font in use
+    let name: (u64, u64) = (0, 0)
+    let font: Option<u64> = .None
+    let codes: Vec<u8> = []
+    while p < d.len() {
+        let c = d[p]
+        if c == '(' || (c == '<' && p + 1 < d.len() && d[p + 1] != '<') {
+            codes.clear()
+            p = if c == '(' { read_string(d, p, mut codes) } else { read_hex_string(d, p, mut codes) }
+            if font is .Some(i) && !codes.is_empty() { shown[i].note(codes) }
+            continue
+        }
+        let start = p
+        p += 1
+        if c == '/' || is_pdf_regular(c) { while p < d.len() && is_pdf_regular(d[p]) { p += 1 } } else {
+            if c == '%' { while p < d.len() && d[p] != '\n' && d[p] != '\r' { p += 1 } }
+            continue
+        }
+        if c == '/' { name = (start + 1, p) } else if is_text(d, start, p, "Tf") {
+            font = fonts.find(d[name.0..name.1], mut slots, mut shown)
+        }
+    }
+}
+
+fn ShownText.note(mut s: ShownText, codes: [u8]) {
+    s.count += codes.len()
+    for c in codes { s.single[c.to_u64()] += 1 }
+    if codes.len() % 2 == 1 { s.has_odd_length = true }
+    for i in 0..codes.len() / 2 {
+        s.pairs += 1
+        if codes[i * 2] != 0 { continue }
+        s.low_pairs += 1
+        s.double[codes[i * 2 + 1].to_u64()] += 1
+    }
+}
+
+/// Adds what the string at `from` holds, and gives the place after it.
+priv fn read_string(d: [u8], from: u64, mut out: Vec<u8>) -> u64 {
+    let p = from + 1
+    let open: u64 = 1
+    while p < d.len() {
+        let c = d[p]
+        p += 1
+        if c == '(' { open += 1 } else if c == ')' {
+            open -= 1
+            if open == 0 { return p }
+        } else if c == '\\' && p < d.len() {
+            let e = d[p]
+            p += 1
+            if e >= '0' && e <= '7' {
+                let n = (e - '0').to_u32()
+                let more: u64 = 0
+                while more < 2 && p < d.len() && d[p] >= '0' && d[p] <= '7' {
+                    n = n * 8 + (d[p] - '0').to_u32()
+                    p += 1
+                    more += 1
+                }
+                out.push((n & 255).to_u8())
+                continue
+            }
+            if e == '\n' { continue }
+            if e == '\r' {
+                if p < d.len() && d[p] == '\n' { p += 1 }
+                continue
+            }
+            c = if e == 'n' { 10 } else if e == 'r' { 13 } else if e == 't' { 9 } else if e == 'b' { 8 } else if e == 'f' { 12 } else { e }
+        }
+        out.push(c)
+    }
+    p
+}
+
+/// The same for a string of hexadecimal digits.
+priv fn read_hex_string(d: [u8], from: u64, mut out: Vec<u8>) -> u64 {
+    let p = from + 1
+    let half: Option<u8> = .None
+    while p < d.len() && d[p] != '>' {
+        let c = d[p] | 32
+        p += 1
+        let digit: u8 = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { continue }
+        if half is .Some(h) {
+            out.push(h * 16 + digit)
+            half = .None
+        } else { half = .Some(digit) }
+    }
+    if half is .Some(h) { out.push(h * 16) }
+    std.num.min(p + 1, d.len())
+}

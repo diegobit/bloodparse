@@ -128,6 +128,34 @@ Without this option, the model of an installed ocria-nano is used.
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.
 
+## Damaged files
+A download that stopped halfway, or a disk that lost some bytes, leaves a PDF that opens only in part, or not at all. bloodparse
+looks for that in every PDF, and reads what is left:
+
+- If the file is cut short, or its list of pages or table of contents is lost, the pages are found one by one.
+- If a font is lost, its text is read with a guess at its letters. The guess can be wrong.
+- Pages of which nothing is left are missing from the output. The others keep their numbers.
+- If the last change that was saved in the file is damaged or cut off, an older version of the text may be all that is left. The
+  output has it, and a warning says so.
+
+A warning on stderr says which pages may lack text or have wrong letters. `--quiet` doesn't turn it off, and the exit code stays
+0. With `--format json` the warnings are in the output too, and only then has it this list:
+
+```json
+"warnings": [
+  { "page": 3, "message": "the file is damaged, so text may be missing or wrong" },
+  { "page": 4, "message": "the file is damaged and nothing is left to read" },
+  { "message": "the file is damaged or ends too early, so whole pages may be missing" }
+]
+```
+
+One without a page is about the whole file. In Python, Node and the browser the result has them as `warnings`, which is
+empty for a sound file. With `--target-pages`, or `--max-pages` under 100, only the text of those pages is checked, unless the
+file's structure is damaged. A warning means that something in the file is damaged, not that text is surely lost: the damage may be
+in a part that doesn't show. Some damage isn't noticed: within the text of an encrypted file, and wrong letters or fewer than 64
+zeros within text that isn't compressed, and zeros within a table of contents that is an uncompressed stream, which is rare. An encrypted file that lost the key at its end can't be read. If nothing at all can be read, the
+command fails as before, with "invalid PDF format".
+
 ## On a Mac
 `scripts/setup.sh` needs Apple's command line tools, CMake and Rust. If the libraries of Tesseract don't build because an
 older Xcode can't read the newer SDK of the command line tools, use those alone:

@@ -13,6 +13,8 @@ pub struct ParseResult {
     markdown: str = ""
     /// Pages that failed, when the configuration says to go on after one.
     page_errors: Vec<PageError> = []
+    /// What may be missing from the result because the PDF is damaged.
+    warnings: Vec<ParseWarning> = []
     outline: Vec<OutlineTarget> = []
     images: Vec<ExtractedImage> = []
     /// Pictures of the pages, when asked for. Not in the JSON output, as in LiteParse.
@@ -119,6 +121,8 @@ struct PageRange {
     last: u32
     /// The document's, read once for all its ranges.
     bookmarks: Vec<Bookmark>
+    /// What was found out about the file when it was opened.
+    damage: DamageReport = DamageReport {}
 }
 
 fn parse_part(input: PdfInput, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
@@ -150,8 +154,8 @@ fn parse_with_engine(input: PdfInput, config: LiteParseConfig, net: Option<Table
     let repaired: Option<Vec<u8>> = .None
     if config.extract_form_fields { repaired = repaired_input(input, config.password) }
     let result = if repaired is .Some(data) {
-        parse_pages(.Bytes(data), input, true, config, net, range, mut outside, start)?
-    } else { parse_pages(input, input, false, config, net, range, mut outside, start)? }
+        parse_pages(.Bytes(data), input, true, config, net, range, .None, mut outside, start)?
+    } else { parse_pages(input, input, false, config, net, range, .None, mut outside, start)? }
     if config.effective_extract_images() && config.image_output_dir is .Some(dir) {
         try { write_images(dir, mut result.images)? } catch { e => fail ParseError.from_io(e) }
     }
@@ -165,10 +169,20 @@ fn repaired_input(input: PdfInput, password: Option<str>) -> Option<Vec<u8>> nee
     repair_orphaned_widgets(data, password)
 }
 
-/// Parses `input`. `original` is the PDF as it came, which differs where `input` is a `repaired` one.
-priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, mut outside: Option<OutsideOcr>, start: u64) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
-    // PDFium keeps pointing at the bytes until the document is closed
-    defer keep(input)
+/// What a parse reads from an open document.
+priv struct ReadDocument {
+    form_type: Option<i32>
+    creator: Option<str>
+    producer: Option<str>
+    doc_meta: Option<DocumentMetadata>
+    xfa_packets: Option<Vec<XfaPacket>>
+    total_pages: u32
+    bookmarks: Vec<Bookmark>
+    read: ReadPages
+}
+
+/// Reads the pages `range` names, or those that the configuration chooses, but for those in `lost`.
+priv fn read_document(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, for_model: bool, range: Option<PageRange>, lost: Set<u32>) -> ReadDocument needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let targets = target_pages(config)?
     let max_pages = config.max_pages
     if range is .Some(r) {
@@ -186,9 +200,64 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let xfa_packets: Option<Vec<XfaPacket>> = if config.extract_xfa_packets { .Some(read_xfa_packets(doc)) } else { .None }
     let total_pages = std.num.max(Pdfium.page_count(doc), 0).to_u32()
     let bookmarks = if range is .Some(r) { r.bookmarks.clone() } else { document_bookmarks(doc, input, config) }
-    let groups = page_groups(input.len(), total_pages, targets, max_pages, net.is_some())
+    let groups = page_groups(input.len(), total_pages, targets, max_pages, for_model)
+    if !lost.is_empty() {
+        for g in mut groups { g.retain { n => !lost.contains(n) } }
+        groups.retain { g => !g.is_empty() }
+    }
     // this closes the document, and nothing between opening it and here can fail
-    let read = read_page_groups(doc, input, groups, config, net.is_some(), config.ocr_enabled)?
+    let read = read_page_groups(doc, input, groups, config, for_model, config.ocr_enabled)?
+    ReadDocument { form_type, creator, producer, doc_meta, xfa_packets, total_pages, bookmarks, read }
+}
+
+/// Parses `input`. `original` is the PDF as it came, which differs where `input` is a `repaired` one. `damage` is what is
+/// known of the file; without it the file is checked while its pages are read.
+priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config: LiteParseConfig, net: Option<TableNet>, range: Option<PageRange>, damage: Option<DamageReport>, mut outside: Option<OutsideOcr>, start: u64) -> ParseResult needs { Pdfium, OcrEngine, OnnxRuntime, GlyphShapes, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    // PDFium keeps pointing at the bytes until the document is closed
+    defer keep(input)
+    let report = DamageReport {}
+    let document: Option<ReadDocument> = .None
+    if damage is .Some(d) {
+        report = d.clone()
+    } else if range is .Some(r) {
+        report = r.damage.clone()
+    } else {
+        // without PDFium, so it can run beside it
+        let scan: Option<PdfScan> = .None
+        let first: Option<Result<ReadDocument, ParseError>> = .None
+        scope {
+            let check: std.tasks.Task<Option<PdfScan>, std.tasks.NoError> = fork { checked_pages(original, config) }
+            first = .Some(try read_document(input, original, repaired, config, net.is_some(), range, Set.new()))
+            scan = std.tasks.Task.join_ok(move check)
+        }
+        let has_failed = false
+        if first is .Some(.Err(e)) {
+            if !is_damage(e) { fail e.clone() }
+            has_failed = true
+        }
+        if first is .Some(.Ok(d)) && !d.read.page_errors.is_empty() { has_failed = true }
+        if has_failed && config.asks_for_few() { scan = checked_scan(original) }
+        if scan is .Some(s) && (has_failed || s.is_suspicious()) {
+            let found = damage_report(original, s, has_failed, config.password)
+            if found.rebuilt.take() is .Some(data) {
+                let again = try parse_pages(.Bytes(data), original, true, config, net, range, .Some(found), mut outside, start)
+                // their pictures have to come from the rebuilt file too
+                outside = marked_as_rebuilt(outside.take())
+                return again?
+            }
+            report = move found
+        }
+        match move first {
+            .Some(.Ok(d)) => document = .Some(move d)
+            .Some(.Err(e)) => fail e
+            .None => {}
+        }
+    }
+    let document = match move document {
+        .Some(d) => move d
+        .None => read_document(input, original, repaired, config, net.is_some(), range, report.lost)?
+    }
+    let read = document.read
     log_time(config, "extract", read.extract_time, " (${read.pages.len()} pages)")
     let inputs = read.table_inputs
     if !inputs.is_empty() { log_time(config, "table inputs", read.table_input_time, "") }
@@ -234,7 +303,7 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     let markdown = ""
     let images = read.images
     if wants_markdown || config.extract_blocks {
-        markdown = apply_layout(mut parsed, outline_on_pages(bookmarks, read.geometries), config, wants_markdown)
+        markdown = apply_layout(mut parsed, outline_on_pages(document.bookmarks, read.geometries), config, wants_markdown)
         canonicalize_image_refs(mut parsed, mut markdown, images)
         log_time(config, "markdown", std.sys.Clock.now() - projected, "")
     }
@@ -244,25 +313,36 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
     }
     log_time(config, "total", std.sys.Clock.now() - start, "")
     ParseResult {
-        total_pages
+        total_pages: document.total_pages
         pages: parsed
         markdown
         page_errors: read.page_errors
-        outline: bookmarks.map { b => b.target.clone() }
+        warnings: report.warnings
+        outline: document.bookmarks.map { b => b.target.clone() }
         images
         screenshots: read.screenshots
         image_error_count: read.image_error_count
-        form_type
-        creator
-        producer
-        doc_meta
-        xfa_packets
+        form_type: document.form_type
+        creator: document.creator
+        producer: document.producer
+        doc_meta: document.doc_meta
+        xfa_packets: document.xfa_packets
     }
 }
 
 /// The signals that say which pages need OCR, and which have a difficult layout. Of the configuration, only what
 /// chooses pages, opens the document and filters its content counts.
 pub fn document_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let first = try read_complexity(input, config)
+    if first is .Err(e) && rescued_input(input, e, config.password) is .Some(r) {
+        let all = read_complexity(.Bytes(r.data), config)?
+        all.retain { p => !r.lost.contains(p.page_number.to_u32()) }
+        return all
+    }
+    first?
+}
+
+priv fn read_complexity(input: PdfInput, config: LiteParseConfig) -> Vec<PageComplexity> needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     Pdfium.init()
@@ -328,7 +408,7 @@ priv fn add_complexity(mut pages: Vec<ParsedPage>, move all: Vec<PageComplexity>
     }
 }
 
-priv fn target_pages(c: LiteParseConfig) -> Option<Set<u32>> fails { ParseError } {
+fn target_pages(c: LiteParseConfig) -> Option<Set<u32>> fails { ParseError } {
     let .Some(s) = c.target_pages else { return .None }
     let numbers = try { parse_target_pages(s)? } catch { e => fail .Other("invalid --target-pages: ${e.message}") }
     let set: Set<u32> = Set.new()

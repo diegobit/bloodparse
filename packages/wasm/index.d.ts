@@ -329,6 +329,8 @@ export interface ParseResult {
   screenshots: ScreenshotResult[];
   imageErrorCount: number;
   pageErrors: PageError[];
+  /** What may be missing because the PDF is damaged. Empty for a sound file. */
+  warnings: ParseWarning[];
   formType?: number;
   creator?: string;
   producer?: string;
@@ -338,6 +340,12 @@ export interface ParseResult {
 
 export interface PageError {
   pageNum: number;
+  message: string;
+}
+
+export interface ParseWarning {
+  /** Missing where it is about the whole document. */
+  pageNum?: number;
   message: string;
 }
 

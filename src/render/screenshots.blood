@@ -105,7 +105,17 @@ pub fn screenshot_data(data: [u8], numbers: Option<Vec<u32>>, config: LiteParseC
     screenshot_input(.Bytes(convert_data(data, name, config.password, config.svg_linked_pictures)?), numbers, config)?
 }
 
-pub fn screenshot_input(input: PdfInput, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+pub fn screenshot_input(input: PdfInput, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { ParseError } {
+    let first = try screenshots_of(input, numbers, config)
+    if first is .Err(e) && rescued_input(input, e, config.password) is .Some(r) {
+        let all = screenshots_of(.Bytes(r.data), numbers, config)?
+        all.retain { s => !r.lost.contains(s.page_num) }
+        return all
+    }
+    first?
+}
+
+priv fn screenshots_of(input: PdfInput, numbers: Option<Vec<u32>>, config: LiteParseConfig) -> Vec<Screenshot> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
     // PDFium keeps pointing at the bytes until the document is closed
     defer keep(input)
     Pdfium.init()

@@ -230,6 +230,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       has the details
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
+- [x] Damaged PDFs: text is rescued from files that were cut short, overwritten in places or have a wrong table of contents, and
+      a warning names the pages that may lack some ([docs/usage.md](docs/usage.md#damaged-files)). PDFium still reads
+      the pages, from a copy whose list of pages, table of contents and lost fonts are written anew. Left out: finding
+      damage within encrypted files, repairing pictures, a page whose own commands are lost while the text they place is
+      still there, and wrong bytes in a font's list of what its codes mean
 - [x] Our own reader for Office files, faster and with less lost than LibreOffice's PDF of them gives, for Markdown and text.
       JSON, pictures of pages and options that need pages still go through LibreOffice.
   - [x] Excel (`.xlsx`, `.xlsm`): sheet names, tables, numbers as Excel shows them, merged cells, links, comments, text

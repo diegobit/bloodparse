@@ -194,13 +194,20 @@ def compare(job):
     lines = [run.stdout.splitlines() for run in runs]
     if not len(lines[0]) == len(lines[1]) == len(cases):
         return [f"{len(lines[0])} and {len(lines[1])} answers to {len(cases)} calls: {runs[0].stderr[-300:]} {runs[1].stderr[-300:]}"]
-    pairs = [(json.loads(a), without_own_options(json.loads(b))) for a, b in zip(*lines)]
+    pairs = [(json.loads(a), without_own_parts(json.loads(b))) for a, b in zip(*lines)]
     return [
         f"{case['call']} {i}{difference(a, b)}" for i, (case, (a, b)) in enumerate(zip(cases, pairs)) if a != b]
 
 
-def without_own_options(answer):
-    """The answer to `config` without the options that LiteParse doesn't have, if they are as they should be."""
+def without_own_parts(answer):
+    """The answer without what LiteParse doesn't have, if it is as it should be: options of `config`, and no warnings."""
+    def strip(value):
+        if isinstance(value, list):
+            return [strip(v) for v in value]
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items() if k != "warnings" or v != []}
+        return value
+    answer = strip(answer)
     result = answer.get("result")
     if isinstance(result, dict):
         answer["result"] = {k: v for k, v in result.items() if k not in OWN_OPTIONS or v != OWN_OPTIONS[k]}

@@ -10,7 +10,7 @@ import zipfile
 import pytest
 
 import bloodparse
-from bloodparse import AnnotationRect, LayoutBlock, LayoutCell, LiteParse, ParseError, ParseResult, TextItem
+from bloodparse import AnnotationRect, LayoutBlock, LayoutCell, LiteParse, ParseError, ParseResult, ParseWarning, TextItem
 from bloodparse._f32 import f32
 from conftest import FIXTURES, processes_of_mac
 
@@ -109,6 +109,18 @@ def test_batches(pdfs):
     pages = [page for batch in batches for page in batch.result.pages]
     assert [page.text for page in pages] == [page.text for page in parser.parse(pdfs / "outline.pdf").pages]
     assert len(list(parser.parse_batches(pdfs / "outline.pdf"))) == 1
+
+
+def test_a_damaged_file_has_warnings(pdfs):
+    whole = (pdfs / "outline.pdf").read_bytes()
+    parser = LiteParse(**QUIET)
+    assert parser.parse(whole).warnings == []
+    cut = whole[: whole.index(b"9 0 obj")]
+    result = parser.parse(cut)
+    assert [page.text.strip() for page in result.pages] == ["First page", ""]
+    assert result.warnings == [ParseWarning(message="the file is damaged, so text may be missing or wrong", page_num=2)]
+    batches = list(parser.parse_batches(cut, batch_size=1))
+    assert [batch.result.warnings for batch in batches] == [[], result.warnings]
 
 
 def test_batches_report_errors_when_called(sample_pdf):

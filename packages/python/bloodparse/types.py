@@ -330,6 +330,14 @@ class PageError:
 
 
 @dataclass
+class ParseWarning:
+    """Something that may be missing from a result because the PDF is damaged."""
+    message: str
+    #: ``None`` where it is about the whole document.
+    page_num: Optional[int] = None
+
+
+@dataclass
 class OutlineTarget:
     """A bookmark with a destination in the source document.
 
@@ -354,6 +362,8 @@ class ParseResult:
     screenshots: List["ScreenshotResult"] = field(default_factory=list)
     image_error_count: int = 0
     page_errors: List[PageError] = field(default_factory=list)
+    #: What may be missing because the PDF is damaged. Empty for a sound file.
+    warnings: List[ParseWarning] = field(default_factory=list)
     #: PDFium form type, present only when ``extract_form_fields=True``.
     form_type: Optional[int] = None
     #: The document's ``/Info`` ``Creator`` entry, when present.

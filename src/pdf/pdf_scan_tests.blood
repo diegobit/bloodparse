@@ -1,0 +1,96 @@
+/// Reading a PDF without its table of contents, and rebuilding it.
+namespace bloodparse;
+
+/// "stream data that repeats, stream data that repeats", packed.
+priv const PACKED_TEXT: [u8; 37] = [120, 218, 43, 46, 41, 74, 77, 204, 85, 72, 73, 44, 73, 84, 40, 201, 72, 44, 81, 40, 74, 45, 72, 77, 44, 41, 214, 81, 40, 198, 33, 3, 0, 218, 131, 18, 163]
+
+priv fn scanned(text: str) -> PdfScan needs { std.sys.Fs } fails { std.sys.IoError } { scan_pdf(.Bytes(std.bytes.of_str(text)), true)? }
+
+test "objects are found with what they are" {
+    provide { std.sys.Host } {
+        let s = scanned("%PDF-1.4\n%\u{1}\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] >>\nendobj\n3 1 obj <</Parent 2 0 R/Contents 4 0 R>> endobj\n4 0 obj <</Length 5>> stream\r\nq Q q\nendstream endobj\n5 0 obj (a \\) endobj (b) c) endobj\n6 0 obj [1 <ab> /x null] endobj\ntrailer <</Root 1 0 R>>\nstartxref\n0\n%%EOF")?
+        assert (s.objects.map { o => o.kind }) == [.Catalog, .PageGroup, .Page, .Other, .Other, .Other]
+        assert s.objects[2].gen == 1 && s.objects.all { o => o.is_whole }
+        assert s.objects[3].stream_to - s.objects[3].stream_from == 5
+        assert s.trailers.len() == 1 && !s.is_suspicious()
+    }
+}
+
+test "what is damaged about a file" {
+    provide { std.sys.Host } {
+        // an object without its end, then a sound one
+        let s = scanned("%PDF-1.4\n1 0 obj <</A (b>> endobj\n2 0 obj <</B \u{1}< >> endobj 3 0 obj 7 endobj")?
+        assert s.has_junk()
+        // one that breaks off isn't found a second time by the end of its number
+        assert (scanned("%PDF-1.4\n12 0 obj <</A/B 5>> endobj\n13 0 obj 7 endobj")?.objects.map { o => o.num }) == [12, 13]
+        // the end within a stream
+        assert scanned("%PDF-1.4\n1 0 obj <</Length 99>> stream\nabc")?.is_cut
+        // and between two objects
+        assert scanned("%PDF-1.4\n1 0 obj 5 endobj")?.is_cut && !scanned("%PDF-1.4\n1 0 obj 5 endobj startxref 9")?.is_cut
+        // a stream whose end was wiped doesn't swallow the next objects
+        let wiped = scanned("%PDF-1.4\n1 0 obj <</Length 3>> stream\nabc                                                                \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0 2 0 obj 5 endobj 3 0 obj <</Length 1>> stream\na\nendstream endobj")?
+        assert wiped.has_junk() && (wiped.objects.map { o => o.num }) == [1, 2, 3]
+        // nor does it hide that something was wiped behind it
+        let zeros = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+        assert scanned("%PDF-1.4\n1 0 obj <</Length 3>> stream\nabc$zeros$zeros\nendstream endobj startxref 0")?.has_junk()
+        // a wrong length alone does no harm
+        assert !scanned("%PDF-1.4\n1 0 obj <</Length 9>> stream\nabc\nendstream endobj")?.has_junk()
+        // bytes that belong to nothing
+        assert scanned("%PDF-1.4\n1 0 obj 5 endobj ?x? 2 0 obj 6 endobj")?.has_junk()
+    }
+}
+
+test "a table of contents that names wrong places" {
+    provide { std.sys.Host } {
+        let sound = pdf_of(["<< /Type /Catalog >>", "5"])
+        assert !scan_pdf(.Bytes(sound), true)?.has_wrong_places()
+        assert scan_pdf(.Bytes(with_change(sound, "0000000009", "0000000003")), true)?.has_wrong_places()
+    }
+}
+
+test "streams are unpacked to see whether they are sound" {
+    provide { std.sys.Host } {
+        let packed = PACKED_TEXT
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let out: Vec<u8> = []
+        let left: u64 = 1_000_000
+        assert is_sound_stream(packed, true, mut left, mut scratch, mut out)
+        assert left == 1_000_000 - 50
+        let changed = packed.to_vec()
+        changed[10] ^= 8
+        assert !is_sound_stream(changed, true, mut left, mut scratch, mut out)
+        assert !is_sound_stream(packed[..20], true, mut left, mut scratch, mut out)
+        // without its sum at the end it is still whole
+        assert is_sound_stream(packed[..packed.len() - 4], true, mut left, mut scratch, mut out)
+        // what may still be unpacked runs out: nothing is said
+        left = 0
+        assert is_sound_stream(changed, true, mut left, mut scratch, mut out)
+        // and what can be read of a damaged one is its start
+        left = 1_000_000
+        let start = unpacked_start(packed[..20], mut left)
+        assert start.len() > 5 && start[..5] == b"strea"
+    }
+}
+
+/// Files made to take long or much memory end soon.
+test "files made to be hard" {
+    provide { std.sys.Host } {
+        let texts = ["1 0 obj (", "1 0 obj <<", "[", "1 0 obj <</Length 9>>stream\nx", " obj", "1 ", "%", "trailer<<", "xref 0 9 "]
+        for t in texts {
+            let long = "%PDF-1.7\n"
+            for _ in 0..20_000 { long.push(t) }
+            let data = std.bytes.of_str(long)
+            let remains = read_remains(data, scan_pdf(.Bytes(data), true)?)
+            assert !(remains.pages(data).any { p => p.place.is_some() })
+        }
+        // the list of contents is an object that the file ends before
+        let ended = std.bytes.of_str("1 0 obj<</Type/Page/Contents 2 0 R>>endobj 2 0 obj")
+        assert read_remains(ended, scan_pdf(.Bytes(ended), true)?).pages(ended).len() == 1
+        // groups of pages that hold each other, and a count of pages that no file has
+        let loop_ = std.bytes.of_str("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[2 0 R 3 0 R 9 0 R]/Count 4000000000>>endobj 3 0 obj<</Type/Pages/Parent 2 0 R/Kids[2 0 R 4 0 R]>>endobj 4 0 obj<</Type/Page/Parent 3 0 R>>endobj")
+        let remains = read_remains(loop_, scan_pdf(.Bytes(loop_), true)?)
+        let pages = remains.pages(loop_)
+        assert pages.len() == 1 + MOST_LOST_PAGES
+        assert remains.damaged_pages(loop_, pages).is_some()
+    }
+}

@@ -37,6 +37,7 @@ two files have the same name, and this page names them without their folder.
 2. **Read the pages.** `extract.blood` joins characters into text items with a place, a font and a style. `page_text.blood`,
    `segment.blood`, `dedup.blood`, `text_clip.blood`, `encoding_repair.blood` and `tex_math.blood` do parts of it, and
    `page_objects.blood` reads lines, images and links.
+   Beside that, `damage.blood` looks for damage (below).
 3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, `ocr_engine.blood` has them read, and `ocr_merge.blood`
    puts the results among the page's own text.
 4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
@@ -45,6 +46,37 @@ two files have the same name, and this page names them without their folder.
 6. **Output.** Text and JSON come straight from the layout (`output_text.blood`, `output_json.blood`). Markdown first turns
    each page into blocks (`page_markdown.blood`, `page_blocks.blood`, `region_blocks.blood`) and then writes them
    (`markdown_writer.blood`). `--extract-blocks` lists those same blocks with the page, in JSON too (`layout_blocks.blood`).
+
+## Damaged files
+PDFium opens many damaged files and says nothing about what is missing. So `pdf_scan.blood` reads the whole file once more, in a task
+beside PDFium: whether each object ends, each stream unpacks and the table of contents names the right places. It holds a
+few parts of the file at a time, never all of it, and a sound file costs nothing more than that.
+
+If something is wrong, or PDFium can't open the file, `damage.blood` takes over:
+
+1. `pdf_rescue.blood` lists all objects that are left, also those in compressed streams, and works out the pages.
+2. It writes a new list of pages and table of contents after the old file, with what `lost_fonts.blood` makes for fonts that are
+   lost: a font that maps codes to letters.
+3. PDFium reads both files. The new one is used only if it gives more letters, so the rescue can't make a result shorter.
+   The exception is a file with a PDF attached that isn't compressed: PDFium may have read that one, so the new one is used if
+   the two differ.
+4. Each page is followed to the objects that it uses. Pages that reach a damaged or lost one get a warning.
+
+   Damage in a change that was saved later, whose older version is still there, gets a warning for the whole file.
+
+A stream may have its length in an object of its own, which often comes later in the file. Where that length shows that a
+stream ends elsewhere than at the first `endstream`, as with an attached PDF, the file is read a second time with the right one.
+Of two objects with one number, the one that a table of contents names counts, unless no table comes after the other.
+Where only a few pages are asked for, only the streams of those are unpacked (`checked_pages`).
+
+The files may be made to do harm. Everything that is unpacked or looked at again counts towards a limit.
+
+When you change this:
+
+- A sound file may get no warning and no other output. After a change to `pdf_scan.blood`, try it on many real files.
+  `bp dump FILE --damage` shows what the check finds.
+- Whatever opens a document again has to rebuild it too (`rescued_input`, `is_rebuilt`).
+- `DAMAGED_EXIT` in `program/commands.blood` is the exit code for a file that was read with warnings.
 
 ## Office files without a PDF
 For Markdown and text, a Word, Excel or PowerPoint file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
@@ -81,6 +113,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `vector_graphics.blood`, `structure_tree.blood`, `document_metadata.blood` |
 | Office files read directly | `word_*.blood`, `slide*.blood`, `chart_data.blood`, `office_math.blood`, `workbook.blood`, `sheet_*.blood`, `number_format.blood`, with `office_*.blood` and `zip_package.blood` |
 | Pictures of pages | `page_render.blood`, `screenshots.blood`, `solid_rects.blood`, `despeckle.blood`, `png.blood` |
+| Damaged files | `damage.blood`, `pdf_scan.blood`, `pdf_rescue.blood`, `lost_fonts.blood` |
 | Why a page needs OCR | `page_complexity.blood`, `garbled_text.blood`, `layout_complexity.blood` |
 | OCR engines | `ocr_tesseract.blood` with `tesseract.blood`, `ocr_server.blood` with `ocr_response.blood`, `ocr_nano.blood` with `nano_*.blood` |
 | What OCR read | `ocr_results.blood`, `ocr_deskew.blood`, `ocr_json.blood` |

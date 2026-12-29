@@ -17,6 +17,15 @@ struct WaitingPage {
     page: Page
     /// Its form fields were made part of it.
     flattened: bool
+    /// It is from a damaged file and was read from the rebuilt one.
+    is_rebuilt: bool = false
+}
+
+/// With pages that were read from the file that was rebuilt from a damaged one.
+fn marked_as_rebuilt(move outside: Option<OutsideOcr>) -> Option<OutsideOcr> {
+    let o = outside.take()?
+    for w in mut o.waiting { w.is_rebuilt = true }
+    .Some(o)
 }
 
 /// The outcomes for `parse_pages`.
@@ -37,7 +46,9 @@ fn outside_outcomes(input: PdfInput, pages: [Page], flattened: Set<u32>, config:
 /// The page's picture for the engine. `.None` for a page that can't be rendered, if the configuration says to go on.
 fn picture_for_ocr(input: PdfInput, waiting: WaitingPage, config: LiteParseConfig) -> Option<OcrPage> needs { Pdfium, std.sys.Fs, std.sys.Stdio } fails { ParseError } {
     let repaired: Option<Vec<u8>> = .None
-    if config.extract_form_fields { repaired = repaired_input(input, config.password) }
+    if waiting.is_rebuilt {
+        repaired = damage_report(input, checked_scan(input) ?? PdfScan {}, true, config.password).rebuilt
+    } else if config.extract_form_fields { repaired = repaired_input(input, config.password) }
     let flattened: Set<u32> = Set.new()
     if waiting.flattened { let _ = flattened.insert(waiting.page.page_number.to_u32()) }
     let options = OcrRunOptions.from_config(config, false)

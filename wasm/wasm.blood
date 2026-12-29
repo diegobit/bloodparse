@@ -13,7 +13,13 @@ priv extern service Host {
 }
 
 @derive(std.Json)
-priv struct WasmRange { first: u32, last: u32, bookmarks: Vec<Bookmark> }
+priv struct WasmRange {
+    first: u32
+    last: u32
+    bookmarks: Vec<Bookmark>
+    /// As `open` said.
+    is_damaged: bool = false
+}
 
 /// Options that are NaN or infinite, which JSON can't say, as the bits of an `f32`.
 @derive(std.Json)
@@ -44,7 +50,7 @@ struct WasmRequest {
 priv struct WasmWaiting { waiting: Vec<WaitingPage> }
 
 @derive(std.Json)
-priv struct WasmOverview { total_pages: u32, bookmarks: Vec<Bookmark> }
+priv struct WasmOverview { total_pages: u32, bookmarks: Vec<Bookmark>, is_damaged: bool }
 
 @derive(Copy, std.Json)
 priv struct WasmPicture { page_number: u64, dpi: f32, has_native_text: bool, replace_native: bool, width: u32, height: u32 }
@@ -85,8 +91,20 @@ fn wasm_answer(json: [u8], data: [u8], mut files: Vec<u8>) -> str needs { Pdfium
         let outside: Option<OutsideOcr> = .Some(OutsideOcr {
             answers: if request.outcomes is .Some(all) { .Some(all.map { o => o.outcome() }) } else { .None }
         })
-        let range: Option<PageRange> = if request.range is .Some(r) { .Some(PageRange { first: r.first, last: r.last, bookmarks: r.bookmarks.clone() }) } else { .None }
-        let result = try parse_with_engine(.Bytes(data), c, .None, range, mut outside)
+        let range: Option<PageRange> = .None
+        // nothing is kept between requests, so a damaged file is looked at again for each batch
+        let rebuilt: Option<Vec<u8>> = .None
+        if request.range is .Some(r) {
+            let damage = DamageReport {}
+            if r.is_damaged {
+                let whole = read_overview(.Bytes(data), c)?.damage
+                damage = whole.within(r.first, r.last)
+                rebuilt = whole.rebuilt
+            }
+            range = .Some(PageRange { first: r.first, last: r.last, bookmarks: r.bookmarks.clone(), damage })
+        }
+        let result = try parse_with_engine(if rebuilt is .Some(d) { .Bytes(d) } else { .Bytes(data) }, c, .None, range, mut outside)
+        if rebuilt.is_some() { outside = marked_as_rebuilt(outside.take()) }
         if outside is .Some(o) && !o.waiting.is_empty() { return std.json.encode(WasmWaiting { waiting: o.waiting.clone() }) }
         let r = match move result { .Ok(r) => move r, .Err(e) => fail e }
         return "{\"result\":${std.json.encode(library_result(r, c, mut files))}}"
@@ -101,8 +119,9 @@ fn wasm_answer(json: [u8], data: [u8], mut files: Vec<u8>) -> str needs { Pdfium
     if op == "open" {
         check_session(c, request.batch_size)?
         check_ported(c)?
-        let (total_pages, bookmarks) = read_overview(.Bytes(data), c)?
-        return "{\"result\":${std.json.encode(WasmOverview { total_pages, bookmarks })}}"
+        let o = read_overview(.Bytes(data), c)?
+        let is_damaged = o.damage.rebuilt.is_some() || !o.damage.warnings.is_empty()
+        return "{\"result\":${std.json.encode(WasmOverview { total_pages: o.total_pages, bookmarks: o.bookmarks, is_damaged })}}"
     }
     let .Some(waiting) = request.waiting else { fail .Other("unknown request: $op") }
     if op == "picture" {

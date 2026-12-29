@@ -1,0 +1,210 @@
+/// What a parse does about a damaged PDF: it reads a rebuilt copy where that has more text, and says what may be missing.
+/// LiteParse has no such thing.
+namespace bloodparse;
+
+/// Something a caller should know about a result, such as that the file is damaged and text may be missing.
+@derive(Eq, std.Json)
+pub struct ParseWarning {
+    /// Counted from 1. `.None` for the whole document.
+    @std.Json(rename: "page", omit_empty) page_number: Option<u32> = .None
+    message: str
+}
+
+/// What was found out about a damaged file.
+struct DamageReport {
+    warnings: Vec<ParseWarning> = []
+    /// Pages of which nothing is left, counted from 1.
+    lost: Set<u32> = Set.new()
+    /// The file to read in place of the damaged one.
+    rebuilt: Option<Vec<u8>> = .None
+}
+
+const LOST_PAGE: str = "the file is damaged and nothing is left to read"
+const LOST_TREE: str = "the file is damaged or ends too early, so whole pages may be missing"
+const OLD_VERSION: str = "the last changes saved in the file are damaged or cut off, so an older version may be shown"
+/// About a page or, without a number, the whole document.
+const DAMAGED_FILE: str = "the file is damaged, so text may be missing or wrong"
+
+/// Whether another way to read the file could find more in it.
+priv fn PdfScan.has_lost_structure(s: PdfScan) -> bool {
+    if s.has_junk() || s.is_cut { return true }
+    for i in s.damaged {
+        if s.is_encrypted { break }
+        if s.objects[i].kind == .ObjectStream || s.objects[i].kind == .XrefStream { return true }
+    }
+    s.has_wrong_places()
+}
+
+/// What the file holds, or `.None` for one that can't be read.
+fn checked_scan(input: PdfInput) -> Option<PdfScan> needs { std.sys.Fs } { try scan_pdf(input, true) }
+
+/// The same, but where only some pages are asked for, only the streams of those are looked into, unless there is damage.
+fn checked_pages(input: PdfInput, config: LiteParseConfig) -> Option<PdfScan> needs { std.sys.Fs } {
+    if !config.asks_for_few() { return checked_scan(input) }
+    let targets: Option<Set<u32>> = (try target_pages(config)).ok()?
+    let s = (try outline_pdf(input)).ok()?
+    if s.is_suspicious() { return checked_scan(input) }
+    if s.is_encrypted { return .Some(s) }
+    let most = config.max_pages
+    let is_sound = try s.has_sound_pages(input, { n => if targets is .Some(t) { t.contains(n) } else { n.to_u64() <= most } })
+    if is_sound is .Ok(true) { .Some(s) } else { checked_scan(input) }
+}
+
+fn LiteParseConfig.asks_for_few(c: LiteParseConfig) -> bool { c.target_pages.is_some() || c.max_pages < 100 }
+
+/// Whether there is a reason to look closer at the file.
+fn PdfScan.is_suspicious(s: PdfScan) -> bool { (!s.is_encrypted && !s.damaged.is_empty()) || s.has_lost_structure() }
+
+/// Whether a parse that failed with `e` may work with the file rebuilt.
+fn is_damage(e: ParseError) -> bool {
+    match e {
+        .Pdf(.InvalidFormat) | .Pdf(.Unknown) | .Pdf(.PageNotFound) | .Pdf(.OperationFailed) => true
+        _ => false
+    }
+}
+
+/// How much PDFium reads from a file.
+priv struct ReadableText {
+    characters: u64 = 0
+    pages: u64 = 0
+    /// Those that it can't open, counted from 0.
+    failed: Vec<u64> = []
+}
+
+/// `.None` for a file that PDFium can't open.
+priv fn readable_text(input: PdfInput, password: Option<str>) -> Option<ReadableText> needs { Pdfium } {
+    // PDFium keeps pointing at the bytes until the document is closed
+    defer keep(input)
+    let doc = load_document(input, password)?
+    defer Pdfium.close(doc)
+    let out = ReadableText { pages: std.num.max(Pdfium.page_count(doc), 0).to_u64() }
+    for i in 0..out.pages {
+        let .Some(page) = Pdfium.load_page(doc, i.to_i32()) else {
+            out.failed.push(i)
+            continue
+        }
+        if Pdfium.load_text(page) is .Some(text) {
+            // codes that stand for nothing are no gain
+            for c in read_chars(text) { if c.unicode > 32 && !is_suspicious_unicode(c.unicode) && c.unicode != 0xFFFD { out.characters += 1 } }
+            Pdfium.close_text(text)
+        }
+        Pdfium.close_page(page)
+    }
+    .Some(out)
+}
+
+/// What to do about `input`, in which `scan` found damage or which PDFium failed to read.
+fn damage_report(input: PdfInput, move scan: PdfScan, has_failed: bool, password: Option<str>) -> DamageReport needs { Pdfium, std.sys.Fs } {
+    let out = DamageReport {}
+    let has_lost_structure = has_failed || scan.has_lost_structure()
+    // what is encrypted can't be checked
+    if scan.is_encrypted { scan.damaged.clear() }
+    let .Some(data) = input.read() else { return out }
+    let remains = read_remains(data, move scan)
+    let pages = remains.pages(data)
+    let before: Option<ReadableText> = .None
+    let fonts = remains.fonts_without_programs(data)
+    let has_inner_pdf = remains.scan.has_inner_pdf
+    has_lost_structure = has_lost_structure || !fonts.is_empty()
+    if has_lost_structure {
+        before = readable_text(input, password)
+        // a page that PDFium can't open is left out the second time
+        for _ in 0..2 {
+            let .Some(made) = remains.rebuild(data, pages, fonts) else { break }
+            let .Some(after) = readable_text(.Bytes(made.data), password) else { break }
+            if after.pages != pages.len() { break }
+            if !after.failed.is_empty() {
+                for i in after.failed { pages[i] = RemainingPage { place: .None } }
+                continue
+            }
+            if is_better(after, before) || (has_inner_pdf && is_other(after, before)) {
+                out.lost = made.lost
+                out.rebuilt = .Some(made.data)
+            }
+            break
+        }
+        // what PDFium read may be the attached file
+        if has_inner_pdf && out.rebuilt.is_none() && before is .Some(b) && b.pages != pages.len() { out.warnings.push(ParseWarning { message: DAMAGED_FILE.clone() }) }
+        // nothing to say something about
+        if before.is_none() && out.rebuilt.is_none() { return out }
+    }
+    // the numbers are right only if PDFium finds the same pages
+    let is_numbered = out.rebuilt.is_some() || before is .None || (before is .Some(b) && b.pages == pages.len())
+    let damaged: Option<Vec<u32>> = if is_numbered { remains.damaged_pages(data, pages) } else { .None }
+    if out.rebuilt.is_some() && remains.has_lost_tree(data) && out.lost.is_empty() { out.warnings.push(ParseWarning { message: LOST_TREE.clone() }) }
+    if damaged is .Some(numbers) {
+        for n in numbers { out.warnings.push(ParseWarning { page_number: .Some(n), message: DAMAGED_FILE.clone() }) }
+    } else if out.warnings.is_empty() { out.warnings.push(ParseWarning { message: DAMAGED_FILE.clone() }) }
+    for i in 0..pages.len() {
+        let n = i.to_u32() + 1
+        if out.lost.contains(n) { out.warnings.push(ParseWarning { page_number: .Some(n), message: LOST_PAGE.clone() }) }
+    }
+    if remains.may_be_old { out.warnings.push(ParseWarning { message: OLD_VERSION.clone() }) }
+    else if remains.has_lost_entries && out.warnings.is_empty() { out.warnings.push(ParseWarning { message: DAMAGED_FILE.clone() }) }
+    // what is known to be missing is all that can be named, but the file wasn't as it should be
+    if out.rebuilt.is_some() && out.warnings.is_empty() { out.warnings.push(ParseWarning { message: DAMAGED_FILE.clone() }) }
+    out.warnings.sort_by { a, b => (a.page_number ?? 0).cmp(b.page_number ?? 0) }
+    out
+}
+
+/// The file to read in place of `input`, for commands that only do so if `input` fails with `e`, and that have no place
+/// for warnings in what they give.
+fn rescued_input(input: PdfInput, e: ParseError, password: Option<str>) -> Option<RebuiltPdf> needs { Pdfium, std.sys.Fs, std.sys.Stdio } {
+    if !is_damage(e) { return .None }
+    let report = damage_report(input, checked_scan(input)?, true, password)
+    let data = report.rebuilt.take()?
+    for w in summed_up(report.warnings) { std.sys.Stdio.eprintln("$LOG_PREFIX warning: $w") }
+    .Some(RebuiltPdf { data, lost: report.lost })
+}
+
+/// The report for the pages from `first` to `last`. What isn't about a page goes with the first ones.
+fn DamageReport.within(d: DamageReport, first: u32, last: u32) -> DamageReport {
+    let out = DamageReport { lost: d.lost.clone() }
+    for w in d.warnings {
+        let is_here = if w.page_number is .Some(n) { n >= first && n <= last } else { first == 1 }
+        if is_here { out.warnings.push(w.clone()) }
+    }
+    out
+}
+
+/// Whether PDFium reads something else from the damaged file, such as a PDF that is attached to it. The rebuilt file has
+/// only what is the document's own.
+priv fn is_other(after: ReadableText, before: Option<ReadableText>) -> bool {
+    before is .Some(b) && after.pages > 0 && (after.pages != b.pages || after.characters != b.characters)
+}
+
+/// Whether a rebuilt file is worth reading in place of the damaged one.
+priv fn is_better(after: ReadableText, before: Option<ReadableText>) -> bool {
+    let .Some(b) = before else { return after.pages > 0 }
+    if !b.failed.is_empty() || b.pages == 0 { return after.characters >= b.characters }
+    after.characters > b.characters
+}
+
+/// The same warnings with their pages together, one for each message: "pages 3, 5-7: ...".
+pub fn summed_up(warnings: [ParseWarning]) -> Vec<str> {
+    let out: Vec<str> = []
+    let messages: Vec<str> = []
+    for w in warnings {
+        if !(messages.any { m => m == w.message }) { messages.push(w.message.clone()) }
+    }
+    for m in messages {
+        let numbers: Vec<u32> = []
+        for w in warnings {
+            if w.message == m && w.page_number is .Some(n) { numbers.push(n) }
+        }
+        if numbers.is_empty() {
+            out.push(m.clone())
+            continue
+        }
+        let ranges: Vec<str> = []
+        let i: u64 = 0
+        while i < numbers.len() {
+            let end = i
+            while end + 1 < numbers.len() && numbers[end + 1] == numbers[end] + 1 { end += 1 }
+            ranges.push(if end == i { "${numbers[i]}" } else { "${numbers[i]}-${numbers[end]}" })
+            i = end + 1
+        }
+        out.push("${if numbers.len() == 1 { "page" } else { "pages" }} ${std.text.join(ranges, ", ")}: $m")
+    }
+    out
+}

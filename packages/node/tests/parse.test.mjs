@@ -98,6 +98,19 @@ test("batches that are left early leave no program", async () => {
   await noProgramLeft();
 });
 
+test("a damaged file has warnings", async () => {
+  const whole = readFileSync(pdf("outline"));
+  const parser = new LiteParse(QUIET);
+  assert.deepEqual((await parser.parse(whole)).warnings, []);
+  const cut = whole.subarray(0, whole.indexOf("9 0 obj"));
+  const result = await parser.parse(cut);
+  assert.deepEqual(result.pages.map((p) => p.text.trim()), ["First page", ""]);
+  assert.deepEqual(result.warnings, [{ pageNum: 2, message: "the file is damaged, so text may be missing or wrong" }]);
+  const warnings = [];
+  for await (const batch of parser.parseBatches(cut, { batchSize: 1 })) warnings.push(batch.result.warnings);
+  assert.deepEqual(warnings, [[], result.warnings]);
+});
+
 test("wrong batches are refused", async () => {
   const first = (options, batches) => new LiteParse({ ...QUIET, ...options }).parseBatches(pdf("outline"), batches).next();
   await assert.rejects(first({ targetPages: "1" }), /cannot be combined with target_pages/);

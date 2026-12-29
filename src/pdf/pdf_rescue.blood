@@ -1,0 +1,735 @@
+/// Rebuilds PDFs whose table of contents or page tree is lost or wrong, such as files that were cut short, and tells
+/// which pages lost something. LiteParse has no such thing: it fails, or leaves text out without a word.
+///
+/// The rebuilt file is the old one with more at its end, as a saved change would be: the objects that were packed in
+/// streams, a page tree with every page that was found, and a table of contents of everything.
+namespace bloodparse;
+
+/// An object where it was found last, in the file or in what was unpacked.
+@derive(Copy)
+priv struct ObjectPlace {
+    num: u32
+    gen: u16
+    kind: ObjectKind
+    /// In `unpacked`, not in the file.
+    is_unpacked: bool
+    from: u64
+    to: u64
+    /// Where it comes among the others: earlier in the file is less.
+    order: u64
+    /// Its place in the scan, or that of the stream it was packed in.
+    found: u64
+    is_whole: bool
+}
+
+/// Everything that is left in a PDF.
+struct PdfRemains {
+    scan: PdfScan
+    unpacked: Vec<u8> = []
+    /// Sorted by number, each number once.
+    places: Vec<ObjectPlace> = []
+    /// The pages and page groups that name each group as theirs: the group, the order, the place.
+    children: Vec<(u32, u64, u64)> = []
+    /// Whether objects may be missing that the file once had.
+    has_lost_objects: bool = false
+    /// Whether a later version of something may be lost, so that an older one is read in its place.
+    may_be_old: bool = false
+    /// Whether a table of contents names an object of which nothing is left.
+    has_lost_entries: bool = false
+}
+
+/// A page of the rebuilt file. `place` is `.None` for a page that is known only from a count.
+@derive(Copy)
+struct RemainingPage { place: Option<u64> }
+
+/// The file with a new end, and what is known to be missing from it.
+struct RebuiltPdf {
+    data: Vec<u8>
+    /// Pages that are lost, counted from 1. The file has an empty page in place of each.
+    lost: Set<u32>
+}
+
+/// All that a rescue may unpack.
+priv const RESCUE_UNPACK_LIMIT: u64 = 128 * 1024 * 1024
+/// Lost pages come from numbers in the file, which can be anything.
+priv const MOST_LOST_PAGES: u64 = 10_000
+priv const DEEPEST_PAGE_TREE: u64 = 64
+/// How many objects may be looked at to find what each page uses.
+priv const MOST_VISITS: u64 = 3_000_000
+
+/// As much of the stream as unpacks without an error.
+priv fn unpacked_start(d: [u8], mut left: u64) -> Vec<u8> {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    // the most that is known to work, and the least that is known not to
+    let good: Vec<u8> = []
+    let size: u64 = 64 * 1024
+    let bad: Option<u64> = .None
+    let out: Vec<u8> = []
+    while left > 0 {
+        let limit = std.num.min(size, left)
+        out.clear()
+        let got = try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(d, std.compress.deflate.Options { max_out: limit }, mut scratch, mut out)
+        left -= std.num.min(left, std.num.max(out.len(), 1024))
+        match got {
+            .Ok(.PrefixReached { .. }) => {
+                std.mem.swap(mut good, mut out)
+                if limit < size { break }
+            }
+            .Ok(_) => return out
+            .Err(_) => {
+                left -= std.num.min(left, limit)
+                bad = .Some(limit)
+            }
+        }
+        size = if bad is .Some(b) { good.len() + (b - good.len()) / 2 } else { size * 4 }
+        if size == good.len() { break }
+    }
+    good
+}
+
+/// The bytes of a packed or plain stream of objects.
+priv fn object_stream_bytes(data: [u8], o: FoundObject, mut left: u64) -> Vec<u8> {
+    let raw = data[o.stream_from..o.stream_to]
+    if o.is_flate { return unpacked_start(raw, mut left) }
+    if raw.len() > left { return [] }
+    left -= raw.len()
+    raw.to_vec()
+}
+
+/// The value of `key` in the dictionary at `from`.
+priv fn dict_value(d: [u8], from: u64, key: [u8]) -> Option<(u64, u64)> {
+    for e in dict_parts(d, from) {
+        if is_text(d, e.key_from, e.key_to, key) { return .Some((e.from, e.to)) }
+    }
+    .None
+}
+
+priv fn int_value(d: [u8], from: u64, key: [u8]) -> Option<u64> {
+    let v = dict_value(d, from, key)?
+    let (n, end) = read_number(d, v.0)?
+    if end == v.1 { .Some(n) } else { .None }
+}
+
+priv fn ref_value(d: [u8], from: u64, key: [u8]) -> Option<u32> {
+    let v = dict_value(d, from, key)?
+    let r = read_numbered(d, v.0, "R")?
+    .Some(r.0)
+}
+
+/// The numbers of the objects that the text from `from` to `to` refers to.
+priv fn refs_within(d: [u8], from: u64, to: u64) -> Vec<u32> { numbers_within(d, from, to, false) }
+
+/// The same, with 0 for each `null` if `with_nulls`: no object has that number.
+priv fn numbers_within(d: [u8], from: u64, to: u64, with_nulls: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = skip_space(d, from)
+    while p < to {
+        if d[p] == '[' || d[p] == ']' || d[p] == '>' || (d[p] == '<' && p + 1 < to && d[p + 1] == '<') {
+            p += if d[p] == '<' { 2 } else { 1 }
+        } else {
+            let .At(end) = skip_value(d, p) else { break }
+            if read_numbered(d, p, "R") is .Some(r) { out.push(r.0) } else if with_nulls && pdf_word_at(d, p, "null") { out.push(0) }
+            p = end
+        }
+        p = skip_space(d, p)
+    }
+    out
+}
+
+/// Finds everything that is left in `data`, which `scan` was made from.
+fn read_remains(data: [u8], move scan: PdfScan) -> PdfRemains {
+    let r = PdfRemains { scan: PdfScan {} }
+    let all: Vec<ObjectPlace> = []
+    let left = RESCUE_UNPACK_LIMIT
+    r.has_lost_objects = scan.has_junk() || scan.is_cut
+    for i in 0..scan.objects.len() {
+        let o = scan.objects[i]
+        all.push(ObjectPlace { num: o.num, gen: o.gen, kind: o.kind, is_unpacked: false, from: o.from, to: o.to, order: all.len(), found: i, is_whole: o.is_whole })
+        if o.kind != .ObjectStream || scan.is_encrypted { continue }
+        let (count, first) = (int_value(data, o.from, "N") ?? 0, int_value(data, o.from, "First") ?? 0)
+        let bytes = object_stream_bytes(data, o, mut left)
+        let base = r.unpacked.len()
+        let p: u64 = 0
+        let before = all.len()
+        // objects that lie over each other could take very long
+        let may_read = bytes.len() + 4096
+        let may_fail = bytes.len() * 16 + 4096
+        for _ in 0..std.num.min(count, bytes.len()) {
+            p = skip_space(bytes, p)
+            let .Some((num, q)) = read_number(bytes, p) else { break }
+            q = skip_space(bytes, q)
+            let .Some((offset, next)) = read_number(bytes, q) else { break }
+            p = next
+            if num == 0 || num > MOST_OBJECTS.to_u64() || first + offset >= bytes.len() { continue }
+            let from = skip_space(bytes, first + offset)
+            let .At(to) = skip_value(bytes, from) else {
+                may_fail -= std.num.min(may_fail, bytes.len() - from)
+                if may_fail == 0 { break }
+                continue
+            }
+            if to - from > may_read { break }
+            may_read -= to - from
+            all.push(ObjectPlace { num: num.to_u32(), gen: 0, kind: kind_at(bytes, from), is_unpacked: true, from: base + from, to: base + to, order: all.len(), found: i, is_whole: true })
+        }
+        if all.len() - before < count { r.has_lost_objects = true }
+        if all.len() > before { r.unpacked.push_bytes(bytes) }
+    }
+    // the last one of each number counts, unless it breaks off, or no table of contents knows it but knows another one
+    let is_named = scan.named_objects()
+    let has_named: Set<u32> = Set.new()
+    for i in 0..scan.objects.len() { if is_named[i] { let _ = has_named.insert(scan.objects[i].num) } }
+    let sorted: Vec<(u32, bool, bool, u64)> = []
+    for i in 0..all.len() {
+        let is_foreign = !all[i].is_unpacked && all[i].found < scan.saved && !is_named[all[i].found] && has_named.contains(all[i].num)
+        sorted.push((all[i].num, !is_foreign, all[i].is_whole, i))
+    }
+    sorted.sort()
+    let newest: u64 = 0
+    for i in 0..sorted.len() {
+        let is_first = i == 0 || sorted[i - 1].0 != sorted[i].0
+        if sorted[i].1 { newest = if is_first { sorted[i].3 } else { std.num.max(newest, sorted[i].3) } }
+        if i + 1 < sorted.len() && sorted[i + 1].0 == sorted[i].0 { continue }
+        r.places.push(all[sorted[i].3])
+        if sorted[i].1 && newest > sorted[i].3 { r.may_be_old = true }
+    }
+    r.has_lost_entries = scan.has_lost_entries()
+    if scan.first_save is .Some(saved) && !r.may_be_old {
+        // damage in a change that was saved later
+        let is_hurt = scan.junk.any { j => j.0 >= saved }
+        // a table that is packed isn't read, so what is lost can't be told
+        let is_lost = r.has_lost_entries || (scan.tables.any { t => scan.is_in_junk(t) }) || (scan.entries.is_empty() && scan.objects.any { o => o.kind == .XrefStream })
+        r.may_be_old = scan.is_cut || (is_hurt && is_lost)
+    }
+    r.scan = scan
+    for i in 0..r.places.len() {
+        let place = r.places[i]
+        if place.kind != .Page && place.kind != .PageGroup { continue }
+        if ref_value(r.bytes(data, place), place.from, "Parent") is .Some(parent) { r.children.push((parent, place.order, i)) }
+    }
+    r.children.sort()
+    r
+}
+
+/// Whether a table of contents names an object where there is none, only bytes that belong to nothing.
+priv fn PdfScan.has_lost_entries(s: PdfScan) -> bool {
+    if s.junk.is_empty() { return false }
+    let there: Set<(u32, u64)> = Set.new()
+    for o in s.objects { let _ = there.insert((o.num, o.at)) }
+    let header = s.header ?? 0
+    s.entries.any { e =>
+        let is_there = false
+        // a place may be that of the space before the object
+        for more in [0u64, 1, 2] { if there.contains((e.num, e.at + more)) || there.contains((e.num, e.at + header + more)) { is_there = true } }
+        !is_there && s.is_in_junk(e.at)
+    }
+}
+
+/// Whether each object of the scan is where a table of contents says.
+priv fn PdfScan.named_objects(s: PdfScan) -> Vec<bool> {
+    let header = s.header ?? 0
+    let named = s.entries.map { e => (e.num, e.at) }
+    named.sort()
+    let out: Vec<bool> = []
+    for o in s.objects {
+        let is_named = false
+        for at in [o.at, o.at - std.num.min(o.at, header)] {
+            // a place may be that of the space before the object
+            let least = (o.num, at - std.num.min(at, 2))
+            let (low, high) = (0u64, named.len())
+            while low < high {
+                let mid = (low + high) / 2
+                if named[mid] < least { low = mid + 1 } else { high = mid }
+            }
+            if low < named.len() && named[low].0 == o.num && named[low].1 <= at { is_named = true }
+        }
+        out.push(is_named)
+    }
+    out
+}
+
+/// Whether the streams that the pages `is_wanted` use are sound, for a scan that `outline_pdf` made. Pages count from 1.
+fn PdfScan.has_sound_pages(s: PdfScan, input: PdfInput, is_wanted: (u32) -> bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = s.objects
+    let kept = PdfScan { is_encrypted: s.is_encrypted, trailers: s.kept_trailers.clone() }
+    let data = s.kept.view_of()
+    for i in 0..there.len() {
+        let o = there[i]
+        let from = s.kept_at[i]
+        let to = from + (o.to - o.from)
+        let stream: (u64, u64) = if o.kind == .ObjectStream { (to, to + (o.stream_to - o.stream_from)) } else { (0, 0) }
+        if stream.1 > data.len() { stream = (0, 0) }
+        kept.objects.push(FoundObject { from, to, stream_from: stream.0, stream_to: stream.1, ..o })
+    }
+    let r = read_remains(data, move kept)
+    let used: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    let pages = r.pages(data)
+    for i in 0..pages.len() {
+        if pages[i].place is .Some(at) && is_wanted(i.to_u32() + 1) { r.add_used(data, at, mut seen, mut used) }
+    }
+    let objects: Vec<FoundObject> = []
+    for i in 0..there.len() { if used.contains(i) { objects.push(there[i]) } }
+    are_sound(input, objects)?
+}
+
+/// Where the places of `place` count from.
+fn PdfRemains.bytes(r: PdfRemains, data: [u8], place: ObjectPlace) -> [u8] from { r, data } {
+    if place.is_unpacked { r.unpacked } else { data }
+}
+
+/// The object `num` by its place in `places`.
+fn PdfRemains.find(r: PdfRemains, num: u32) -> Option<u64> {
+    let (low, high) = (0u64, r.places.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if r.places[mid].num < num { low = mid + 1 } else { high = mid }
+    }
+    if low < r.places.len() && r.places[low].num == num { .Some(low) } else { .None }
+}
+
+/// The objects that `key` of the dictionary at `place` lists, also where the list is an object of its own. A `null` in
+/// it is 0.
+fn PdfRemains.listed(r: PdfRemains, data: [u8], place: ObjectPlace, key: [u8]) -> Vec<u32> {
+    let d = r.bytes(data, place)
+    let .Some(v) = dict_value(d, place.from, key) else { return [] }
+    if d[v.0] != '[' && read_numbered(d, v.0, "R") is .Some(at) {
+        let .Some(i) = r.find(at.0) else { return [] }
+        let list = r.places[i]
+        let of_list = r.bytes(data, list)
+        return if list.from < of_list.len() && of_list[list.from] == '[' { numbers_within(of_list, list.from, list.to, true) } else { [at.0] }
+    }
+    numbers_within(d, v.0, v.1, true)
+}
+
+/// The catalog that the last trailer names, or else the last one in the file.
+priv fn PdfRemains.catalog(r: PdfRemains, data: [u8]) -> Option<u64> {
+    if r.trailer_value(data, "Root") is .Some(v) && read_numbered(data, v.0, "R") is .Some(n) && r.find(n.0) is .Some(i) && r.places[i].kind == .Catalog { return .Some(i) }
+    let found: Option<u64> = .None
+    for i in 0..r.places.len() {
+        if r.places[i].kind != .Catalog { continue }
+        if found is .Some(old) && r.places[old].order > r.places[i].order { continue }
+        found = .Some(i)
+    }
+    found
+}
+
+/// The value of `key` in the last trailer that has it, in the file.
+priv fn PdfRemains.trailer_value(r: PdfRemains, data: [u8], key: [u8]) -> Option<(u64, u64)> {
+    let last: Option<(u64, u64)> = .None
+    for t in r.scan.trailers {
+        if dict_value(data, t.0, key) is .Some(v) { last = .Some(v) }
+    }
+    for o in r.scan.objects {
+        if o.kind != .XrefStream || (last is .Some(l) && l.0 > o.from) { continue }
+        if dict_value(data, o.from, key) is .Some(v) { last = .Some(v) }
+    }
+    last
+}
+
+/// Adds the pages of the group at `group`, in order. Pages and groups that name a lost one as theirs take its place.
+priv fn PdfRemains.gather(r: PdfRemains, data: [u8], group: u64, depth: u64, mut seen: Vec<bool>, mut out: Vec<RemainingPage>) {
+    if seen[group] { return }
+    seen[group] = true
+    let place = r.places[group]
+    if place.kind == .Page {
+        out.push(RemainingPage { place: .Some(group) })
+        return
+    }
+    if depth >= DEEPEST_PAGE_TREE { return }
+    let start = out.len()
+    // where nothing is left of what the group lists
+    let gaps: Vec<u64> = []
+    for num in r.listed(data, place, "Kids") {
+        if r.find(num) is .Some(i) && (r.places[i].kind == .Page || r.places[i].kind == .PageGroup) {
+            r.gather(data, i, depth + 1, mut seen, mut out)
+            continue
+        }
+        let before = out.len()
+        r.gather_children(data, num, depth + 1, mut seen, mut out)
+        if out.len() == before { gaps.push(before) }
+    }
+    // the group says how many pages it had
+    let had = int_value(r.bytes(data, place), place.from, "Count") ?? 0
+    if out.len() - start < had {
+        // pages that name the group as theirs, where its list is damaged
+        let unlisted: Vec<RemainingPage> = []
+        r.gather_children(data, place.num, depth + 1, mut seen, mut unlisted)
+        if !unlisted.is_empty() {
+            let at = if gaps.is_empty() { out.len() } else { gaps[0] }
+            let after = out[at..].to_vec()
+            out.truncate(at)
+            out.append_copy(unlisted)
+            out.append_copy(after)
+            if !gaps.is_empty() { gaps = gaps[1..].to_vec() }
+            for g in mut gaps { g += unlisted.len() }
+        }
+    }
+    if gaps.is_empty() { return }
+    let found = out.len() - start
+    let missing = std.num.min(if had > found { had - found } else { 0 }, MOST_LOST_PAGES)
+    let filled: Vec<RemainingPage> = []
+    let from = start
+    for i in 0..gaps.len() {
+        for p in out[from..gaps[i]] { filled.push(p) }
+        from = gaps[i]
+        // which gap was larger isn't known
+        let size = if i == gaps.len() - 1 && missing > gaps.len() { missing - i } else if i < missing { 1 } else { 0 }
+        for _ in 0..size { filled.push(RemainingPage { place: .None }) }
+    }
+    for p in out[from..] { filled.push(p) }
+    out.truncate(start)
+    out.append_copy(filled)
+}
+
+/// Adds what names the group `num` as its own, in the order of the file.
+priv fn PdfRemains.gather_children(r: PdfRemains, data: [u8], num: u32, depth: u64, mut seen: Vec<bool>, mut out: Vec<RemainingPage>) {
+    let (low, high) = (0u64, r.children.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if r.children[mid].0 < num { low = mid + 1 } else { high = mid }
+    }
+    while low < r.children.len() && r.children[low].0 == num {
+        r.gather(data, r.children[low].2, depth, mut seen, mut out)
+        low += 1
+    }
+}
+
+/// The pages of the document in order, as far as that can be told.
+fn PdfRemains.pages(r: PdfRemains, data: [u8]) -> Vec<RemainingPage> {
+    let seen: Vec<bool> = Vec.filled(r.places.len(), false)
+    let out: Vec<RemainingPage> = []
+    if r.catalog(data) is .Some(c) && r.root_group(data, c) is .Some(num) && r.find(num) is .Some(root) && r.places[root].kind == .PageGroup {
+        r.gather(data, root, 0, mut seen, mut out)
+        if (out.any { p => p.place.is_some() }) { return out }
+        out.clear()
+        for s in mut seen { s = false }
+    }
+    // without its top, the tree is put together from the groups and pages whose own group is gone
+    let parts: Vec<(u64, u64, u64)> = []
+    let gathered: Vec<RemainingPage> = []
+    let tops: Vec<(u64, u64)> = []
+    for i in 0..r.places.len() {
+        let place = r.places[i]
+        if place.kind != .Page && place.kind != .PageGroup { continue }
+        if ref_value(r.bytes(data, place), place.from, "Parent") is .Some(parent) && r.find(parent) is .Some(g) && r.places[g].kind == .PageGroup { continue }
+        tops.push((place.order, i))
+    }
+    tops.sort()
+    for t in tops {
+        let start = gathered.len()
+        r.gather(data, t.1, 0, mut seen, mut gathered)
+        let order = t.0
+        for p in gathered[start..] {
+            if p.place is .Some(i) {
+                order = r.places[i].order
+                break
+            }
+        }
+        if gathered.len() > start { parts.push((order, start, gathered.len())) }
+    }
+    parts.sort()
+    for p in parts { for page in gathered[p.1..p.2] { out.push(page) } }
+    // a file made for the web says at its start how many pages it has
+    if !r.scan.objects.is_empty() {
+        let first = r.scan.objects[0]
+        if dict_value(data, first.from, "Linearized").is_some() && int_value(data, first.from, "N") is .Some(n) && n > out.len() {
+            for _ in 0..std.num.min(n - out.len(), MOST_LOST_PAGES) { out.push(RemainingPage { place: .None }) }
+        }
+    }
+    out
+}
+
+/// Whether the tree of pages has lost its top, so that nothing says how many pages there were.
+fn PdfRemains.has_lost_tree(r: PdfRemains, data: [u8]) -> bool {
+    let .Some(c) = r.catalog(data) else { return true }
+    let .Some(num) = r.root_group(data, c) else { return true }
+    let .Some(root) = r.find(num) else { return true }
+    r.places[root].kind != .PageGroup
+}
+
+/// The number of the page tree's top group, by the catalog.
+priv fn PdfRemains.root_group(r: PdfRemains, data: [u8], catalog: u64) -> Option<u32> {
+    let place = r.places[catalog]
+    ref_value(r.bytes(data, place), place.from, "Pages")
+}
+
+/// The file with the page tree `pages`, the objects `changed` and a table of contents of everything that is left. `.None` if that has no use.
+fn PdfRemains.rebuild(r: PdfRemains, data: [u8], pages: [RemainingPage], changed: [NewFont]) -> Option<RebuiltPdf> {
+    if !(pages.any { p => p.place.is_some() }) { return .None }
+    let security = r.trailer_value(data, "Encrypt")
+    // what is encrypted can't be moved, nor read without the trailer
+    if (r.scan.has_security || r.scan.is_encrypted) && (security.is_none() || (r.scan.objects.any { o => o.kind == .ObjectStream })) { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len() + r.unpacked.len() + 4096)
+    let header: u64 = 0
+    // PDFium looks for its header near the start, and counts places from there
+    if r.scan.header is .Some(at) { header = at } else { out.push_str("%PDF-1.7\n") }
+    let shift = out.len()
+    out.push_bytes(data)
+    out.push_str("\n")
+    let next: u32 = (if r.places.is_empty() { 0 } else { r.places[r.places.len() - 1].num }) + 1
+    let fonts: Vec<StandInFont> = if r.scan.is_encrypted || r.scan.has_security { [] } else { r.stand_in_fonts(data, pages) }
+    for f in fonts { next = std.num.max(next, (f.slot.num ?? f.slot.dict.num) + 1) }
+    let catalog = r.catalog(data)
+    let root: Option<u32> = .None
+    if catalog is .Some(c) { root = r.root_group(data, c) }
+    let top = root ?? next
+    if root.is_none() { next += 1 }
+    // where each object starts
+    let table: Vec<(u32, u16, u64)> = []
+    let next_changed: u64 = 0
+    for i in 0..r.places.len() {
+        let place = r.places[i]
+        if root == .Some(place.num) || place.kind == .XrefStream { continue }
+        // both are in the order of their numbers
+        while next_changed < changed.len() && changed[next_changed].num < place.num { next_changed += 1 }
+        if next_changed < changed.len() && changed[next_changed].num == place.num { continue }
+        if place.is_unpacked {
+            table.push((place.num, 0, out.len() - header))
+            out.push_str("${place.num} 0 obj\n")
+            out.push_bytes(r.unpacked[place.from..place.to])
+            out.push_str("\nendobj\n")
+            continue
+        }
+        let o = r.scan.objects[place.found]
+        if place.is_whole || o.is_broken {
+            table.push((place.num, place.gen, o.at + shift - header))
+            continue
+        }
+        // its length is wrong
+        table.push((place.num, place.gen, out.len() - header))
+        out.push_str("${place.num} ${place.gen} obj\n<<")
+        push_parts(mut out, data, o.from, ["Length"])
+        out.push_str("/Length ${o.stream_to - o.stream_from}>>\nstream\n")
+        out.push_bytes(data[o.stream_from..o.stream_to])
+        out.push_str("\nendstream\nendobj\n")
+    }
+    let lost: Set<u32> = Set.new()
+    let kids = std.bytes.Bytes.new()
+    for i in 0..pages.len() {
+        if pages[i].place is .Some(p) {
+            kids.push_str("${r.places[p].num} ${r.places[p].gen} R ")
+            continue
+        }
+        let _ = lost.insert(i.to_u32() + 1)
+        table.push((next, 0, out.len() - header))
+        out.push_str("$next 0 obj\n<</Type/Page/Parent $top 0 R/MediaBox[0 0 612 792]/Resources<<>>>>\nendobj\n")
+        kids.push_str("$next 0 R ")
+        next += 1
+    }
+    let empty: Option<u32> = .None
+    for c in changed {
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(c.text)
+        if c.letters is .Some(l) {
+            let letter = empty ?? next
+            if letter == next {
+                empty = .Some(letter)
+                next += 1
+                push_stream(mut out, mut table, header, letter, EMPTY_LETTER)
+            }
+            if l.map is .Some(map) {
+                push_stream(mut out, mut table, header, next, map)
+                text.push_str("/ToUnicode $next 0 R")
+                next += 1
+            }
+            text.push_str("/Encoding<</Type/Encoding/Differences[0")
+            for code in 0..256 { text.push_str("/c$code") }
+            text.push_str("]>>/CharProcs<<")
+            for code in 0..256 { text.push_str("/c$code $letter 0 R") }
+            text.push_str(">>>>")
+        }
+        table.push((c.num, c.gen, out.len() - header))
+        out.push_str("${c.num} ${c.gen} obj\n")
+        out.push_bytes(text)
+        out.push_str("\nendobj\n")
+    }
+    // the letters of two-byte fonts, one for each order of glyphs
+    let maps: Vec<(FontGlyphs, u32)> = []
+    let dicts: Vec<(LostDict, std.bytes.Bytes)> = []
+    for f in fonts {
+        let text = ""
+        if f.simple is .Some(s) { text = s.clone() } else {
+            let map = next
+            if maps.find_index({ m => m.0 == f.order }) is .Some(i) { map = maps[i].1 } else {
+                maps.push((f.order, map))
+                next += 1
+                push_stream(mut out, mut table, header, map, letter_map(f.order))
+            }
+            text = two_byte_font(map)
+        }
+        let num = f.slot.num ?? next
+        if num == next {
+            next += 1
+            let i = dicts.find_index { d => d.0 == f.slot.dict } ?? dicts.len()
+            if i == dicts.len() { dicts.push((f.slot.dict, std.bytes.Bytes.new())) }
+            dicts[i].1.push_str("/")
+            dicts[i].1.push_bytes(f.slot.name)
+            dicts[i].1.push_str(" $num 0 R")
+        }
+        table.push((num, 0, out.len() - header))
+        out.push_str("$num 0 obj\n$text\nendobj\n")
+    }
+    for (dict, entries) in dicts {
+        table.push((dict.num, 0, out.len() - header))
+        out.push_str(if dict.is_resources { "${dict.num} 0 obj\n<</Font<<" } else { "${dict.num} 0 obj\n<<" })
+        out.push_bytes(entries.view_of())
+        out.push_str(if dict.is_resources { ">>>>\nendobj\n" } else { ">>\nendobj\n" })
+    }
+    table.push((top, 0, out.len() - header))
+    out.push_str("$top 0 obj\n<<")
+    // pages take their size and fonts from here
+    if root is .Some(num) && r.find(num) is .Some(old) && r.places[old].kind == .PageGroup {
+        push_parts(mut out, r.bytes(data, r.places[old]), r.places[old].from, ["Type", "Kids", "Count", "Parent"])
+    }
+    out.push_str("/Type/Pages/Count ${pages.len()}/Kids[")
+    out.push_bytes(kids)
+    out.push_str("]>>\nendobj\n")
+    let catalog_num = next
+    if catalog is .Some(c) && root.is_some() { catalog_num = r.places[c].num } else {
+        table.push((catalog_num, 0, out.len() - header))
+        out.push_str("$catalog_num 0 obj\n<</Type/Catalog/Pages $top 0 R>>\nendobj\n")
+        next += 1
+    }
+    table.sort()
+    let at = out.len() - header
+    out.push_str("xref\n0 1\n0000000000 65535 f \n")
+    let i: u64 = 0
+    while i < table.len() {
+        let end = i + 1
+        while end < table.len() && table[end].0 == table[end - 1].0 + 1 { end += 1 }
+        out.push_str("${table[i].0} ${end - i}\n")
+        for t in table[i..end] { out.push_str("${padded(t.2, 10)} ${padded(t.1.to_u64(), 5)} n \n") }
+        i = end
+    }
+    let gen = if catalog is .Some(c) && root.is_some() { r.places[c].gen } else { 0 }
+    out.push_str("trailer\n<</Size $next/Root $catalog_num $gen R")
+    for key in ["Info", "ID", "Encrypt"] {
+        if r.trailer_value(data, std.bytes.of_str(key)) is .Some(v) {
+            out.push_str("/$key ")
+            out.push_bytes(data[v.0..v.1])
+        }
+    }
+    out.push_str(">>\nstartxref\n$at\n%%EOF\n")
+    .Some(RebuiltPdf { data: std.bytes.Bytes.into_vec(move out), lost })
+}
+
+/// Writes `text` as the stream `num`.
+priv fn push_stream(mut out: std.bytes.Bytes, mut table: Vec<(u32, u16, u64)>, header: u64, num: u32, text: str) {
+    table.push((num, 0, out.len() - header))
+    out.push_str("$num 0 obj\n<</Length ${text.len()}>>\nstream\n$text\nendstream\nendobj\n")
+}
+
+/// Writes the entries of the dictionary at `from`, but for those with the keys `without`.
+fn push_parts(mut out: std.bytes.Bytes, d: [u8], from: u64, without: [str]) {
+    for e in dict_parts(d, from) {
+        if (without.any { k => std.bytes.eq(d[e.key_from..e.key_to], std.bytes.of_str(k)) }) { continue }
+        out.push_bytes(d[e.key_from - 1..e.key_to])
+        out.push_str(" ")
+        out.push_bytes(d[e.from..e.to])
+    }
+}
+
+/// What a page or a group of pages uses, and the group it belongs to.
+priv struct PageUse { refs: Vec<u32>, parent: Option<u64> }
+
+priv fn PdfRemains.page_use(r: PdfRemains, data: [u8], at: u64) -> PageUse {
+    let place = r.places[at]
+    let d = r.bytes(data, place)
+    let out = PageUse { refs: [], parent: .None }
+    for e in dict_parts(d, place.from) {
+        if is_text(d, e.key_from, e.key_to, "Parent") {
+            if read_numbered(d, e.from, "R") is .Some(n) { out.parent = r.find(n.0) }
+        } else if is_text(d, e.key_from, e.key_to, "Resources") || (place.kind == .Page && is_text(d, e.key_from, e.key_to, "Contents")) {
+            out.refs.append_copy(refs_within(d, e.from, e.to))
+        }
+    }
+    out
+}
+
+/// Adds the place in the scan of every object that the page at `page` uses. What is in `seen` was followed for an earlier
+/// page: pages may share very much.
+priv fn PdfRemains.add_used(r: PdfRemains, data: [u8], page: u64, mut seen: Set<u64>, mut used: Set<u64>) {
+    let waiting: Vec<u32> = []
+    let node: Option<u64> = .Some(page)
+    for _ in 0..DEEPEST_PAGE_TREE {
+        let .Some(n) = node else { break }
+        if !seen.insert(n) { break }
+        let use = r.page_use(data, n)
+        waiting.append_copy(use.refs)
+        node = use.parent
+    }
+    loop {
+        let .Some(num) = (try waiting.pop()).ok() else { break }
+        let .Some(k) = r.find(num) else { continue }
+        if !seen.insert(k) { continue }
+        let place = r.places[k]
+        // links to other pages lead out of this one
+        if place.kind == .Page || place.kind == .PageGroup || place.kind == .Catalog { continue }
+        let _ = used.insert(place.found)
+        waiting.append_copy(refs_within(r.bytes(data, place), place.from, place.to))
+    }
+}
+
+/// Whether each object of the scan is damaged.
+fn PdfRemains.damaged_objects(r: PdfRemains) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(r.scan.objects.len(), false)
+    for i in r.scan.damaged { out[i] = true }
+    out
+}
+
+/// The pages, counted from 1, that use something damaged or lost, apart from those that are lost altogether. `.None` if
+/// that takes too long to find out.
+fn PdfRemains.damaged_pages(r: PdfRemains, data: [u8], pages: [RemainingPage]) -> Option<Vec<u32>> {
+    let is_damaged = r.damaged_objects()
+    let out: Vec<u32> = []
+    // the last page that each object was looked at for
+    let seen: Vec<u32> = Vec.filled(r.places.len(), 0)
+    let left = MOST_VISITS
+    let groups: Map<u64, PageUse> = Map.new()
+    for i in 0..pages.len() {
+        let .Some(at) = pages[i].place else { continue }
+        let number = i.to_u32() + 1
+        let is_hit = !r.places[at].is_whole
+        let waiting: Vec<u32> = []
+        // what a page takes from its groups counts as its own
+        let node: Option<u64> = .Some(at)
+        for depth in 0..DEEPEST_PAGE_TREE {
+            let .Some(n) = node else { break }
+            if !groups.contains(n) {
+                let use = r.page_use(data, n)
+                left -= std.num.min(left, 1 + (r.places[n].to - r.places[n].from) / 64)
+                if depth == 0 {
+                    waiting.append_copy(use.refs)
+                    node = use.parent
+                    continue
+                }
+                groups.insert(n, move use)
+            }
+            if groups.get_view(n) is .Some(use) {
+                waiting.append_copy(use.refs)
+                node = use.parent
+            }
+        }
+        while !is_hit {
+            let .Some(num) = (try waiting.pop()).ok() else { break }
+            let .Some(k) = r.find(num) else {
+                if r.has_lost_objects { is_hit = true }
+                continue
+            }
+            if seen[k] == number { continue }
+            seen[k] = number
+            if left == 0 { return .None }
+            left -= std.num.min(left, 1 + (r.places[k].to - r.places[k].from) / 64)
+            let place = r.places[k]
+            // links to other pages lead out of this one
+            if place.kind == .Page || place.kind == .PageGroup || place.kind == .Catalog { continue }
+            if is_damaged[place.found] || !place.is_whole {
+                is_hit = true
+                continue
+            }
+            waiting.append_copy(refs_within(r.bytes(data, place), place.from, place.to))
+        }
+        if is_hit { out.push(number) }
+    }
+    .Some(out)
+}
