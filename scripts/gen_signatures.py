@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes file_signatures.blood: how the Rust crate file-format 0.29.0, which LiteParse uses, tells file types apart.
 
-usage: scripts/gen_signatures.py path/to/file-format-0.29.0 > file_signatures.blood
+usage: scripts/gen_signatures.py path/to/file-format-0.29.0 > src/input/file_signatures.blood
 (cargo puts it in ~/.cargo/registry/src/ when it builds LiteParse)
 """
 import ast

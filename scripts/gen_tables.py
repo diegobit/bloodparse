@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes tables.blood: the Unicode data Blood's std lacks, and LiteParse's glyph names.
 
-usage: scripts/gen_tables.py path/to/liteparse > tables.blood
+usage: scripts/gen_tables.py path/to/liteparse > src/text/tables.blood
 
 Needs rustc: numbers and letter case follow the Unicode version of Rust's own character tests,
 which LiteParse uses. The rest follows Python's.

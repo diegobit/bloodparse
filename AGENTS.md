@@ -48,7 +48,8 @@ scripts/check_docs.py                  # after a change to the docs, or to which
   it, and use `blood guide std`, `blood guide ffi` and `blood guide testing`. Don't guess syntax.
 
 ## The library and the program
-- The folder itself is the library, which other projects fetch. `program` (the command line) and `wasm` are packages of the
+- The library is `src`, sorted into folders ([ARCHITECTURE.md](ARCHITECTURE.md)) that mean nothing to Blood: file names
+  stay unique. Other projects fetch the whole repository. `program` (the command line) and `wasm` are packages of the
   workspace. All share the namespace `bloodparse`, so a name of `program` used in the library passes `blood check` here and
   fails for others. Only `scripts/test_blood_package.sh` finds that: run it after a change to a `package.blood`,
   `library.blood` or public names.

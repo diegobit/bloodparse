@@ -215,7 +215,7 @@ def build_times(work, runs, edits):
     for name in ("lib", "include", "tesseract", "resvg"):
         shutil.copytree(ROOT / "vendor" / name, ours / "vendor" / name)
     sh(["blood", "pkg", "fetch"], ours, clean_env(BLOOD_CACHE_DIR=str(stage / "packages")))
-    rust_file, blood_file = stage / "liteparse/crates/liteparse/src/projection.rs", ours / "grid.blood"
+    rust_file, blood_file = stage / "liteparse/crates/liteparse/src/projection.rs", ours / "src/layout/grid.blood"
     for release in (False, True):
         kind = "release" if release else "dev"
         built = {

@@ -112,9 +112,9 @@ while session.next_batch(model)? is .Some(batch) { use(batch.result) }
 
 `next_batch` only uses the model it is given. With `.None`, a `table_model` in the configuration does nothing.
 
-`LiteParseConfig` in [config.blood](../../config.blood) has every option with its default, `ParseResult` in
-[parser.blood](../../parser.blood) what comes back, `ParsedPage` in [types.blood](../../types.blood) what a page has, and
-`ParseError` in [errors.blood](../../errors.blood) what can fail. Set `num_workers` for OCR of several pages at once; it is 1 here,
+`LiteParseConfig` in [config.blood](../../src/config.blood) has every option with its default, `ParseResult` in
+[parser.blood](../../src/parser.blood) what comes back, `ParsedPage` in [types.blood](../../src/types.blood) what a page has, and
+`ParseError` in [errors.blood](../../src/errors.blood) what can fail. Set `num_workers` for OCR of several pages at once; it is 1 here,
 where the program uses the number of cores. Everything else that Blood shows under `bloodparse` is there for the parts of this
 library and can change at any time.
 
@@ -127,7 +127,7 @@ commit, and read what changed before you move to another.
   Blood's package `http`. For one on your own machine or network, add `http` to `deps`, with the lines of
   `blood pkg add http` in place of the grants above. Then provide `http.Client.Reactor(http.ClientReactorConfig { allow_http:
   true, allow_private_ips: true })` with `std.sys.Host, std.tasks.PoolTasks, http.DnsLookup` and the rest of `Host` in
-  [library.blood](../../library.blood).
+  [library.blood](../../src/library.blood).
 - **OCR** downloads Tesseract's language file the first time, as [docs/usage.md](../../docs/usage.md#ocr) says.
 
 ## Testing it

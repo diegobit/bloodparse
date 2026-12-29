@@ -19,7 +19,7 @@ if [ ! -f "$work/lib/libpdfium.a" ]; then
   rm "$work/pdfium.tgz"
 fi
 
-python3 wasm/gen_shim.py pdfium.blood > "$work/shim.c"
+python3 wasm/gen_shim.py src/pdf/pdfium.blood > "$work/shim.c"
 for name in shim libc_stubs save_copy; do
   source=wasm/$name.c
   [ -f "$source" ] || source=$work/$name.c

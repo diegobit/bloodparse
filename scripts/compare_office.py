@@ -92,7 +92,7 @@ def zip_of(*files, comment=b"", method=0):
 
 def samples():
     """Made-up files for each rule about types."""
-    table = (ROOT / "file_signatures.blood").read_text()
+    table = (ROOT / "src/input/file_signatures.blood").read_text()
     def rows(name): return [l.strip() for l in table.split(f"const {name}: str")[1].split('"""')[1].splitlines() if l.strip()]
     for line in rows("FILE_SIGNATURES"):
         if line.split(" ")[0] in ("asf", "rm", "ebml", "id3", "exe"):
@@ -133,7 +133,7 @@ def samples():
     yield zip_of(word)[:-30]
     yield zip_of(*((f"n{i}", "") for i in range(1023)), word)
     yield zip_of(*((f"n{i}", "") for i in range(1024)), word)
-    xml = re.findall(r'\("((?:<|uof)(?:[^"\\]|\\.)*)", "\w+"\)', (ROOT / "file_type.blood").read_text())
+    xml = re.findall(r'\("((?:<|uof)(?:[^"\\]|\\.)*)", "\w+"\)', (ROOT / "src/input/file_type.blood").read_text())
     assert len(xml) == 31
     for mark in xml:
         mark = mark.replace('\\"', '"')

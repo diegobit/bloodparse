@@ -3,9 +3,30 @@
 A parse is a chain of steps, each of which hands plain values to the next. PDFium is behind one layer, so another PDF reader could
 take its place. Most files are ports: the comment at the top of each says what it does and which Rust file it comes from.
 
-The folder itself is the library, a package that other Blood projects can use. `program` has the command line program and
+The library is in `src`, and its package, which other Blood projects can use, is the whole repository.
+`program` has the command line program and
 `wasm` the WebAssembly module, each a package of its own (`workspace.blood`). They hold what Blood refuses in a library that
 others fetch, such as calling functions by their address.
+
+## The folders of `src`
+They only sort the files: all of `src` is one package with one namespace, so a file can move without a change to the code. No
+two files have the same name, and this page names them without their folder.
+
+| Folder | What it does |
+|:---|:---|
+| `src` itself | A whole parse, with its types, options and errors |
+| `src/input` | Tells what a file is, and makes a PDF of it if it is none |
+| `src/pdf` | Reads the text, pictures, forms and the rest of a page with PDFium |
+| `src/text` | Characters: what they are, repairs, glyphs, right-to-left text |
+| `src/tex` | Math set by TeX |
+| `src/ocr` | Which pages need OCR, the engines, and putting in what they read. `src/ocr/nano` is ocria-nano |
+| `src/layout` | Puts text in reading order, in lines and on the grid |
+| `src/tables` | Finds tables by rules, with and without drawn lines |
+| `src/table_model` | Finds tables with a learned model |
+| `src/markdown` | Turns pages into blocks, and those into Markdown |
+| `src/office` | Reads Office files without a PDF |
+| `src/output` | Text, JSON, layout blocks, and the files of `batch-parse` |
+| `src/render` | Pictures of pages |
 
 ## A parse, step by step
 `parser.blood` runs the steps in this order.

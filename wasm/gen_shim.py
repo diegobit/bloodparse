@@ -5,7 +5,7 @@ pdfium.blood gives `unsigned long` and `size_t` as `u64`, their size on Linux an
 WebAssembly, where calling a function by other types than its own traps. So each function gets a wrapper with the types that
 Blood calls it by. hide_symbols.py takes the prefix `blood$` off later.
 
-Usage: gen_shim.py pdfium.blood > shim.c
+Usage: gen_shim.py src/pdf/pdfium.blood > shim.c
 """
 import re
 import sys

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes bidi_tables.blood: the bidirectional classes and the brackets of Unicode, as the Rust crate unicode-bidi has them.
 
-usage: scripts/gen_bidi_tables.py path/to/unicode-bidi-0.3.18/src/char_data/tables.rs > bidi_tables.blood
+usage: scripts/gen_bidi_tables.py path/to/unicode-bidi-0.3.18/src/char_data/tables.rs > src/text/bidi_tables.blood
 """
 import re
 import sys

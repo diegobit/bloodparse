@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes tessdata_files.blood: which languages Tesseract's best data has, and the hash of each file.
 
-usage: scripts/gen_tessdata_files.py CLONE > tessdata_files.blood
+usage: scripts/gen_tessdata_files.py CLONE > src/ocr/tessdata_files.blood
 CLONE is a clone of https://github.com/tesseract-ocr/tessdata_best; one without the files will do:
 git clone --filter=blob:none --no-checkout https://github.com/tesseract-ocr/tessdata_best"""
 import subprocess

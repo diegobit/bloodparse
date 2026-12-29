@@ -56,9 +56,13 @@ for doc in docs:
 architecture = NAME.findall((ROOT / "ARCHITECTURE.md").read_text())
 for f in files:
     name = os.path.basename(f)
-    source = re.fullmatch(r"(src/.*/|program/|wasm/)?[^/]+\.blood", f) and not f.endswith("_tests.blood") and name not in ("package.blood", "workspace.blood")
+    source = re.fullmatch(r"(src/(?:.*/)?|program/|wasm/)?[^/]+\.blood", f) and not f.endswith("_tests.blood") and name not in ("package.blood", "workspace.blood")
     if source and not any(fnmatch.fnmatchcase(f, pattern) or fnmatch.fnmatchcase(name, pattern) for pattern in architecture):
         problems.append(f"ARCHITECTURE.md: {f} isn't there")
+
+for f in files:
+    if re.fullmatch(r"[^/]+\.blood", f) and f not in ("package.blood", "workspace.blood"):
+        problems.append(f"{f}: belongs in a folder of src")
 
 checks = (ROOT / "docs/checks.md").read_text()
 for f in files:
