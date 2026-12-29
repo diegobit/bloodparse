@@ -154,6 +154,15 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       for each line (`scripts/tesseract_lines.patch`). Where there are fewer pages than workers, those left over help with
       the lines. On 4 cores with AVX-512 and pages of 150 dpi, one scanned page went from 7.3 to 2.8 s, 6 pages from 6.2 to
       3.5 s and 25 from 34 to 18 s. Not for several languages at once, nor for language data other than "best"
+- [x] The built-in OCR, and ocria-nano, leave out pages that show nothing but text the PDF already gives, lines and boxes. In
+      43 PDFs, mostly slides, reports and papers, that is 259 of the 816 pages that went to OCR. Their Markdown stays the same
+      but for 5 pages of one set of slides, which lose what OCR made up from formulas, such as "Il" for "i = 1". In 1,788
+      single pages of three public test sets it is 66 of 1,018, all with the same Markdown. As text, on 4 cores, least
+      time of 5 runs: 123 lecture slides took 0.54 s in place of 1.55, 33 of a talk made with LaTeX 0.13 in place of 0.21, and
+      a court opinion 0.23 in place of 0.28; 49 slides with pictures gain next to nothing. To see that no box is filled with a pattern,
+      a page is drawn small twice, as PDFium can't tell without drawing the pattern as large as the file says it is, up to
+      2 GB. A page with a picture, a curve or a dashed line goes to OCR as before. An OCR server still gets every page.
+      Known and rare: words in a pattern are still missed where the box is cut into strips under 2 points high (`LEAST_PAINTED`)
 - [x] Scans whose hidden text is clearly good are no longer read whole by the built-in OCR. It reads five lines of each page,
       and the text is kept if it has their words. On a busy 4-core machine a scanned book of 568 pages (Origin of Species)
       went from 790 to 212 s of processor time. Not for text in which fewer than 90% of

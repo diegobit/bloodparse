@@ -1,0 +1,359 @@
+/// Pages that need no OCR after all: all they show is text that was already read, plain lines and boxes, or nothing.
+/// LiteParse has them read too, and gets letters made up from the lines; see DIFFERENCES.md.
+///
+/// Whatever isn't known to be harmless counts as something to read. That costs time, where the opposite would lose text.
+namespace bloodparse;
+
+/// Boxes smaller than this both ways, in points, may be parts of a letter. On pages longer than `USUAL_PAGE` it grows
+/// along with them, as does `LETTER_GAP`.
+priv const LETTER_SIZE: f32 = 72.0
+/// Small boxes no further apart than this may be parts of one letter, as may those less than twice their thickness apart.
+priv const LETTER_GAP: f32 = 2.0
+priv const USUAL_PAGE: f32 = 792.0
+/// Letters up to this many times `LETTER_SIZE` are looked for too, if their bars are thick.
+priv const LARGE_LETTERS: f32 = 3.0
+/// How far an edge may be from upright or level, in points.
+priv const STRAIGHT: f32 = 0.05
+/// More lines and boxes than this aren't looked at, nor more parts of letters, as each is compared with those near it.
+priv const MOST_BOXES: u64 = 20000
+priv const MOST_LETTER_PARTS: u64 = 4000
+
+/// Boxes less wide or tall than this, in points, have no room for letters in what they are filled with.
+priv const LEAST_PAINTED: f32 = 2.0
+/// How many pixels long and wide a page is drawn at most, to see what its boxes are filled with.
+priv const MOST_CHECKED_PIXELS: f32 = 2048.0
+
+/// A text object, with what maps its units to the page's.
+@derive(Copy)
+priv struct PrintedText { obj: ObjH, parent: Matrix }
+
+/// What a page draws, as far as it is harmless.
+@derive(Default)
+priv struct ShownObjects {
+    texts: Vec<PrintedText> = []
+    /// Lines and boxes as shown, as wide as they are drawn.
+    boxes: Vec<RectF> = []
+}
+
+/// Whether OCR could find nothing new on the page. `page` is the page as it was extracted.
+fn has_nothing_to_read(doc: Doc, handle: PageH, page: Page) -> bool needs { Pdfium } fails { ParseError } {
+    for it in page.text_items {
+        // OCR reads what slanted text stands on, and would replace unusable text
+        if is_oblique(it) || is_unusable_native(it) || to_chars(it.text).contains(0xFFFD) { return false }
+    }
+    if page_is_garbled(page) || annotations_may_show(handle) { return false }
+    let g = read_geometry(handle)
+    let shown = ShownObjects {}
+    let listed = ListedPage.of(handle)
+    for o in listed.objects {
+        if !shown.add(o, Matrix {}, .None, g, 0) { return false }
+    }
+    if may_form_letters(shown.boxes, (g.width.max(g.height) / USUAL_PAGE).max(1.0)) || !all_text_is_read(listed, page, g, shown.texts) { return false }
+    // no letter fits in a thin line
+    !(shown.boxes.any { b => b.width() >= LEAST_PAINTED && b.tall() >= LEAST_PAINTED }) || !has_painted_boxes(doc, page)?
+}
+
+/// Whether an annotation may draw something. PDFium makes up what some draw, so only links count as empty.
+priv fn annotations_may_show(page: PageH) -> bool needs { Pdfium } {
+    for i in 0..Pdfium.count_annots(page) {
+        let .Some(a) = Pdfium.annot(page, i) else { return true }
+        defer Pdfium.close_annot(a)
+        let kind = Pdfium.annot_subtype(a)
+        if Pdfium.annot_flags(a) & FLAG_HIDDEN != 0 || kind == ANNOT_POPUP { continue }
+        if kind != ANNOT_LINK || Pdfium.annot_count_objects(a) > 0 { return true }
+    }
+    false
+}
+
+/// Adds an object, with those in it if it is a form. False if it may show text that isn't a text object. `clip` is what
+/// the forms around it leave of the page.
+priv fn ShownObjects.add(mut s: ShownObjects, obj: ObjH, parent: Matrix, clip: Option<RectF>, g: PageGeometry, depth: u64) -> bool needs { Pdfium } {
+    let kind = Pdfium.object_type(obj)
+    if kind == OBJ_TEXT {
+        s.texts.push(PrintedText { obj, parent })
+        return true
+    }
+    if kind != OBJ_PATH && kind != OBJ_FORM { return false }
+    let (fill, stroke) = (0i32, 0i32)
+    if kind == OBJ_PATH {
+        if Pdfium.path_mode(obj, mut fill, mut stroke) == 0 { return false }
+        let (red, green, blue, alpha) = (0u32, 0u32, 0u32, 0u32)
+        if fill != 0 {
+            if Pdfium.object_fill(obj, mut red, mut green, mut blue, mut alpha) == 0 { return false }
+            if alpha == 0 { fill = 0 }
+        }
+        if stroke != 0 {
+            if Pdfium.object_stroke(obj, mut red, mut green, mut blue, mut alpha) == 0 { return false }
+            if alpha == 0 { stroke = 0 }
+        }
+        if fill == 0 && stroke == 0 { return true }
+    }
+    // it may be painted through a mask with letters
+    if Pdfium.object_has_transparency(obj) != 0 { return false }
+    // a clip may be the outline of letters
+    let left_by_clips = clip
+    let .Some(paths) = object_clip_paths(obj) else { return false }
+    for p in paths {
+        let .Some(r) = clip_rectangle(p, parent) else { return false }
+        left_by_clips = .Some(if left_by_clips is .Some(c) { common_part(c, r) } else { r })
+    }
+    let own = compose(parent, object_matrix(obj) ?? Matrix {})
+    if kind == OBJ_PATH { return s.add_path(obj, own, left_by_clips, g, fill != 0, stroke != 0) }
+    if depth >= MAX_FORM_DEPTH { return false }
+    for child in form_objects(obj) {
+        if !s.add(child, own, left_by_clips, g, depth + 1) { return false }
+    }
+    true
+}
+
+/// Whether what fills the page's boxes is more than one color: a picture repeated, which can be of anything, or a
+/// gradient. PDFium tells a color for those too, so the page is drawn without its text, as it is and with only those
+/// colors. The other way to tell is to have PDFium draw what is repeated, as large as the file says it is.
+priv fn has_painted_boxes(doc: Doc, page: Page) -> bool needs { Pdfium } fails { ParseError } {
+    // a page of its own, as this changes it
+    let .Some(handle) = Pdfium.load_page(doc, (page.page_number - 1).to_i32()) else { return true }
+    defer Pdfium.close_page(handle)
+    let objects = page_objects(handle)
+    for o in objects { hide_text(o, 0) }
+    // half as fine as for OCR, where what can be read still leaves a trace
+    let dpi = (MOST_CHECKED_PIXELS * 72.0 / page.page_width.max(page.page_height)).min(72.0)
+    let before = render_page(handle, dpi, .None) catch { ParseError.Pdf(_) => return true, _ => ? }
+    for o in objects { if !paint_plainly(o, 0) { return true } }
+    let after = render_page(handle, dpi, .None) catch { ParseError.Pdf(_) => return true, _ => ? }
+    before.data != after.data
+}
+
+priv fn hide_text(obj: ObjH, depth: u64) needs { Pdfium } {
+    let kind = Pdfium.object_type(obj)
+    if kind == OBJ_TEXT { let _ = Pdfium.set_object_active(obj, 0) }
+    if kind == OBJ_FORM && depth < MAX_FORM_DEPTH { for child in form_objects(obj) { hide_text(child, depth + 1) } }
+}
+
+/// Has a path, or those in a form, painted with the colors that PDFium tells for them.
+priv fn paint_plainly(obj: ObjH, depth: u64) -> bool needs { Pdfium } {
+    let kind = Pdfium.object_type(obj)
+    if kind == OBJ_PATH {
+        let (red, green, blue, alpha) = (0u32, 0u32, 0u32, 0u32)
+        if Pdfium.object_fill(obj, mut red, mut green, mut blue, mut alpha) == 0 || Pdfium.set_object_fill(obj, red, green, blue, alpha) == 0 { return false }
+        return Pdfium.object_stroke(obj, mut red, mut green, mut blue, mut alpha) != 0 && Pdfium.set_object_stroke(obj, red, green, blue, alpha) != 0
+    }
+    if kind == OBJ_FORM && depth < MAX_FORM_DEPTH {
+        for child in form_objects(obj) { if !paint_plainly(child, depth + 1) { return false } }
+    }
+    true
+}
+
+/// With `top` above `bottom`, as on the page. Inverted if there is none.
+priv fn common_part(a: RectF, b: RectF) -> RectF {
+    RectF { left: a.left.max(b.left), top: a.top.min(b.top), right: a.right.min(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
+/// Adds the lines and boxes of a path. False if it has any other shape, or dashes, which can be the dots of letters.
+priv fn ShownObjects.add_path(mut s: ShownObjects, obj: ObjH, m: Matrix, clip: Option<RectF>, g: PageGeometry, fill: bool, stroke: bool) -> bool needs { Pdfium } {
+    let pad: f32 = 0.0
+    if stroke {
+        if Pdfium.object_dash_count(obj) != 0 || Pdfium.object_stroke_width(obj, mut pad) == 0 { return false }
+        let (sx, sy) = decompose_scale(m)
+        pad *= sx.max(sy) / 2.0
+    }
+    let count = Pdfium.path_count(obj)
+    if count < 0 || count.to_u64() > MOST_BOXES { return false }
+    let points: Vec<(f32, f32)> = []
+    let closed = false
+    for i in 0..count {
+        let seg = read_segment(Pdfium.path_segment(obj, i) ?? return false) ?? return false
+        if seg.kind == SEG_MOVE {
+            if !s.add_outline(points, closed, pad, clip, g, fill, stroke) { return false }
+            points.clear()
+            closed = false
+        } else if seg.kind != SEG_LINE { return false }
+        points.push(m.apply(seg.x, seg.y))
+        closed = closed || seg.close
+    }
+    s.add_outline(points, closed, pad, clip, g, fill, stroke)
+}
+
+/// Adds one outline of a path: a box, or the lines it is drawn with.
+priv fn ShownObjects.add_outline(mut s: ShownObjects, points: [(f32, f32)], closed: bool, pad: f32, clip: Option<RectF>, g: PageGeometry, fill: bool, stroke: bool) -> bool {
+    let (n, joined) = (points.len(), closed)
+    for p in points { if !p.0.is_finite() || !p.1.is_finite() { return false } }
+    if n > 1 && meet(points[0], points[n - 1]) {
+        n -= 1
+        joined = true
+    }
+    if n == 0 { return true }
+    let boxed = if n == 4 { (fill || joined) && is_box(points) } else { n <= 2 && is_straight(points[0], points[n - 1]) }
+    if boxed { return s.add_box(points[..n], pad, clip, g) }
+    // filled, it can be a letter such as L
+    if fill { return false }
+    for i in 0..(if joined { n } else { n - 1 }) {
+        let (a, b) = (points[i], points[(i + 1) % n])
+        if !is_straight(a, b) || !s.add_box([a, b], pad, clip, g) { return false }
+    }
+    true
+}
+
+priv fn meet(a: (f32, f32), b: (f32, f32)) -> bool { (a.0 - b.0).abs() <= STRAIGHT && (a.1 - b.1).abs() <= STRAIGHT }
+
+priv fn is_straight(a: (f32, f32), b: (f32, f32)) -> bool { (a.0 - b.0).abs() <= STRAIGHT || (a.1 - b.1).abs() <= STRAIGHT }
+
+/// Whether the first four points are the corners of an upright box, one after the other.
+priv fn is_box(p: [(f32, f32)]) -> bool {
+    (meet((p[0].0, p[2].1), p[1]) && meet((p[2].0, p[0].1), p[3])) || (meet((p[2].0, p[0].1), p[1]) && meet((p[0].0, p[2].1), p[3]))
+}
+
+/// Adds the box around the points, as far as the clip leaves it on the page. False if there are too many.
+priv fn ShownObjects.add_box(mut s: ShownObjects, points: [(f32, f32)], pad: f32, clip: Option<RectF>, g: PageGeometry) -> bool {
+    let r = RectF { left: std.f32.INFINITY, top: std.f32.NEG_INFINITY, right: std.f32.NEG_INFINITY, bottom: std.f32.INFINITY }
+    for p in points { r = RectF { left: r.left.min(p.0), top: r.top.max(p.1), right: r.right.max(p.0), bottom: r.bottom.min(p.1) } }
+    r = RectF { left: r.left - pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom - pad }
+    if clip is .Some(c) {
+        r = common_part(r, c)
+        if r.left > r.right || r.bottom > r.top { return true }
+    }
+    let b = g.view.bounds(r)
+    if b.right < 0.0 || b.left > g.width || b.bottom < 0.0 || b.top > g.height { return true }
+    s.boxes.push(b)
+    s.boxes.len() <= MOST_BOXES
+}
+
+/// Whether two different boxes are so close that they may be parts of a letter, such as the bars of an E or the dots of
+/// a bitmap. Of large ones only thick bars count that touch a like part lying the other way, as in L, or every
+/// table and bar chart would. `scale` is 1 for a page of the usual size.
+priv fn may_form_letters(boxes: Vec<RectF>, scale: f32) -> bool {
+    let (most, least_gap) = (LETTER_SIZE * scale, LETTER_GAP * scale)
+    let parts = boxes.filter { b => is_small(b, most) || is_thick_bar(b, most * LARGE_LETTERS) }
+    if parts.len() > MOST_LETTER_PARTS { return true }
+    parts.sort_by { a, b => total_cmp(a.left, b.left) }
+    for i in 0..parts.len() {
+        let a = parts[i]
+        let thin = a.width().min(a.tall()) * 2.0
+        for k in i + 1..parts.len() {
+            let b = parts[k]
+            if b.left - a.right > thin.max(least_gap) { break }
+            if is_outline_of(a, b, least_gap) { continue }
+            let both_small = is_small(a, most) && is_small(b, most)
+            if !both_small && !may_be_joined_bars(a, b) { continue }
+            let gap = if both_small { thin.min(b.width().min(b.tall()) * 2.0).max(least_gap) } else { least_gap }
+            if b.left - a.right <= gap && b.top - a.bottom <= gap && a.top - b.bottom <= gap { return true }
+        }
+    }
+    false
+}
+
+priv fn is_small(b: RectF, most: f32) -> bool { b.width() < most && b.tall() < most }
+
+priv fn is_wide(b: RectF) -> bool { b.width() > b.tall() }
+
+/// Whether a box has the shape of the stem of a letter. Lines are thinner, and the panels of a page less long.
+priv fn is_thick_bar(b: RectF, most: f32) -> bool {
+    let (long, short) = (b.width().max(b.tall()), b.width().min(b.tall()))
+    long < most && short * 20.0 >= long && short * 2.0 <= long
+}
+
+/// Whether two boxes lie as the bars of an L or T do, and are about as thick, where the border of a cell is much thinner.
+priv fn may_be_joined_bars(a: RectF, b: RectF) -> bool {
+    let (s, t) = (a.width().min(a.tall()), b.width().min(b.tall()))
+    is_wide(a) != is_wide(b) && s <= t * 2.0 && t <= s * 2.0 && !form_a_box(a, b)
+}
+
+/// Whether two boxes make one together, as the cells of a shaded row do, or a mark on a band of color.
+priv fn form_a_box(a: RectF, b: RectF) -> bool {
+    let (left, top, right, bottom) = (nearly(a.left, b.left), nearly(a.top, b.top), nearly(a.right, b.right), nearly(a.bottom, b.bottom))
+    (left && right) || (top && bottom) || lies_around(a, b) || lies_around(b, a)
+}
+
+priv fn nearly(a: f32, b: f32) -> bool { (a - b).abs() <= 1.0 }
+
+priv fn lies_around(a: RectF, b: RectF) -> bool {
+    b.left >= a.left - 1.0 && b.right <= a.right + 1.0 && b.top >= a.top - 1.0 && b.bottom <= a.bottom + 1.0
+}
+
+/// Whether two boxes are one that is drawn twice, such as filled and then drawn around.
+priv fn is_outline_of(a: RectF, b: RectF, most: f32) -> bool {
+    meet(((a.left + a.right) / 2.0, (a.top + a.bottom) / 2.0), ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0))
+        && (a.width() - b.width()).abs() <= most && (a.tall() - b.tall()).abs() <= most
+}
+
+/// Whether every glyph that shows lies on text that was read. OCR gives nothing there: that text is painted over in the
+/// picture, or the merge drops what is read on top of it.
+priv fn all_text_is_read(listed: ListedPage, page: Page, g: PageGeometry, texts: Vec<PrintedText>) -> bool needs { Pdfium } {
+    if texts.is_empty() { return true }
+    let .Some(text) = Pdfium.load_text(listed.handle) else { return false }
+    defer Pdfium.close_text(text)
+    let own = ReadText { boxes: [], last: 0 }
+    for it in page.text_items { if !is_blank(it.text) { own.boxes.push(item_box(it)) } }
+    for b in page.formula_overhang { own.boxes.push(b) }
+    let blanks = BlankGlyphs {}
+    let fonts: Map<u64, FontH> = Map.new()
+    for t in texts {
+        let .Some(font) = Pdfium.text_font(t.obj) else { return false }
+        // the glyphs of such a font are drawings, whose codes say nothing without a map
+        if font_type_of(Pdfium.font_type(font)) == .Type3 && Pdfium.font_has_unicode(font) == 0 { return false }
+        fonts.insert(t.obj.id(), font)
+    }
+    let chars = read_chars(text)
+    let hidden = hidden_chars(chars, text_clips(listed))
+    let seen: Set<u64> = Set.new()
+    let last: u64 = 0
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c.object != last {
+            last = c.object
+            let _ = seen.insert(last)
+        }
+        if c.is_generated() || hidden.contains(i) { continue }
+        let .Some(font) = fonts.lookup(c.object) else { return false }
+        // a font of drawings shows its glyphs in any mode
+        if c.render_mode == RENDER_INVISIBLE && font_type_of(Pdfium.font_type(font)) != .Type3 { continue }
+        let reads_as_nothing = is_sentinel(c.unicode) || is_whitespace(c.unicode) || is_control(c.unicode)
+        // a part of a tall bracket is no text
+        if c.unicode >= 0xF8E6 && c.unicode <= 0xF8FE { continue }
+        if reads_as_nothing && c.kind != CHAR_ACTUAL_TEXT && blanks.is_blank(font, c.code) { continue }
+        let b = g.view.bounds(c.ink())
+        if b.right < 0.0 || b.left > g.width || b.bottom < 0.0 || b.top > g.height { continue }
+        let (x, y) = ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0)
+        if !own.covers(RectF { left: x, top: y, right: x, bottom: y }) { return false }
+    }
+    for t in texts {
+        // PDFium reads no text from some objects: spaces, those drawn twice, and those it has other text for
+        if seen.contains(t.obj.id()) { continue }
+        let .Some(glyphs) = object_glyphs(t.obj) else { return false }
+        let .Some(font) = fonts.lookup(t.obj.id()) else { return false }
+        if (glyphs.all { c => blanks.is_blank(font, c.code) }) { continue }
+        let .Some(b) = object_bounds(t.obj) else { return false }
+        if b.width() < 0.01 || b.tall() < 0.01 || !own.covers(g.view.bounds(page_box(t.parent, b))) { return false }
+    }
+    true
+}
+
+/// Where the page's own text is.
+priv struct ReadText { boxes: Vec<Rect>, last: u64 }
+
+/// Whether `b` lies within the box of one text item, as it is painted over for OCR.
+priv fn ReadText.covers(mut t: ReadText, b: RectF) -> bool {
+    // the next letter is mostly in the same item
+    for step in 0..t.boxes.len() {
+        let i = (t.last + step) % t.boxes.len()
+        let r = t.boxes[i]
+        if b.left >= r.x - MASK_MARGIN && b.top >= r.y - MASK_MARGIN && b.right <= r.x + r.width + MASK_MARGIN && b.bottom <= r.y + r.height + MASK_MARGIN {
+            t.last = i
+            return true
+        }
+    }
+    false
+}
+
+/// Which codes of which fonts draw nothing.
+@derive(Default)
+priv struct BlankGlyphs { known: Map<(u64, u32), bool> = Map.new() }
+
+priv fn BlankGlyphs.is_blank(mut k: BlankGlyphs, font: FontH, code: u32) -> bool needs { Pdfium } {
+    let key = (font.id(), code)
+    if k.known.lookup(key) is .Some(b) { return b }
+    // there is no telling what a glyph without an outline draws in a font of drawings
+    let blank = font_type_of(Pdfium.font_type(font)) != .Type3
+    if blank && Pdfium.glyph_path(font, code, 10.0) is .Some(p) { blank = Pdfium.glyph_path_count(p) <= 0 }
+    k.known.insert(key, blank)
+    blank
+}

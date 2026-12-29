@@ -63,8 +63,9 @@ priv struct SpaceLog {
 priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
 
 /// The text items of a page, in the order they are drawn, then its formulas. `rules` are the thin
-/// lines its paths draw, such as fraction bars; without them they are read if a formula may need them.
-pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
+/// lines its paths draw, such as fraction bars; without them they are read if a formula may need them. `overhang` gets the
+/// letters of formulas that reach out of their items' boxes.
+pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions, mut overhang: Vec<Rect>) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
     let chars = read_chars(text)
     if chars.is_empty() { return [] }
     let table = FontTable {}
@@ -103,7 +104,11 @@ pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, ri
     }
     let formulas = page_formulas(source, table, rules)
     for f in formulas {
-        for i in f.chars { let _ = source.hidden.insert(i) }
+        for i in f.chars {
+            let _ = source.hidden.insert(i)
+            let b = geometry.view.bounds(source.chars[i].ink())
+            if b.left < f.x0 || b.right > f.x1 || b.top < f.top || b.bottom > f.bottom { overhang.push(b.to_rect()) }
+        }
     }
     let actual = ActualTextOrder {}
     if (source.chars.any { c => c.kind == CHAR_ACTUAL_TEXT && (is_rtl_char(c.unicode) || is_combining_mark(c.unicode)) }) {

@@ -57,6 +57,8 @@ pub struct OcrRunOptions {
     request_fields: Map<str, str>
     /// Page number to fields that go over `request_fields`.
     page_request_fields: Map<str, Map<str, str>>
+    /// Leave out pages that show nothing but text already read, lines and boxes.
+    only_unread: bool = false
 }
 
 pub fn OcrRunOptions.from_config(c: LiteParseConfig, grayscale: bool) -> OcrRunOptions {
@@ -183,6 +185,8 @@ priv fn read_job(move j: OcrJob, mut kept: OcrKept) -> OcrAnswer needs { OcrEngi
 /// `flattened` the numbers of those whose form fields that made part of them. Meanwhile, `inputs` get their pictures.
 pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
     let options = OcrRunOptions.from_config(config, OcrEngine.prefers_grayscale())
+    // someone's own server may tell more of a page than its text, so it gets those LiteParse sends
+    options.only_unread = config.ocr_server_url.is_none()
     options.keep_good_text = !OcrEngine.replaces_good_text()
     // every request and its duplicates hold a thread while they wait
     let most = std.tasks.Tasks.carrier_limit() / (2 + config.ocr_hedge_delays_ms.len())
@@ -310,11 +314,12 @@ fn any_needs_ocr(doc: Doc, pages: [Page]) -> bool needs { Pdfium } {
     false
 }
 
-/// The page's picture, or `.None` if the page doesn't need OCR.
+/// The page's picture, or `.None` if the page doesn't need OCR or has nothing that `options` want read.
 priv fn page_for_ocr(doc: Doc, page: Page, flatten: bool, form: Option<FormEnvironment>, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium } fails { ParseError } {
     let handle = load_for_ocr(doc, page, flatten)?
     defer Pdfium.close_page(handle)
     let OcrNeed { has_native_text, replace_native, looks_clear, alone } = ocr_need(handle, page, options.keep_good_text)?
+    if options.only_unread && has_nothing_to_read(doc, handle, page)? { return .None }
     let image = ocr_pixels(handle, form, OcrPixelOptions { dpi: options.dpi, grayscale: options.grayscale, clean_scans: options.clean_scans })?
     // The merge drops what the engine reads where it keeps the page's own text, so the engine needn't see that text.
     if has_native_text && !replace_native && garbled_scope(page) is .None { mask_native_text(mut image, page) }

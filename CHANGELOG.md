@@ -30,6 +30,7 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 
 ### Different from LiteParse
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
+- Pages that show only text, lines and boxes aren't read by the built-in OCR, which made up letters such as "Il" from them
 - SVG files don't show pictures from other files, unless `--svg-linked-pictures` is given
 - Markdown and text of a Word, Excel or PowerPoint file come from the file itself, not from a PDF of it
 - Tables of numbers keep their rows and columns in Markdown more often, where LiteParse puts several rows in one cell or finds no
@@ -51,6 +52,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
   timed on. That was on one machine
 - The built-in OCR takes about half the time, with the same words
+- Slides and pages with little text no longer wait for OCR when they show only text, lines and boxes: lecture slides of 123
+  pages went from 1.6 to 0.5 seconds
 - Scans whose hidden text is clearly good take a quarter to a third of the processor time, as OCR reads only five lines of each page
 - A long scan fails after about five minutes when the OCR server was down all that time, not after over a minute for every
   three pages

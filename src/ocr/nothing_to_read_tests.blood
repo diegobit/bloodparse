@@ -1,0 +1,180 @@
+/// Every way a page can show text that extraction doesn't have, in small PDFs made here: those must still be sent to OCR.
+namespace bloodparse;
+
+/// A pattern with words whose cell is `size` units wide and tall, which would take 4 bytes for each square of 1 unit.
+priv fn huge_pattern(size: u64) -> str {
+    "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 $size $size] /XStep $size /YStep $size /Resources << /Font << /F1 5 0 R >> >> /Length 45 >>\nstream\nBT /F1 30 Tf 120 200 Td (Hidden words) Tj ET \nendstream"
+}
+
+/// A page of 600 by 800 with something to draw of every kind. `annots` are its annotations.
+priv fn odd_pdf(content: str, annots: str) -> Vec<u8> {
+    let bars = "0 0 5 40 re f 0 35 20 5 re f"
+    let glyph = "500 0 0 0 500 700 d1 0 0 100 700 re f 0 600 500 100 re f"
+    let to_space = "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <41> <5A> <0020> endbfrange endcmap end"
+    let to_letters = "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0054> endbfchar endcmap end"
+    let drawn = "/Type /Font /Subtype /Type3 /FontBBox [0 0 500 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /g 8 0 R >> /Encoding << /Type /Encoding /Differences [65 /g] >> /FirstChar 65 /LastChar 65 /Widths [500]"
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Annots [$annots] /Resources << /Font << /F1 5 0 R /Drawn 6 0 R /Mapped 7 0 R /Spaces 9 0 R >> /XObject << /Bars 12 0 R /Words 13 0 R /Group 14 0 R >> /Pattern << /P 15 0 R /Tinted 23 0 R /Fading 24 0 R /Huge 25 0 R /Huger 26 0 R >> /ColorSpace << /Tint [/Pattern /DeviceGray] >> /ExtGState << /Masked 16 0 R /Clear 17 0 R >> /Shading << /S 18 0 R >> >> >>"
+        stream_of(content)
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        "<< $drawn >>"
+        "<< $drawn /ToUnicode 11 0 R >>"
+        stream_of(glyph)
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 10 0 R >>"
+        stream_of(to_space)
+        stream_of(to_letters)
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length ${bars.len()} >>\nstream\n$bars\nendstream"
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 300 100] /Resources << /Font << /F1 5 0 R >> >> /Length 39 >>\nstream\nBT /F1 12 Tf 10 10 Td (In a form) Tj ET\nendstream"
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 300 100] /Group << /S /Transparency >> /Length 15 >>\nstream\n0 0 200 50 re f\nendstream"
+        "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 300 100] /XStep 300 /YStep 100 /Resources << /Font << /F1 5 0 R >> >> /Length 40 >>\nstream\nBT /F1 12 Tf 10 10 Td (A pattern) Tj ET \nendstream"
+        "<< /Type /ExtGState /SMask << /S /Alpha /G 14 0 R >> >>"
+        "<< /Type /ExtGState /ca 0 /CA 0 >>"
+        "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 600 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>"
+        "<< /Type /Annot /Subtype /FreeText /Rect [100 100 400 200] /AP << /N 13 0 R >> >>"
+        "<< /Type /Annot /Subtype /Link /Rect [100 100 400 200] /Border [0 0 0] >>"
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (Filled in) /Rect [100 100 400 200] >>"
+        "<< /Type /Annot /Subtype /Ink /InkList [[100 100 150 150 200 100]] /Rect [100 100 400 200] >>"
+        "<< /Type /Pattern /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 300 100] /XStep 300 /YStep 100 /Resources << /Font << /F1 5 0 R >> >> /Length 40 >>\nstream\nBT /F1 12 Tf 10 10 Td (A pattern) Tj ET \nendstream"
+        "<< /Type /Pattern /PatternType 2 /Shading 18 0 R >>"
+        huge_pattern(23000)
+        huge_pattern(60000)
+    ])
+}
+
+priv fn can_skip(content: str, annots: str) -> bool needs { Pdfium } fails { ParseError } {
+    let data = odd_pdf(content, annots)
+    defer keep(data)
+    Pdfium.init()
+    let page = extracted_pages(data)?[0].clone()
+    let doc = open_document(.Bytes(data), LiteParseConfig {})?
+    defer Pdfium.close(doc)
+    let .Some(handle) = Pdfium.load_page(doc, 0) else { fail .Pdf(.PageNotFound) }
+    defer Pdfium.close_page(handle)
+    has_nothing_to_read(doc, handle, page)?
+}
+
+priv const LINE: str = "BT /F1 12 Tf 50 700 Td (Some words of text) Tj ET "
+
+test "text that was read, lines and boxes need no OCR" {
+    provide { Pdfium } {
+        let harmless: Vec<str> = [
+            ""
+            LINE
+            "$LINE 50 690 m 550 690 l S 50 100 500 300 re S 0 0 600 800 re f"
+            // a bullet, a fraction bar and an empty check box
+            "$LINE 40 702 5 5 re f 100 500 m 130 500 l S 40 400 10 10 re S"
+            // filled and then drawn around
+            "40 400 10 10 re f 40 400 10 10 re S"
+            // a table's lines, and a row filled through a clip
+            "50 100 m 550 100 l S 50 120 m 550 120 l S 50 100 m 50 200 l S 550 100 m 550 200 l S q 50 100 500 20 re W n 0 0 600 800 re f Q"
+            "q 1 0 0 1 100 500 cm /Words Do Q"
+            // the cells of a shaded row, a mark on one, and the bars of a chart
+            "100 500 150 20 re f 250 500 60 20 re f 110 505 10 10 re f"
+            // a shaded cell with a border
+            "100 500 100 16 re f 100 500 1.5 32 re f"
+            "100 100 20 90 re f 121 100 20 140 re f 142 100 20 60 re f"
+            // turned a quarter
+            "0 1 -1 0 300 300 cm $LINE 0 0 200 5 re f"
+            // it shows nothing
+            "/Clear gs 100 100 m 200 200 300 100 400 400 c f"
+            // drawn twice, as some do for bold type
+            "$LINE $LINE"
+            // letters of boxes beside the page
+            "$LINE 700 400 5 40 re f 700 435 20 5 re f"
+            // hidden by its clip
+            "$LINE q 300 300 10 10 re W n BT /F1 12 Tf 50 600 Td (Hidden) Tj ET Q"
+            // off the page
+            "$LINE BT /F1 12 Tf 50 -300 Td (Printer's note) Tj ET"
+            "$LINE BT 3 Tr /F1 4 Tf 50 600 Td (Unseen) Tj ET"
+            "BT /Mapped 20 Tf 50 600 Td (A) Tj ET"
+        ]
+        let sent: Vec<str> = []
+        for c in harmless { if !can_skip(c, "")? { sent.push(c.clone()) } }
+        assert sent == Vec.new<str>()
+        assert can_skip(LINE, "20 0 R")?
+    }
+}
+
+test "whatever may be a letter is sent to OCR" {
+    provide { Pdfium } {
+        let unread: Vec<str> = [
+            // outlines: curves, slanted lines, an L as one shape or one line
+            "100 100 m 120 140 140 140 160 100 c f"
+            "100 100 m 110 130 l 120 100 l S"
+            "100 100 m 100 130 l 105 130 l 105 105 l 120 105 l 120 100 l f"
+            "100 130 m 100 100 l 120 100 l S"
+            // bars that touch, as in E and T, also in a form, and drawn as lines
+            "100 100 5 40 re f 100 135 20 5 re f"
+            "/Bars Do"
+            "100 100 m 100 140 l S 100 140 m 120 140 l S"
+            // the dots of a bitmap, side by side, a little apart, and as dashes
+            "100 100 2 2 re 102 102 2 2 re f"
+            "100 100 2 2 re f 105 100 2 2 re f"
+            "[2 2] 0 d 2 w 100 100 m 160 100 l S"
+            // a box cut to small pieces by clips
+            "q 100 100 5 40 re W n 0 0 600 800 re f Q q 100 135 20 5 re W n 0 0 600 800 re f Q"
+            // painted through letters, or with them
+            "q 100 100 m 110 130 l 120 100 l h W n 0 0 600 800 re f Q"
+            "/Pattern cs /P scn 100 100 300 100 re f"
+            "/Pattern CS /P SCN 100 w 100 100 m 400 100 l S"
+            "/Tint cs 0 /Tinted scn 100 100 300 100 re f"
+            // with cells that PDFium draws only at the cost of 2 GB, or not at all
+            "/Pattern cs /Huge scn 100 100 300 200 re f"
+            "/Pattern cs /Huger scn 100 100 300 200 re f"
+            // a gradient, which isn't told from those
+            "/Pattern cs /Fading scn 100 100 300 100 re f"
+            // bars of letters over an inch high, whole and in lines
+            "100 100 18 100 re f 118 100 42 18 re f"
+            "100 100 27 123 re f 70 223 90 27 re f"
+            "6 w 100 100 m 100 200 l S 100 100 m 150 100 l S"
+            "/Masked gs 100 100 300 100 re f"
+            "/Group Do"
+            "/S sh"
+            "q 100 0 0 100 100 100 cm BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q"
+            // fonts of drawings without a map, and in a mode that hides only other fonts
+            "BT /Drawn 20 Tf 50 600 Td (A) Tj ET"
+            "$LINE BT 3 Tr /Mapped 20 Tf 50 600 Td (A) Tj ET"
+            // letters that say they are spaces, or stand for nothing
+            "BT /Spaces 12 Tf 50 600 Td (ABC) Tj ET"
+            "$LINE /Span << /ActualText ( ) >> BDC BT /F1 12 Tf 50 600 Td (Left out) Tj ET EMC"
+            // unusable or slanted
+            "BT /F1 12 Tf 50 600 Td (BCDFGHJKLMNPQRST) Tj ET"
+            "0.7 0.7 -0.7 0.7 600 -200 cm $LINE"
+        ]
+        let skipped: Vec<str> = []
+        for c in unread { if can_skip(c, "")? { skipped.push(c.clone()) } }
+        for a in ["19 0 R", "21 0 R", "22 0 R"] { if can_skip(LINE, a)? { skipped.push("annotation $a") } }
+        assert skipped == Vec.new<str>()
+    }
+}
+
+test "on a large page, large boxes may be parts of a letter" {
+    let bars: Vec<RectF> = [RectF { left: 0.0, top: 0.0, right: 60.0, bottom: 300.0 }, RectF { left: 60.0, top: 0.0, right: 160.0, bottom: 60.0 }]
+    assert !may_form_letters(bars, 1.0) && may_form_letters(bars, 2.0)
+}
+
+/// How many of the pages of a PDF OCR is asked to read, and how many need it by what LiteParse goes by.
+priv fn pages_sent(data: [u8]) -> (u64, u64) needs { Pdfium, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let config = LiteParseConfig {}
+    let pages = extracted_pages(data)?
+    let options = OcrRunOptions.from_config(config, true)
+    options.only_unread = true
+    let (sent, at) = (0u64, 0u64)
+    while next_ocr_page(.Bytes(data), pages, mut at, Set.new(), config, options)?.is_some() { sent += 1 }
+    provide { GlyphShapes.Unknown } { (sent, document_complexity(.Bytes(data), config)?.count { p => p.needs_ocr }) }
+}
+
+test "a page with nothing to read isn't sent to OCR, but still counts as one that needs it" {
+    provide { std.sys.Host, Pdfium, Resvg } {
+        Pdfium.init()
+        assert pages_sent(odd_pdf("", ""))? == (0, 1)
+        assert pages_sent(odd_pdf("$LINE 50 690 m 550 690 l S 50 100 500 300 re f", ""))? == (0, 1)
+        assert pages_sent(odd_pdf("$LINE /Bars Do", ""))? == (1, 1)
+        // for engines of others
+        assert pages_needing_ocr(.Bytes(odd_pdf("", "")), extracted_pages(odd_pdf("", ""))?, Set.new(), LiteParseConfig {})?.len() == 1
+        // the limits of the sum are outside the formula's box
+        assert pages_sent(std.sys.Fs.read("fixtures/pdf/tex_math_operators.pdf")?)? == (0, 1)
+    }
+}
