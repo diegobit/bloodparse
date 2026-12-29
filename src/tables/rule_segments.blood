@@ -14,6 +14,8 @@ pub struct RuleSegments {
     vs: Vec<Rule>
     /// The vertical rules as drawn. Joining them closes the gaps between them.
     raw_vs: Vec<Rule>
+    /// The horizontal ones as drawn.
+    raw_hs: Vec<Rule>
     /// Edges of white boxes, by y. They show nothing, so they make no grid, but can part rows
     /// within one.
     soft_hs: Vec<Rule>
@@ -41,7 +43,16 @@ pub fn extract_rule_segments(graphics: Vec<GraphicPrimitive>) -> RuleSegments {
         soft.push(Rule { at: bbox.y, from: bbox.x, to: bbox.x + bbox.width })
         soft.push(Rule { at: bbox.y + bbox.height, from: bbox.x, to: bbox.x + bbox.width })
     }
-    RuleSegments { hs: merge_rules(across), vs: merge_rules(down.clone()), raw_vs: down, soft_hs: merge_rules(soft), shaded }
+    RuleSegments { hs: merge_rules(across.clone()), vs: merge_rules(down.clone()), raw_vs: down, raw_hs: across, soft_hs: merge_rules(soft), shaded }
+}
+
+/// The rules without the underlines within one of `boxes`, whose tables are known: with the lines below them, these could make
+/// another. Boxes that vertical rules touch keep theirs, as such a grid may go on around them.
+pub fn without_underlines_in(segs: RuleSegments, boxes: Vec<Rect>) -> RuleSegments {
+    let near: f32 = 8.0
+    let open = boxes.filter { b => !(segs.raw_vs.any { r => r.at > b.x - near && r.at < b.x + b.width + near && r.to > b.y - near && r.from < b.y + b.height + near }) }
+    let across = segs.raw_hs.filter { r => !(open.any { b => r.at > b.y - near && r.at < b.y + b.height + near && r.from > b.x - near && r.to < b.x + b.width + near }) }
+    RuleSegments { hs: merge_rules(across.clone()), vs: segs.vs.clone(), raw_vs: segs.raw_vs.clone(), raw_hs: across, soft_hs: segs.soft_hs.clone(), shaded: segs.shaded.clone() }
 }
 
 /// The row or column between two neighbouring `edges` that holds `v`; the first when it lies on

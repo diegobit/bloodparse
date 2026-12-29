@@ -71,9 +71,27 @@ step of our own before that, for Markdown and `--extract-blocks`:
 - It looks at the whole page for numbers that stand below each other. From them come the columns, from the rows of numbers
   the rows, and from the lines above the header, with a heading over several columns repeated in each. A sign such as `$`,
   `%` or `)` stays with its number.
+- The heading of each such table is read once more when all tables are found, also of those that LiteParse's rules found
+  (`table_headings.blood`). Lines above the numbers that were left in a text become part of it, and a title in it a text.
+  No word is lost: a heading stays as it was where that isn't sure, or where a name would be cut or be over fewer columns. Lists of contents keep theirs.
+- When a line has as many names as the table has columns, each gets one, also where they stand close. Where the names below
+  repeat, as in "2024 | 2023 | 2024 | 2023", each name above is over one round of them.
+- The title of a part of the table, between the names and the numbers or on a line of its own further down, is a row of its own and
+  no name of the column that it stands above. A column with nothing in it and no name of its own is left out.
+- The turned name of a group of rows left of a table is written as text right after it. LiteParse leaves it out.
 - What it finds is used only where LiteParse's rules find no table, or one that is clearly worse: fewer rows, fuller cells or
   columns without names. It isn't used if it would leave out much of the other table's text, or for only a part of it.
+- A total such as "$ 950" stays in its column where a ")" or "%" behind the numbers above stands further out.
+- A long label without numbers, such as the first of its two lines or the title of the next rows, does not cut a table when numbers
+  go on right below it in the same columns.
+- Lines of running text from another region of the page, such as the column of text beside a table, are left out of it, and stay text.
+  That needs at least half of the rows beside them to have names of their own.
+- The page's number right below a table, such as "- 15 -", is no part of it and comes after it.
 - Names of groups of rows left of the table, such as "MPT" beside its rows "7B" and "30B", get a column of their own.
+- Lines below the names that give sizes, such as "7.1B" and "6.9B", are rows of the table and no names.
+- Dots that lead from a label to its numbers make no rows, also where their boxes are only as high as the dots.
+- Numbers that stand halfway down a label of two lines make one row with it.
+- One row of numbers is enough where a row of years stands above it.
 - Numbered clauses, lists, phone numbers and lines typed with even widths are read as before.
 
 It was made on 60% of the pages of three public test sets. The other 40%, by document, weren't looked at. They were scored
@@ -88,14 +106,20 @@ Plain text is unchanged, and so is JSON but for the layout blocks. The tests are
 A second round, for Markdown and `--extract-blocks`:
 
 - **Tables without numbers** are found by the white space between their columns, on the whole page (`aligned_tables.blood`), also
-  where they go across both halves of a page. References, bullets, numbered clauses, equations and running text
+  where they go across both halves of a page. References, lists whose entries start with bullets, numbered clauses, equations and running text
   in columns are left alone, and so are words one space apart in typed text. A list of contents becomes a table only where its page
-  numbers would otherwise end up apart from its names. Names, addresses and signatures of two parties side by side become a table on purpose: before, the
+  numbers would otherwise end up apart from its names, or its entries would run on in one paragraph. Names, addresses and signatures of two parties side by side become a table on purpose: before, the
   lines of both were run together.
+  Two columns of which one has long text are a table only where each row starts in both, such as fees and what they pay for;
+  numbered or lettered ones need names of the columns above them. References of papers stay text, and so do the short texts under
+  large headings and numbers of a designed page.
 - **Headings of several lines** over several columns stay together: "Three months ended / 30 September" is one name.
 - **Tables that were cut in pieces** are joined, lines that go on with a text in the row above join it, and the name of a group of
   rows that stands at half their height is given to each of them (`table_joins.blood`). The same row twice in a row no longer
   starts a new table.
+- **Tables side by side** that were read as one are parted (`side_tables.blood`): where the same names repeat behind a gap at least
+  1.3 times as wide as the others, or where drawn lines go over all of each table and none goes on between them. LiteParse needs an empty column
+  between them.
 - **Charts** whose axis was read as a table, such as "80% | 60% | 40%" below each other, are written as lines of text.
 - **Links in cells** are written in Markdown, and as `<a>` in tables written as HTML (`cell_links.blood`). LiteParse drops them. In
   the layout blocks, cells are plain text still.
@@ -105,7 +129,33 @@ It was made on the same 60% of the test pages. Without OCR, those went from 83.1
 (opendataloader-bench) and 62.9 to 67.2 (olmOCR-bench). The pages set aside, scored twice, gained less on ParseBench: 78.0 to
 79.3, with 77.0 to 79.1 and 63.8 to 70.0 on the others. The program pdfblood has 83.5 on those of ParseBench. 131 of the 510 contracts
 of CUAD give other Markdown than without this round, mostly from signatures, addresses and lists of terms. Reading contracts as
-Markdown takes about 12% more processor time.
+Markdown took about 12% more processor time.
+
+## Tables in a closed grid of lines
+For Markdown and `--extract-blocks` (`closed_grids.blood`): where drawn lines close every box of a table, one box is one cell,
+however many lines of text it has, and a box over several columns or rows is a merged cell. LiteParse joins all lines at one height,
+so that tables side by side become one, looks at each part of the page alone, and parts a box where its text does.
+
+A grid is left to the other rules if its boxes hold several rows or columns, if a table goes on past its lines, if text runs over the
+edges of its columns, or if it looks like a form, a drawing or a frame around parts of a page. So is a table that LiteParse finds in the
+same lines, if most of its cells are empty.
+
+Without OCR, on pages not held back: 85.1 to 85.9 (ParseBench), 85.6 to 86.2 (opendataloader-bench) and 66.8 to 70.3 (olmOCR-bench). 32
+of the 510 contracts of CUAD give other Markdown. The tests are in `closed_grids_tests.blood`.
+
+Where a line runs across after every row and none down (`ruled_rows.blood`), the text between two lines is one row. The columns are
+where the lines are drawn in pieces, one for each cell, or else where the rows leave white space. Four lines with the same ends are
+needed, and text in several columns in most rows. A line that starts at a later column parts the rows of one label. One short line in
+the middle between two lines is the title of the rows below it. A table with lines only around its header and sums, or with several
+rows between two lines, is left to the other rules: where labels or numbers stand far apart, or all cells have as many lines. On the same pages this gave 85.9 to 86.2 (ParseBench), 86.2 to 87.3 (opendataloader-bench)
+and 70.3 to 71.7 (olmOCR-bench). 26 of the 510 contracts of CUAD give other Markdown for it. Its tests are in
+`ruled_rows_tests.blood`.
+
+Drawn lines, tables side by side and the new step for headings were made in one round, with fixes for faults that a review found in
+other documents. Without OCR, the pages worked with went from 85.2 to 87.9 (ParseBench), 85.6 to 87.1 (opendataloader-bench) and 67.2
+to 72.8 (olmOCR-bench), and those set aside, scored three times and not after the last fixes, from 79.3 to 82.1, 79.1 to 80.4 and 70.0 to 70.2. 357 pages from 264 other
+documents went from 85.0 to 90.6, where pdfblood has 87.0, but variants of the step for headings were compared on these. 101 of the 510
+contracts of CUAD give other Markdown. Reading contracts takes about 8% more processor time than before the round for tables of text.
 
 ## Reading order, read better
 LiteParse cuts a page in two again and again, at blank space or where many lines start. Where a title, a figure or a table hides

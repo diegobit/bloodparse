@@ -112,7 +112,7 @@ priv fn number_paragraph(text: str) -> Vec<PositionedBlock> {
     [PositionedBlock { block: .Paragraph { text: text.clone(), bold: false, italic: false }, bbox: .Some(Rect { x: 400.0, y: 100.0, width: 10.0, height: 70.0 }) }]
 }
 
-test "a list of contents is a table only where its names would lose their page numbers" {
+test "a list of contents is a table only where its names would lose their page numbers or run on" {
     let lines = [
         pieces_line(100.0, [("Linear models", 72.0), ("35", 400.0)])
         pieces_line(114.0, [("Simple regression", 72.0), ("36", 400.0)])
@@ -126,6 +126,55 @@ test "a list of contents is a table only where its names would lose their page n
     assert found.len() == 1 && is_contents_list(found[0])
     assert joins_page_numbers(found[0], number_paragraph("35 36 39 43 47 51"))
     assert !joins_page_numbers(found[0], number_paragraph("Linear models 35"))
+    // or run on in one paragraph
+    assert joins_page_numbers(found[0], number_paragraph("<u>Linear models 35 Simple regression</u> 36 Several predictors 39 Comparing groups 43"))
+}
+
+/// Four names with a long text beside each, on lines 14 points apart.
+priv fn lines_with_text(names: [str]) -> Vec<ProjectedLine> {
+    let texts = ["Water the beds each day before the sun is high", "Cut the old wood back to two buds", "Pick the ripe fruit and store it in a dry room", "Dig in what is left and cover the soil with straw"]
+    Vec.from_fn(names.len()) { i => pieces_line(100.0 + 14.0 * i.to_f32(), [(names[i].clone(), 72.0), (texts[i].clone(), 200.0)]) }
+}
+
+test "names with a long text beside each are a table, and clauses are none" {
+    let found = found_aligned(lines_with_text(["Summer", "Autumn", "Harvest", "Late winter"]))
+    assert found.len() == 1 && found[0].len() == 4 && found[0][1] == "Autumn | Cut the old wood back to two buds"
+    assert found_aligned(lines_with_text(["a)", "b)", "c)", "d)"])).is_empty()
+    assert found_aligned(lines_with_text(["6. WATER", "7. WOOD", "8. FRUIT", "9. SOIL"])).is_empty()
+    assert found_aligned(lines_with_text(["Whereas", "Whereas", "Whereas", "Whereas"])).is_empty()
+    // the references of a paper, and what stands beside its abstract
+    assert found_aligned(lines_with_text(["[7]", "[8]", "[12]", "[13]"])).is_empty()
+    assert found_aligned(lines_with_text(["Garden", "Received in May", "Keywords: water", "Oslo"])).is_empty()
+    // names of the columns tell a table of numbered steps from clauses
+    let steps = [pieces_line(86.0, [("Step", 72.0), ("What to do", 200.0)])].to_vec()
+    steps.append_move(lines_with_text(["1. Summer", "2. Autumn", "3. Harvest", "4. Winter"]))
+    assert found_aligned(steps).len() == 1
+}
+
+priv fn entry_row(a: str, b: str) -> Vec<Cell> { [Cell { text: a.clone() }, Cell { text: b.clone() }] }
+
+test "long text that goes on from line to line describes no entries" {
+    let long: Vec<bool> = [false, true]
+    assert describes_entries([entry_row("Fee", "What it covers"), entry_row("Entry", "All rooms of the house")], long)
+    assert !describes_entries([entry_row("Fee", "What it covers"), entry_row("Entry", "all rooms of the house")], long)
+    assert !describes_entries([entry_row("Fee", "What it covers"), entry_row("", "All rooms of the house"), entry_row("", "The garden")], long)
+    assert !describes_entries([entry_row("Fee", "What it covers"), entry_row("Entry", "All rooms of the house")], [true, true])
+    // numbers of references beside a few of the lines of a text
+    assert !describes_entries([entry_row("Thanks go to the town of Oslo", "[12]"), entry_row("All rooms were lent by the owners", ""), entry_row("The garden was open", "[13]")], [true, false])
+}
+
+test "lines of a long text stay in its row" {
+    let lines = [
+        pieces_line(100.0, [("Fee", 72.0), ("What it covers", 200.0)])
+        pieces_line(114.0, [("Entry", 72.0), ("All rooms of the house and the garden, as opened by", 200.0)])
+        // a number among many words is no value of a new row
+        pieces_line(128.0, [("Act 12 of the town, but not the tower", 200.0)])
+        pieces_line(142.0, [("Guided tour", 72.0), ("A walk through the old rooms with one of our guides, on", 200.0)])
+        // both texts go on
+        pieces_line(156.0, [("of the house", 72.0), ("most days of the week", 200.0)])
+        pieces_line(170.0, [("Parking", 72.0), ("A place for one car", 200.0)])
+    ]
+    assert found_aligned(lines) == [["Fee | What it covers", "Entry | All rooms of the house and the garden, as opened by Act 12 of the town, but not the tower", "Guided tour of the house | A walk through the old rooms with one of our guides, on most days of the week", "Parking | A place for one car"]]
 }
 
 /// Whether a table with these rows of three cells has cut lines.
@@ -139,4 +188,28 @@ test "names of columns with many lines are no cut lines of running text" {
     assert cut_lines_in(rows.clone())
     for values in [["Oslo", "1,204", "310"], ["Bergen", "980", "455"], ["Hamar", "412", "120"]] { rows.push(values.clone()) }
     assert !cut_lines_in(rows)
+}
+
+test "short texts under large headings are a designed page, no table" {
+    let lines = [
+        pieces_line(100.0, [("Town", 72.0), ("Sights", 200.0), ("Open", 330.0)])
+        pieces_line(114.0, [("Oslo", 72.0), ("Harbour", 200.0), ("Daily", 330.0)])
+        pieces_line(128.0, [("Bergen", 72.0), ("Old wharf", 200.0), ("In summer", 330.0)])
+        pieces_line(142.0, [("Hamar", 72.0), ("Glass church", 200.0), ("On Sundays", 330.0)])
+    ]
+    assert found_aligned(lines).len() == 1
+    for i in 0..lines[2].spans.len() {
+        lines[2].spans[i].height *= 1.8
+    }
+    assert found_aligned(lines).is_empty()
+}
+
+test "a list of contents beside the text of the page is no table" {
+    let rows = Vec.from_fn(8) { i => cells_row(["${i / 3 + 1}.${i % 3 + 1}", "Mills of the lake", "${2 * i + 3}", "the boats left the harbour"]) }
+    let table = NumberTable { block: PositionedBlock { block: .Table { header: .None, rows: rows.clone() }, bbox: .None }, top: 0.0, words: [], items: Set.new() }
+    assert is_contents_beside_text(table) && is_other_than_table(rows, 4)
+    // amounts go down too
+    for r in 0..8 { rows[r][2] = Cell.of("${(r * 7) % 5 + 3}") }
+    table.block.block = .Table { header: .None, rows }
+    assert !is_contents_beside_text(table)
 }

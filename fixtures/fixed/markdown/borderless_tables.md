@@ -161,17 +161,15 @@ Table of contents here
 
 growth 240 model unit, 1,240 unit 1,240 with
 
-Q1 South; n/a ±0.3 (12)
-
-|  | North Revenueand, A |  | Q1 |
+|  | Q1 | Q1 |  |
 |---|---|---|---|
+| South; n/a ±0.3 (12) | North Revenueand, A |  | Q1 |
 | Quantity price: | n/a | 1. | n/a Quarterly |
 | Assets Assets small growth city | 0.913 | ééé | - |
 | Item Revenue North large ward: | 12 |  |  |
 
-| Total | due |  |  |  |
+| Total Unit Price | due Amount | Total | Qty | VAT |
 |---|---|---|---|---|
-| Unit Price | Amount | Total | Qty | VAT |
 |  | 1,200.00 | 900 | 900 | 12.50 |
 | 2.1 |  | $45.00 | 12.50 | 19% |
 
@@ -179,11 +177,7 @@ Name Total city Rate Description of per Amount Description
 
 -----
 
-Note. Bold é -
-
-# ±0.3 ééé
-
-|  | in Quarterly | Quarterly |
+| Note. Bold é -in | ±0.3 Quarterly | ééé Quarterly |
 |---|---|---|
 | Assets in Region $5 with. | 1,240 | 2023 |
 | $1,298.00 | - | Q1 |
@@ -221,7 +215,7 @@ Note. Bold é -
 | unit; | 1 | 0.913 |  |
 | the, | 1 | (12) | $1,298.00 |
 
-| TERMSCOSTASSETS 1,240 South; | v |  | Section Year 2.28South $1,298.00 |
+| TERMSCOSTASSETS South; | 1,240 v | Section | Year 2.28South $1,298.00 |
 |---|---|---|---|
 | a) | 1,240 | (12) | ééé |
 | Note. Bold é | - | Q1 |  |
@@ -271,9 +265,8 @@ of Rate cost; 1,240
 
 ---
 
-| A | - | with, | Terms | Total | of growth |
+| A | -HospitalSection | with, v | Terms (12) | Total Rate | of growth F1 |
 |---|---|---|---|---|---|
-|  | HospitalSection | v | (12) | Rate | F1 |
 | Date |  | Q1 |  | 240 | 2019 |
 
 240 $1,298.00 A city Share Section
@@ -304,21 +297,17 @@ due small per n/a
 
 **Q1 $1,298.00 Name Description Region Year**
 
-capita Total Accuracy due
-
-| Section | 3% | 1. | 3% |
+|  | capita | Total | Accuracy due |
 |---|---|---|---|
+| Section | 3% | 1. | 3% |
 | • | 1 | ii | Yes |
 | Description | capita in;ééé | Q1 |  |
 
 small small model value South Assets Amount ours baseline per 0.913 n/a RevenueItem Rate Note. Bold é 3% A ii
 
-with due Section
-
-due Section North
-
-| Ref. large, Description | Yes | 10 | 3% |
+|  | due Section | North | with due Section |
 |---|---|---|---|
+| Ref. large, Description | Yes | 10 | 3% |
 | Description Amountvalue 2023 SDv |  |  | 240 the Description the |
 | and. | 12 | (12) | 1 |
 | city | ±0.3 | 10 Region | 3% |
@@ -478,12 +467,10 @@ Rate Nameward
 
 -----
 
-EFETIVO Q1
-
-Q1 2023
-
-| Date | 2.1 | price | income model model unit; | Name |
+|  |  | Q1 | Q1 |  |
 |---|---|---|---|---|
+|  |  | 2023 | 2023 | 2023 |
+| Date | EFETIVO Q1 2.1 | price | income model model unit; | Name |
 | the | Note. Bold é | city | Small of date city in | - |
 | ENFERMARIA 1. | in | capita 1,240 of per Rate |  |  |
 
@@ -538,7 +525,7 @@ Terms Hospital Section Item Meancity Year Name Item Amountbaseline NameRef. Ref.
 
 ---
 
-| cost | baseline | QUARTO |  | 2023 |
+| cost | baseline | QUARTO | QUARTO | 2023 |
 |---|---|---|---|---|
 | HOSPITAL QUANTITY | 2019 of with | North Meanin Rateii QUARTOQuantity | Rateii QUARTOQuantity | Rateii QUARTOQuantity |
 | Terms; | 2023 | 2019 |  | 3% |
@@ -589,10 +576,9 @@ Revenue
 |---|---|---|---|
 | Mean 2023 1. |  | ±0.3 | 1,240 |
 | Year | ééé | 1,240 | 1. |
+| Description F1 F1 QUARTObaseline growth Quarterly Quarterly | ii | 3% | A |
 
-Description F1 F1 QUARTObaseline growth ii 3% A
-
-Quarterly Quarterly income Name ééé Yes 2019 Quarterly in Quarterly QUARTO F1 and LARGE 1 2023 A 3% Dueaccuracy small 0.913 ééé CAPITAREGION South Terms model. Amount in Assets Total Net cost small South in Terms Assets baseline baseline Share n/a (12)
+income Name ééé Yes 2019 Quarterly in Quarterly QUARTO F1 and LARGE 1 2023 A 3% Dueaccuracy small 0.913 ééé CAPITAREGION South Terms model. Amount in Assets Total Net cost small South in Terms Assets baseline baseline Share n/a (12)
 
 in Quarterly Quarterly Quarterly in Quarterly capita of unit 3% $5 F1 $5 ééé large large city SDYearours Net of Description SDprice in the Year RevenueRef. Rate QUARTOQuantity price Total income Description Ref. Namecapita Ref. in Assets Revenue Accuracy unit city Revenue Total in Total Date unit per Quantity Quantity the Southmodel unit the growth Description with capita city Mean
 
@@ -606,7 +592,7 @@ Total
 
 19%
 
-|  | EFETIVO |  |  | EFETIVO |
+|  | EFETIVO |  | EFETIVO | EFETIVO |
 |---|---|---|---|---|
 | CITY RATEREF. |  | n/a | 2023 | $1,298.00 |
 | Assets in | 2019 | 2023 | 1,240 | 240 |
@@ -653,8 +639,10 @@ Accuracy Hospital unit Ref. the Ref. QUARTOcost Amountcost Hospital unit QUARTON
 
 -----
 
-| Note. Bold é Item of Rate; 12 | model city city VAT | due of and ours Revenueunit Net | of price Qty | South small North Total Item |
+| Note. Bold é |  | model city | due of of | South small |
 |---|---|---|---|---|
+| Item of Rate; |  | city and ours price | and ours price | North Total |
+| 12 | VAT | Revenueunit Net | Qty | Item |
 |  | 1 | 12.50 | 12.50 | 900 |
 | due | 900 | 2 | 1 | 1,200.00 |
 
@@ -671,10 +659,9 @@ MeanNet Rate
 
 -----
 
-# Rate city Termsours with 3%
-
-| It ends. Model large unit | v | price |
+| Termsours | Rate with |  |
 |---|---|---|
+| It ends. Model large unit | v | city 3% price |
 | price | 12 v | Yes |
 | baseline NameAssets | $5 | ±0.3 |
 | () | (12) | 2023 |

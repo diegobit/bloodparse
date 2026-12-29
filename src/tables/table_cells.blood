@@ -44,8 +44,31 @@ pub fn verified_words(it: TextItem) -> Option<Vec<WordBox>> {
         let centre = w.x + w.width.max(0.0) / 2.0
         if !is_blank(w.text) && centre >= it.x - 1.0 && centre <= right + 1.0 { words.push(w.clone()) }
     }
-    if words.is_empty() || words_text(words) != collapse_whitespace(it.text) { return .None }
+    if words.is_empty() || (!follow_each_other(words, it.text) && words_text(words) != collapse_whitespace(it.text)) { return .None }
     .Some(words)
+}
+
+/// Whether `text` is these words with white space between them. Where a word has some of its own, `words_text` has to tell.
+priv fn follow_each_other(words: [WordBox], text: str) -> bool {
+    let at: u64 = 0
+    for w in words {
+        at = after_space(text, at)
+        if !text[at..].starts_with(w.text) { return false }
+        at += w.text.len()
+        if at < text.len() && after_space(text, at) == at { return false }
+    }
+    after_space(text, at) == text.len()
+}
+
+/// The place of the first character from `at` on that is no white space.
+priv fn after_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if !is_whitespace(d.c) { break }
+        i += d.len
+    }
+    i
 }
 
 priv fn words_text(words: [WordBox]) -> str {

@@ -1,0 +1,1181 @@
+/// Reads the headings of tables of numbers anew, after all tables were found. Each line above the numbers is cut into runs
+/// of words, and each run gets the columns that it is over: the cuts and columns that cost least together.
+/// LiteParse has no such step.
+namespace bloodparse;
+
+/// How many lines a heading can have, and how many words one of them and columns the table.
+const MOST_HEADING_LINES: u64 = 9
+const MOST_HEADING_WORDS: u64 = 40
+const MOST_HEADING_COLUMNS: u64 = 40
+/// How often runs may be tried over columns, and words looked at, for the tables of a page. A page needs a tenth of it at most.
+const MOST_HEADING_LOOKS: u64 = 4000000
+
+/// Words of a line of a heading, with the first and last column that they name.
+priv struct NameRun { from: u64, to: u64, words: Vec<u64>, box: RectF }
+
+/// A cell of a heading: the lines that it has words in, counted from below, and its runs from the top.
+priv struct HeadingCell { from: u64, to: u64, lines: Vec<u64>, runs: Vec<NameRun> }
+
+/// What a heading is read by: where the columns are, how high a word is, how far the heading can reach above the numbers, and the
+/// drawn lines there.
+priv struct HeadingPlace { cols: Vec<(f32, f32)>, high: f32, top: f32, highest: f32, across: Vec<Rule>, down: Vec<Rule> }
+
+/// The page while the headings of its tables are read.
+priv struct HeadingPage { words: Vec<PageWord>, across: Vec<Rule>, down: Vec<Rule>, looks: u64 }
+
+priv fn HeadingPage.spend(mut p: HeadingPage, n: u64) -> bool {
+    p.looks += n
+    p.looks <= MOST_HEADING_LOOKS
+}
+
+priv fn box_of_words(words: Vec<PageWord>, own: Vec<u64>) -> RectF {
+    let out = RectF { left: std.f32.INFINITY, top: std.f32.INFINITY, right: -std.f32.INFINITY, bottom: -std.f32.INFINITY }
+    for i in own {
+        out.left = out.left.min(words[i].x)
+        out.top = out.top.min(words[i].top)
+        out.right = out.right.max(words[i].right)
+        out.bottom = out.bottom.max(words[i].bottom)
+    }
+    out
+}
+
+priv fn text_of_words(words: Vec<PageWord>, own: Vec<u64>) -> str {
+    let out = ""
+    for k in 0..own.len() {
+        let w: view PageWord = words[own[k]]
+        // a word may be in two pieces of text
+        if k > 0 {
+            let b: view PageWord = words[own[k - 1]]
+            if w.x - b.right > 0.12 * (w.bottom - w.top) || (b.line == w.line && b.span == w.span) { out.push(" ") }
+        }
+        out.push(w.text)
+    }
+    out
+}
+
+/// The words `own` by line, from below, each from the left.
+priv fn heading_lines(words: Vec<PageWord>, move own: Vec<u64>) -> Vec<Vec<u64>> {
+    own.sort_by { a, b => total_cmp(words[a].top + words[a].bottom, words[b].top + words[b].bottom) }
+    let out: Vec<Vec<u64>> = []
+    for w in own {
+        if !out.is_empty() {
+            let n = out.len() - 1
+            let (a, b) = (words[out[n][0]].clone(), words[w].clone())
+            if (b.top + b.bottom - a.top - a.bottom) / 2.0 <= 0.36 * (a.bottom - a.top).max(b.bottom - b.top) {
+                out[n].push(w)
+                continue
+            }
+        }
+        out.push([w])
+    }
+    for l in mut out { l.sort_by { a, b => total_cmp(words[a].x, words[b].x) } }
+    out.sort_by { a, b => total_cmp(box_of_words(words, b).top, box_of_words(words, a).top) }
+    out
+}
+
+/// Whether a text only says what numbers are counted in, such as "(in millions)", "€'000" or "%".
+priv fn is_unit_text(text: str) -> bool {
+    let cs = to_chars(std.text.ascii_lower_str(text))
+    cs.retain { c => c != '(' && c != ')' && c != '\'' && c != '’' }
+    let t = trim_both(from_chars(cs)).to_owned()
+    if t.starts_with("in ") { t = t[3..].clone() }
+    match t {
+        "$" | "€" | "£" | "¥" | "%" | "us$" | "hk$" | "percent" | "cents" | "$/kwh" | "per kwh" | "rm000" | "rmb" | "usd" | "eur" | "gbp" | "no." | "number" | "m" | "bn" => return true
+        _ => {}
+    }
+    let cs = to_chars(t)
+    if !cs.is_empty() && is_currency_sign(cs[0]) { cs = cs[1..].to_vec() }
+    if !cs.is_empty() && cs[cs.len() - 1] == 's' { cs.truncate(cs.len() - 1) }
+    match trim_both(from_chars(cs)) {
+        "000" | "m" | "bn" | "million" | "billion" | "thousand" => true
+        _ => false
+    }
+}
+
+/// A word without the marks of notes behind it, as in "0.296‡".
+priv fn without_note_marks(word: str) -> str {
+    let cs = to_chars(word)
+    while cs.len() > 1 && (cs[cs.len() - 1] == '‡' || cs[cs.len() - 1] == '†' || cs[cs.len() - 1] == '§' || cs[cs.len() - 1] == '*') { cs.truncate(cs.len() - 1) }
+    from_chars(cs)
+}
+
+/// Whether a cell has a number, or several as ".34 (.22)", also with the mark of a note behind. Two years are a name.
+priv fn is_value_cell(text: str) -> bool {
+    let words = words_of(text).map { w => without_note_marks(w) }
+    is_lone_value(text) || (words.len() == 1 && is_lone_value(words[0])) || (words.len() > 1 && (words.len() > 2 || !is_year_word(words[0])) && words.all { w => is_lone_value(w) })
+}
+
+/// Whether a cell is a year, also with the "$" of a line below it.
+priv fn is_year_cell(text: str) -> bool {
+    let words = words_of(text).filter { w => w != "$" }
+    words.len() == 1 && is_year_word(words[0])
+}
+
+/// The first row with numbers after its first column. The titles of the first rows right above it stay with them.
+priv fn first_body_row(rows: Vec<Vec<Cell>>) -> u64 {
+    for i in 0..rows.len() {
+        let texts = rows[i][1..].to_vec().filter { c => !is_blank(c.text) }.map { c => without_tags(c.text) }
+        let values = texts.filter { t => is_value_cell(t) }
+        // sizes such as "4.2M" beside a number with a point are values too
+        if (values.any { t => is_amount(t) && !is_year_cell(t) }) { values = texts.filter { t => is_value_cell(t) || is_size(t) } }
+        if values.len() * 2 < texts.len() || !(values.any { t => !is_year_cell(t) }) { continue }
+        if i > 5 { break }
+        let at = i
+        while at > 1 && filled_count(row_texts(rows[at - 1][1..].to_vec())) == 0 { at -= 1 }
+        return at
+    }
+    // the name of the labels may stand between two lines of names
+    let n = rows[0].len()
+    if rows.len() > 3 && filled_count(row_texts(rows[1])) == 1 && !is_blank(rows[1][0].text) && is_blank(rows[2][0].text) && filled_count(row_texts(rows[2])) + 1 == n { return 3 }
+    std.num.min(1, rows.len() - 1)
+}
+
+priv fn letters_of_words(words: Vec<PageWord>, own: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for w in own { n += without_marks(words[w].text).len() }
+    n
+}
+
+/// The words whose middle is in the box of a cell that has their text.
+priv fn words_of_cell(words: Vec<PageWord>, by_item: Map<u64, Vec<u64>>, c: Cell) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(b) = c.bbox else { return out }
+    for i in c.text_item_indices {
+        let .Some(own) = by_item.get_view(i) else { continue }
+        for w in own {
+            let (x, y) = ((words[w].x + words[w].right) / 2.0, (words[w].top + words[w].bottom) / 2.0)
+            if x >= b.x - 1.0 && x <= b.x + b.width + 1.0 && y >= b.y - 1.0 && y <= b.y + b.height + 1.0 { out.push(w) }
+        }
+    }
+    if c.text_item_indices.len() < 2 || out.is_empty() { return out }
+    // the box of a cell with several lines may be that of the first
+    let all: Vec<u64> = []
+    for i in c.text_item_indices { if by_item.get_view(i) is .Some(own) { all.append_copy(own) } }
+    if all.len() > out.len() && letters_of_words(words, all) == without_marks(c.text).len() { return all }
+    out
+}
+
+/// Whether a row is a title of the rows below it, which stands above any column and may be cut by two.
+priv fn is_title_row(row: Vec<Cell>) -> bool {
+    let own = Vec.from_fn(row.len()) { c => c }.filter { c => !is_blank(row[c].text) }
+    if own.is_empty() || own.len() > 2 || own[0] == 0 || own[own.len() - 1] > own[0] + 1 { return false }
+    let text = std.text.join(own.map { c => row[c].text.clone() }, " ")
+    let words = words_of(without_tags(text))
+    // "20,000 barrels" is a value and "20B+ models" isn't
+    is_alpha_dominant(text) && !words.is_empty() && !(is_value_word(words[0]) && (words.len() == 1 || !(to_chars(words[0]).any { c => is_alphabetic(c) })))
+}
+
+/// Where the columns of a table are, by its rows from `start` on. `.None` for one without numbers, or with a column that has
+/// no text at all.
+priv fn heading_place(mut page: HeadingPage, by_item: Map<u64, Vec<u64>>, rows: Vec<Vec<Cell>>, start: u64) -> Option<HeadingPlace> {
+    let n = rows[0].len()
+    let reach: Vec<Option<(f32, f32)>> = Vec.filled(n, .None)
+    let count = Vec.filled(n, 0u64)
+    let highs: Vec<f32> = []
+    let has_values = false
+    // the title of a part of the table is in no column, though it stands above one
+    let is_title = rows[start..].to_vec().map { r => is_title_row(r) }
+    for c in 0..n {
+        let values: u64 = 0
+        for r in start..rows.len() {
+            if is_blank(rows[r][c].text) || is_title[r - start] { continue }
+            for i in rows[r][c].text_item_indices { if by_item.get_view(i) is .Some(own) && !page.spend(own.len()) { return .None } }
+            let own = words_of_cell(page.words, by_item, rows[r][c])
+            if is_value_cell(without_tags(rows[r][c].text)) { values += 1 }
+            count[c] += 1
+            if own.is_empty() { continue }
+            let b = box_of_words(page.words, own)
+            // dots lead from a label to the numbers, and a name may stand over their middle
+            let next = own[own.len() - 1] + 1
+            if c == 0 && next < page.words.len() && page.words[next].text.len() > 3 && is_dots(page.words[next].text) && page.words[next].x >= b.right - 1.0 && (page.words[next].top - b.top).abs() < b.bottom - b.top { b.right = page.words[next].right }
+            reach[c] = if reach[c] is .Some(o) { .Some((o.0.min(b.left), o.1.max(b.right))) } else { .Some((b.left, b.right)) }
+            for w in own { highs.push(page.words[w].bottom - page.words[w].top) }
+        }
+        if c > 0 && values > 0 && values * 2 >= count[c] { has_values = true }
+    }
+    if !has_values || highs.is_empty() { return .None }
+    // a column that is empty below is where its name is
+    for r in 0..start {
+        for c in 0..n {
+            let cell: view Cell = rows[r][c]
+            if count[c] > 0 || is_blank(cell.text) || (c > 0 && rows[r][c - 1].text == cell.text) || (c + 1 < n && rows[r][c + 1].text == cell.text) { continue }
+            let .Some(b) = cell.bbox else { continue }
+            reach[c] = if reach[c] is .Some(o) { .Some((o.0.min(b.x), o.1.max(b.x + b.width))) } else { .Some((b.x, b.x + b.width)) }
+        }
+    }
+    let cols: Vec<(f32, f32)> = []
+    for c in 0..n {
+        let .Some(own) = reach[c] else { return .None }
+        if c > 0 && own.0 < cols[c - 1].1 {
+            if c == 1 || count[c - 1] < 3 { cols[c - 1].1 = (own.0 - 1.0).max(cols[c - 1].0 + 1.0) } else { own.0 = (cols[c - 1].1 + 1.0).min(own.1 - 1.0) }
+        }
+        cols.push(own)
+    }
+    if (cols.any { c => c.1 <= c.0 }) { return .None }
+    let .Some(first) = row_reach(rows[start]) else { return .None }
+    let high = usual_value(highs).max(1.0)
+    // no heading is higher than its lines and the spaces between them
+    let highest = first.0 - 5.0 * MOST_HEADING_LINES.to_f32() * high
+    if !page.spend(page.across.len() + page.down.len()) { return .None }
+    let across = page.across.filter { r => r.at >= highest - high && r.at <= first.0 + high && r.to >= cols[0].0 - high && r.from <= cols[n - 1].1 + high }
+    let down = page.down.filter { r => r.to >= highest && r.from <= first.0 + high && r.at >= cols[0].0 && r.at <= cols[n - 1].1 }
+    .Some(HeadingPlace { cols, high, top: first.0, highest, across, down })
+}
+
+/// The runs of a line's words that ordinary spaces part.
+priv fn close_runs(words: Vec<PageWord>, line: Vec<u64>, high: f32) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[line[0]]]
+    for k in 1..line.len() {
+        if words[line[k]].x - words[line[k - 1]].right < words[line[k - 1]].space.max(0.55 * high) { out[out.len() - 1].push(line[k]) } else { out.push([line[k]]) }
+    }
+    out
+}
+
+/// Whether a text starts as the title of a part of a contract does, with "Schedule 1.1" or "Exhibit B-2".
+priv fn starts_as_schedule(text: str) -> bool {
+    let words = words_of(text)
+    if words.len() < 2 { return false }
+    match std.text.ascii_lower_str(words[0]) {
+        "schedule" | "exhibit" | "appendix" | "attachment" | "annex" => to_chars(words[1]).any { c => is_ascii_digit(c) } || (words[1].len() == 1 && is_uppercase(to_chars(words[1])[0]))
+        _ => false
+    }
+}
+
+/// Whether a line above the numbers is a caption, a title, a sentence or a row of another table.
+priv fn ends_heading(words: Vec<PageWord>, line: Vec<u64>, p: HeadingPlace) -> bool {
+    let text = text_of_words(words, line)
+    if is_caption_line(text) || starts_as_schedule(text) { return true }
+    let (left, right) = (p.cols[0].0, p.cols[p.cols.len() - 1].1)
+    let b = box_of_words(words, line)
+    if b.left < left - 5.0 * p.high || b.right > right + 5.0 * p.high { return true }
+    // "(in thousands of dollars)" above a whole table
+    if text.starts_with("(in ") && text.ends_with(")") && b.left < p.cols[0].1 && b.right > p.cols[1].0 { return true }
+    let runs = close_runs(words, line, p.high)
+    // running text, also behind the number of its line
+    if (runs.any { r => r.len() > 7 && (r.filter { w => starts_lowercase(words[w].text) }).len() * 3 >= r.len() && box_of_words(words, r).right - words[r[0]].x > 0.5 * (right - left) }) { return true }
+    if runs.len() == 1 {
+        if line.len() > 3 && text.ends_with(".") { return true }
+        // a title starts over the labels and runs on, or is in the middle of the whole table
+        if line.len() > 2 && b.left <= p.cols[0].1 && b.left < left + 2.0 * p.high && b.right > p.cols[1].0 + p.high { return true }
+        if line.len() > 1 && p.cols.len() > 2 && (b.left + b.right - left - right).abs() / 2.0 < 0.04 * (right - left) { return true }
+    }
+    let values = runs.map { r => text_of_words(words, r) }.filter { t => is_lone_value(t) && !is_year_word(t) && !is_unit_text(t) }
+    values.len() * 2 >= runs.len() && values.any { t => is_amount(t) }
+}
+
+/// The runs of `line` with the columns they are over, and what each costs on average. `below` are the runs that the lines below
+/// have over each column, and `next` is the top of the line below.
+priv fn placed_runs(mut page: HeadingPage, line: Vec<u64>, cols: Vec<(f32, f32)>, place: HeadingPlace, below: Vec<NameRun>, named: Vec<bool>, has_name: Vec<bool>, next: f32) -> Option<(Vec<NameRun>, f32)> {
+    let (n, m, high) = (line.len(), cols.len(), place.high)
+    if n > MOST_HEADING_WORDS { return .None }
+    let words: view Vec<PageWord> = page.words
+    let all = box_of_words(words, line)
+    let is_first = below.is_empty()
+    let mids = cols.map { c => (c.0 + c.1) / 2.0 }
+    let rules = place.across.filter { h => h.at >= all.bottom - 0.35 * high && h.at <= (next + 0.2 * high).min(all.bottom + 0.9 * high) && h.to - h.from < 0.93 * (cols[m - 1].1 - cols[0].0) }
+    // what it costs to cut after each word, and not to
+    let cut: Vec<f32> = []
+    let kept: Vec<f32> = [0.0]
+    let is_apart: Vec<bool> = []
+    for k in 0..n - 1 {
+        let (a, b) = (words[line[k]].clone(), words[line[k + 1]].clone())
+        let gap = (b.x - a.right) / high
+        let space = 0.55f32.max(a.space / high)
+        let is_wall = place.down.any { v => v.at >= a.right - 1.0 && v.at <= b.x + 1.0 && v.from <= all.bottom && v.to >= a.top }
+        is_apart.push(gap >= space)
+        cut.push(if is_wall || gap >= 1.2 { 0.0 } else if gap >= space { 0.15 } else { 3.0 * (space - gap).max(0.0) / space })
+        kept.push(kept[k] + (if is_wall { 12.0 } else if gap < space { 0.0 } else { 6.0 * ((gap - space) / 1.2 + 0.15).min(1.5) }))
+    }
+    if !page.spend(n * (place.across.len() + place.down.len())) { return .None }
+    // the least cost of the first words over the first columns, and the last run of it
+    let wide = m + 1
+    let best = Vec.filled((n + 1) * wide, std.f32.INFINITY)
+    let last: Vec<(u64, u64, u64)> = Vec.filled((n + 1) * wide, (0, 0, 0))
+    for j in 0..wide { best[j] = 0.0 }
+    for k in 1..=n {
+        for back in 1..=k {
+            let i = k - back
+            let whole = kept[k - 1] - kept[i]
+            if whole > 14.0 { break }
+            let (x, right) = (words[line[i]].x, words[line[k - 1]].right)
+            let mid = (x + right) / 2.0
+            let start = whole + (if i > 0 { cut[i - 1] } else { 0.0 })
+            // the columns over which a line is drawn below the run
+            let ruled: Option<(u64, u64)> = .None
+            for h in rules {
+                if ruled.is_some() || h.from - high > x || right > h.to + high || h.to - h.from < 0.5 * (right - x) { continue }
+                let under = Vec.from_fn(m) { q => q }.filter { q => mids[q] >= h.from - 2.0 && mids[q] <= h.to + 2.0 }
+                if !under.is_empty() { ruled = .Some((under[0], under[under.len() - 1])) }
+            }
+            // the run right below that this one goes on with
+            let goes_on: Option<(u64, u64)> = .None
+            if ruled.is_none() && (i == 0 || is_apart[i - 1]) && (k == n || is_apart[k - 1]) {
+                for u in below {
+                    let off = (mid - (u.box.left + u.box.right) / 2.0).abs().min((x - u.box.left).abs()).min((right - u.box.right).abs())
+                    let gap = u.box.top - all.bottom
+                    if goes_on.is_none() && gap < 0.85 * high && off < 0.45 * high { goes_on = .Some((u.from, u.to)) }
+                }
+            }
+            if !page.spend(rules.len() * m + below.len() + m) { return .None }
+            for a in 0..m {
+                if cols[a].0 > right + 6.0 * high { break }
+                if cols[a].1 < x - 60.0 * high || best[i * wide + a] == std.f32.INFINITY { continue }
+                // the text over the columns beside its own counts, and more where it is wholly beside
+                let left_over = if a > 0 { (mids[a - 1] - x).max(0.0) } else { 0.0 }
+                let missing: u64 = 0
+                for b in a..m {
+                    let off = (mid - (cols[a].0 + cols[b].1) / 2.0).abs()
+                    // a name over the labels is over nothing else
+                    if b > a && (a == 0 || cols[a].0 + cols[b].1 > 2.0 * mid + 40.0 * high) { break }
+                    if !page.spend(1) { return .None }
+                    if !named[b] { missing += 1 }
+                    if b == a { off = off.min((x - cols[a].0).abs()).min((right - cols[a].1).abs()) }
+                    let over = left_over + (if b + 1 < m { (right - mids[b + 1]).max(0.0) } else { 0.0 }) + (cols[a].0 - right).max(0.0) + (x - cols[b].1).max(0.0)
+                    let cost = best[i * wide + a] + start + (0.6 * off + 2.5 * over) / high
+                    if b > a {
+                        let more = (b - a).to_f32()
+                        cost += 0.35 * more.min(2.0) + 0.05 * (more - 2.0).max(0.0)
+                        // the name of a group has names below it
+                        if !is_first { cost += 0.8 * missing.to_f32() } else if !(back == n && a == 1 && b + 1 == m && off < 0.6 * high) { cost += 0.8 * more }
+                    }
+                    if ruled is .Some(r) { cost += if r.0 == a && r.1 == b { -2.5 } else { 2.5 } }
+                    // a column with a name has no second one, unless the lines go on with each other
+                    if goes_on is .Some(u) && u.0 == a && u.1 == b { cost -= 1.0 } else if b == a && a > 0 && has_name[a] { cost += 1.0 }
+                    let at = k * wide + b + 1
+                    if cost < best[at] {
+                        best[at] = cost
+                        last[at] = (i, a, b)
+                    }
+                }
+            }
+        }
+        for j in 1..wide {
+            let at = k * wide + j
+            if best[at - 1] < best[at] {
+                best[at] = best[at - 1]
+                last[at] = last[at - 1]
+            }
+        }
+    }
+    let total = best[n * wide + m]
+    if total == std.f32.INFINITY { return .None }
+    let out: Vec<NameRun> = []
+    let (k, j) = (n, m)
+    while k > 0 {
+        let (i, a, b) = last[k * wide + j]
+        let own = line[i..k].to_vec()
+        let box = box_of_words(words, own)
+        out.push(NameRun { from: a, to: b, words: own, box })
+        k = i
+        j = a
+    }
+    out.reverse()
+    let each = total / out.len().to_f32()
+    .Some((out, each))
+}
+
+/// The lines of the heading among `lines`, which come from below: the runs of each.
+priv fn heading_runs(mut page: HeadingPage, place: HeadingPlace, lines: Vec<Vec<u64>>, old: Set<u64>) -> Vec<Vec<NameRun>> {
+    let (n, high) = (place.cols.len(), place.high)
+    let out: Vec<Vec<NameRun>> = []
+    let cols = place.cols.clone()
+    let named = Vec.filled(n, false)
+    let has_name = Vec.filled(n, false)
+    // the topmost run so far over each column
+    let below: Vec<NameRun> = []
+    let next = place.top
+    let boxes = lines.map { l => box_of_words(page.words, l) }
+    let was_ruled = false
+    for i in 0..lines.len() {
+        let each = names_each(page.words, lines[i], cols, high)
+        if !below.is_empty() || each.is_none() { each = words_each(page.words, lines[i], cols) }
+        let far_down = next - boxes[i].bottom
+        if runs_over_pieces(page.words, lines[i], cols, place, was_ruled && far_down < 0.0) is .Some(own) {
+            each = .Some(own)
+            was_ruled = true
+        } else { was_ruled = false }
+        if out.is_empty() && each.is_none() { each = even_groups(page.words, lines[i], cols, high) }
+        let placed = placed_runs(mut page, lines[i], cols, place, below, named, has_name, next)
+        if placed.is_none() && (each.is_none() || page.looks > MOST_HEADING_LOOKS) { break }
+        let (runs, cost) = placed ?? ([], 0.0)
+        runs = if each is .Some(own) { own } else if below.is_empty() && is_unit_of_all(page.words, runs, cols, high) {
+            [NameRun { from: 1, to: n - 1, ..runs[0].clone() }].to_vec()
+        } else if !out.is_empty() && repeated_groups(page.words, runs, below, cols, high) is .Some(groups) { groups } else { spread_groups(runs, cols, named, high) }
+        let far = next - boxes[i].bottom
+        let gap = std.f32.INFINITY
+        for u in below { for r in runs { if u.from <= r.to && u.to >= r.from { gap = gap.min(u.box.top - r.box.bottom) } } }
+        if gap == std.f32.INFINITY { gap = far }
+        if !out.is_empty() {
+            if cost > 2.6 { break }
+            let is_tight = gap <= 0.6 * high || far < -0.2 * high
+            let stub = below.find_index { u => u.from == 0 }
+            if (runs.all { r => r.to == 0 }) {
+                // a line over the labels alone goes on with their name, or is it
+                let goes_on = if stub is .Some(s) { (below[s].box.top - boxes[i].bottom <= 0.45 * high || far < -0.2 * high) && below[s].to == 0 && runs[0].box.right <= cols[0].1.max(below[s].box.right) + high } else { far <= 0.45 * high }
+                if !goes_on { break }
+            }
+            // names above columns that all have one, unless the old heading had both
+            if !is_tight && !(lines[i].all { w => old.contains(w) }) && (runs.all { r => r.from == r.to }) && (has_name[1..].to_vec().all { h => h }) { break }
+        }
+        let left = below.filter { u => !(runs.any { r => r.from <= u.to && r.to >= u.from }) }
+        below = runs.clone()
+        below.append_move(left)
+        for r in runs {
+            for c in r.from..=r.to { named[c] = true }
+            if r.from != r.to { continue }
+            let c = r.from
+            has_name[c] = true
+            if c == 0 { continue }
+            // its name widens a column
+            let (a, b) = (cols[c].0.min(r.box.left).max(cols[c - 1].1 + 0.5), cols[c].1.max(r.box.right).min(if c + 1 < n { cols[c + 1].0 - 0.5 } else { std.f32.INFINITY }))
+            cols[c] = if b > a { (a, b) } else { place.cols[c] }
+        }
+        next = boxes[i].top
+        out.push(runs)
+    }
+    out
+}
+
+/// The runs of a line of names above a line that is drawn in pieces, each below the names of one group of columns: a name is over the
+/// columns of its piece. `is_beside` tells that a line at nearly the same height was placed so.
+priv fn runs_over_pieces(words: Vec<PageWord>, line: Vec<u64>, cols: Vec<(f32, f32)>, place: HeadingPlace, is_beside: bool) -> Option<Vec<NameRun>> {
+    let box = box_of_words(words, line)
+    let high = place.high
+    let near = place.across.filter { h => h.at >= box.bottom - 0.35 * high && h.at <= box.bottom + 3.0 * high }
+    if near.is_empty() { return .None }
+    let at = near.fold(std.f32.INFINITY) { a, h => a.min(h.at) }
+    // the pieces with the columns above each
+    let pieces: Vec<(f32, f32, u64, u64)> = []
+    for h in near {
+        if h.at > at + 1.0 { continue }
+        let own = Vec.from_fn(cols.len()) { c => c }.filter { c => c > 0 && (cols[c].0 + cols[c].1) / 2.0 >= h.from - 2.0 && (cols[c].0 + cols[c].1) / 2.0 <= h.to + 2.0 }
+        if own.is_empty() { continue }
+        if own.len() < 2 { return .None }
+        pieces.push((h.from, h.to, own[0], own[own.len() - 1]))
+    }
+    pieces.sort_by { a, b => total_cmp(a.0, b.0) }
+    if pieces.len() < 2 || (Vec.from_fn(pieces.len()) { k => k }).any({ k => k > 0 && pieces[k].2 <= pieces[k - 1].3 }) { return .None }
+    let out: Vec<NameRun> = []
+    let label: Vec<u64> = []
+    for run in close_runs(words, line, high) {
+        if words[run[run.len() - 1]].right < pieces[0].0 && words[run[0]].x < cols[1].0 {
+            label.append_copy(run)
+            continue
+        }
+        // names close to each other are parted where their pieces are
+        let parts: Vec<(u64, Vec<u64>)> = []
+        for w in run {
+            let mid = (words[w].x + words[w].right) / 2.0
+            let .Some(k) = pieces.find_index { p => mid >= p.0 - 1.0 && mid <= p.1 + 1.0 } else { return .None }
+            if !parts.is_empty() && parts[parts.len() - 1].0 == k { parts[parts.len() - 1].1.push(w) } else { parts.push((k, [w])) }
+        }
+        for p in parts {
+            let own = box_of_words(words, p.1)
+            if own.left < pieces[p.0].0 - high || own.right > pieces[p.0].1 + high { return .None }
+            let (from, to) = (pieces[p.0].2, pieces[p.0].3)
+            // two names over one piece are those of its columns
+            if (out.any { r => r.from == from }) { return .None }
+            out.push(NameRun { from, to, words: p.1.clone(), box: own })
+        }
+    }
+    if out.is_empty() || (out.len() * 2 < pieces.len() && !is_beside) { return .None }
+    if !label.is_empty() {
+        let all = [NameRun { from: 0, to: 0, words: label, box: box_of_words(words, label) }].to_vec()
+        all.append_move(out)
+        return .Some(all)
+    }
+    .Some(out)
+}
+
+/// Whether a line is only the unit of all numbers, in the middle of their columns.
+priv fn is_unit_of_all(words: Vec<PageWord>, runs: Vec<NameRun>, cols: Vec<(f32, f32)>, high: f32) -> bool {
+    let n = cols.len()
+    runs.len() == 1 && n > 2 && is_unit_text(text_of_words(words, runs[0].words)) && ((runs[0].box.left + runs[0].box.right - cols[1].0 - cols[n - 1].1) / 2.0).abs() < high
+}
+
+/// The names of the lowest line, when there are as many as columns and each is nearer to its own than to the one after the next.
+priv fn names_each(words: Vec<PageWord>, line: Vec<u64>, cols: Vec<(f32, f32)>, high: f32) -> Option<Vec<NameRun>> {
+    let runs = close_runs(words, line, high)
+    let n = cols.len()
+    if runs.len() < 2 || (runs.len() != n && runs.len() + 1 != n) { return .None }
+    let out: Vec<NameRun> = []
+    let c = n - runs.len()
+    let mids = cols.map { c => (c.0 + c.1) / 2.0 }
+    // the first may be the name of the labels
+    if c == 1 && words[runs[0][0]].x < cols[0].1 { return .None }
+    for own in move runs {
+        let box = box_of_words(words, own)
+        let mid = (box.left + box.right) / 2.0
+        if c > 0 && mid <= mids[c - 1] || c + 1 < n && mid >= mids[c + 1] { return .None }
+        out.push(NameRun { from: c, to: c, words: own, box })
+        c += 1
+    }
+    .Some(out)
+}
+
+/// The names of the lowest line where the first are each over one column, and the others over as many columns each, right in the middle
+/// of them: names of groups whose columns have numbers for names, as in "Size | Length" above "| 0 | 0.2 | 0.4".
+priv fn even_groups(words: Vec<PageWord>, line: Vec<u64>, cols: Vec<(f32, f32)>, high: f32) -> Option<Vec<NameRun>> {
+    let runs = close_runs(words, line, high)
+    let n = cols.len()
+    for lead in 0..runs.len() {
+        let first = std.num.max(lead, 1)
+        let count = runs.len() - lead
+        if first >= n || (n - first) % count != 0 { continue }
+        let wide = (n - first) / count
+        if wide < 2 || (count == 1 && (wide < 3 || lead == 0)) { continue }
+        let out: Vec<NameRun> = []
+        let is_even = true
+        for k in 0..runs.len() {
+            let box = box_of_words(words, runs[k])
+            let from = if k < lead { k } else { first + (k - lead) * wide }
+            let to = if k < lead { k } else { from + wide - 1 }
+            let off = ((box.left + box.right - cols[from].0 - cols[to].1) / 2.0).abs()
+            if k < lead { if overlap_x(box.left, box.right, cols[from].0, cols[to].1) <= 0.0 { is_even = false } } else if off > 0.6 * high || is_name_each(words, runs[k], cols[from..to + 1].to_vec()) { is_even = false }
+            out.push(NameRun { from, to, words: runs[k].clone(), box })
+        }
+        if is_even { return .Some(out) }
+    }
+    .None
+}
+
+/// Whether a run of close words may be a name for each column: it has as many words, and reaches from the first column to the last.
+priv fn is_name_each(words: Vec<PageWord>, run: Vec<u64>, cols: Vec<(f32, f32)>) -> bool {
+    let box = box_of_words(words, run)
+    run.len() >= cols.len() && box.left < cols[0].1 && box.right > cols[cols.len() - 1].0
+}
+
+/// The names of a line that has one word for each column, right in the middle, however close they stand.
+priv fn words_each(words: Vec<PageWord>, line: Vec<u64>, cols: Vec<(f32, f32)>) -> Option<Vec<NameRun>> {
+    let n = cols.len()
+    if n < 4 || line.len() + 1 != n { return .None }
+    let out: Vec<NameRun> = []
+    for k in 0..line.len() {
+        let (w, c) = (line[k], k + 1)
+        let mid = (words[w].x + words[w].right) / 2.0
+        let near = if c + 1 < n { cols[c + 1].0 + cols[c + 1].1 - cols[c].0 - cols[c].1 } else { cols[c].0 + cols[c].1 - cols[c - 1].0 - cols[c - 1].1 }
+        if (mid - (cols[c].0 + cols[c].1) / 2.0).abs() > 0.06 * near { return .None }
+        out.push(NameRun { from: c, to: c, words: [w], box: box_of_words(words, [w]) })
+    }
+    .Some(out)
+}
+
+/// The runs with each over its group, where the names below repeat, as in "2024 | 2023 | 2024 | 2023", with another name above each time.
+priv fn repeated_groups(words: Vec<PageWord>, runs: Vec<NameRun>, under: Vec<NameRun>, cols: Vec<(f32, f32)>, high: f32) -> Option<Vec<NameRun>> {
+    let n = cols.len()
+    let names: Vec<str> = Vec.from_fn(n) { _ => "" }
+    for r in under { if r.from == r.to { names[r.from] = text_of_words(words, r.words) } }
+    let mids = runs.map { r => (r.box.left + r.box.right) / 2.0 }
+    for wide in 2..=n / 2 {
+        for first in 0..n {
+            if first + 2 * wide > n { break }
+            let own = names[first..first + wide].to_vec()
+            if (own.any { t => t.is_empty() }) || (Vec.from_fn(wide) { k => k }).any({ k => own[..k].to_vec().contains(own[k]) }) { continue }
+            let end = first + wide
+            while end + wide <= n && names[end..end + wide].to_vec() == own { end += wide }
+            let count = (end - first) / wide
+            if count < 2 { continue }
+            // the names over these columns, and those beside them
+            let over = Vec.from_fn(runs.len()) { k => k }.filter { k => mids[k] >= cols[first].0 - high && mids[k] <= cols[end - 1].1 + high }
+            if over.len() != count { continue }
+            // one that repeats too is the start of a name below it
+            let above = over.map { k => text_of_words(words, runs[k].words) }
+            if ((Vec.from_fn(count - 1) { g => g }).any { g => above[g] == above[g + 1] }) { continue }
+            let is_apart = (Vec.from_fn(count) { g => g }).all { g =>
+                let from = first + g * wide
+                mids[over[g]] >= cols[from].0 - high && mids[over[g]] <= cols[from + wide - 1].1 + high
+            }
+            let out: Vec<NameRun> = []
+            for k in 0..runs.len() {
+                let r = runs[k].clone()
+                if over.find_index({ o => o == k }) is .Some(g) {
+                    r.from = first + g * wide
+                    r.to = r.from + wide - 1
+                } else if r.to >= first && r.from < end { is_apart = false }
+                out.push(r)
+            }
+            if is_apart { return .Some(out) }
+        }
+    }
+    .None
+}
+
+/// The runs with the names of groups over all their columns. Names that stand in the middle of groups side by side, which leave no
+/// column between them and end with the last one, are over all of these, though each may also stand right above one name.
+priv fn spread_groups(runs: Vec<NameRun>, cols: Vec<(f32, f32)>, named: Vec<bool>, high: f32) -> Vec<NameRun> {
+    let n = cols.len()
+    for f in 0..runs.len() {
+        for first in 1..n {
+            if f > 0 && runs[f - 1].to >= first { continue }
+            let out = runs[..f].to_vec()
+            let start = first
+            let wide: u64 = 0
+            let (least_wide, most_wide) = (n, 0u64)
+            for r in runs[f..] {
+                let mid = (r.box.left + r.box.right) / 2.0
+                let end = n
+                let least = 0.6 * high
+                for e in start..n {
+                    if !named[e] { break }
+                    let off = (mid - (cols[start].0 + cols[e].1) / 2.0).abs()
+                    if off < least {
+                        end = e
+                        least = off
+                    }
+                }
+                if end == n { break }
+                if end > start { wide += 1 }
+                least_wide = std.num.min(least_wide, end + 1 - start)
+                most_wide = std.num.max(most_wide, end + 1 - start)
+                out.push(NameRun { from: start, to: end, words: r.words.clone(), box: r.box })
+                start = end + 1
+            }
+            let count = runs.len() - f
+            if out.len() < runs.len() || start < n || wide * 2 <= count || (least_wide > 1 && most_wide > 2 * least_wide + 1) { continue }
+            // one name right above the middle one of three may go on with it
+            if count == 1 && runs[f].from == runs[f].to && (n - first) % 2 == 1 { continue }
+            return out
+        }
+    }
+    runs.clone()
+}
+
+/// The cells that the runs make: those over the same columns are one, unless they stand far apart or a line is drawn between.
+priv fn heading_cells(words: Vec<PageWord>, lines: Vec<Vec<NameRun>>, place: HeadingPlace) -> Vec<HeadingCell> {
+    let out: Vec<HeadingCell> = []
+    for i in 0..lines.len() {
+        for r in lines[i] {
+            let at: Option<u64> = .None
+            for k in 0..out.len() {
+                let c: view HeadingCell = out[k]
+                let end = c.lines[c.lines.len() - 1]
+                if c.from != r.from || c.to != r.to || end >= i { continue }
+                if (out.any { o => (o.from != c.from || o.to != c.to) && o.from <= r.to && o.to >= r.from && o.lines[o.lines.len() - 1] > end }) { continue }
+                let top = c.runs[0].box.top
+                let mid = (r.box.left + r.box.right) / 2.0
+                if top - r.box.bottom < 1.15 * place.high && !(place.across.any { h => h.from <= mid && h.to >= mid && h.at >= r.box.bottom - 0.3 * place.high && h.at <= top + 0.3 * place.high }) { at = .Some(k) }
+            }
+            if at is .Some(k) {
+                out[k].lines.push(i)
+                let own = [r.clone()].to_vec()
+                own.append_cloned(out[k].runs)
+                out[k].runs = own
+            } else { out.push(HeadingCell { from: r.from, to: r.to, lines: [i], runs: [r.clone()] }) }
+        }
+    }
+    // a line of units below the names stays a row of its own
+    let lowest = Vec.from_fn(out.len()) { k => k }.filter { k => out[k].from > 0 && out[k].lines[0] == 0 }
+    if lowest.len() > 1 && (lowest.all { k => out[k].runs.len() > 1 && is_unit_text(text_of_words(words, out[k].runs[out[k].runs.len() - 1].words)) }) {
+        for k in lowest {
+            let end = out[k].runs.len() - 1
+            let unit = out[k].runs[end].clone()
+            out[k].runs.truncate(end)
+            out[k].lines = out[k].lines[1..].to_vec()
+            out.push(HeadingCell { from: unit.from, to: unit.to, lines: [0], runs: [unit] })
+        }
+    }
+    out
+}
+
+priv fn cell_of_words(words: Vec<PageWord>, own: Vec<u64>) -> Cell {
+    let items: Vec<u64> = []
+    for w in own { if words[w].item is .Some(i) { items.push(i) } }
+    Cell { text: text_of_words(words, own), bbox: .Some(box_of_words(words, own).to_rect()), text_item_indices: items }
+}
+
+/// Whether a line right above the numbers is the title of a part of the table: one text in the middle of all columns, those of the
+/// labels too.
+priv fn is_part_title(words: Vec<PageWord>, line: Vec<u64>, p: HeadingPlace, old: Vec<u64>) -> bool {
+    let box = box_of_words(words, line)
+    // the names may be wider than the numbers
+    let names = box_of_words(words, old)
+    let mid = (p.cols[0].0.min(names.left) + p.cols[p.cols.len() - 1].1.max(names.right)) / 2.0
+    ((box.left + box.right) / 2.0 - mid).abs() < 0.6 * p.high && close_runs(words, line, p.high).len() == 1 && box.left > p.cols[0].1.min(mid - 6.0 * p.high) && !is_unit_text(text_of_words(words, line))
+}
+
+/// The rows of a heading. A name over several columns stands in each of them, and above all that is below it.
+priv fn heading_rows(words: Vec<PageWord>, move cells: Vec<HeadingCell>, columns: u64) -> Vec<Vec<Cell>> {
+    cells.sort_by { a, b => a.lines[0].cmp(b.lines[0]) }
+    let levels: Vec<u64> = []
+    let rows: u64 = 0
+    for k in 0..cells.len() {
+        let level: u64 = 0
+        for o in 0..k { if cells[o].from <= cells[k].to && cells[o].to >= cells[k].from { level = std.num.max(level, levels[o] + 1) } }
+        levels.push(level)
+        rows = std.num.max(rows, level + 1)
+    }
+    let out = Vec.from_fn(rows) { _ => Vec.from_fn(columns) { _ => Cell {} } }
+    for k in 0..cells.len() {
+        let cell = Cell {}
+        for r in cells[k].runs { append_cell(mut cell, cell_of_words(words, r.words)) }
+        for c in cells[k].from..=cells[k].to { out[rows - 1 - levels[k]][c] = cell.clone() }
+    }
+    out
+}
+
+/// The text without the words `gone`, which follow each other in it, and the marks around them. `.None` if it has no such words.
+priv fn text_without(text: str, gone: str) -> Option<str> {
+    let tokens = text.split(" ").filter { t => !t.is_empty() }
+    let plain = tokens.map { t => without_marks(t) }
+    let want = without_marks(gone)
+    if want.is_empty() { return .None }
+    // the last ones are the nearest to the table
+    for back in 1..=tokens.len() {
+        let from = tokens.len() - back
+        if plain[from].is_empty() || !want.starts_with(plain[from]) { continue }
+        let (to, own) = (from, "")
+        while to < tokens.len() && own.len() < want.len() {
+            own.push(plain[to])
+            to += 1
+        }
+        if own != want { continue }
+        let cut = std.text.join(tokens[from..to].to_vec(), " ")
+        for mark in ["**", "~~", "`"] { if cut.split(mark).len() % 2 == 0 { return .None } }
+        if cut.split("<u>").len() != cut.split("</u>").len() { return .None }
+        let left = tokens[..from].to_vec()
+        left.append_cloned(tokens[to..].to_vec())
+        return .Some(std.text.join(left, " "))
+    }
+    .None
+}
+
+priv fn without_marks(text: str) -> str {
+    let cs = to_chars(text.replace("<u>", "").replace("</u>", ""))
+    cs.retain { c => c != '*' && c != '_' && c != '~' && c != '\\' && c != '`' && !is_whitespace(c) }
+    from_chars(cs)
+}
+
+/// A block of text without the words `gone`.
+priv fn block_without(block: Block, gone: str) -> Option<Block> {
+    match block {
+        .Heading { level, text } => if text_without(text, gone) is .Some(t) { .Some(.Heading { level, text: t }) } else { .None }
+        .Paragraph { text, bold, italic } => if text_without(text, gone) is .Some(t) { .Some(.Paragraph { text: t, bold, italic }) } else { .None }
+        .GridFallback { lines } => {
+            for back in 1..=lines.len() {
+                let i = lines.len() - back
+                let .Some(t) = text_without(lines[i], gone) else { continue }
+                let left = lines.clone()
+                left[i] = t
+                left.retain { l => !is_blank(l) }
+                return .Some(.GridFallback { lines: left })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn is_empty_block(block: Block) -> bool {
+    match block {
+        .Heading { text, .. } | .Paragraph { text, .. } => is_blank(text)
+        .GridFallback { lines } => lines.is_empty()
+        _ => false
+    }
+}
+
+/// The lines that show on a page, across and down. Those drawn in pieces are whole.
+priv fn heading_rules(graphics: Vec<GraphicPrimitive>) -> (Vec<Rule>, Vec<Rule>) {
+    // the edges of shaded boxes are no lines
+    let drawn = graphics.filter { g => if g is .Rect { bbox, stroke, .. } { stroke.is_some() || bbox.width <= 2.5 || bbox.height <= 2.5 } else { true } }
+    let (across, down) = page_rules(drawn)
+    across.sort_by { a, b => if a.at.round() == b.at.round() { total_cmp(a.from, b.from) } else { total_cmp(a.at, b.at) } }
+    let out: Vec<Rule> = []
+    for r in across {
+        if !out.is_empty() {
+            let k = out.len() - 1
+            if (out[k].at - r.at).abs() < 1.0 && r.from - out[k].to < 0.8 && r.from >= out[k].from {
+                out[k].to = out[k].to.max(r.to)
+                continue
+            }
+        }
+        out.push(r)
+    }
+    (out.filter { r => r.to - r.from > 4.0 }, down.filter { r => r.to - r.from > 4.0 })
+}
+
+/// The tables of numbers among a page's blocks with their headings read anew. Words of a heading that stand in a text above the
+/// table are taken from it, and those that were in the old heading and are no part of the new one become a text.
+pub fn with_headings(move blocks: Vec<PositionedBlock>, page: ParsedPage) -> Vec<PositionedBlock> {
+    if !(blocks.any { b => b.block is .Table { .. } }) { return blocks }
+    let (across, down) = heading_rules(page.graphics)
+    let state = HeadingPage { words: page_words(page.projected_lines, page.page_width), across, down, looks: 0 }
+    let by_item: Map<u64, Vec<u64>> = Map.new()
+    for w in 0..state.words.len() {
+        let .Some(i) = state.words[w].item else { continue }
+        let own = by_item.remove(i) ?? []
+        own.push(w)
+        by_item.insert(i, own)
+    }
+    // the blocks of text that have each item, and the places of the tables
+    let owners: Map<u64, Vec<u64>> = Map.new()
+    let tables: Vec<(u64, Rect)> = []
+    for b in 0..blocks.len() {
+        if blocks[b].block is .Table { .. } || blocks[b].block is .MergedTable { .. } {
+            if blocks[b].bbox is .Some(r) { tables.push((b, r)) }
+            continue
+        }
+        for i in blocks[b].text_item_indices {
+            let own = owners.remove(i) ?? []
+            if own.is_empty() || own[own.len() - 1] != b { own.push(b) }
+            owners.insert(i, own)
+        }
+    }
+    let above: Map<u64, Vec<PositionedBlock>> = Map.new()
+    for t in tables {
+        if state.looks > MOST_HEADING_LOOKS { break }
+        let .Some(rows) = plain_rows(blocks[t.0].block) else { continue }
+        let n = rows[0].len()
+        if n < 2 || n > MOST_HEADING_COLUMNS || rows.len() < 2 || !(rows.all { r => r.len() == n }) { continue }
+        rows = with_boxes(rows, page.text_items)
+        // the titles above parts of a list of contents are entries
+        if n <= 3 && has_page_numbers(rows, n - 1) { continue }
+        let start = first_body_row(rows)
+        // a name that stands twice as one of its columns is empty
+        if start > 0 && start < rows.len() {
+            rows = without_unnamed_gaps(rows, start)
+            n = rows[0].len()
+        }
+        if n < 2 { continue }
+        // several rows that have a label and more are text above the numbers
+        if (rows[..start].to_vec().filter { r => !is_blank(r[0].text) && filled_count(row_texts(r)) > 1 }).len() > 2 { continue }
+        if !state.spend(state.words.len() + tables.len()) { break }
+        let .Some(place) = heading_place(mut state, by_item, rows, start) else { continue }
+        let .Some(named) = old_heading(state.words, by_item, rows[..start].to_vec()) else { continue }
+        let old: Set<u64> = Set.new()
+        for cell in named { for w in cell.1 { old.insert(w) } }
+        let (lines, title) = lines_over(state.words, place, old, t.0, blocks, owners, tables)
+        if !title.is_empty() { place.top = box_of_words(state.words, title).top }
+        if lines.is_empty() { continue }
+        let runs = heading_runs(mut state, place, lines, old)
+        if state.looks > MOST_HEADING_LOOKS || has_same_rows(state.words, runs[rows_of_sizes(state.words, runs, n)..].to_vec()) { continue }
+        runs.truncate(whole_texts(state.words, lines[..runs.len()].to_vec(), old, owners))
+        if runs.is_empty() { continue }
+        // rows such as "Parameters 7B 16B" are the first of the body
+        let sizes = if title.is_empty() { rows_of_sizes(state.words, runs, n) } else { 0 }
+        let first_rows = Vec.from_fn(sizes) { i => row_of_runs(state.words, runs[sizes - 1 - i], n) }
+        if starts_below_names(runs[sizes..].to_vec(), n, state.words, place.high) { continue }
+        if start == 0 {
+            // numbers without any names stay so, unless most get one
+            let over = Vec.from_fn(n) { c => c }.filter { c => c > 0 && runs.any { l => l.any { r => r.from <= c && r.to >= c } } }
+            if over.len() * 2 < n - 1 { continue }
+        }
+        let taken: Set<u64> = Set.new()
+        for l in runs { for r in l { for w in r.words { taken.insert(w) } } }
+        let rest = old.items_view().to_vec().filter { w => !taken.contains(w) && !title.contains(w) }
+        let highest = box_of_words(state.words, lines[runs.len() - 1]).top
+        // only a title above may leave the table: a line of names that isn't understood stays as it was
+        let left = heading_lines(state.words, rest.clone())
+        if (left.any { l => close_runs(state.words, l, place.high).len() > 1 || box_of_words(state.words, l).bottom > highest + 0.3 * place.high }) { continue }
+        let cells = heading_cells(state.words, runs[sizes..].to_vec(), place)
+        if tears_names(state.words, named, cells) || cuts_names(state.words, lines, cells, old_spans(state.words, by_item, rows[..start].to_vec()), n, place.high) { continue }
+        let top = heading_rows(state.words, cells, n)
+        if start > 0 && sizes == 0 && is_same_heading(top, rows[..start].to_vec()) { continue }
+        top.append_move(first_rows)
+        let taken_lines = lines[..runs.len()].to_vec()
+        if !title.is_empty() { taken_lines.push(title.clone()) }
+        for line in taken_lines {
+            for own in texts_of_line(state.words, line, old, owners, blocks) ?? [] {
+                if block_without(blocks[own.0].block, own.1) is .Some(left) { blocks[own.0].block = left.clone() }
+            }
+        }
+        if !rest.is_empty() {
+            let texts: Vec<PositionedBlock> = []
+            for l in left {
+                let items: Vec<u64> = []
+                for w in l { if state.words[w].item is .Some(i) { items.push(i) } }
+                texts.push(PositionedBlock { block: .Paragraph { text: escape_inline(text_of_words(state.words, l)), bold: false, italic: false }, bbox: .Some(box_of_words(state.words, l).to_rect()), text_item_indices: items })
+            }
+            texts.reverse()
+            above.insert(t.0, texts)
+        }
+        if !title.is_empty() {
+            let row = Vec.from_fn(n) { _ => Cell {} }
+            row[0] = cell_of_words(state.words, title)
+            top.push(row)
+        }
+        let .Table { rows: whole, .. } = decorate_table(.Table { header: .None, rows: top }, page.text_items) else { continue }
+        for r in rows[start..] {
+            if title.is_empty() || !is_title_row(r) {
+                whole.push(r.clone())
+                continue
+            }
+            // the title of a later part stands where that of the first one does
+            let own = Vec.from_fn(n) { _ => Cell {} }
+            for c in r { if !is_blank(c.text) { append_cell(mut own[0], c.clone()) } }
+            whole.push(own)
+        }
+        whole = without_unnamed_gaps(whole, whole.len() + start - rows.len())
+        blocks[t.0] = PositionedBlock { bbox: cells_bbox(whole), text_item_indices: blocks[t.0].text_item_indices.clone(), block: table_of(whole, true) }
+    }
+    let out: Vec<PositionedBlock> = []
+    let i: u64 = 0
+    for b in move blocks {
+        if above.remove(i) is .Some(texts) { out.append_cloned(texts) }
+        i += 1
+        if !is_empty_block(b.block) { out.push(b) }
+    }
+    out
+}
+
+/// The rows without the columns that have nothing below the first `heads` rows and no name of their own there: the wide space
+/// between two columns. Marks such as "[*]" for what was left out are alike in each column.
+priv fn without_unnamed_gaps(rows: Vec<Vec<Cell>>, heads: u64) -> Vec<Vec<Cell>> {
+    let n = rows[0].len()
+    let keep = Vec.from_fn(n) { c =>
+        c == 0 || (rows[heads..].to_vec().any { r => !is_blank(r[c].text) }) || (rows[..heads].to_vec().any { r => !is_blank(r[c].text) && (!(to_chars(r[c].text).any { x => is_alphabetic(x) || is_ascii_digit(x) }) || (r[c].text != r[c - 1].text && (c + 1 == n || r[c].text != r[c + 1].text))) })
+    }
+    rows.map { r => (Vec.from_fn(n) { c => c }).filter { c => keep[c] }.map { c => r[c].clone() } }
+}
+
+/// Whether two headings differ only in their spaces and marks.
+priv fn is_same_heading(a: Vec<Vec<Cell>>, b: Vec<Vec<Cell>>) -> bool {
+    a.len() == b.len() && (Vec.from_fn(a.len()) { r => r }).all { r => (Vec.from_fn(a[r].len()) { c => c }).all { c => without_marks(a[r][c].text) == without_marks(b[r][c].text) } }
+}
+
+/// How many of the lines, from below, are rows of the body and no names, though their values aren't plain numbers: a label and a
+/// text for each column, which in two of them, or in one with units, are sizes such as "6.9B". The line of names above them stays.
+priv fn rows_of_sizes(words: Vec<PageWord>, lines: Vec<Vec<NameRun>>, n: u64) -> u64 {
+    let (count, out) = (0u64, 0u64)
+    let has_units = false
+    for i in 0..lines.len() {
+        if i + 1 == lines.len() || lines[i].len() < 3 || !(lines[i].all { r => r.from == r.to }) { break }
+        // the names of groups of rows may stand left of the labels
+        let at = lines[i].fold(n) { a, r => std.num.min(a, r.from) }
+        if at > 1 || lines[i].len() != n - at || (lines[i].any { r => r.from == at && starts_lowercase(text_of_words(words, r.words)) }) { break }
+        let texts = lines[i].filter { r => r.from > at }.map { r => text_of_words(words, r.words) }
+        let sizes = texts.filter { t => is_size(t) }
+        if sizes.len() * 3 >= texts.len() * 2 && !(texts.all { t => is_year_cell(t) }) {
+            count += 1
+            out = i + 1
+            if sizes.len() > 1 && (sizes.all { t => ends_as_size(t) }) { has_units = true }
+        } else if count > 1 && (texts.all { t => is_alpha_dominant(t) }) { out = i + 1 } else { break }
+    }
+    if count > 1 || (count == 1 && has_units) { out } else { 0 }
+}
+
+/// Whether text is one word that starts with a digit, such as "4K".
+priv fn is_size(text: str) -> bool {
+    let cs = to_chars(text)
+    !cs.is_empty() && is_ascii_digit(cs[0]) && !(cs.any { c => is_whitespace(c) })
+}
+
+priv fn ends_as_size(text: str) -> bool { is_size(text) && (text.ends_with("K") || text.ends_with("M") || text.ends_with("B") || text.ends_with("T")) }
+
+/// The row that a line of names makes, each in its column.
+priv fn row_of_runs(words: Vec<PageWord>, line: Vec<NameRun>, n: u64) -> Vec<Cell> {
+    let out = Vec.from_fn(n) { _ => Cell {} }
+    for r in line { out[r.from] = cell_of_words(words, r.words) }
+    out
+}
+
+/// Whether the lines are rows of a table and no names: a column has the same text in two that follow each other.
+priv fn has_same_rows(words: Vec<PageWord>, lines: Vec<Vec<NameRun>>) -> bool {
+    (Vec.from_fn(lines.len()) { i => i }).any { i => i > 0 && lines[i].any { r => lines[i - 1].any { o => o.from == r.from && o.to == r.to && text_of_words(words, o.words) == text_of_words(words, r.words) } } }
+}
+
+/// Whether the lowest line stands apart below a whole line of names, over less than half of the columns: it is a row of the table.
+priv fn starts_below_names(lines: Vec<Vec<NameRun>>, n: u64, words: Vec<PageWord>, high: f32) -> bool {
+    if lines.len() < 2 || lines[1].len() + 1 < n || lines[0].len() * 2 >= n { return false }
+    // the name of the labels may be longer than the others
+    if (lines[0].all { r => r.to == 0 }) { return false }
+    (lines[1].all { r => r.from == r.to }) && (lines[0].all { r => r.from == r.to && !is_unit_text(text_of_words(words, r.words)) && (lines[1].all { a => a.from != r.from || r.box.top - a.box.bottom > 0.6 * high }) })
+}
+
+/// How many of the lines, from below, are no end of a text whose start stays above them.
+priv fn whole_texts(words: Vec<PageWord>, lines: Vec<Vec<u64>>, old: Set<u64>, owners: Map<u64, Vec<u64>>) -> u64 {
+    let count = lines.len()
+    let first: Map<u64, u64> = Map.new()
+    for i in 0..count { for w in lines[i] { if !old.contains(w) && words[w].item is .Some(t) && owners.get_view(t) is .Some(own) { for b in own { if !first.contains(b) { first.insert(b, i) } } } } }
+    // a line may stay out for another reason, and with it all above
+    while count > 0 {
+        let top = box_of_words(words, lines[count - 1]).top
+        let end = count
+        for w in words {
+            if w.bottom > top + 0.3 * (w.bottom - w.top) { continue }
+            let .Some(t) = w.item else { continue }
+            let .Some(own) = owners.get_view(t) else { continue }
+            for b in own { end = std.num.min(end, first.get_cloned(b) ?? count) }
+        }
+        if end == count { break }
+        count = end
+    }
+    count
+}
+
+/// Whether the new heading is worse than the old one: a name of several lines is in two rows without a group that asks for it, or
+/// two names became one and left a column without any.
+priv fn tears_names(words: Vec<PageWord>, old: Vec<(u64, Vec<u64>)>, cells: Vec<HeadingCell>) -> bool {
+    let has_groups = cells.any { c => c.from < c.to }
+    old.any { o =>
+        // numbers of columns and units may have a row of their own
+        let own = cells.filter { c => (c.from < c.to || !has_groups) && c.runs.any { r => r.words.any { w => o.1.contains(w) } } && is_cell_name(words, c) }
+        let is_torn = (Vec.from_fn(own.len()) { k => k }).any { k => own[..k].to_vec().any { c => c.from == own[k].from && c.to == own[k].to } }
+        is_torn || !(cells.any { c => c.from <= o.0 && c.to >= o.0 }) && cells.any { c => c.runs.any { r =>
+            r.words.any { w => o.1.contains(w) } && old.any { b => b.0 != o.0 && r.words.any { w => b.1.contains(w) } }
+        } }
+    }
+}
+
+/// The names over several columns of a heading: their words and their first and last column.
+priv fn old_spans(words: Vec<PageWord>, by_item: Map<u64, Vec<u64>>, rows: Vec<Vec<Cell>>) -> Vec<(Vec<u64>, u64, u64)> {
+    let out: Vec<(Vec<u64>, u64, u64)> = []
+    for row in rows {
+        for c in 0..row.len() {
+            if is_blank(row[c].text) || (c > 0 && row[c - 1].text == row[c].text && row[c - 1].text_item_indices == row[c].text_item_indices) { continue }
+            let end = c
+            while end + 1 < row.len() && row[end + 1].text == row[c].text && row[end + 1].text_item_indices == row[c].text_item_indices { end += 1 }
+            out.push((words_of_cell(words, by_item, row[c]), c, end))
+        }
+    }
+    out
+}
+
+/// Whether the new heading gives a name of the old one fewer columns, or parts the words of one that have only an ordinary space
+/// between them. One that has names over more columns in all than the old may part those over several. `lines` are those of the
+/// heading, and `n` the number of columns.
+priv fn cuts_names(words: Vec<PageWord>, lines: Vec<Vec<u64>>, cells: Vec<HeadingCell>, old: Vec<(Vec<u64>, u64, u64)>, n: u64, high: f32) -> bool {
+    let more = cells.fold(0u64) { a, c => a + c.to - c.from }
+    let before = old.fold(0u64) { a, o => a + o.2 - o.1 }
+    let place: Map<u64, u64> = Map.new()
+    for k in 0..cells.len() { for r in cells[k].runs { for w in r.words { place.insert(w, k) } } }
+    for o in old {
+        let own = o.0.filter { w => place.contains(w) }
+        if own.is_empty() { continue }
+        let from = own.fold(n) { a, w => std.num.min(a, cells[place.get_cloned(w) ?? 0].from) }
+        let to = own.fold(0u64) { a, w => std.num.max(a, cells[place.get_cloned(w) ?? 0].to) }
+        let is_whole = own.all { w => place.get_cloned(w) == place.get_cloned(own[0]) }
+        if more < before && o.2 > o.1 && is_whole && !is_said_twice(words, o.0) && is_cell_text(words, own) && from >= o.1 && to <= o.2 && to - from < o.2 - o.1 { return true }
+    }
+    // names that stand close, one for each column, may have been one before
+    for l in lines {
+        let runs = cells.count { c => c.runs.any { r => r.words.any { w => l.contains(w) } } }
+        if runs + 1 >= n { continue }
+        for run in close_runs(words, l, 1.4 * high) {
+            for k in 1..run.len() {
+                let (Some(a), Some(b)) = (place.get_cloned(run[k - 1]), place.get_cloned(run[k])) else { continue }
+                if cells[a].to >= cells[b].from || is_unit_text(text_of_words(words, [run[k - 1]])) || words[run[k - 1]].text == words[run[k]].text { continue }
+                if (old.any { o => (more <= before || o.1 == o.2) && o.0.contains(run[k - 1]) && o.0.contains(run[k]) }) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a text is a word said twice, such as "COLL COLL": the names of two columns in one cell.
+priv fn is_said_twice(words: Vec<PageWord>, own: Vec<u64>) -> bool {
+    own.len() > 1 && own.all { w => words[w].text == words[own[0]].text }
+}
+
+/// Whether words are a name and no unit.
+priv fn is_cell_text(words: Vec<PageWord>, own: Vec<u64>) -> bool {
+    let text = text_of_words(words, own)
+    !is_unit_text(text) && is_alpha_dominant(text)
+}
+
+priv fn is_cell_name(words: Vec<PageWord>, c: HeadingCell) -> bool {
+    c.runs.any { r =>
+        let text = text_of_words(words, r.words)
+        !is_unit_text(text) && is_alpha_dominant(text) && to_chars(text).len() > 1
+    }
+}
+
+/// The words of each cell above the numbers, with its column. `.None` if they don't make up the text of these rows, as some
+/// would be lost.
+priv fn old_heading(words: Vec<PageWord>, by_item: Map<u64, Vec<u64>>, rows: Vec<Vec<Cell>>) -> Option<Vec<(u64, Vec<u64>)>> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    let seen: Set<u64> = Set.new()
+    let (want, got) = (0u64, 0u64)
+    for row in rows {
+        for c in 0..row.len() {
+            if is_blank(row[c].text) || (c > 0 && row[c - 1].text == row[c].text) { continue }
+            want += without_marks(row[c].text).len()
+            // words that go on over the next column too are in both
+            let whole = words_of_cell(words, by_item, row[c])
+            for w in whole { got += without_marks(words[w].text).len() }
+            let own = whole.filter { w => seen.insert(w) }
+            out.push((c, own))
+        }
+    }
+    if got < want { .None } else { .Some(out) }
+}
+
+/// The lines above the numbers that may be of the heading, from below, and the title of the first part of the table between them and
+/// the numbers.
+priv fn lines_over(words: Vec<PageWord>, p: HeadingPlace, old: Set<u64>, table: u64, blocks: Vec<PositionedBlock>, owners: Map<u64, Vec<u64>>, tables: Vec<(u64, Rect)>) -> (Vec<Vec<u64>>, Vec<u64>) {
+    let (left, right) = (p.cols[0].0, p.cols[p.cols.len() - 1].1)
+    let near = words_of_rows(words).filter { w => words[w].bottom <= p.top + 0.3 * p.high && words[w].top >= p.highest }
+    let out: Vec<Vec<u64>> = []
+    let title: Vec<u64> = []
+    let next = p.top
+    for line in heading_lines(words, near) {
+        let l: Vec<u64> = []
+        let is_torn = false
+        for run in close_runs(words, line, p.high) {
+            // text beside the table that starts behind it
+            if words[run[0]].x > right && words[run[run.len() - 1]].right > right + p.high { continue }
+            // a name in the middle over the last column may be much wider than its numbers
+            let (from, end) = (words[run[0]].x, words[run[run.len() - 1]].right)
+            let last = p.cols[p.cols.len() - 1]
+            if from > p.cols[p.cols.len() - 2].1 && ((from + end - last.0 - last.1) / 2.0).abs() < 0.5 * p.high {
+                l.append_copy(run)
+                continue
+            }
+            let inside = run.filter { w => words[w].right > left - p.high && words[w].x < right + p.high }
+            if !inside.is_empty() && inside.len() < run.len() { is_torn = true }
+            l.append_move(inside)
+        }
+        if l.is_empty() { continue }
+        if is_torn { break }
+        let b = box_of_words(words, l)
+        let is_label = b.right < p.cols[1].0 && b.left < p.cols[0].0 + 2.0 * p.high
+        let is_label_title = is_label && text_of_words(words, l).ends_with(":")
+        if out.is_empty() && title.is_empty() && next - b.bottom <= 1.9 * p.high && l.all({ w => old.contains(w) }) && is_part_title(words, l, p, old.items_view().to_vec()) || is_label_title && out.is_empty() && title.is_empty() && next - b.bottom <= 0.8 * p.high && texts_of_line(words, l, old, owners, blocks).is_some() {
+            title = l
+            next = b.top
+            continue
+        }
+        // such a title may have several lines
+        if is_label && out.is_empty() && !title.is_empty() && text_of_words(words, title).ends_with(":") && next - b.bottom <= 0.45 * p.high && texts_of_line(words, l, old, owners, blocks).is_some() {
+            l.append_copy(title)
+            title = l
+            next = b.top
+            continue
+        }
+        if out.len() >= MOST_HEADING_LINES || l.len() > MOST_HEADING_WORDS || next - b.bottom > 1.9 * p.high || ends_heading(words, l, p) { break }
+        // the text of another table stays there
+        if (l.any { w => !old.contains(w) && tables.any { t => t.0 != table && contains_word(t.1, words[w]) } }) { break }
+        if texts_of_line(words, l, old, owners, blocks).is_none() { break }
+        // only names of columns stand above a title in the middle
+        if out.is_empty() && !title.is_empty() && !text_of_words(words, title).ends_with(":") && close_runs(words, l, p.high).len() < 2 { break }
+        next = b.top
+        out.push(l.clone())
+    }
+    (out, title)
+}
+
+priv fn contains_word(b: Rect, w: PageWord) -> bool {
+    let (x, y) = ((w.x + w.right) / 2.0, (w.top + w.bottom) / 2.0)
+    x > b.x && x < b.x + b.width && y > b.y && y < b.y + b.height
+}
+
+/// What a line has of the blocks of text, for each such block. `.None` if it can't be taken out of one.
+priv fn texts_of_line(words: Vec<PageWord>, line: Vec<u64>, old: Set<u64>, owners: Map<u64, Vec<u64>>, blocks: Vec<PositionedBlock>) -> Option<Vec<(u64, str)>> {
+    let own: Map<u64, str> = Map.new()
+    for w in line {
+        if old.contains(w) { continue }
+        let .Some(i) = words[w].item else { continue }
+        // names of columns at the top of a page may have been taken for a running header, and are in no block then
+        let .Some(bs) = owners.get_view(i) else { continue }
+        if bs.len() > 1 { return .None }
+        let text = own.remove(bs[0]) ?? ""
+        text.push(words[w].text)
+        own.insert(bs[0], text)
+    }
+    let out: Vec<(u64, str)> = []
+    for b in own.keys() {
+        let text = own.get_cloned(b) ?? ""
+        if block_without(blocks[b].block, text).is_none() { return .None }
+        out.push((b, text))
+    }
+    .Some(out)
+}

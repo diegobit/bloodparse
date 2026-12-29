@@ -1,0 +1,512 @@
+/// Tests of our own, for headings that are read after all tables were found. Characters are 5 points wide here.
+namespace bloodparse;
+
+/// The blocks of a page with these lines: the rows of a table as "a | b", any other as its text.
+priv fn read_page(lines: [ProjectedLine], graphics: Vec<GraphicPrimitive>) -> Vec<Vec<str>> {
+    let page = page_of(lines.to_vec())
+    page.graphics = graphics.clone()
+    (page_blocks(page, BlockOptions {}) ?? []).map { b =>
+        match b.block {
+            .Table { header, rows } => table_rows(header.clone(), rows.clone()).map { row => std.text.join(row_of_texts(row), " | ") }
+            .Heading { text, .. } | .Paragraph { text, .. } => [text.clone()].to_vec()
+            .GridFallback { lines: own } => own.clone()
+            _ => []
+        }
+    }
+}
+
+/// Two rows of four numbers, and below them one more.
+priv fn four_columns(y: f32) -> Vec<ProjectedLine> {
+    [
+        pieces_line(y, [("Revenue", 72.0), ("1,234", 185.0), ("1,100", 265.0), ("3,456", 385.0), ("3,210", 465.0)])
+        pieces_line(y + 14.0, [("Costs", 72.0), ("800", 195.0), ("700", 275.0), ("2,100", 385.0), ("2,000", 465.0)])
+        pieces_line(y + 28.0, [("Profit", 72.0), ("434", 195.0), ("400", 275.0), ("1,356", 385.0), ("1,210", 465.0)])
+    ].to_vec()
+}
+
+test "a name over several columns stands above them, also when it has two lines" {
+    let lines = [
+        pieces_line(74.0, [("Three months ended", 192.0), ("Nine months ended", 392.0)])
+        pieces_line(86.0, [("30 September", 207.0), ("30 September", 407.0)])
+        pieces_line(100.0, [("2024", 190.0), ("2023", 270.0), ("2024", 390.0), ("2023", 470.0)])
+    ].to_vec()
+    lines.append_move(four_columns(114.0))
+    let table = read_page(lines, [])[0]
+    assert table[0] == " | Three months ended 30 September | Three months ended 30 September | Nine months ended 30 September | Nine months ended 30 September"
+    assert table[1] == " | 2024 | 2023 | 2024 | 2023"
+    assert table.len() == 5
+}
+
+test "a name above the middle one of three named columns is over all three" {
+    let lines = [
+        pieces_line(80.0, [("2023", 270.0)])
+        pieces_line(100.0, [("Before", 185.0), ("Tax", 272.0), ("After", 350.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 187.0), ("1,250", 267.0), ("1,260", 350.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 187.0), ("4,150", 267.0), ("4,160", 350.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 187.0), ("8,450", 267.0), ("8,460", 350.0)])
+    ]
+    let table = read_page(lines, [])[0]
+    assert table[..2].to_vec() == [" | 2023 | 2023 | 2023", " | Before | Tax | After"]
+}
+
+test "a drawn line tells the columns of a group" {
+    let lines = [
+        pieces_line(86.0, [("Paid in cash", 170.0)])
+        pieces_line(100.0, [("Rent", 187.0), ("Food", 267.0), ("Other", 350.0)])
+        pieces_line(114.0, [("May", 72.0), ("1,200", 187.0), ("1,250", 267.0), ("1,260", 350.0)])
+        pieces_line(128.0, [("June", 72.0), ("3,100", 187.0), ("4,150", 267.0), ("4,160", 350.0)])
+        pieces_line(142.0, [("July", 72.0), ("8,200", 187.0), ("8,450", 267.0), ("8,460", 350.0)])
+    ]
+    let line: GraphicPrimitive = .Stroke { x1: 180.0, y1: 98.0, x2: 295.0, y2: 98.0, color: .Some("ff000000"), width: 0.5 }
+    let table = read_page(lines, [line])[0]
+    assert table[..2].to_vec() == [" | Paid in cash | Paid in cash | ", " | Rent | Food | Other"]
+}
+
+test "a line of units keeps a row of its own" {
+    let lines = [
+        pieces_line(76.0, [("Paid", 187.0), ("Due", 270.0)])
+        pieces_line(88.0, [("$$m", 192.0), ("$$m", 272.0)])
+        pieces_line(102.0, [("Rent", 72.0), ("1,200", 187.0), ("1,250", 267.0)])
+        pieces_line(116.0, [("Repairs", 72.0), ("3,100", 187.0), ("4,150", 267.0)])
+        pieces_line(130.0, [("Heating", 72.0), ("8,200", 187.0), ("8,450", 267.0)])
+    ]
+    assert read_page(lines, [])[0][..2].to_vec() == [" | Paid | Due", " | $$m | $$m"]
+    for text in ["(in millions)", "€'000", "%", "$$m", "US$", "£ million", "thousands"] { assert is_unit_text(text) }
+    for text in ["Total", "2024", "months", "May"] { assert !is_unit_text(text) }
+}
+
+test "words go from a text into the heading below it, and none is lost" {
+    assert text_without("Some words **Paid** Due", "PaidDue") == .Some("Some words")
+    assert text_without("Paid Due", "Paid Due") == .Some("")
+    assert text_without("Due Paid Due", "Due") == .Some("Due Paid")
+    // half a word, and marks that would stay open
+    assert text_without("Repaid Due", "paid").is_none()
+    assert text_without("**Paid Due**", "Due").is_none()
+    assert text_without("Paid", "").is_none()
+}
+
+test "a title and a text that runs past the table are no heading" {
+    let rows = [
+        pieces_line(100.0, [("Paid", 200.0), ("Due", 300.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 197.0), ("4,150", 297.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 197.0), ("8,450", 297.0)])
+    ].to_vec()
+    for title in [("Schedule 1.1 Costs", 180.0f32), ("Amounts of the chart that follows here", 200.0f32)] {
+        let lines = [pieces_line(86.0, [(title.0.clone(), title.1)])].to_vec()
+        lines.append_cloned(rows)
+        let blocks = read_page(lines, [])
+        assert blocks[blocks.len() - 1][0] == " | Paid | Due"
+        assert blocks[0][0].contains(title.0)
+    }
+}
+
+test "the parts of a list of contents are no heading" {
+    let lines = [
+        pieces_line(100.0, [("ARTICLE V", 72.0), ("SERVICES", 150.0)])
+        pieces_line(114.0, [("Section 5.1", 72.0), ("Engagement", 150.0), ("7", 400.0)])
+        pieces_line(128.0, [("Section 5.2", 72.0), ("Duties", 150.0), ("9", 400.0)])
+        pieces_line(142.0, [("Section 5.3", 72.0), ("Fees", 150.0), ("11", 395.0)])
+    ]
+    let cells = [["Section 5.1", "Engagement", "7"], ["Section 5.2", "Duties", "9"], ["Section 5.3", "Fees", "11"]]
+    let rows: Vec<Vec<Cell>> = []
+    for r in 0..3 {
+        let own = cells_row(cells[r])
+        for c in 0..3 { own[c].text_item_indices = [(r + 1) * 14 * 10 + 1000 + c] }
+        rows.push(own)
+    }
+    let table = PositionedBlock { block: .Table { header: .Some(rows[0].clone()), rows: rows[1..].to_vec() }, bbox: .Some(Rect { x: 72.0, y: 114.0, width: 340.0, height: 40.0 }) }
+    let kept = with_headings([table], page_of(lines.to_vec()))
+    assert kept[0].block is .Table { header: .Some(h), .. } && row_of_texts(h) == ["Section 5.1", "Engagement", "7"]
+}
+
+test "a heading that asks for too much work stays as it was" {
+    let words = page_words([pieces_line(100.0, [("Paid", 200.0), ("Due", 300.0)])].to_vec(), 612.0)
+    let place = HeadingPlace { cols: [(72.0, 100.0), (200.0, 220.0), (300.0, 315.0)], high: 10.0, top: 114.0, highest: 0.0, across: [], down: [] }
+    let page = HeadingPage { words, across: [], down: [], looks: 0 }
+    assert heading_runs(mut page, place, [[0, 1]], Set.new()).len() == 1
+    page.looks = MOST_HEADING_LOOKS
+    assert heading_runs(mut page, place, [[0, 1]], Set.new()).is_empty()
+}
+
+/// The columns of labels and two of numbers, right below a line at 100.
+priv fn number_place() -> HeadingPlace {
+    HeadingPlace { cols: [(72.0, 100.0), (180.0, 220.0), (300.0, 315.0)], high: 10.0, top: 114.0, highest: 0.0, across: [], down: [] }
+}
+
+test "what is left of a typed rule is in no heading" {
+    let words = page_words([pieces_line(98.0, [("-", 66.0), ("---------", 180.0)]), pieces_line(100.0, [("Item", 72.0), ("Paid", 187.0), ("Due", 300.0)])].to_vec(), 612.0)
+    let (lines, _) = lines_over(words, number_place(), Set.new(), 0, [], Map.new(), [])
+    assert lines.map { l => text_of_words(words, l) } == ["Item Paid Due"]
+}
+
+test "the end of a text above a table is no heading" {
+    let rows = [
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 197.0), ("4,150", 297.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 197.0), ("8,450", 297.0)])
+    ].to_vec()
+    for end in ["to the tenant", "Paid to the tenant under this Agreement."] {
+        let lines = [
+            pieces_line(76.0, [("Any failure to send a copy of a notice in time is", 190.0)])
+            pieces_line(88.0, [("no breach of the lease and has no effect on what is", 190.0)])
+            pieces_line(100.0, [(end.clone(), 190.0)])
+        ].to_vec()
+        lines.append_cloned(rows)
+        let blocks = read_page(lines, [])
+        assert blocks[blocks.len() - 1][0] == "Rent | 1,200 | 1,250"
+        assert blocks[0][0].ends_with(end)
+    }
+}
+
+/// Runs of one word each: its place, its first and last column.
+priv fn name_cell(words: Vec<u64>, from: u64, to: u64) -> HeadingCell {
+    HeadingCell { from, to, lines: [0], runs: words.map { w => NameRun { from, to, words: [w], box: RectF { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 } } } }
+}
+
+test "a name of several lines isn't torn, and none leaves its column" {
+    let words = page_words([pieces_line(100.0, [("Country", 100.0), ("Authority", 200.0), ("Title", 300.0), ("2024", 400.0)])].to_vec(), 612.0)
+    // in one cell before, and in two rows now
+    assert tears_names(words, [(1, [0, 1])], [name_cell([0], 1, 1), name_cell([1], 1, 1)])
+    assert tears_names(words, [(1, [0, 1])], [name_cell([0], 0, 2), name_cell([1], 0, 2)])
+    assert !tears_names(words, [(1, [0, 1])], [name_cell([0, 1], 1, 1)])
+    // groups ask for rows, and years, units and numbers of columns may have one
+    assert !tears_names(words, [(1, [0, 1])], [name_cell([0], 1, 1), name_cell([1], 1, 1), name_cell([2], 2, 3)])
+    assert !tears_names(words, [(1, [0, 3])], [name_cell([0], 1, 1), name_cell([3], 1, 1)])
+    // two names that become one
+    let one = HeadingCell { from: 1, to: 1, lines: [0], runs: [NameRun { from: 1, to: 1, words: [0, 1], box: RectF { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 } }] }
+    assert tears_names(words, [(0, [0]), (1, [1])], [one])
+}
+
+test "rows of a table are no heading" {
+    let words = page_words([pieces_line(86.0, [("Kronos", 72.0), ("Support", 180.0)]), pieces_line(100.0, [("Kronos", 72.0), ("Daily work", 180.0)])].to_vec(), 612.0)
+    let page = HeadingPage { words: words.clone(), across: [], down: [], looks: 0 }
+    let all = heading_lines(words, Vec.from_fn(words.len()) { w => w })
+    let runs = heading_runs(mut page, number_place(), all, Set.new())
+    assert runs.len() == 2 && has_same_rows(words, runs)
+    assert !has_same_rows(words, runs[..1].to_vec())
+}
+
+test "a title of several words leaves the heading, and the year below it stays" {
+    let lines = [
+        pieces_line(86.0, [("Sample One-Month Warranty Claim Example Calculation", 72.0)])
+        pieces_line(100.0, [("2014", 300.0)])
+        pieces_line(114.0, [("Number of active systems", 72.0), ("150", 305.0)])
+        pieces_line(128.0, [("Nameplate capacity", 72.0), ("200", 305.0)])
+        pieces_line(142.0, [("Hours in the year", 72.0), ("8,760", 295.0)])
+    ]
+    assert read_page(lines, []) == [["Sample One-Month Warranty Claim Example Calculation"], [" | 2014", "Number of active systems | 150", "Nameplate capacity | 200", "Hours in the year | 8,760"]]
+}
+
+test "a cell of several numbers is no name" {
+    assert first_body_row([cells_row(["x y", ""]), cells_row(["¥10 000", "1,200 678 2024 5%"]), cells_row(["2024(1)", "(5.2)"])]) == 1
+    assert first_body_row([cells_row(["", "2024"]), cells_row(["Rent", "(5.2)"])]) == 1
+}
+
+test "a name over the labels is over no other column, and a line of units above the whole table is no name" {
+    let rows = [
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 187.0), ("1,250", 267.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 187.0), ("4,150", 267.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 187.0), ("8,450", 267.0)])
+    ].to_vec()
+    let lines = [
+        pieces_line(88.0, [("(in", 72.0), ("thousands of euros and shares)", 100.0)])
+        pieces_line(100.0, [("Item", 72.0), ("Paid", 187.0), ("Due", 267.0)])
+    ].to_vec()
+    lines.append_cloned(rows)
+    let blocks = read_page(lines, [])
+    assert blocks[blocks.len() - 1][0] == "Item | Paid | Due"
+    let place = number_place()
+    place.cols[1] = (110.0, 130.0)
+    let page = HeadingPage { words: page_words([pieces_line(100.0, [("Country-or-place", 72.0), ("Due", 300.0)])].to_vec(), 612.0), across: [], down: [], looks: 0 }
+    for r in heading_runs(mut page, place, [Vec.from_fn(page.words.len()) { w => w }], Set.new())[0] { assert r.from > 0 || r.to == 0 }
+}
+
+test "several numbers in a cell are values, and two years are a name" {
+    for text in ["1,200", ".34 (.22)", "1,200 678 2024"] { assert is_value_cell(text) }
+    for text in ["2024 2023", "Paid", "Paid 12", ""] { assert !is_value_cell(text) }
+    assert is_year_cell("2024") && is_year_cell("$$ 2024") && !is_year_cell("2024 2023") && !is_year_cell("1,200")
+}
+
+test "a row with one text above any column is the title of the rows below it" {
+    assert is_title_row(cells_row(["", "Weekly rates", "", ""])) && is_title_row(cells_row(["", "Weekly", "rates", ""]))
+    for row in [["Rent", "", "", ""], ["", "Weekly", "", "rates"], ["", "1,200", "", ""], ["", "", "", ""]] { assert !is_title_row(cells_row(row)) }
+    assert !is_title_row(cells_row(["", "20,000 barrels", "", ""])) && is_title_row(cells_row(["", "20B+ models", "", ""]))
+}
+
+test "the title of the first part is a row below the heading" {
+    let lines = [
+        pieces_line(86.0, [("Item", 72.0), ("Paid", 187.0), ("Due", 270.0), ("Left", 350.0)])
+        pieces_line(100.0, [("In the town", 194.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 187.0), ("1,250", 267.0), ("1,260", 350.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 187.0), ("4,150", 267.0), ("4,160", 350.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 187.0), ("8,450", 267.0), ("8,460", 350.0)])
+    ]
+    let texts = [["Item", "Paid", "Due", "Left"], ["", "In the town", "", ""], ["Rent", "1,200", "1,250", "1,260"], ["Repairs", "3,100", "4,150", "4,160"], ["Heating", "8,200", "8,450", "8,460"]]
+    let rows: Vec<Vec<Cell>> = []
+    for r in 0..5 {
+        let own = cells_row(texts[r])
+        for c in 0..4 {
+            if is_blank(own[c].text) { continue }
+            own[c].text_item_indices = [(86 + 14 * r) * 10 + if r == 1 { 0 } else { c }]
+            own[c].bbox = .Some(Rect { x: [72.0f32, 180.0, 262.0, 345.0][c], y: 86.0 + 14.0 * r.to_f32(), width: 75.0, height: 10.0 })
+        }
+        rows.push(own)
+    }
+    let table = PositionedBlock { block: .Table { header: .Some(rows[0].clone()), rows: rows[1..].to_vec() }, bbox: .Some(Rect { x: 72.0, y: 86.0, width: 303.0, height: 66.0 }) }
+    let found = cells_of_table(with_headings([table], page_of(lines.to_vec())))
+    assert found[..3].to_vec() == [["Item", "Paid", "Due", "Left"], ["In the town", "", "", ""], ["Rent", "1,200", "1,250", "1,260"]]
+}
+
+test "a title of the labels with a colon is a row below the heading" {
+    let lines = [
+        pieces_line(86.0, [("2024", 190.0), ("2023", 270.0)])
+        pieces_line(100.0, [("Costs of the house:", 72.0)])
+        pieces_line(112.0, [("Rent", 72.0), ("1,200", 187.0), ("1,250", 267.0)])
+        pieces_line(126.0, [("Repairs", 72.0), ("3,100", 187.0), ("4,150", 267.0)])
+        pieces_line(140.0, [("Heating", 72.0), ("8,200", 187.0), ("8,450", 267.0)])
+    ]
+    assert read_page(lines, [])[0][..3].to_vec() == [" | 2024 | 2023", "Costs of the house: |  | ", "Rent | 1,200 | 1,250"]
+}
+
+/// Columns of labels and of numbers around each of `mids`.
+priv fn columns_at(mids: [f32]) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = [(72.0, 120.0)]
+    for m in mids { out.push((m - 10.0, m + 10.0)) }
+    out
+}
+
+priv fn words_line(pieces: [(str, f32)]) -> Vec<PageWord> { page_words([pieces_line(100.0, pieces)].to_vec(), 612.0) }
+
+/// The first and last column of each run.
+priv fn spans_of(runs: Vec<NameRun>) -> Vec<(u64, u64)> { runs.map { r => (r.from, r.to) } }
+
+test "the unit of all numbers stands over all of them" {
+    let cols = columns_at([200.0, 300.0, 400.0])
+    let words = words_line([("(in thousands)", 265.0)])
+    let run = NameRun { from: 2, to: 2, words: [0, 1], box: box_of_words(words, [0, 1]) }
+    assert is_unit_of_all(words, [run], cols, 10.0)
+    let other = words_line([("Paid in cash", 265.0)])
+    assert !is_unit_of_all(other, [NameRun { from: 2, to: 2, words: [0, 1, 2], box: box_of_words(other, [0, 1, 2]) }], cols, 10.0)
+}
+
+test "as many names as columns are one for each, though some stand between two" {
+    let cols = columns_at([200.0, 300.0, 400.0])
+    let words = words_line([("Paid", 215.0), ("Due", 320.0), ("Left", 390.0)])
+    assert names_each(words, [0, 1, 2], cols, 10.0) is .Some(runs) && spans_of(runs) == [(1, 1), (2, 2), (3, 3)]
+    let far = words_line([("Paid", 295.0), ("Due", 330.0), ("Left", 390.0)])
+    assert names_each(far, [0, 1, 2], cols, 10.0).is_none()
+    assert names_each(words, [0, 1], cols, 10.0).is_none()
+}
+
+test "names without a wide space between them are one for each column when right in the middle" {
+    let cols = columns_at([200.0, 230.0, 260.0])
+    let words = words_line([("Paids", 187.5), ("Bills", 217.5), ("Other", 247.5)])
+    assert close_runs(words, [0, 1, 2], 10.0).len() == 1
+    assert words_each(words, [0, 1, 2], cols) is .Some(runs) && spans_of(runs) == [(1, 1), (2, 2), (3, 3)]
+    let off = words_line([("Paids", 183.0), ("Bills", 213.0), ("Other", 243.0)])
+    assert words_each(off, [0, 1, 2], cols).is_none()
+}
+
+priv fn word_named(words: Vec<PageWord>, text: str, x: f32) -> u64 { words.find_index({ w => w.text == text && w.x == x }) ?? 0 }
+
+priv fn name_run_of(words: Vec<PageWord>, w: u64, c: u64) -> NameRun { NameRun { from: c, to: c, words: [w], box: box_of_words(words, [w]) } }
+
+test "names above others that repeat are each over their group" {
+    let cols = columns_at([200.0, 250.0, 300.0, 350.0])
+    let words = page_words([pieces_line(100.0, [("2024", 190.0), ("2023", 240.0), ("2024", 290.0), ("2023", 340.0)]), pieces_line(86.0, [("Spring", 185.0), ("Autumn", 335.0)])].to_vec(), 612.0)
+    let under: Vec<NameRun> = []
+    for c in 1..5 {
+        let w = word_named(words, if c % 2 == 1 { "2024" } else { "2023" }, 140.0 + 50.0 * c.to_f32())
+        under.push(name_run_of(words, w, c))
+    }
+    let (a, b) = (word_named(words, "Spring", 185.0), word_named(words, "Autumn", 335.0))
+    let runs: Vec<NameRun> = [name_run_of(words, a, 1), name_run_of(words, b, 4)]
+    assert repeated_groups(words, runs, under, cols, 10.0) is .Some(groups) && spans_of(groups) == [(1, 2), (3, 4)]
+    // the same name twice is the start of names below it
+    assert repeated_groups(words, [runs[0].clone(), NameRun { words: [a], ..runs[1].clone() }], under, cols, 10.0).is_none()
+}
+
+test "names in the middle of groups side by side are over all their columns" {
+    let cols = columns_at([200.0, 250.0, 300.0, 350.0, 400.0, 450.0])
+    let words = words_line([("Before", 235.0), ("Later", 387.5)])
+    let runs: Vec<NameRun> = [name_run_of(words, 0, 2), name_run_of(words, 1, 5)]
+    assert spans_of(spread_groups(runs, cols, Vec.filled(7, true), 10.0)) == [(1, 3), (4, 6)]
+    // not over columns without names
+    assert spans_of(spread_groups(runs, cols, Vec.filled(7, false), 10.0)) == [(2, 2), (5, 5)]
+}
+
+test "a column with nothing in it and no name of its own leaves" {
+    let rows = [cells_row(["", "Spring", "Spring", "Spring"]), cells_row(["", "Paid", "", "Due"]), cells_row(["Rent", "12", "", "14"])].to_vec()
+    assert without_unnamed_gaps(rows, 2).map { r => row_of_texts(r) } == [["", "Spring", "Spring"], ["", "Paid", "Due"], ["Rent", "12", "14"]]
+    rows[1][2] = Cell.of("Left")
+    assert without_unnamed_gaps(rows, 2)[0].len() == 4
+}
+
+test "parts of a contract start with a number or a single capital letter" {
+    for text in ["Exhibit A", "Annex 2", "Attachment B-1", "SCHEDULE 1.1 Costs"] { assert starts_as_schedule(text) }
+    for text in ["Exhibit list", "Schedule a", "Annex", "Annual 2"] { assert !starts_as_schedule(text) }
+}
+
+test "the name of the labels may stand between two lines of names" {
+    assert first_body_row([cells_row(["", "Paid", "Due"]), cells_row(["Item", "", ""]), cells_row(["", "in May", "in June"]), cells_row(["Rent", "12", "14"])]) == 3
+}
+
+test "a short line right below a whole line of names is a row of the table" {
+    let words = page_words([pieces_line(80.0, [("Paid", 190.0), ("Due", 290.0), ("Left", 390.0)]), pieces_line(100.0, [("Weekly", 185.0)])].to_vec(), 612.0)
+    let top = [name_run_of(words, 0, 1), name_run_of(words, 1, 2), name_run_of(words, 2, 3)].to_vec()
+    assert starts_below_names([[name_run_of(words, 3, 1)].to_vec(), top.clone()].to_vec(), 4, words, 10.0)
+    assert !starts_below_names([top.clone(), top.clone()].to_vec(), 4, words, 10.0) && !starts_below_names([top].to_vec(), 4, words, 10.0)
+}
+
+test "running text behind the number of its line is no heading" {
+    let place = number_place()
+    let words = page_words([pieces_line(100.0, [("12", 60.0), ("the boats left the lake and went on past the mill", 90.0)])].to_vec(), 612.0)
+    assert ends_heading(words, Vec.from_fn(words.len()) { w => w }, place)
+}
+
+test "a number with the mark of a note is a value" {
+    assert without_note_marks("0.296‡") == "0.296" && without_note_marks("12*") == "12" && without_note_marks("*") == "*"
+    for text in ["0.296‡", "1,200†", ".34* .22*"] { assert is_value_cell(text) }
+    assert !is_value_cell("Paid*")
+}
+
+test "text beside the table is in no heading, and a wide name over the last column is" {
+    let place = number_place()
+    let words = page_words([pieces_line(100.0, [("Paid", 187.0), ("Due in the spring", 265.0)])].to_vec(), 612.0)
+    let (lines, _) = lines_over(words, place, Set.new(), 0, [], Map.new(), [])
+    assert lines.map { l => text_of_words(words, l) } == ["Paid Due in the spring"]
+    let beside = page_words([pieces_line(100.0, [("Paid", 187.0), ("Due", 300.0), ("The mill stood here", 340.0)])].to_vec(), 612.0)
+    let (own, _) = lines_over(beside, place, Set.new(), 0, [], Map.new(), [])
+    assert own.map { l => text_of_words(beside, l) } == ["Paid Due"]
+}
+
+test "marks for what was left out keep their columns" {
+    let rows = [cells_row(["", "[*]", "[*]", "[*]"]), cells_row(["Rent", "12", "", "14"])].to_vec()
+    assert without_unnamed_gaps(rows, 1)[0].len() == 4
+}
+
+test "sizes below the names of the columns are rows" {
+    let words = page_words([
+        pieces_line(72.0, [("Model", 72.0), ("Small", 180.0), ("Large", 295.0)])
+        pieces_line(86.0, [("Weights", 72.0), ("7.1B", 185.0), ("6.9B", 298.0)])
+        pieces_line(100.0, [("Length", 72.0), ("4K", 190.0), ("8K", 300.0)])
+    ].to_vec(), 612.0)
+    let page = HeadingPage { words: words.clone(), across: [], down: [], looks: 0 }
+    let runs = heading_runs(mut page, number_place(), heading_lines(words, Vec.from_fn(words.len()) { w => w }), Set.new())
+    assert runs.len() == 3 && rows_of_sizes(words, runs, 3) == 2
+    assert row_of_texts(row_of_runs(words, runs[0], 3)) == ["Length", "4K", "8K"]
+    assert rows_of_sizes(words, runs[2..].to_vec(), 3) == 0
+    for text in ["4K", "6.9B", "1.2T"] { assert ends_as_size(text) }
+    for text in ["B", "4 K", "12", "Large"] { assert !ends_as_size(text) }
+}
+
+test "a name over the dots behind the labels is over the labels" {
+    let words = page_words([pieces_line(114.0, [("Rent", 72.0), ("..........", 95.0), ("1,200", 187.0)]), pieces_line(128.0, [("Food", 72.0), ("..........", 95.0), ("1,300", 187.0)])].to_vec(), 612.0)
+    let by_item: Map<u64, Vec<u64>> = Map.new()
+    for w in 0..words.len() { if words[w].item is .Some(i) { by_item.insert(i, [w]) } }
+    let rows: Vec<Vec<Cell>> = []
+    for r in 0u64..2 {
+        let own = cells_row([["Rent", "Food"][r].clone(), ["1,200", "1,300"][r].clone()])
+        for c in 0u64..2 {
+            own[c].text_item_indices = [(114 + 14 * r) * 10 + 2 * c]
+            own[c].bbox = .Some(Rect { x: [72.0f32, 187.0][c], y: 114.0 + 14.0 * r.to_f32(), width: 25.0, height: 10.0 })
+        }
+        rows.push(own)
+    }
+    let page = HeadingPage { words, across: [], down: [], looks: 0 }
+    let .Some(place) = heading_place(mut page, by_item, rows, 0) else { assert false; return }
+    assert place.cols[0].1 >= 144.0
+}
+
+/// A cell of a heading before it is read anew: its words, and its first and last column.
+priv fn old_cell(words: Vec<PageWord>, own: Vec<u64>, from: u64, to: u64) -> (Vec<u64>, u64, u64) {
+    assert !own.is_empty() && own.all { w => w < words.len() }
+    (own.clone(), from, to)
+}
+
+test "a new heading that gives a name fewer columns, or parts one, is not taken" {
+    let words = page_words([pieces_line(100.0, [("Paid by tenant", 180.0), ("Rent", 300.0), ("Rent", 340.0), ("Dogs", 400.0)])].to_vec(), 612.0)
+    assert words.map { w => w.text.clone() } == ["Paid", "by", "tenant", "Rent", "Rent", "Dogs"]
+    let line = [[0u64, 1, 2, 3, 4, 5]].to_vec().map { l => l.to_vec() }
+    let over_three = [old_cell(words, [0, 1, 2], 1, 3)].to_vec()
+    let one = HeadingCell { from: 1, to: 2, lines: [0], runs: [NameRun { from: 1, to: 2, words: [0, 1, 2], box: box_of_words(words, [0, 1, 2]) }] }
+    let whole = HeadingCell { from: 1, to: 3, ..one.clone() }
+    assert cuts_names(words, line, [one.clone()], over_three, 7, 10.0)
+    assert !cuts_names(words, line, [whole], over_three, 7, 10.0)
+    // it may if others are over more columns than before
+    assert !cuts_names(words, line, [one, name_cell([5], 4, 6)], over_three, 7, 10.0)
+    // a word said twice names two columns
+    assert !cuts_names(words, line, [name_cell([3], 1, 1)], [old_cell(words, [3, 4], 1, 2)], 7, 10.0)
+    // the words of one name in two columns
+    let parted = [name_cell([0], 1, 1), name_cell([1, 2], 2, 2)].to_vec()
+    assert cuts_names(words, line, parted, [old_cell(words, [0, 1, 2], 1, 1)], 7, 10.0)
+    assert !cuts_names(words, line, parted, [old_cell(words, [0], 1, 1), old_cell(words, [1, 2], 2, 2)], 7, 10.0)
+    let with_more = [name_cell([0], 1, 1), name_cell([1, 2], 2, 2), name_cell([5], 3, 6)].to_vec()
+    assert !cuts_names(words, line, with_more, [old_cell(words, [0, 1, 2], 1, 2)], 7, 10.0)
+    assert cuts_names(words, line, with_more, [old_cell(words, [0, 1, 2], 1, 1)], 7, 10.0)
+}
+
+test "a name over several columns is one span, and equal names side by side are two" {
+    let row = cells_row(["", "Rent", "Rent", "Rent"])
+    row[1].text_item_indices = [1]
+    row[2].text_item_indices = [1]
+    row[3].text_item_indices = [2]
+    let spans = old_spans([], Map.new(), [row])
+    assert spans.map { s => (s.1, s.2) } == [(1, 2), (3, 3)]
+}
+
+priv fn drawn_piece(from: f32, to: f32) -> Rule { Rule { at: 114.0, from, to } }
+
+test "names over a line drawn in pieces are each over the columns of theirs" {
+    let words = page_words([pieces_line(100.0, [("Item", 72.0), ("Paid here", 190.0), ("Due later", 390.0)])].to_vec(), 612.0)
+    let cols = [(72.0f32, 100.0f32), (170.0, 200.0), (240.0, 270.0), (370.0, 400.0), (440.0, 470.0)].to_vec()
+    let place = HeadingPlace { cols: cols.clone(), high: 10.0, top: 130.0, highest: 0.0, across: [drawn_piece(168.0, 272.0), drawn_piece(368.0, 472.0)], down: [] }
+    let line = Vec.from_fn(words.len()) { w => w }
+    let .Some(runs) = runs_over_pieces(words, line, cols, place, false) else { assert false; return }
+    assert spans_of(runs) == [(0, 0), (1, 2), (3, 4)]
+    // one line below all names tells nothing, and neither does one below a single column
+    assert runs_over_pieces(words, line, cols, HeadingPlace { across: [drawn_piece(168.0, 472.0)], ..place.clone() }, false) is .None
+    assert runs_over_pieces(words, line, cols, HeadingPlace { across: [drawn_piece(168.0, 272.0), drawn_piece(368.0, 402.0)], ..place.clone() }, false) is .None
+}
+
+test "names in the middle of as many columns each are over them" {
+    let words = page_words([pieces_line(100.0, [("Item", 72.0), ("Rent", 238.0), ("Dogs", 388.0)])].to_vec(), 612.0)
+    let line = Vec.from_fn(words.len()) { w => w }
+    let (a, b) = ((words[1].x + words[1].right) / 2.0, (words[2].x + words[2].right) / 2.0)
+    let cols = columns_at([a - 50.0, a, a + 50.0, b - 50.0, b, b + 50.0])
+    let .Some(runs) = even_groups(words, line, cols, 10.0) else { assert false; return }
+    assert spans_of(runs) == [(0, 0), (1, 3), (4, 6)]
+    assert even_groups(words, line, columns_at([a - 30.0, a + 10.0, a + 50.0, b - 50.0, b, b + 50.0]), 10.0) is .None
+}
+
+test "a size beside a number is a value, and sizes alone are names" {
+    assert first_body_row([cells_row(["Model", "Score", "Weights", "Time"]), cells_row(["Old", "70.6", "4.2M", "113ms"]), cells_row(["New", "72.0", "3.4M", "75ms"])]) == 1
+    assert first_body_row([cells_row(["Model", "Small", "Large"]), cells_row(["Weights", "7B", "70B"]), cells_row(["Score", "12.5", "14.1"])]) == 2
+}
+
+test "words that go on over the next column are in the text of both" {
+    let words = page_words([pieces_line(100.0, [("(millions)", 180.0), ("(billions)", 230.0)])].to_vec(), 612.0)
+    let by_item: Map<u64, Vec<u64>> = Map.new()
+    by_item.insert(1000, [0, 1])
+    let row = cells_row(["", "(millions) (billions)", "(billions) (millions)"])
+    for c in 1u64..3 {
+        row[c].text_item_indices = [1000]
+        row[c].bbox = .Some(Rect { x: 170.0, y: 98.0, width: 150.0, height: 16.0 })
+    }
+    let .Some(named) = old_heading(words, by_item, [row]) else { assert false; return }
+    assert named.map { o => o.1.len() } == [2, 0]
+}
+
+test "close names, one for each column, are no group" {
+    let words = page_words([pieces_line(100.0, [("Item", 72.0), ("Safety Average Highest", 238.0)])].to_vec(), 612.0)
+    assert words.len() == 4
+    let line = Vec.from_fn(words.len()) { w => w }
+    let mids = words.map { w => (w.x + w.right) / 2.0 }
+    let each = [(72.0f32, 120.0f32), (mids[1] - 5.0, mids[1] + 5.0), (mids[2] - 5.0, mids[2] + 5.0), (mids[3] - 5.0, mids[3] + 5.0)].to_vec()
+    assert even_groups(words, line, each, 10.0) is .None
+    // the same words in the middle of wider columns are one name
+    let far = columns_at([mids[2] - 80.0, mids[2], mids[2] + 80.0])
+    let .Some(runs) = even_groups(words, line, far, 10.0) else { assert false; return }
+    assert spans_of(runs) == [(0, 0), (1, 3)]
+}

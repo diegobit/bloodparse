@@ -38,7 +38,11 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Markdown and text of a Word, Excel or PowerPoint file come from the file itself, not from a PDF of it
 - Tables of numbers keep their rows and columns in Markdown more often, where LiteParse puts several rows in one cell or finds no
   table
+- In a table whose boxes are all drawn, each box is one cell in Markdown, also with several lines of text, and boxes over several
+  columns or rows are merged cells
+- In a table with a line after every row, the text between two lines is one row in Markdown, also with several lines of text
 - Tables of text without drawn lines, such as lists of people, terms or signatures side by side, are tables in Markdown more often
+- Names over several columns, and headings of several lines, are read whole more often in tables of numbers
 - Cells of tables keep their links in Markdown, and charts are written as text instead of as tables
 - Columns of text are read one after the other more often, where LiteParse mixes their sentences: beside figures, under titles, on
   drawn backgrounds and on slides. Signature blocks side by side come one signer after the other

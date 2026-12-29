@@ -1,0 +1,156 @@
+/// Tests of our own, for tables with a line across after every row. Characters are 5 points wide here.
+namespace bloodparse;
+
+/// The rows of each table that lines from 72 to 372 at `at` make of `lines`, as "a | b".
+priv fn banded_rows(lines: Vec<ProjectedLine>, at: [f32]) -> Vec<Vec<str>> { rows_between(lines, at.to_vec().map { y => rule(72.0, y, 372.0, y) }) }
+
+priv fn rows_between(lines: Vec<ProjectedLine>, graphics: Vec<GraphicPrimitive>) -> Vec<Vec<str>> {
+    let segs = extract_rule_segments(graphics)
+    ruled_row_tables(segs.raw_hs, segs.raw_vs, number_pages(lines, 612.0)[0].words).map { t =>
+        let .Table { header, rows } = t.block.block else { return [] }
+        table_rows(header.clone(), rows.clone()).map { row => std.text.join(row_of_texts(row), " | ") }
+    }
+}
+
+/// Rows with several lines each, and the last with one.
+priv fn four_rows() -> (Vec<ProjectedLine>, Vec<str>) {
+    let (lines, texts) = (wrapped_rows(), wrapped_texts())
+    lines.push(texts_at(184.0, ["Grey tap", "Mixing", "The loft"]))
+    texts.push("Grey tap | Mixing | The loft")
+    (lines, texts)
+}
+
+test "the text between two lines is one row" {
+    let (lines, texts) = four_rows()
+    assert banded_rows(lines, [100.0, 120.0, 150.0, 180.0, 198.0]) == [texts]
+}
+
+test "the first row may have no line above it, and the last none below" {
+    let (lines, texts) = four_rows()
+    assert banded_rows(lines, [120.0, 150.0, 180.0, 198.0]) == [texts.clone()]
+    assert banded_rows(lines, [100.0, 120.0, 150.0, 180.0]) == [texts]
+}
+
+test "lines drawn cell by cell show the columns" {
+    // too little space between the first two columns to tell without
+    let lines = Vec.from_fn(4) { i => pieces_line(104.0 + 20.0 * i.to_f32(), [("${i + 1}", 75.0), ("Tall oak", 84.0), ("Old mill", 180.0)]) }
+    let strokes: Vec<GraphicPrimitive> = []
+    for y in [100.0f32, 120.0, 140.0, 160.0, 180.0] { for x in [(72.0f32, 82.0f32), (82.0f32, 172.0f32), (172.0f32, 372.0f32)] { strokes.push(rule(x.0, y, x.1, y)) } }
+    assert rows_between(lines, strokes) == [["1 | Tall oak | Old mill", "2 | Tall oak | Old mill", "3 | Tall oak | Old mill", "4 | Tall oak | Old mill"]]
+}
+
+test "a caption above and a note below are no rows" {
+    let caption = pieces_line(84.0, [("All parts of the store and the places where they are kept", 75.0)])
+    let lines: Vec<ProjectedLine> = [caption]
+    let (rows, texts) = four_rows()
+    lines.append_move(rows)
+    lines.push(pieces_line(202.0, [("Note: ask at the gate for the key of the shed and the hall", 75.0)]))
+    assert banded_rows(lines, [80.0, 100.0, 120.0, 150.0, 180.0, 198.0, 216.0]) == [texts]
+}
+
+test "several rows between two lines are left to the other rules" {
+    let lines = [
+        texts_at(104.0, ["Fruit", "Boxes"])
+        texts_at(124.0, ["Apples", "120"])
+        texts_at(136.0, ["Pears", "340"])
+        texts_at(148.0, ["Plums", "560"])
+        texts_at(164.0, ["Total", "1020"])
+    ].to_vec()
+    assert banded_rows(lines, [100.0, 120.0, 160.0, 180.0]).is_empty()
+    let marks = [
+        texts_at(104.0, ["Date", "Sum"])
+        texts_at(124.0, ["[*]", "[*]"])
+        texts_at(136.0, ["[*]", "[*]"])
+        texts_at(148.0, ["[*]", "[*]"])
+        texts_at(164.0, ["Total", "[*]"])
+    ].to_vec()
+    assert banded_rows(marks, [100.0, 120.0, 160.0, 180.0]).is_empty()
+}
+
+test "text between lines is no table" {
+    let text = Vec.from_fn(5) { i => pieces_line(104.0 + 20.0 * i.to_f32(), [("The mill stood by the lake for many years", 75.0)]) }
+    assert banded_rows(text, [100.0, 120.0, 140.0, 160.0, 180.0, 200.0]).is_empty()
+    // lines to sign on
+    let names = [texts_at(104.0, ["By:"]), texts_at(124.0, ["Name:"]), texts_at(144.0, ["Title:"]), texts_at(164.0, ["Date:"])].to_vec()
+    assert banded_rows(names, [120.0, 140.0, 160.0, 180.0]).is_empty()
+}
+
+test "a title in larger letters above the first line is no row" {
+    let (lines, texts) = four_rows()
+    let title = styled_line([("Parts of the mill", 75.0, "Arial")], 88.0, 14.0)
+    title.span_item_indices = [1]
+    let all: Vec<ProjectedLine> = [title]
+    all.append_move(lines)
+    assert banded_rows(all, [120.0, 150.0, 180.0, 198.0]) == [texts]
+}
+
+/// Lines cell by cell from each of `xs` to the next, at five heights.
+priv fn piece_rules(xs: [(f32, f32)]) -> Vec<GraphicPrimitive> {
+    let out: Vec<GraphicPrimitive> = []
+    for y in [100.0f32, 120.0, 140.0, 160.0, 180.0] { for x in xs { out.push(rule(x.0, y, x.1, y)) } }
+    out
+}
+
+test "the space between two columns, where lines are drawn cell by cell, is no column" {
+    let lines = Vec.from_fn(4) { i => pieces_line(104.0 + 20.0 * i.to_f32(), [("Tall oak", 75.0), ("Old mill", 195.0)]) }
+    assert rows_between(lines, piece_rules([(72.0, 172.0), (172.0, 190.0), (190.0, 372.0)])) == [Vec.filled(4, "Tall oak | Old mill")]
+}
+
+/// Whole lines at `at`, and one from the second column to the right end at each of `inner`.
+priv fn with_inner(at: [f32], inner: [f32]) -> Vec<GraphicPrimitive> {
+    let out = at.to_vec().map { y => rule(72.0, y, 372.0, y) }
+    for y in inner { out.push(rule(170.0, y, 372.0, y)) }
+    out
+}
+
+test "a line from the second column on parts the rows of one label" {
+    let lines = [
+        texts_at(104.0, ["Part", "Used for", "Kept in"])
+        texts_at(124.0, ["Blue valve", "Closing", "The shed"])
+        texts_at(144.0, ["", "Opening", "The hall"])
+        texts_at(164.0, ["Red pump", "Filling", "The loft"])
+        texts_at(184.0, ["Grey tap", "Mixing", "The yard"])
+    ].to_vec()
+    let texts = ["Part | Used for | Kept in", "Blue valve | Closing | The shed", " | Opening | The hall", "Red pump | Filling | The loft", "Grey tap | Mixing | The yard"].to_vec()
+    assert rows_between(lines, with_inner([100.0, 120.0, 160.0, 180.0, 200.0], [140.0])) == [texts.clone()]
+    // a label of its own beside each part
+    lines[2] = texts_at(144.0, ["Old valve", "Opening", "The hall"])
+    texts[2] = "Old valve | Opening | The hall"
+    assert rows_between(lines, with_inner([100.0, 120.0, 160.0, 180.0, 200.0], [140.0])) == [texts]
+}
+
+/// Rows of the texts and lines, where the third may hold two.
+priv fn rows_of_two_lines(a: [str], b: [str]) -> Vec<ProjectedLine> {
+    [
+        texts_at(104.0, ["Part", "Used for", "Weight"])
+        texts_at(124.0, ["Blue valve", "Closing the", "12.5"])
+        texts_at(136.0, ["", "main pipe", ""])
+        texts_at(154.0, a)
+        texts_at(166.0, ["", "and pouring", ""])
+        texts_at(180.0, b)
+        texts_at(204.0, ["Grey tap", "Mixing", "14.0"])
+        texts_at(224.0, ["Old tap", "Washing", "15.0"])
+    ].to_vec()
+}
+
+test "labels or numbers far apart between two lines are several rows" {
+    let at = [100.0f32, 120.0, 150.0, 200.0, 220.0, 240.0]
+    assert banded_rows(rows_of_two_lines(["Red pump", "Filling", "13.5"], ["", "in the yard", ""]), at).len() == 1
+    assert banded_rows(rows_of_two_lines(["Red pump", "Filling", "13.5"], ["", "in the yard", "17.5"]), at).is_empty()
+    assert banded_rows(rows_of_two_lines(["Red pump", "Filling", "13.5"], ["New pump", "in the yard", ""]), at).is_empty()
+}
+
+test "cells with three lines each are three rows" {
+    let lines = [texts_at(104.0, ["Part", "Used for", "Weight"])].to_vec()
+    for i in 0u64..3 { lines.push(texts_at(124.0 + 12.0 * i.to_f32(), [["Blue valve", "Red pump", "Grey tap"][i].clone(), ["Closing", "Filling", "Mixing"][i].clone(), ["12.5 kg", "13.5 kg", "14.0 kg"][i].clone()])) }
+    for i in 0u64..3 { lines.push(texts_at(166.0 + 20.0 * i.to_f32(), ["Old tap", "Washing", "15.0 kg"])) }
+    assert banded_rows(lines, [100.0, 120.0, 162.0, 182.0, 202.0, 222.0]).is_empty()
+}
+
+test "one short line in the middle between two lines is the title of the rows below" {
+    let (lines, texts) = four_rows()
+    lines.push(pieces_line(202.0, [("In the yard", 195.0)]))
+    lines.push(texts_at(222.0, ["Old tap", "Washing", "The wall"]))
+    texts.append_cloned(["In the yard |  | ", "Old tap | Washing | The wall"])
+    assert banded_rows(lines, [100.0, 120.0, 150.0, 180.0, 198.0, 218.0, 236.0]) == [texts]
+}

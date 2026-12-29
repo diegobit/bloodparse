@@ -1,0 +1,65 @@
+/// Tests of our own, for tables that stand side by side.
+namespace bloodparse;
+
+/// The rows of each part of a table whose columns, 40 points wide, start at `xs`.
+priv fn parts_of(xs: [f32], rows: [str], move graphics: Vec<GraphicPrimitive>) -> Vec<Vec<str>> {
+    let all: Vec<Vec<Cell>> = []
+    for r in 0..rows.len() {
+        let row = rows[r].split("|").map { t => Cell.of(t) }
+        for c in 0..row.len() {
+            if !row[c].text.is_empty() { row[c].bbox = .Some(Rect { x: xs[c], y: 100.0 + r.to_f32() * 12.0, width: 40.0, height: 10.0 }) }
+        }
+        all.push(row)
+    }
+    let page = page_of([])
+    page.graphics = graphics
+    let out: Vec<Vec<str>> = []
+    for b in part_side_tables([PositionedBlock { block: table_of(all, true), bbox: .None }], page) {
+        let .Table { header, rows: body } = b.block else { continue }
+        out.push(table_rows(header.clone(), body.clone()).map { row => std.text.join(row_of_texts(row), " | ") })
+    }
+    out
+}
+
+/// A line below the header and one below the last row, from `from` to `to`.
+priv fn two_lines(from: f32, to: f32) -> Vec<GraphicPrimitive> {
+    [111.0f32, 148.0].to_vec().map { y => GraphicPrimitive.Stroke { x1: from, y1: y, x2: to, y2: y, color: .None, width: 0.5 } }
+}
+
+const TWICE_ROWS: [str; 4] = ["Size|Price|Size|Price", "1|10|4|40", "2|20|5|50", "3|30||"]
+
+test "tables with the same names side by side are parted at the wide gap" {
+    assert parts_of([0.0, 50.0, 130.0, 180.0], TWICE_ROWS, []) == [["Size | Price", "1 | 10", "2 | 20", "3 | 30"], ["Size | Price", "4 | 40", "5 | 50"]]
+    // as many as there are
+    let thrice = parts_of([0.0, 50.0, 130.0, 180.0, 260.0, 310.0], ["Size|Price|Size|Price|Size|Price", "1|10|2|20|3|30", "4|40|5|50|6|60"], [])
+    assert thrice == [["Size | Price", "1 | 10", "4 | 40"], ["Size | Price", "2 | 20", "5 | 50"], ["Size | Price", "3 | 30", "6 | 60"]]
+}
+
+test "names that repeat below two headings stay in one table" {
+    // no gap is wider than the others
+    assert parts_of([0.0, 50.0, 100.0, 150.0], TWICE_ROWS, []).len() == 1
+    // and "P" and "R" for two things that were measured aren't names of rows
+    assert parts_of([0.0, 50.0, 130.0, 180.0], ["Words||Lines|", "P|R|P|R", "0.38|0.62|0.51|0.70", "0.20|0.38|0.44|0.65"], []).len() == 1
+    // below years both tables need labels of their own
+    let xs = [0.0f32, 50.0, 100.0, 170.0, 220.0, 270.0]
+    assert parts_of(xs, ["|2024|2023||2024|2023", "Rent|10|20|Cash|30|40", "Heating|11|21|Debt|31|41"], []).len() == 2
+    assert parts_of(xs, ["|2024|2023||2024|2023", "Rent|10|20|5|30|40", "Heating|11|21|6|31|41"], []).len() == 1
+}
+
+test "tables are parted where all lines stop" {
+    let rows = ["Tax|Rate|Month|Paid", "Land|2%|May|310", "Sales|7%|June|415", "Fuel|9%|July|505"]
+    let xs = [0.0f32, 50.0, 110.0, 160.0]
+    let lines = two_lines(0.0, 90.0)
+    lines.append_move(two_lines(110.0, 200.0))
+    assert parts_of(xs, rows, lines) == [["Tax | Rate", "Land | 2%", "Sales | 7%", "Fuel | 9%"], ["Month | Paid", "May | 310", "June | 415", "July | 505"]]
+    // lines below each name of one table
+    let short = two_lines(0.0, 40.0)
+    for x in [50.0f32, 110.0, 160.0] { short.append_move(two_lines(x, x + 40.0)) }
+    assert parts_of(xs, rows, short).len() == 1
+    // and one line over all
+    let over = two_lines(0.0, 90.0)
+    over.append_move(two_lines(110.0, 200.0))
+    over.push(.Stroke { x1: 0.0, y1: 98.0, x2: 200.0, y2: 98.0, color: .None, width: 0.5 })
+    assert parts_of(xs, rows, over).len() == 1
+    assert parts_of(xs, rows, []).len() == 1
+}

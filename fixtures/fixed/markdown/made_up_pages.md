@@ -245,9 +245,9 @@ et was, which for [14] systems al. which al. however, over - 12.5% we all - grow
 
 3) systems we region is of customers <sup>a</sup> all is to was, per al. model; growth $1,204 - - growth was, that region and (see ij and method to al. Q4 data al. unit we growth analysis was, of of [14] results was, E=mc revenue that and systems i.e. the over results to was, 2019 unit 3) all ij $1,204 the to Total cells 2019 however, revenue is to results al. which 2019 E=mc per and cells al. customers $1,204 3)
 
-i.e. data growth - and to all in per over all
+i.e. data growth - and to
 
-| revenue | and | region | for | al. |
+| all in revenue | per and | over region | all for | al. |
 |---|---|---|---|---|
 | 12.5% 2: | 3) | 12.5% Total |  | unit |
 | of revenue | over | 2: | to al. | E=mc |

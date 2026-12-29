@@ -174,7 +174,10 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Tables of numbers, on the whole page | `number_tables.blood`, which isn't from LiteParse. `page_blocks.blood` runs it before the rules for the other two |
 | Tables of text, by the space between columns | `aligned_tables.blood`, ours too, after the tables of numbers |
 | Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `table_grid.blood`, `merged_cells.blood` |
-| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood`, `table_decorations.blood`, and of our own `table_joins.blood`, which joins cut tables and writes charts as text |
+| Tables in a closed grid, on the whole page | `closed_grids.blood`, ours: one box is one cell. `page_blocks.blood` lets no other table take text from them |
+| Tables with a line after every row, on the whole page | `ruled_rows.blood`, ours: the text between two lines is one row. It makes a grid that `closed_grids.blood` checks and writes |
+| Headings of tables of numbers | `table_headings.blood`, ours: after all tables are found it cuts the lines above the numbers into runs of words and gives each its columns, by one least cost |
+| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood`, `table_decorations.blood`, and of our own `table_joins.blood`, which joins cut tables and writes charts as text, and `side_tables.blood`, which parts tables that stand side by side |
 | Running text that was taken for a table | `running_text.blood`, ours |
 | Links in cells | `cell_links.blood`, ours |
 | Layout blocks, `--extract-blocks` | `layout_blocks.blood`, and `model_text_blocks.blood` for those a table model finds |

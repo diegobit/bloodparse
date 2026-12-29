@@ -47,7 +47,7 @@ test "a heading over several columns has a row of its own" {
         pieces_line(128.0, [("Repairs", 72.0), ("310", 205.0), ("415", 305.0)])
         pieces_line(142.0, [("Heating", 72.0), ("820", 205.0), ("845", 305.0)])
     ]
-    assert found_tables(lines) == [[" | Amount in 2024 | Amount in 2024", " | Paid | Due", "Rent | 1,200 | 1,250", "Repairs | 310 | 415", "Heating | 820 | 845"]]
+    assert read_page(lines, []) == [[" | Amount in 2024 | Amount in 2024", " | Paid | Due", "Rent | 1,200 | 1,250", "Repairs | 310 | 415", "Heating | 820 | 845"]]
 }
 
 test "names of columns on two lines become one row" {
@@ -289,8 +289,8 @@ test "the lines of a heading over several columns stay together" {
         pieces_line(128.0, [("Costs", 72.0), ("800", 195.0), ("700", 275.0), ("2,100", 385.0), ("2,000", 465.0)])
         pieces_line(142.0, [("Profit", 72.0), ("434", 195.0), ("400", 275.0), ("1,356", 385.0), ("1,210", 465.0)])
     ]
-    assert found_tables(lines)[0][0] == " | Three months ended 30 September | Three months ended 30 September | Nine months ended 30 September | Nine months ended 30 September"
-    assert found_tables(lines)[0][1] == " | 2024 | 2023 | 2024 | 2023"
+    assert read_page(lines, [])[0][0] == " | Three months ended 30 September | Three months ended 30 September | Nine months ended 30 September | Nine months ended 30 September"
+    assert read_page(lines, [])[0][1] == " | 2024 | 2023 | 2024 | 2023"
 }
 
 test "rows of numbers tell a yearly report from a table of contents" {
@@ -316,4 +316,204 @@ test "rows of numbers tell a yearly report from a table of contents" {
         pieces_line(128.0, [("Section 2.1 Appointment", 72.0), ("11", 395.0)])
     ]
     assert !has_number_rows(sections.to_vec())
+}
+
+test "numbers halfway down a label of two lines are its own" {
+    let lines = [
+        pieces_line(100.0, [("Cover", 72.0), ("Policies", 200.0), ("Premium", 300.0)])
+        pieces_line(118.0, [("Fire", 72.0), ("38", 230.0), ("1,204", 310.0)])
+        pieces_line(136.0, [("Theft", 72.0), ("41", 230.0), ("1,310", 310.0)])
+        pieces_line(154.0, [("Damage to boats", 72.0)])
+        pieces_line(159.0, [("12", 230.0), ("2,980", 310.0)])
+        pieces_line(164.0, [("(harbour only)", 72.0)])
+        pieces_line(187.0, [("Glass", 72.0), ("27", 230.0), ("455", 320.0)])
+        // the title of the rows below stands as far away as a row
+        pieces_line(205.0, [("Farms", 72.0)])
+        pieces_line(223.0, [("Hail", 80.0), ("19", 230.0), ("610", 320.0)])
+    ]
+    assert found_tables(lines) == [["Cover | Policies | Premium", "Fire | 38 | 1,204", "Theft | 41 | 1,310", "Damage to boats (harbour only) | 12 | 2,980", "Glass | 27 | 455", "Farms |  | ", "Hail | 19 | 610"]]
+}
+
+test "a name halfway between two rows is no part of the lower one" {
+    let lines = [
+        pieces_line(100.0, [("Ship", 72.0), ("Trip", 150.0), ("Tons", 230.0), ("Days", 300.0)])
+        pieces_line(118.0, [("out", 150.0), ("1,204", 225.0), ("12", 310.0)])
+        pieces_line(125.0, [("Anna", 72.0)])
+        pieces_line(130.0, [("back", 150.0), ("310", 235.0), ("14", 310.0)])
+        pieces_line(148.0, [("out", 150.0), ("1,310", 225.0), ("11", 310.0)])
+        pieces_line(155.0, [("Berta", 72.0)])
+        pieces_line(160.0, [("back", 150.0), ("455", 235.0), ("13", 310.0)])
+    ]
+    let rows = found_tables(lines)[0]
+    assert !rows.contains("Anna | back | 310 | 14") && !rows.contains("Berta | back | 455 | 13")
+}
+
+test "one row of numbers below a row of years is a table" {
+    let years = pieces_line(100.0, [("2024", 203.0), ("2023", 263.0), ("2022", 323.0)])
+    let fees = pieces_line(114.0, [("Harbour fees", 72.0), ("1,412", 200.0), ("1,388", 260.0), ("902", 330.0)])
+    assert found_tables([years.clone(), fees.clone()]) == [[" | 2024 | 2023 | 2022", "Harbour fees | 1,412 | 1,388 | 902"]]
+    // the numbers of a chart have no name
+    assert found_tables([years.clone(), pieces_line(114.0, [("1,412", 200.0), ("1,388", 260.0), ("902", 330.0)])]).is_empty()
+}
+
+test "a total stays in the table though the signs behind the numbers above stand further out" {
+    let lines = [
+        pieces_line(100.0, [("2024", 210.0), ("2023", 310.0)])
+        pieces_line(114.0, [("Sold", 72.0), ("(75)", 210.0), ("(33)", 310.0)])
+        pieces_line(128.0, [("Lost", 72.0), ("(12)", 210.0), ("(48)", 310.0)])
+        pieces_line(142.0, [("Damaged", 72.0), ("(31)", 210.0), ("(27)", 310.0)])
+        pieces_line(156.0, [("Closing stock", 72.0), ("$", 175.0), ("1,950", 200.0), ("$", 275.0), ("1,856", 300.0)])
+    ]
+    assert found_tables(lines) == [[" | 2024 | 2023", "Sold | (75) | (33)", "Lost | (12) | (48)", "Damaged | (31) | (27)", "Closing stock | $ 1,950 | $ 1,856"]]
+}
+
+test "a label of two long lines and the title of more rows don't cut a table" {
+    let lines = [
+        pieces_line(100.0, [("2024", 405.0), ("2023", 505.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 400.0), ("1,250", 500.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 400.0), ("4,150", 500.0)])
+        pieces_line(142.0, [("Money set aside for the next years by a vote of all", 72.0)])
+        pieces_line(153.0, [("members", 72.0), ("8,200", 400.0), ("8,450", 500.0)])
+        pieces_line(167.0, [("What each of the owners paid on average in the year", 72.0)])
+        pieces_line(181.0, [("Flats", 77.0), ("2,010", 400.0), ("1,980", 500.0)])
+        pieces_line(195.0, [("Shops", 77.0), ("6,300", 400.0), ("6,150", 500.0)])
+    ]
+    assert found_tables(lines) == [[
+        " | 2024 | 2023", "Rent | 1,200 | 1,250", "Repairs | 3,100 | 4,150", "Money set aside for the next years by a vote of all members | 8,200 | 8,450"
+        "What each of the owners paid on average in the year |  | ", "Flats | 2,010 | 1,980", "Shops | 6,300 | 6,150"
+    ]]
+}
+
+test "a sentence before the next header still cuts a table" {
+    let lines = [
+        pieces_line(100.0, [("2024", 405.0), ("2023", 505.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 400.0), ("1,250", 500.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 400.0), ("4,150", 500.0)])
+        pieces_line(142.0, [("This is what each of the owners paid in the year", 72.0)])
+        pieces_line(156.0, [("Paid", 405.0), ("Due", 510.0)])
+        pieces_line(170.0, [("Flats", 72.0), ("2,010", 400.0), ("1,980", 500.0)])
+        pieces_line(184.0, [("Shops", 72.0), ("6,300", 400.0), ("6,150", 500.0)])
+    ]
+    assert found_tables(lines) == [[" | 2024 | 2023", "Rent | 1,200 | 1,250", "Repairs | 3,100 | 4,150"], [" | Paid | Due", "Flats | 2,010 | 1,980", "Shops | 6,300 | 6,150"]]
+}
+
+/// A line of the region at `path`.
+priv fn region_line(path: u16, y: f32, pieces: [(str, f32)]) -> ProjectedLine {
+    let line = pieces_line(y, pieces)
+    line.region_path = [path]
+    line
+}
+
+/// Which lines beside the labels and numbers at the right are left out as running text.
+priv fn prose_beside(texts: [str; 4], labels: [str; 4]) -> Vec<u64> {
+    let values = [("2024", "2023"), ("1,200", "1,250"), ("3,100", "4,150"), ("2,820", "2,845")]
+    let lines: Vec<ProjectedLine> = []
+    for i in 0u64..4 { lines.push(region_line(0, 100.0 + 14.0 * i.to_f32(), [(texts[i].clone(), 72.0)])) }
+    for i in 0u64..4 {
+        let row = [(values[i].0.clone(), 420.0f32), (values[i].1.clone(), 500.0)].to_vec()
+        if !labels[i].is_empty() { row.insert(0, (labels[i].clone(), 320.0)) ?? {} }
+        lines.push(region_line(1, 100.0 + 14.0 * i.to_f32(), row))
+    }
+    let page = number_pages(lines, 612.0)[0]
+    let prose = prose_in_tables(find_number_tables(page), page, lines)
+    (Vec.from_fn(lines.len()) { i => i }).filter { i => prose.contains(i) }
+}
+
+test "a table doesn't take the lines of a text beside it" {
+    let text = ["The house was built long ago by", "a small group of owners who paid the", "costs of its garden and new roof in", "equal parts until late last summer."]
+    assert prose_beside(text, ["", "Rent", "Repairs", "Heating"]) == [0, 1, 2, 3]
+    // without other labels, the text is what the numbers are about
+    assert prose_beside(text, ["", "", "", ""]) == []
+    // and names of rows don't go on from each to the next
+    assert prose_beside(["Name of what was paid by owners", "Rent for the whole house and garden", "Repairs of the old roof and doors", "Heating of the whole house in winter"], ["", "Rent", "Repairs", "Heating"]) == []
+}
+
+test "a page's number below a table is no part of it" {
+    for text in ["- 15 -", "-15-", "Page 2 of 12", "page 3", "B-1", "15"] { assert is_page_label(words_of(text), true) }
+    for text in ["- 15 -", "Page 2 of 12"] { assert is_page_label(words_of(text), false) }
+    for text in ["B-1", "15"] { assert !is_page_label(words_of(text), false) }
+    for text in ["1,204", "-", "--", "Page", "Page of", "12 15", "(15)", "2020", "B-", "Total 15"] { assert !is_page_label(words_of(text), true) }
+}
+
+test "a header with every name, or with groups above names, holds more than the old one" {
+    assert has_every_name(.Some(cells_row(["", "Paid", "Due"]))) && has_every_name(.Some(cells_row(["Item", "Paid", "Due"])))
+    assert !has_every_name(.Some(cells_row(["Item", "", "Due"]))) && !has_every_name(.Some(cells_row(["Item", "12", "Due"]))) && !has_every_name(.None)
+    assert has_names_below(.Some(cells_row(["", "Spring", ""])), [cells_row(["Item", "Paid", "Due"])])
+    assert !has_names_below(.Some(cells_row(["", "Spring", ""])), [cells_row(["Rent", "12", "14"])])
+    assert !has_names_below(.Some(cells_row(["Item", "Paid", "Due"])), [cells_row(["Rent", "", ""])]) && !has_names_below(.None, [])
+}
+
+test "the turned name of a group of rows comes after its table, and its row stays" {
+    let lines = [
+        pieces_line(100.0, [("Paid", 197.0), ("Due", 300.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Spring", 56.0), ("Repairs", 72.0), ("3,100", 197.0), ("4,150", 297.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 197.0), ("8,450", 297.0)])
+    ].to_vec()
+    lines[2].spans[0].rotation = 90.0
+    lines[2].spans[0].width = 10.0
+    lines[2].spans[0].height = 14.0
+    let page = number_pages(lines, 612.0)[0]
+    let tables = find_number_tables(page)
+    assert tables.len() == 1 && cells_of_table([tables[0].block.clone()])[2] == ["Repairs", "3,100", "4,150"]
+    let names = turned_names(lines, tables)
+    assert names.len() == 1 && names[0].0 == 0 && names[0].1.block is .Paragraph { text: "Spring", .. }
+    // far from the table it is a stamp in the margin
+    lines[2].spans[0].x = 10.0
+    assert turned_names(lines, tables).is_empty()
+}
+
+test "text among the numbers of a column makes no column of its own" {
+    let lines = [
+        pieces_line(100.0, [("Paid", 197.0), ("Due", 300.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("3,100", 197.0), ("See below", 287.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("8,200", 197.0), ("8,450", 297.0)])
+        pieces_line(156.0, [("Water", 72.0), ("8,300", 197.0), ("See below", 287.0)])
+        pieces_line(170.0, [("Paint", 72.0), ("8,400", 197.0), ("8,650", 297.0)])
+    ]
+    assert found_tables(lines) == [[" | Paid | Due", "Rent | 1,200 | 1,250", "Repairs | 3,100 | See below", "Heating | 8,200 | 8,450", "Water | 8,300 | See below", "Paint | 8,400 | 8,650"]]
+}
+
+/// Dots from a label to its number in a box that is only as high as they are.
+priv fn flat_dots(y: f32, x: f32) -> ProjectedLine {
+    let line = pieces_line(y, [(". . . . . . . .", x)])
+    line.spans[0].height = 0.9
+    line
+}
+
+test "flat dots between a label and its numbers make no rows, and stay with the table" {
+    let lines: Vec<ProjectedLine> = []
+    for i in 0u64..4 {
+        let y = 100.0 + 14.0 * i.to_f32()
+        lines.push(pieces_line(y, [(["Rent", "Food", "Coal", "Milk"][i].clone(), 72.0), (["1,204", "8,120", "3,310", "2,450"][i].clone(), 230.0), (["1,100", "7,900", "3,100", "2,200"][i].clone(), 310.0)]))
+        lines.push(flat_dots(y + 8.0, 100.0))
+    }
+    assert found_tables(lines) == [["Rent | 1,204 | 1,100", "Food | 8,120 | 7,900", "Coal | 3,310 | 3,100", "Milk | 2,450 | 2,200"]]
+    let page = number_pages(lines, 612.0)[0]
+    let dots = (Vec.from_fn(page.words.len()) { w => w }).filter { w => is_flat_leader(page.words[w]) }
+    assert dots.len() == 4 && !(words_of_rows(page.words).any { w => dots.contains(w) })
+    let table = find_number_tables(page)[0].clone()
+    let before = table.words.len()
+    take_leaders(mut table, page.words)
+    assert table.words.len() >= before + 3
+}
+
+/// A table with these names above two numbers.
+priv fn table_named(names: [str]) -> NumberTable {
+    NumberTable { block: PositionedBlock { block: .Table { header: .Some(cells_row(names)), rows: [cells_row(["Rent", "12.5", "13.5"])] } }, top: 0.0, words: [], items: Set.new() }
+}
+
+test "a year in one cell with the name above it counts as a number, and one of a date doesn't" {
+    assert lone_count(table_named(["", "Paid 2009", "Paid 2010"])) == lone_count(table_named(["", "Paid", "Due"])) + 2
+    assert lone_count(table_named(["", "May 12, 2009", "May 12, 2010"])) == lone_count(table_named(["", "Paid", "Due"]))
+    assert has_every_name(.Some(cells_row(["", "2010", "Paid 2009"]))) && !has_every_name(.Some(cells_row(["", "2010", "2009"])))
+}
+
+test "the text of a name over several columns counts once, without its tags" {
+    let row = cells_row(["", "<u>Paid</u>", "<u>Paid</u>", "Paid"])
+    row[1].text_item_indices = [1]
+    row[2].text_item_indices = [1]
+    row[3].text_item_indices = [2]
+    assert old_table(.Table { header: .None, rows: [row] }, Map.new()).all == 8
 }

@@ -1,0 +1,265 @@
+/// Tests of our own, for tables in a closed grid of drawn lines. Characters are 5 points wide here.
+namespace bloodparse;
+
+/// The rows of each table that `graphics` draw around the text of `lines`, as "a | b". A cell over others says how many: "a (2x1)".
+priv fn grid_rows(lines: Vec<ProjectedLine>, graphics: Vec<GraphicPrimitive>) -> Vec<Vec<str>> {
+    let segs = extract_rule_segments(graphics)
+    let pages = number_pages(lines, 612.0)
+    if pages.is_empty() { return [] }
+    closed_grid_tables(segs.raw_hs, segs.raw_vs, pages[0].words, 612.0, 792.0).map { t =>
+        match t.block.block {
+            .Table { header, rows } => table_rows(header.clone(), rows.clone()).map { row => std.text.join(row_of_texts(row), " | ") }
+            .MergedTable { rows, .. } => rows.map { row => std.text.join(row.map { c => if c.colspan * c.rowspan > 1 { "${c.text} (${c.colspan}x${c.rowspan})" } else { c.text.clone() } }, " | ") }
+            _ => []
+        }
+    }
+}
+
+/// A line of text at `y` in columns that start at 72, 172, 272 and so on.
+priv fn texts_at(y: f32, texts: [str]) -> ProjectedLine {
+    let pieces: Vec<(str, f32)> = []
+    for i in 0..texts.len() { if !texts[i].is_empty() { pieces.push((texts[i].clone(), 75.0 + 100.0 * i.to_f32())) } }
+    let line = styled_line(pieces.map { p => (p.0.clone(), p.1, "Arial") }, y, 10.0)
+    line.span_item_indices = Vec.from_fn(pieces.len()) { i => y.to_u64() * 10 + i }
+    line
+}
+
+/// Rows of two lines each in three columns.
+priv fn wrapped_rows() -> Vec<ProjectedLine> {
+    [
+        texts_at(104.0, ["Part", "Used for", "Kept in"])
+        texts_at(124.0, ["Blue valve", "Closing the", "The shed"])
+        texts_at(136.0, ["", "main pipe", "by the gate"])
+        texts_at(154.0, ["Red pump", "Filling the", "The hall"])
+        texts_at(166.0, ["", "upper tank", "next door"])
+    ].to_vec()
+}
+
+priv fn wrapped_texts() -> Vec<str> { ["Part | Used for | Kept in", "Blue valve | Closing the main pipe | The shed by the gate", "Red pump | Filling the upper tank | The hall next door"].to_vec() }
+
+test "a box of a closed grid is one cell, however many lines it has" {
+    assert grid_rows(wrapped_rows(), drawn_grid([72.0, 172.0, 272.0, 372.0], [100.0, 120.0, 150.0, 180.0])) == [wrapped_texts()]
+}
+
+test "the lines of a grid may be thin boxes or short strokes" {
+    let boxes: Vec<GraphicPrimitive> = []
+    for y in [100.0f32, 120.0, 150.0, 180.0] { boxes.push(plain_box(72.0, y, 300.0, 0.7, "#000000")) }
+    for x in [72.0f32, 172.0, 272.0, 372.0] { boxes.push(plain_box(x, 100.0, 0.7, 80.0, "#000000")) }
+    assert grid_rows(wrapped_rows(), boxes) == [wrapped_texts()]
+    // each box draws its own part of the lines
+    let strokes: Vec<GraphicPrimitive> = []
+    for y in [100.0f32, 120.0, 150.0, 180.0] { for x in [72.0f32, 172.0, 272.0] { strokes.push(rule(x, y, x + 100.0, y)) } }
+    for x in [72.0f32, 172.0, 272.0, 372.0] { for y in [100.0f32, 120.0, 150.0] { strokes.push(rule(x, y, x, (y + 30.0).min(180.0))) } }
+    assert grid_rows(wrapped_rows(), strokes) == [wrapped_texts()]
+}
+
+test "a grid may be open at its sides" {
+    let lines: Vec<GraphicPrimitive> = []
+    for y in [100.0f32, 120.0, 150.0, 180.0] { lines.push(rule(72.0, y, 372.0, y)) }
+    for x in [172.0f32, 272.0] { lines.push(rule(x, 100.0, x, 180.0)) }
+    assert grid_rows(wrapped_rows(), lines) == [wrapped_texts()]
+}
+
+test "grids side by side are tables of their own" {
+    let lines = [
+        texts_at(104.0, ["Tree", "Height", "", "Bird", "Colour"])
+        texts_at(124.0, ["Oak", "Tall", "", "Robin", "Red"])
+        texts_at(144.0, ["Hazel", "Low", "", "Crow", "Black"])
+    ].to_vec()
+    let graphics = drawn_grid([72.0, 172.0, 252.0], [100.0, 120.0, 140.0, 160.0])
+    graphics.append_move(drawn_grid([372.0, 472.0, 552.0], [100.0, 120.0, 140.0, 160.0]))
+    assert grid_rows(lines, graphics) == [["Tree | Height", "Oak | Tall", "Hazel | Low"], ["Bird | Colour", "Robin | Red", "Crow | Black"]]
+}
+
+test "a box over several columns or rows is a merged cell" {
+    let lines = [
+        texts_at(104.0, ["Crop", "Harvest", ""])
+        texts_at(124.0, ["", "North", "South"])
+        texts_at(144.0, ["Barley", "12", "14"])
+        texts_at(164.0, ["Rye", "9", "11"])
+    ].to_vec()
+    let graphics: Vec<GraphicPrimitive> = [rule(172.0, 120.0, 372.0, 120.0), rule(272.0, 120.0, 272.0, 180.0)]
+    for y in [100.0f32, 140.0, 160.0, 180.0] { graphics.push(rule(72.0, y, 372.0, y)) }
+    for x in [72.0f32, 172.0, 372.0] { graphics.push(rule(x, 100.0, x, 180.0)) }
+    assert grid_rows(lines, graphics) == [["Crop (1x2) | Harvest (2x1)", "North | South", "Barley | 12 | 14", "Rye | 9 | 11"]]
+}
+
+test "a caption in the grid is no row" {
+    let caption = texts_at(84.0, ["List of all parts in the store and where they are"])
+    let lines: Vec<ProjectedLine> = [caption]
+    lines.append_move(wrapped_rows())
+    let graphics = drawn_grid([72.0, 172.0, 272.0, 372.0], [100.0, 120.0, 150.0, 180.0])
+    graphics.append_move([rule(72.0, 80.0, 372.0, 80.0), rule(72.0, 80.0, 72.0, 100.0), rule(372.0, 80.0, 372.0, 100.0)].to_vec())
+    assert grid_rows(lines, graphics) == [wrapped_texts()]
+}
+
+test "boxes that hold several rows or columns are left to the other rules" {
+    let rows = [
+        texts_at(104.0, ["Fruit", "Boxes"])
+        texts_at(124.0, ["Apples", "120"])
+        texts_at(136.0, ["Pears", "340"])
+        texts_at(148.0, ["Plums", "560"])
+        texts_at(164.0, ["Total", "1020"])
+    ].to_vec()
+    assert grid_rows(rows, drawn_grid([72.0, 172.0, 272.0], [100.0, 120.0, 160.0, 180.0])).is_empty()
+    let columns = [
+        texts_at(104.0, ["Fruit", "2021", "2022"])
+        texts_at(124.0, ["Apples", "120", "130"])
+        texts_at(144.0, ["Pears", "340", "350"])
+    ].to_vec()
+    assert grid_rows(columns, drawn_grid([72.0, 172.0, 372.0], [100.0, 120.0, 140.0, 160.0])).is_empty()
+}
+
+test "frames, forms and boxes around text are no tables" {
+    // a frame around the parts of a page
+    assert grid_rows(wrapped_rows(), drawn_grid([20.0, 300.0, 592.0], [20.0, 400.0, 772.0])).is_empty()
+    // one box
+    assert grid_rows(wrapped_rows(), drawn_grid([60.0, 380.0], [95.0, 190.0])).is_empty()
+    // a form with hardly anything in it
+    let form = [texts_at(104.0, ["Name", "Date"]), texts_at(144.0, ["Town", "Sign"])].to_vec()
+    assert grid_rows(form, drawn_grid([72.0, 172.0, 272.0, 372.0, 472.0], [100.0, 120.0, 140.0, 160.0, 180.0])).is_empty()
+    // lines behind running text
+    let text = Vec.from_fn(5) { i => pieces_line(104.0 + 15.0 * i.to_f32(), [("The river ran past the old mill and on to the sea beyond the hills", 40.0)]) }
+    assert grid_rows(text, drawn_grid([72.0, 172.0, 272.0, 372.0], [100.0, 120.0, 150.0, 180.0])).is_empty()
+}
+
+test "text that runs over the edges of columns is no table" {
+    // the edges stand between words, so that they cut none
+    let names = "Mills stood here and the lake was far from town in those days"
+    let own = [plain_box(60.0, 100.0, 330.0, 60.0, "#eeeeee")].to_vec()
+    own.append_move(drawn_grid([60.0, 222.0, 390.0], [100.0, 115.0, 130.0, 145.0, 160.0]))
+    let text = Vec.from_fn(4) { i => pieces_line(102.0 + 15.0 * i.to_f32(), [(names.clone(), 72.0)]) }
+    assert grid_rows(text, own).is_empty()
+    let apart = Vec.from_fn(4) { i => pieces_line(102.0 + 15.0 * i.to_f32(), [("Mills stood here and the lake", 72.0), ("was far from town in those days", 230.0)]) }
+    assert grid_rows(apart, drawn_grid([60.0, 222.0, 390.0], [100.0, 115.0, 130.0, 145.0, 160.0])).len() == 1
+}
+
+test "headings with a coloured bar over paragraphs are no table" {
+    let lines: Vec<ProjectedLine> = []
+    let bars: Vec<GraphicPrimitive> = []
+    for i in 0..3 {
+        let y = 100.0 + 100.0 * i.to_f32()
+        bars.push(plain_box(72.0, y, 30.0, 20.0, "#3366cc"))
+        bars.push(plain_box(102.0, y, 370.0, 20.0, "#ccddee"))
+        bars.push(plain_box(72.0, y + 20.0, 400.0, 80.0, "#f2f2f2"))
+        lines.push(pieces_line(y + 5.0, [("${i + 1}", 80.0), ("Care of the parks", 110.0)]))
+        for k in 0..4 { lines.push(pieces_line(y + 25.0 + 15.0 * k.to_f32(), [("The town keeps its paths open all year for those who walk to work", 80.0)])) }
+    }
+    assert grid_rows(lines, bars).is_empty()
+}
+
+test "a drawing of thousands of lines is no table" {
+    let lines = Vec.from_fn(150) { r => texts_at(5.0 + 5.0 * r.to_f32(), ["a", "b", "c", "d", "e"]) }
+    let many: Vec<GraphicPrimitive> = []
+    for i in 0..4000 {
+        // strokes of 5 points, apart from each other and crossing one each
+        let (x, y) = (10.0 + 9.0 * (i % 64).to_f32(), 10.0 + 12.0 * (i / 64).to_f32())
+        many.push(rule(x, y, x + 5.0, y))
+        many.push(rule(x + 2.0, y - 2.0, x + 2.0, y + 3.0))
+    }
+    assert grid_rows(lines, many).is_empty()
+}
+
+/// A word 10 points high at `x`, in the first line and piece of the page.
+priv fn loose_word(text: str, x: f32, y: f32) -> PageWord {
+    PageWord { x, right: x + 5.0 * text.char_count().to_f32(), top: y, bottom: y + 10.0, space: 5.5, text: text.clone(), is_value: has_digit(text), is_bold: false, line: 0, span: 0, item: .None }
+}
+
+test "a number that was cut is one again, and others keep their space" {
+    assert is_cut_word(loose_word("1.00", 100.0, 0.0), loose_word("0", 120.5, 0.0))
+    assert !is_cut_word(loose_word("1.00", 100.0, 0.0), loose_word("0", 124.0, 0.0))
+    assert !is_cut_word(loose_word("1.00", 100.0, 0.0), loose_word("$$5", 120.5, 0.0))
+    assert !is_cut_word(loose_word("Paid", 100.0, 0.0), loose_word("out", 120.5, 0.0))
+}
+
+priv fn are_number_line(texts: [str]) -> bool {
+    let words = texts.to_vec().map { t => loose_word(t, 0.0, 0.0) }
+    is_number_line(Vec.from_fn(words.len()) { i => i }, words)
+}
+
+test "a number with its spread is a number" {
+    assert are_number_line(["52.8", "±7.7"]) && are_number_line(["52.8", "±", "7.7"]) && are_number_line(["52.8"])
+    assert !are_number_line(["52.8", "±", "wide"]) && !are_number_line(["±"]) && !are_number_line(["52.8", "7.7", "3.1"])
+}
+
+test "a box beside several rows that has a line for most of them holds rows" {
+    let lines = [
+        texts_at(104.0, ["Kind of tree", "Tall", "Old"])
+        texts_at(124.0, ["Oak", "20", "300"])
+        texts_at(144.0, ["Elm", "18", "120"])
+        texts_at(164.0, ["Fir", "31", "90"])
+        texts_at(184.0, ["", "25", "80"])
+    ].to_vec()
+    let graphics: Vec<GraphicPrimitive> = [rule(72.0, 100.0, 372.0, 100.0), rule(72.0, 120.0, 372.0, 120.0), rule(72.0, 200.0, 372.0, 200.0)]
+    for y in [140.0f32, 160.0, 180.0] { graphics.push(rule(172.0, y, 372.0, y)) }
+    for x in [72.0f32, 172.0, 272.0, 372.0] { graphics.push(rule(x, 100.0, x, 200.0)) }
+    assert grid_rows(lines, graphics).is_empty()
+}
+
+test "a column whose boxes hold two numbers each is two" {
+    let lines = [texts_at(104.0, ["Fruit", "Farm", "Town", "Year", "Kept", "Sold"])].to_vec()
+    for i in 0..4 {
+        let line = pieces_line(124.0 + 20.0 * i.to_f32(), [("Plum", 75.0), ("Hill", 175.0), ("Oslo", 275.0), ("2021", 375.0), ("Shed", 475.0), (if i < 3 { "12" } else { "None" }, 575.0), (if i < 3 { "14" } else { "" }, 620.0)])
+        lines.push(line)
+    }
+    let xs = [72.0f32, 172.0, 272.0, 372.0, 472.0, 572.0, 672.0]
+    assert grid_rows(lines, drawn_grid(xs, [100.0, 120.0, 140.0, 160.0, 180.0, 200.0])).is_empty()
+}
+
+/// How many tables there are in a grid of six rows and `columns` with text in two of five boxes.
+priv fn tables_of_drawing(columns: u64) -> u64 {
+    let places = Vec.from_fn(columns) { c => c }.filter { c => c % 5 < 2 }
+    let lines = Vec.from_fn(6) { r => pieces_line(102.0 + 20.0 * r.to_f32(), places.map { c => ("ab", 21.0 + 22.0 * c.to_f32()) }) }
+    let graphics: Vec<GraphicPrimitive> = []
+    for r in 0..=6 { graphics.push(rule(20.0, 100.0 + 20.0 * r.to_f32(), 20.0 + 22.0 * columns.to_f32(), 100.0 + 20.0 * r.to_f32())) }
+    for c in 0..=columns { graphics.push(rule(20.0 + 22.0 * c.to_f32(), 100.0, 20.0 + 22.0 * c.to_f32(), 220.0)) }
+    grid_rows(lines, graphics).len()
+}
+
+test "the boxes and arrows of a drawing are no table" {
+    assert tables_of_drawing(25) == 0 && tables_of_drawing(10) == 1
+}
+
+priv fn grid_of_texts(texts: [[str]]) -> NumberTable {
+    NumberTable { block: PositionedBlock { block: .Table { header: .Some(cells_row(texts[0])), rows: texts[1..].to_vec().map { r => cells_row(r) } }, bbox: .Some(Rect { x: 72.0, y: 100.0, width: 300.0, height: 60.0 }) }, top: 100.0, words: [0, 1], items: Set.new() }
+}
+
+test "a known table with more empty cells than others may still be read better" {
+    let full = grid_of_texts([["Tree", "Tall"], ["Oak", "20"]])
+    let hollow = grid_of_texts([["Tree", "", "", ""], ["", "", "20", ""]])
+    let (new, taken) = sorted_grids([full.clone()], [full.block.clone()], [], [])
+    assert new.is_empty() && taken.len() == 2
+    let (new_hollow, none) = sorted_grids([hollow.clone()], [hollow.block.clone()], [], [])
+    assert new_hollow.is_empty() && none.is_empty()
+}
+
+/// Lines of a box, 10 points high, from each of `tops`.
+priv fn lines_from(tops: [f32]) -> Vec<BoxTextLine> { tops.to_vec().map { y => BoxTextLine { words: [], top: y, bottom: y + 10.0 } } }
+
+test "white space through all boxes of a row at two heights parts rows" {
+    let rows = [
+        texts_at(104.0, ["Part", "Used for", "Kept in"])
+        texts_at(124.0, ["Blue valve", "Closing the", "The shed"])
+        texts_at(136.0, ["", "main pipe", "by the gate"])
+        texts_at(160.0, ["Red pump", "Filling the", "The hall"])
+        texts_at(172.0, ["", "upper tank", "next door"])
+        texts_at(196.0, ["Grey tap", "Mixing", "The loft"])
+    ].to_vec()
+    assert grid_rows(rows, drawn_grid([72.0, 172.0, 272.0, 372.0], [100.0, 120.0, 210.0])).is_empty()
+    assert has_rows_apart([lines_from([0.0, 24.0, 48.0]), lines_from([0.0, 24.0, 48.0])])
+    assert !has_rows_apart([lines_from([0.0, 12.0, 24.0]), lines_from([0.0, 12.0, 24.0])])
+    assert !has_rows_apart([lines_from([0.0, 24.0, 48.0]), lines_from([0.0])])
+}
+
+test "lines of dots alone are no lines of a box" {
+    let words = page_words([pieces_line(100.0, [("Rent", 75.0)]), pieces_line(112.0, [(".....", 75.0)])].to_vec(), 612.0)
+    let lines = box_lines(Vec.from_fn(words.len()) { w => w }, words)
+    assert lines.len() == 2 && without_leaders(lines, words).len() == 1
+}
+
+test "a missing number and one with its errors in TeX are lines of numbers" {
+    let words = page_words([pieces_line(100.0, [("-", 75.0), ("$$1.2_{-0.8}^{+1.1}$$", 100.0), ("$$x_{1}$$", 300.0), ("Rent", 400.0)])].to_vec(), 612.0)
+    assert is_missing_number([0], words) && !is_missing_number([3], words) && !is_missing_number([0, 3], words)
+    assert is_tex_number("$$1.2_{-0.8}^{+1.1}$$") && !is_tex_number("$$x_{1}$$") && !is_tex_number("$$1.2$$")
+    assert is_number_line([1], words) && !is_number_line([3], words)
+}

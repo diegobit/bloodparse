@@ -250,6 +250,8 @@ priv fn page_interruptions(page: ParsedPage, image_mode: ImageMode, move tables:
     out
 }
 
+priv fn is_foot(line: ProjectedLine) -> bool { line.region_path.len() == 1 && line.region_path[0] == FOOTER_PATH }
+
 /// The blocks of a page, in reading order.
 pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedBlock> {
     let dropped = running_lines_from_the_edges(page, options.running, options.chrome)
@@ -259,7 +261,7 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
         if dropped.contains(i) { continue }
         let line: view ProjectedLine = page.projected_lines[i]
         // Page numbers at the foot come last. In a table's region they could spoil the table.
-        if !footers.is_empty() || (line.region_path.len() == 1 && line.region_path[0] == FOOTER_PATH) {
+        if !footers.is_empty() || is_foot(line) {
             footers.push(block_of_line(.Paragraph { text: line.text.clone(), bold: false, italic: false }, line))
         } else { lines.push(page.projected_lines[i].clone()) }
     }
@@ -274,14 +276,28 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
     lines = without_lines(lines, learned.used)
     let (found, before) = number_tables_of(page, lines, rules, options.image_mode)
     let tables = std.mem.take(mut learned.found)
+    let known_footers = footers.len()
     if !found.is_empty() {
-        lines = lines_without_numbers(lines, number_pages(lines, page.page_width)[0].words, found)
+        let words = page_words(lines, page.page_width)
+        if !rules.is_turned {
+            for n in move turned_names(lines, found) { tables.push(Interruption { y: found[n.0].top + 0.1, is_table: false, block: n.1 }) }
+        }
+        // the page's number isn't in these tables, and what is left of the page could make one with it
+        if page_label(lines, page.page_width) is .Some(i) { lines[i].region_path = [FOOTER_PATH] }
+        lines = lines_without_numbers(lines, words, found)
+        for line in lines { if is_foot(line) { footers.push(block_of_line(.Paragraph { text: line.text.clone(), bold: false, italic: false }, line)) } }
+        lines.retain { l => !is_foot(l) }
+        rules.segs = without_underlines_in(rules.segs, found.map { t => t.block.bbox ?? Rect {} })
         for t in found { tables.push(Interruption { y: t.top, is_table: true, block: t.block.clone() }) }
     }
     // without other tables, that would give the same again
     let is_known = found.is_empty() && tables.is_empty()
     let out = if is_known && before is .Some(b) { b } else { classify_lines(lines, page, rules, options.image_mode, tables) }
-    if !found.is_empty() { out = without_emptied_rows(out, found) }
+    if !found.is_empty() {
+        out = without_emptied_rows(out, found)
+        // a line drawn between the page and its number
+        if footers.len() > known_footers && !out.is_empty() && out[out.len() - 1].block is .HorizontalRule { out.truncate(out.len() - 1) }
+    }
     out.append_move(footers)
     out
 }
@@ -291,11 +307,29 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
 priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, rules: PageRules, image_mode: ImageMode) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
     let parts = number_pages(lines, page.page_width)
     let found: Vec<NumberTable> = []
-    if may_have_columns(lines) { for part in parts { found.append_move(find_number_tables(part).filter { t => (!rules.is_toc || is_contents_list(t)) && !has_cut_lines(t) }) } }
+    if may_have_columns(lines) {
+        for part in parts {
+            let own = find_number_tables(part)
+            let prose = prose_in_tables(own, part, lines)
+            if !prose.is_empty() { own = find_number_tables(page_without(part, prose)) }
+            found.append_move(own.filter { t => (!rules.is_toc || is_contents_list(t)) && !has_cut_lines(t) && !is_contents_beside_text(t) })
+        }
+    }
     let other = aligned_tables_of(parts)
     if rules.is_toc { other = other.filter { t => has_three_columns(t) } }
-    if found.is_empty() && other.is_empty() { return ([], .None) }
+    let grids = closed_grid_tables(rules.segs.raw_hs, rules.segs.raw_vs, parts[0].words, page.page_width, page.page_height)
+    let closed: Set<u64> = Set.new()
+    for g in grids { for w in g.words { closed.insert(w) } }
+    grids.append_move(ruled_row_tables(rules.segs.raw_hs, rules.segs.raw_vs, parts[0].words).filter { t => !(t.words.any { w => closed.contains(w) }) })
+    if found.is_empty() && other.is_empty() && grids.is_empty() { return ([], .None) }
     let blocks = classify_lines(lines.clone(), page, rules, image_mode, [])
+    // a closed grid says where its table's cells are, so no other table takes text from it
+    if !grids.is_empty() {
+        let (new, taken) = sorted_grids(grids, blocks, found, other)
+        grids = new
+        found.retain { t => !(t.words.any { w => taken.contains(w) }) }
+        other.retain { t => !(t.words.any { w => taken.contains(w) }) }
+    }
     // the numbers and names of a list of contents make a table only where they would stand apart
     found = better_tables(apart(found).filter { t => !is_contents_list(t) || joins_page_numbers(t, blocks) }, blocks)
     if !other.is_empty() {
@@ -306,6 +340,8 @@ priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, rules: Pag
         found.append_move(better_aligned_tables(other, blocks))
         found = apart(found)
     }
+    found.append_move(grids)
+    for i in 0..found.len() { take_leaders(mut found[i], parts[0].words) }
     (found, .Some(blocks))
 }
 
