@@ -12,7 +12,7 @@ priv fn session_refusal(c: LiteParseConfig, batch_size: u64) -> str needs { Pdfi
 }
 
 test "batches have the pages of a whole parse" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let path = "fixtures/pdf/filled_acroform.pdf"
         let whole = parse_file(path, quiet())?
         let data = std.sys.Fs.read(path)?
@@ -33,7 +33,7 @@ test "batches have the pages of a whole parse" {
 }
 
 test "batches end at the most pages to parse" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let c = quiet()
         c.max_pages = 2
         let session = open_session("fixtures/pdf/filled_acroform.pdf", c, 100)?
@@ -46,7 +46,7 @@ test "batches end at the most pages to parse" {
 }
 
 test "batches of all the pages there can be" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let session = open_session("fixtures/pdf/filled_acroform.pdf", quiet(), 18446744073709551615)?
         assert session.next_batch(.None)?.get()?.result.pages.len() == 3
         assert session.next_batch(.None)?.is_none()
@@ -54,7 +54,7 @@ test "batches of all the pages there can be" {
 }
 
 test "batches of chosen pages are refused, and empty ones" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let c = quiet()
         c.target_pages = .Some("1-2")
         assert session_refusal(c, 25) == "invalid config: batch parsing cannot be combined with target_pages"
@@ -98,7 +98,7 @@ priv fn numbered_pages(n: Numbered) -> Vec<u8> {
 }
 
 /// The JSON of what each batch gives, and for each an `o` if the document was open after it, else a `-`.
-fn kept_batches(mut session: ParseSession) -> (Vec<str>, str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+fn kept_batches(mut session: ParseSession) -> (Vec<str>, str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let pages: Vec<str> = []
     let open = ""
     let kept = KeptDocument {}
@@ -112,7 +112,7 @@ fn kept_batches(mut session: ParseSession) -> (Vec<str>, str) needs { Pdfium, Te
     (pages, open)
 }
 
-fn batches_opened_anew(mut session: ParseSession) -> Vec<str> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+fn batches_opened_anew(mut session: ParseSession) -> Vec<str> needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let pages: Vec<str> = []
     let c = session.config.clone()
     while session.next_batch(.None)? is .Some(b) {
@@ -123,7 +123,7 @@ fn batches_opened_anew(mut session: ParseSession) -> Vec<str> needs { Pdfium, Te
 }
 
 test "a document kept open gives what one opened for each batch gives" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let markdown = quiet()
         markdown.output_format = .Markdown
         // no page needs OCR, so the engine isn't asked
@@ -155,7 +155,7 @@ test "a document kept open gives what one opened for each batch gives" {
 }
 
 test "a document is opened again after so many pages" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         // about 0.4 MB a page, of which a document that is kept may hold two
         let filler = Vec.filled(400_000, 32u8)
         let session = open_data_session(numbered_pages(Numbered { pad: std.text.from_utf8(filler)? }), quiet(), 1)?
@@ -165,7 +165,7 @@ test "a document is opened again after so many pages" {
 }
 
 test "a file that is replaced or deleted between batches is not read on from the open document" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
         let path = std.path.join(dir, "a.pdf")
         std.sys.Fs.write(path, numbered_pages(Numbered { word: "Old" }))?
@@ -193,7 +193,7 @@ test "a file that is replaced or deleted between batches is not read on from the
 }
 
 test "our own reader opens a file once for all batches, and gives what PDFium gives" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown, PageDrawing.Unwatched } {
         let data = numbered_pages(Numbered {})
         let with_pdfium = open_data_session(data, quiet(), 1)?
         let expected = batches_opened_anew(mut with_pdfium)?
@@ -218,7 +218,7 @@ test "our own reader opens a file once for all batches, and gives what PDFium gi
 }
 
 test "our own reader doesn't read on in a file that was replaced or deleted between batches" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown, PageDrawing.Unwatched } {
         let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("bloodparse")?)
         let path = std.path.join(dir, "a.pdf")
         std.sys.Fs.write(path, numbered_pages(Numbered { word: "Old" }))?

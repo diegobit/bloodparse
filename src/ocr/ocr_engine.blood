@@ -184,7 +184,7 @@ priv fn read_job(move j: OcrJob, mut kept: OcrKept) -> OcrAnswer needs { OcrEngi
 /// `flattened` the numbers of those whose form fields that made part of them. Meanwhile, `inputs` get their pictures.
 /// `known` are the signals of pages by their numbers, where another reader gave them. Of those, only the ones that need OCR are
 /// loaded.
-pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
+pub fn ocr_document(input: PdfInput, pages: [Page], flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig, mut inputs: Vec<TableInput>) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, PageDrawing, std.tasks.Tasks, std.sys.Stdio } fails { ParseError } {
     let options = OcrRunOptions.from_config(config, OcrEngine.prefers_grayscale())
     // someone's own server may tell more of a page than its text, so it gets those LiteParse sends
     options.only_unread = config.ocr_server_url.is_none()
@@ -214,7 +214,7 @@ priv fn add_passed_pictures(input: PdfInput, pages: [Page], at: u64, config: Lit
 
 /// The next page from `pages[at]` on that needs OCR. Opens the document anew each time, so that no page's streams
 /// stay in memory while the engine works.
-fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, std.sys.Stdio } fails { ParseError } {
+fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32>, known: Map<u64, PageComplexity>, config: LiteParseConfig, options: OcrRunOptions) -> Option<OcrPage> needs { Pdfium, PageDrawing, std.sys.Stdio } fails { ParseError } {
     while at < pages.len() && is_known_as_plain(known, pages[at]) { at += 1 }
     if at >= pages.len() { return .None }
     // PDFium keeps pointing at the bytes until the document is closed
@@ -231,7 +231,12 @@ fn next_ocr_page(input: PdfInput, pages: [Page], mut at: u64, flattened: Set<u32
         at += 1
         if is_known_as_plain(known, page) { continue }
         let flatten = !options.render_form_fields && flattened.contains(page.page_number.to_u32())
-        match move (try page_for_ocr(doc, page, flatten, known, form, options)) {
+        // its text stays as it is, and `parse_pages` warns
+        if PageDrawing.trouble(page.page_number).is_some() { continue }
+        PageDrawing.begins(page.page_number)
+        let drawn = try page_for_ocr(doc, page, flatten, known, form, options)
+        PageDrawing.ends()
+        match move drawn {
             .Ok(p) => if p.is_some() { return p }
             .Err(e) => {
                 if !options.continue_on_page_error { fail e }

@@ -194,7 +194,7 @@ test "a mask stays on the page and covers all channels" {
 }
 
 test "a scan is read, and a page with text isn't sent" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, Resvg, OcrEngine.OneWord } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, Resvg, PageDrawing.Unwatched, OcrEngine.OneWord } {
         let config = LiteParseConfig { ocr_enabled: true, ocr_language: "deu", dpi: .Some(72.0) }
         let data = pdf_of([
             "<< /Type /Catalog /Pages 2 0 R >>"
@@ -261,7 +261,7 @@ priv fn picture_of_lines(line: str, count: u64) -> str needs { Pdfium } fails { 
 }
 
 /// How each scan is read: "kept" if nothing is, "beside" its own text, or "whole".
-priv fn readings_of(line: str, scans: [MadeUpScan]) -> Vec<str> needs { Pdfium, OcrEngine, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn readings_of(line: str, scans: [MadeUpScan]) -> Vec<str> needs { Pdfium, PageDrawing, OcrEngine, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     Pdfium.init()
     let kids = ""
     let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"]
@@ -287,7 +287,7 @@ test "clearly good hidden text of a scan stays" {
     let sample = "The minutes of the second meeting were read and approved by all members. The minutes of the second meeting were read"
     // the second scan has room for more text, which is read beside its own, and the third too little to judge
     let scans = [MadeUpScan { shown: 45, hidden: 45 }, MadeUpScan { shown: 8, hidden: 8 }, MadeUpScan { shown: 2, hidden: 2 }]
-    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, Resvg } {
+    provide { PageDrawing.Unwatched, std.sys.Host, std.tasks.PoolTasks, Pdfium, Resvg } {
         provide { OcrEngine.Sampling(sample) } {
             assert readings_of(good, scans)? == ["kept", "beside", "whole"]
             assert readings_of(bad, [MadeUpScan { shown: 45, hidden: 45 }])? == ["whole"]

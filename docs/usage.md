@@ -188,6 +188,14 @@ in a part that doesn't show. Some damage isn't noticed: within the text of an en
 zeros within text that isn't compressed, and zeros within a table of contents that is an uncompressed stream, which is rare. An encrypted file that lost the key at its end can't be read. If nothing at all can be read, the
 command fails as before, with "invalid PDF format".
 
+A very few files make PDFium crash, or draw for hours, when a page has to be drawn for OCR. bloodparse then starts itself again
+and leaves out the OCR of that page, after a minute where it takes too long. The page's own text is in the output, with all other
+pages, and a warning says "OCR left out the page". What was read before is read again, also by an OCR server, so such a file takes
+longer. The pages after such a page get no OCR either once there were 16 of them, once they took two minutes together, or,
+from the third on, once all that has to be read again took two minutes. The library
+for other Blood projects and the browser can't do that, nor can `screenshot`. On a Mac it can't either once the program's own file was
+replaced: a crash then ends it, and a page that takes too long goes on.
+
 ## On a Mac
 `scripts/setup.sh` needs Apple's command line tools, CMake and Rust. If the libraries of Tesseract don't build because an
 older Xcode can't read the newer SDK of the command line tools, use those alone:

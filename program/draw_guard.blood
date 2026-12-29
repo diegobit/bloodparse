@@ -1,0 +1,41 @@
+/// Keeps the text of a document when PDFium crashes on a page that it draws for OCR, or takes too long: the program starts
+/// itself again in its place, with the same arguments, and doesn't draw that page. A crash can leave PDFium's
+/// memory in any state, so nothing goes on in it, and a page that takes long can't be stopped in another way. Until
+/// then this costs a few system calls for each page. It is in C, `draw_guard.c`, as it works within a signal.
+namespace bloodparse;
+
+shareable extern service DrawGuard {
+    fn start() -> i32 = "bloodparse_guard_drawing";
+    fn undrawn(page: u64) -> i32 = "bloodparse_undrawn";
+    fn forget_undrawn() = "bloodparse_forget_undrawn";
+    fn limit() -> u64 = "bloodparse_drawing_limit";
+    /// Keeps what was read from stdin for a new start. `data` has to stay where it is until `forget_input`.
+    fn add_input(data: [u8]) -> i32 = "bloodparse_guard_input";
+    fn forget_input() = "bloodparse_forget_input";
+    fn resumed_length() -> i64 = "bloodparse_resumed_length";
+    fn take_resumed(mut to: [u8]) -> i32 = "bloodparse_take_resumed";
+    fn begins(page: u64) = "bloodparse_drawing_begins";
+    fn ends() = "bloodparse_drawing_ends";
+}
+
+layer PageDrawing.Guarded: PageDrawing needs { DrawGuard } {
+    fn trouble(page: u64) -> Option<str> {
+        match DrawGuard.undrawn(page) {
+            0 => .None
+            1 => .Some("PDFium crashed on it")
+            2 => .Some("PDFium took longer than ${DrawGuard.limit()} s for it")
+            _ => .Some("PDFium failed on others, or took too long for them")
+        }
+    }
+    fn begins(page: u64) { DrawGuard.begins(page) }
+    fn ends() { DrawGuard.ends() }
+}
+
+/// What `add_input` was given before the program started again. `.None` if it didn't, or had nothing.
+fn resumed_bytes() -> Option<Vec<u8>> needs { DrawGuard } {
+    let length = DrawGuard.resumed_length()
+    if length < 0 { return .None }
+    let data: Vec<u8> = Vec.filled(length.to_u64(), 0u8)
+    if DrawGuard.take_resumed(mut data) != 0 { return .None }
+    .Some(data)
+}

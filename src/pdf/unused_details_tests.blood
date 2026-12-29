@@ -11,7 +11,7 @@ priv fn printed(r: ParseResult, c: LiteParseConfig) -> str {
 }
 
 /// The first page and the output with `details_unused`, once that output is known to be the same without.
-priv fn brief_page(data: [u8], c: LiteParseConfig) -> (ParsedPage, str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn brief_page(data: [u8], c: LiteParseConfig) -> (ParsedPage, str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let all = printed(parse_bytes(data, c)?, c)
     let r = parse_bytes(data, LiteParseConfig { details_unused: true, ..c.clone() })?
     let out = printed(r, c)
@@ -40,7 +40,7 @@ priv fn mixed_pdf() -> Vec<u8> {
 }
 
 test "text and JSON leave out lines, pictures and colours, but not for a caller of the library" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         for format in [OutputFormat.Text, OutputFormat.Json] {
             let (p, _) = brief_page(mixed_pdf(), as_format(format))?
             assert p.graphics.is_empty() && p.image_refs.is_empty()
@@ -55,7 +55,7 @@ test "text and JSON leave out lines, pictures and colours, but not for a caller 
 }
 
 test "Markdown keeps lines, pictures and the tags of headings" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let (p, out) = brief_page(mixed_pdf(), as_format(.Markdown))?
         assert out.contains("### Some words") && out.contains("<u>and underlined</u>") && out.contains("![")
         assert (p.struct_nodes.map { n => n.role.clone() }) == ["H3"] && p.graphics.len() == 2 && p.image_refs.len() == 1
@@ -65,7 +65,7 @@ test "Markdown keeps lines, pictures and the tags of headings" {
 }
 
 test "options that show more get it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         for format in [OutputFormat.Text, OutputFormat.Json, OutputFormat.Markdown] {
             let c = as_format(format)
             c.extract_blocks = true
@@ -109,7 +109,7 @@ priv fn fraction_pdf(font: str, with_field: bool) -> Vec<u8> {
 }
 
 test "the lines of fractions are read where the page has a font of TeX" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         for with_field in [false, true] {
             for format in [OutputFormat.Text, OutputFormat.Json] {
                 let (p, out) = brief_page(fraction_pdf("ABCDEF+CMMI10", with_field), as_format(format))?
@@ -122,7 +122,7 @@ test "the lines of fractions are read where the page has a font of TeX" {
 }
 
 test "white text keeps its colour where a line may decorate it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         // white on a dark box: the white line counts for the white word alone
         let page = "0 0 0 rg 40 580 300 60 re f\n1 1 1 rg BT /F1 12 Tf 50 600 Td (white words) Tj ET\n50 598 62 0.7 re f\n"
         let (_, out) = brief_page(one_page_pdf("Helvetica", page), as_format(.Markdown))?
@@ -133,7 +133,7 @@ test "white text keeps its colour where a line may decorate it" {
 }
 
 test "a word underlined in part stays one word in plain text" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown, PageDrawing.Unwatched } {
         // LiteParse puts a space where the underline ends. Text and JSON don't read the lines, unless something needs them.
         let page = "BT /F1 9 Tf 1 0 0 1 50.4 35.77 Tm (' ) Tj 1 0 0 1 59.37 35.77 Tm (Render) Tj ET 0.45 w 59.37 34.87 m 87.87 34.87 l S BT 1 0 0 1 87.87 35.77 Tm (X) Tj 1 0 0 1 94.36 35.77 Tm ( 2000) Tj /F1 14 Tf 1 0 0 1 300 35.77 Tm (XSL Formatting) Tj ET"
         let c = LiteParseConfig { details_unused: true, ..as_format(.Text) }

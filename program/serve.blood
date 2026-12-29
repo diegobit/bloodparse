@@ -50,7 +50,7 @@ struct Service {
 /// `open` begins to parse one in batches and `next` gives each batch, then `null`; and `parse_pages` lays out pages.
 /// For `batch-parse --jobs`, `load_table_model` reads the model ahead of the files, and `batch_file` gives in `files` what
 /// goes to the output file.
-fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: Vec<u8>) -> str needs { Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     let op = request.op.clone()
     // nothing else may find a document open, and `open` lets go of the session with its bytes
     if op != "next" { s.kept.close() }
@@ -89,6 +89,13 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
         return std.json.encode(out)
     }
     if op == "load_table_model" { return "true" }
+    if op == "go_to_page" {
+        if s.session.take() is .Some(session) {
+            session.next_page = (request.batch_size ?? 1).to_u32()
+            s.session = .Some(move session)
+        }
+        return "true"
+    }
     if op == "batch_file" {
         let file = request.path ?? ""
         // What PDFium drew before changes later pictures a little, and which files a copy gets is up to chance. So where
@@ -106,26 +113,106 @@ fn Service.answer(mut s: Service, move request: Request, data: [u8], mut files: 
 @derive(std.Json)
 priv struct Failure { error: str }
 
+/// A request as it came, with its document.
+priv struct Frame { json: Vec<u8> = [], data: Vec<u8> = [], head: Vec<u8> = [] }
+
+priv fn frame_of(move json: Vec<u8>, move data: Vec<u8>) -> Frame {
+    let head = frame_head(json.len(), data.len())
+    Frame { json, data, head }
+}
+
+/// What has to be asked again where the program starts again (draw_guard.blood) during a request.
+priv struct Journal {
+    configured: Option<Frame> = .None
+    opened: Option<Frame> = .None
+    /// The document of `opened` is only in the session.
+    session_has_data: bool = false
+    /// The page that the session is at.
+    at_page: Frame = Frame {}
+}
+
+priv fn note(f: Frame) needs { DrawGuard } {
+    let _ = DrawGuard.add_input(f.head)
+    let _ = DrawGuard.add_input(f.json)
+    let _ = DrawGuard.add_input(f.data)
+}
+
 /// Answers requests until stdin ends.
-fn serve() -> u8 needs { CallerWatch, Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn serve() -> u8 needs { CallerWatch, DrawGuard, Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     start_caller_watch()
     let service = Service {}
+    let journal = Journal {}
+    if resumed_bytes() is .Some(bytes) {
+        let frames = frames_of(bytes)
+        // only the last is still waited for
+        for i in 0..frames.len() { answer_frame(mut service, mut journal, frames[i].clone(), i + 1 == frames.len())? }
+        DrawGuard.forget_undrawn()
+    }
     loop {
         let .Some(head) = read_exactly(16)? else { return 0 }
         let .Some(json) = read_exactly(std.bytes.load_u64_be(head, 0))? else { return 1 }
         let .Some(data) = read_exactly(std.bytes.load_u64_be(head, 8))? else { return 1 }
-        let files: Vec<u8> = []
-        let out = match (try read_request(json)) {
-            .Err(e) => std.json.encode(Failure { error: e.why })
-            .Ok(request) => match (try service.answer(move request, data, mut files)) {
+        answer_frame(mut service, mut journal, frame_of(move json, move data), true)?
+        DrawGuard.forget_undrawn()
+    }
+}
+
+/// Splits what `note` gave.
+fn frames_of(bytes: [u8]) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    let at: u64 = 0
+    while bytes.len() - at >= 16 {
+        let json = std.bytes.load_u64_be(bytes, at)
+        let data = std.bytes.load_u64_be(bytes, at + 8)
+        at += 16
+        out.push(frame_of(bytes[at..at + json].to_vec(), bytes[at + json..at + json + data].to_vec()))
+        at += json + data
+    }
+    out
+}
+
+/// Carries out a request, and writes the answer if it is `wanted`.
+priv fn answer_frame(mut service: Service, mut journal: Journal, move frame: Frame, wanted: bool) needs { DrawGuard, Pdfium, Resvg, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let files: Vec<u8> = []
+    let op = ""
+    let out = match (try read_request(frame.json)) {
+        .Err(e) => std.json.encode(Failure { error: e.why })
+        .Ok(request) => {
+            op = request.op.clone()
+            if op == "next" && service.session is .Some(s) {
+                journal.at_page = frame_of(std.bytes.of_str("{\"op\":\"go_to_page\",\"batch_size\":${s.next_page}}"), [])
+            }
+            if journal.configured is .Some(f) { note(f) }
+            if op == "next" {
+                if journal.opened is .Some(f) { note(f) }
+                if journal.session_has_data && service.session is .Some(s) && s.data is .Some(d) { let _ = DrawGuard.add_input(d) }
+                note(journal.at_page)
+            }
+            note(frame)
+            let answer = match (try service.answer(move request, frame.data, mut files)) {
                 .Ok(result) => "{\"result\":$result}"
                 .Err(e) => std.json.encode(Failure { error: e.message() })
             }
+            // before anything that it points at goes
+            DrawGuard.forget_input()
+            answer
         }
-        std.sys.Stdio.write_out(frame_head(out.len(), files.len()))?
-        std.sys.Stdio.write_out(std.bytes.of_str(out))?
-        if !files.is_empty() { std.sys.Stdio.write_out(files)? }
     }
+    if op == "configure" {
+        journal = Journal { configured: .Some(move frame) }
+    } else if op == "open" && out.starts_with("{\"result\"") {
+        // a long document needn't be in memory twice
+        journal.session_has_data = !frame.data.is_empty() && service.session is .Some(s) && s.data is .Some(d) && d == frame.data
+        if journal.session_has_data { frame.data = [] }
+        journal.opened = .Some(move frame)
+    } else if op == "next" && out == "{\"result\":null}" {
+        journal.opened = .None
+        journal.session_has_data = false
+    }
+    if !wanted { return }
+    std.sys.Stdio.write_out(frame_head(out.len(), files.len()))?
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+    if !files.is_empty() { std.sys.Stdio.write_out(files)? }
 }
 
 /// What a request or an answer begins with.

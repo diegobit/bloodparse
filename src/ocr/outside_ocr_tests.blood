@@ -2,7 +2,7 @@
 namespace bloodparse;
 
 /// What the module in wasm.blood says to a request about `data`, by an engine that reads one word on every page.
-priv fn outcomes_of(data: [u8], waiting: [WaitingPage], config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, OcrEngine, std.sys.Fs, std.sys.Stdio } fails { ParseError } {
+priv fn outcomes_of(data: [u8], waiting: [WaitingPage], config: LiteParseConfig) -> Vec<PageOcrOutcome> needs { Pdfium, PageDrawing, OcrEngine, std.sys.Fs, std.sys.Stdio } fails { ParseError } {
     let out: Vec<PageOcrOutcome> = []
     for w in waiting {
         let .Some(page) = picture_for_ocr(.Bytes(data), w, config)? else { continue }
@@ -14,7 +14,7 @@ priv fn outcomes_of(data: [u8], waiting: [WaitingPage], config: LiteParseConfig)
 }
 
 test "a parse that stops for OCR and one with the answers give what a parse with the engine gives" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OnnxRuntime.Missing, GlyphShapes.Unknown, OcrEngine.OneWord } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown, OcrEngine.OneWord } {
         for name in ["pdf/receipt_scan.pdf", "complexity/ocr_signals_1.pdf"] {
             let data = std.sys.Fs.read("fixtures/$name")?
             // an engine of our own would leave out pages with nothing to read; nothing calls the server
@@ -44,7 +44,7 @@ test "a parse that stops for OCR and one with the answers give what a parse with
 }
 
 test "pages with text of their own don't stop a parse" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OnnxRuntime.Missing, GlyphShapes.Unknown, OcrEngine.Failing } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pdfium, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown, OcrEngine.Failing } {
         let outside: Option<OutsideOcr> = .Some(OutsideOcr {})
         let open = OpenDocument {}
         let r = parse_with_engine(.File("fixtures/pdf/sample.pdf"), LiteParseConfig { quiet: true }, .None, .None, mut open, mut outside)?

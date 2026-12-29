@@ -59,7 +59,9 @@ LiteParse stops with a crash, which also ends a whole `batch-parse`, where blood
 - an SVG file that says it is huge, such as 60,000 by 60,000 pixels (it asks for 14 GB of memory). It is refused here;
 - a table model whose parts don't fit together, or that reads pages at a size it can't: a `.bin` file at another than 1024
   pixels, an `.onnx` file at more than 4096 here. Some such models LiteParse runs, but it reads numbers past the ends of
-  its lists. They are ignored here, with a warning.
+  its lists. They are ignored here, with a warning;
+- a page that PDFium crashes on while it is drawn for OCR, or takes longer than a minute for. LiteParse never stops waiting. Here the page
+  keeps the text it has, without OCR, and a warning names it.
 
 LiteParse can be kept busy for minutes or hours by a small TIFF file whose strips all share the same data. Here the file is
 refused if more than 16 MB are read again that way, or if unpacking it all would take more than 2 GB.

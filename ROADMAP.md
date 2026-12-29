@@ -382,11 +382,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
   - [x] PowerPoint (`.pptx`, `.pptm`): titles, lists with their bullets and numbers, tables, links, charts with their numbers,
         the words of diagrams, speaker notes and comments. Tried on 99 files from Apache POI's tests: 87 are read, and the
         12 others are damaged or made to do harm
-- [ ] A page that can't be drawn should cost only its OCR, not the document. Of pdf.js's 1,136 test files, `jpx_numcomps.pdf` ends the
-      program inside PDFium while a page is drawn for OCR, and `tiling-pattern-tiny-steps.pdf` and `tiling-pattern-large.pdf` take
-      longer than two minutes. All three are fine with `--no-ocr`, and LiteParse does the same. None of 2,167 PDFs from the
-      accuracy tests did. It takes drawing in a second program, which can be stopped and may crash: PDFium only stops
-      between two objects of a page, and a single one can take that long
+- [x] A page that can't be drawn costs only its OCR, not the document (`program/draw_guard.blood`). Of pdf.js's 1,136 test files,
+      PDFium crashes on `jpx_numcomps.pdf` while it draws it for OCR, and takes longer than two minutes for
+      `tiling-pattern-tiny-steps.pdf` and `tiling-pattern-tiny-steps-large.pdf`, in LiteParse too. The program then starts itself again
+      without drawing that page, so other files take no longer. Left out: screenshots, pictures for table models, and pages that
+      crash PDFium while their text is read
 - [ ] Less OCR for pages where only a few characters have no meaning, such as the apostrophes of one font. The whole page is read again for
       those: on arXiv 2005.14165, two such pages take 1.9 and 1.2 s by themselves, and most with a chart 0.2 s. Painting over the lines that are fine would
       do, if what is read of the others gets no worse

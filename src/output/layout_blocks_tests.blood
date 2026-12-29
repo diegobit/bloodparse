@@ -171,14 +171,14 @@ test "soft hyphens join words in blocks as in the Markdown" {
     assert layout_blocks(ParsedPage { page_number: 1, page_width: 612.0, page_height: 792.0, text: "", text_items: [] }, [table])[0].rows.clone().get()?[0][0].text == "bounding box"
 }
 
-priv fn parsed(data: [u8], format: OutputFormat, blocks: bool) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+priv fn parsed(data: [u8], format: OutputFormat, blocks: bool) -> ParseResult needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, PageDrawing, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
     parse_bytes(data, LiteParseConfig { quiet: true, ocr_enabled: false, output_format: format, extract_blocks: blocks })?
 }
 
 priv fn block_json(r: ParseResult) -> str { std.json.encode(r.pages.map { p => p.blocks.clone() }) }
 
 test "blocks change no output, and say where they come from" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let data = std.sys.Fs.read("fixtures/pdf/sample.pdf")?
         let without = parsed(data, .Markdown, false)?
         assert without.pages.all { p => p.blocks.is_none() }
@@ -202,7 +202,7 @@ test "blocks change no output, and say where they come from" {
 }
 
 test "every format gives the same blocks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         // tables, and a page on its side
         for path in ["ruled_tables/made_up_tables", "text_tables/borderless_tables", "pdf/sample_rotated_90cw"] {
             let data = std.sys.Fs.read("fixtures/$path.pdf")?
@@ -232,7 +232,7 @@ priv fn is_on_page(b: Option<Rect>, width: f32, height: f32) -> bool {
 }
 
 test "the boxes of a table stay on the page" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let page = parsed(wide_table_pdf(), .Json, true)?.pages[0].clone()
         let table = page.blocks.clone().get()?.filter({ b => b.is_table() })[0].clone()
         assert is_on_page(table.bbox, page.page_width, page.page_height)
@@ -243,14 +243,14 @@ test "the boxes of a table stay on the page" {
 }
 
 test "a page without lines has no blocks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         let page = parsed(one_page_pdf("Helvetica", ""), .Json, true)?.pages[0].clone()
         assert page.blocks.is_some() && page.blocks.get()?.is_empty()
     }
 }
 
 test "a page that lies on its side has the boxes of its blocks where they are shown" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, PageDrawing.Unwatched, GlyphShapes.Unknown } {
         for name in ["sample", "sample_rotated_180", "sample_rotated_90cw"] {
             let page = parsed(std.sys.Fs.read("fixtures/pdf/$name.pdf")?, .Json, true)?.pages[0].clone()
             for b in page.blocks.clone().get()? {

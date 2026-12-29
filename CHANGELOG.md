@@ -26,6 +26,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - `--table-model`: tables found by a neural network in LiteParse's format. No weights come with it
 - Damaged PDFs: files that were cut short or partly overwritten give the text that is left, and a warning names the pages that may
   lack some, on stderr, in the JSON output and in the packages
+- A page that crashes PDFium or takes it longer than a minute when it is drawn for OCR loses only its OCR, with a warning, where it ended the
+  whole parse
 - Packages for Python, Node and the browser, to build yourself, and a library for other Blood projects
 - macOS on Apple Silicon, next to Linux on x86-64. Text whose font isn't in the PDF can come out a little differently there, as
   in LiteParse
