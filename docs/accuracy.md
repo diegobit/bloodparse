@@ -3,6 +3,7 @@
 `scripts/accuracy.py` scores bloodparse and other programs on 1,788 real pages, against the
 answers of three public test sets. One of the sets is by LlamaIndex, who also make LiteParse.
 Measured on 2026-12-29 with the bloodparse that first had `table_headings.blood`. Each score is from 0 to 100, averaged over pages.
+The newest scores, with later versions of bloodparse and the others and their speed, are in [BENCHMARKS.md](../BENCHMARKS.md#accuracy).
 
 ## Pages with text in the file
 | What | Pages | bloodparse | LiteParse | pdfblood | bloody-markitdown | bpdf (sn41lz) | bpdf (aligunesv) | bloodparse, no OCR | LiteParse, no OCR |

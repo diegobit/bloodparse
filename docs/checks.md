@@ -71,8 +71,9 @@ reader and PDFium took for each part.
 | Script | What it does |
 |:---|:---|
 | `accuracy.py --work DIR` | Scores words, reading order and tables on real pages with known answers, for `./bp` and any other program (`--tool`). `--worst ROW` lists the pages that lose most. [accuracy.md](accuracy.md) has the results, and `accuracy_test.py` tests the scoring |
-| `benchmark.py` | Measures speed, memory, size and build times against LiteParse and writes the table in [BENCHMARKS.md](../BENCHMARKS.md). Takes about 45 minutes, on an otherwise idle machine |
-| `readme_images.py` | Draws the README's pictures. Run it after the table in `BENCHMARKS.md` changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf` |
+| `benchmark.py` | Measures speed, processor time, memory, size, build times and accuracy against LiteParse and the other readers written in Blood, and where the output differs from LiteParse's. Takes about 110 minutes, and some 20 more the first time, on an otherwise idle machine. `--only` runs one part |
+| `benchmark_results.py` | Makes `benchmarks/results.json`, which the README's chart and others read, and the tables in [BENCHMARKS.md](../BENCHMARKS.md) from what `benchmark.py` measured |
+| `readme_images.py` | Draws the README's pictures and badges, and writes the part of `README.md` with numbers, from `benchmarks/results.json`. Run it after that file changes, and with `--demo` after a change to the version or to the output for `docs/images/blood_count.pdf` |
 | `build_release.sh` | Builds `./bp` to give to others: with link-time optimization, for which it needs lld on Linux and nothing more on a Mac. Takes longer than `blood build -o ./bp` |
 | `order_functions.py` | Lists the functions that Office files and ordinary PDFs need (`function_order/first_functions.txt`), with valgrind on Linux. `build_release.sh` puts those first in the program, through `function_order/ordered-clang`, so that it starts sooner and takes less memory. An old list does no harm but brings less |
 | `build_portable.sh` | On Linux, runs `setup.sh` and `build_release.sh` in a container with an older system (`portable.Dockerfile`), so that `./bp` runs from glibc 2.28 on. Needs Docker. The first run takes about 7 minutes |

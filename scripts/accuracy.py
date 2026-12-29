@@ -48,7 +48,7 @@ SETS = {
     "opendataloader": ("https://github.com/opendataloader-project/opendataloader-bench",
                        "7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109", "pdfs/**"),
 }
-TIMEOUT = 180
+TIMEOUT = 60
 FEW_LETTERS = 50  # a page with fewer letters in the file is a scan
 FEW_PAGES = 10  # rows with fewer pages say too little to print; --results has them
 
@@ -322,6 +322,8 @@ def fetch(work, name):
     folder = work / "sets" / name
     done = folder / ".git" / "bloodparse-ready"
     if not done.exists():
+        if subprocess.run(["git", "lfs", "version"], capture_output=True).returncode:
+            sys.exit("The test sets need Git LFS. Install git-lfs (such as `brew install git-lfs` or `apt install git-lfs`), run `git lfs install`, then this again.")
         print(f"Fetching {url}", file=sys.stderr)
         folder.mkdir(parents=True, exist_ok=True)
         env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"}
@@ -332,7 +334,19 @@ def fetch(work, name):
                 args[2:3] = ["origin"]
             subprocess.run(["git", *args], cwd=folder, env=env, check=True)
         done.touch()
+    # without `git lfs install`, git keeps small files that only name the real ones
+    if missing := [f for part in files.split(",") for f in folder.glob(f"{part}/*" if part.endswith("**") else part) if is_pointer(f)]:
+        done.unlink()
+        sys.exit(f"{len(missing)} files of {url} weren't downloaded, such as {missing[0]}. Run `git lfs install`, then this again.")
     return folder
+
+
+def is_pointer(path):
+    """Whether this is what Git LFS keeps in place of a file that it hasn't downloaded."""
+    if not path.is_file():
+        return False
+    with path.open("rb") as file:
+        return file.read(40).startswith(b"version https://git-lfs.github.com/")
 
 
 def read_lines(path):
@@ -474,6 +488,13 @@ def score_page(job):
     return [score(kind, answer, text) for kind, answer in answers]
 
 
+def set_aside(pdf):
+    """Whether bloodparse's own rules for tables and reading order were made without looking at this page. About 40% are set
+    aside by document, not page, as pages of a document look alike. Don't look at them, only score them."""
+    name = re.sub(r"[_ .-]*(random_pages.*|page.?\d.*|pg\d.*)$", "", pathlib.Path(pdf).stem, flags=re.I)
+    return hashlib.sha256(name.encode()).digest()[0] < 102
+
+
 def range_of(differences):
     """The middle 95% of the mean difference, drawing pages again 1000 times."""
     draw = random.Random(1)
@@ -555,6 +576,17 @@ def main():
                 shown.append(text)
             if row in shown_rows:
                 print(f"| {row} | {len(ns)} |", " | ".join(shown), "|")
+            aside = [n for n in ns if set_aside(pages[n][1])]
+            # the same differences, to every other run of bloodparse, such as the one without OCR
+            against = lambda some: {own: {o: range_of([scores[own][n] - scores[o][n] for n in some]) for o in tools if o != own}
+                                    for own in others if own.startswith("bloodparse")}
+            entry["against"] = against(ns)
+            entry["files"] = [str(pages[n][1].relative_to(work / "sets")) for n in ns]
+            if aside:
+                entry["set_aside"] = {
+                    "pages": len(aside), "scores": {name: sum(scores[name][n] for n in aside) / len(aside) for name in tools},
+                    "behind_or_ahead": {o: range_of([scores["bloodparse"][n] - scores[o][n] for n in aside]) for o in others},
+                    "against": against(aside)}
             results.append(entry)
     print("\n▲ better than bloodparse, ▼ worse; no mark: the difference may be chance (95% range over pages).")
     for name, failed in failures.items():

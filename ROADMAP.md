@@ -312,8 +312,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
   with corners exactly at 0.
 
 ## Later
-- [x] Comparison with LiteParse: speed, memory, size and build times, in [BENCHMARKS.md](BENCHMARKS.md), measured by
-      `scripts/benchmark.py` on Linux x86-64 only
+- [x] Comparison with LiteParse and six readers written in Blood: speed, memory, size, build times and accuracy, in [BENCHMARKS.md](BENCHMARKS.md), measured by
+      `scripts/benchmark.py` on Linux x86-64, with a smaller table from a Mac
 - [x] LiteParse's table models (`table_model/`, about 8,500 lines, with `resegment.rs` and their parts of `stages.rs` and
       `classify.rs`): `--table-model FILE` has a small neural network find tables, columns, the reading order, headings
       and running lines. Weights in a `.bin` file run in Blood, and `.onnx` files in ONNX Runtime, which is loaded only
@@ -391,7 +391,7 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       paragraphs stay whole with their links, and rows with codes aren't dropped as running headers. On 1,180 pages of yearly
       reports that changed, numbers missing from Markdown fell from 2,896 to 1,199, and those in cells of their own rose from
       154,857 to 167,205. On 24 of these pages tables have at least five such cells fewer, on 356 more
-- [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
+- [x] A README with pictures, drawn by `scripts/readme_images.py` from `benchmarks/results.json` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
 - [x] Damaged PDFs: text is rescued from files that were cut short, overwritten in places or have a wrong table of contents, and
       a warning names the pages that may lack some ([docs/usage.md](docs/usage.md#damaged-files)). PDFium still reads

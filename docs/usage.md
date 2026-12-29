@@ -1,6 +1,6 @@
 # Using bloodparse
 
-What each kind of file needs, what can go wrong, and the options beyond the everyday ones. To build the program and run it
+What each kind of file needs, what can go wrong, and the options beyond the everyday ones. To install the program and run it
 for the first time, see the [README](../README.md#quick-start).
 
 [Office files](#office-files) · [Pictures](#pictures) · [OCR](#ocr) · [Several files at once](#several-files-at-once) · [More options](#more-options) · [On a Mac](#on-a-mac)
