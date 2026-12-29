@@ -45,7 +45,7 @@ priv struct CharstringFont {
     part_of: Vec<u8> = []
     /// The advances of an OpenType file, which count more than those of the charstrings.
     advances: Option<SfntMetrics> = .None
-    /// How far the font's matrix moves a point to the right for each unit up, as 16.16. For letters that lean.
+    /// How far the matrix of a Type 1 font moves a point to the right for each unit up, as 16.16. For letters that lean.
     slant: i32 = 0
 }
 
@@ -57,6 +57,11 @@ priv struct CharstringPart {
     gaps: bool = false
     default_width: i32 = 0
     nominal_width: i32 = 0
+    /// How the matrix of a CFF font makes letters wider, and moves a point to the right for each unit up, then how much
+    /// larger they are than those of the font around the part. As 16.16.
+    wide: i32 = 0x10000
+    slant: i32 = 0
+    scale: i32 = 0x10000
 }
 
 priv const LEAST: i32 = -0x80000000
@@ -1036,13 +1041,27 @@ priv fn draw_glyph(program: FontProgram, font: CharstringFont, glyph: u32, mut w
             p.points[i].x = p.points[i].x.wrapping_add(fixed_times(y, font.slant))
         }
     }
+    let part = font.parts[which]
+    let (wide, slant, scale) = (part.wide, part.slant, part.scale)
+    if wide != 0x10000 || slant != 0 {
+        for i in 0..p.points.len() {
+            let at = p.points[i]
+            p.points[i].x = fixed_times(at.x, wide).wrapping_add(fixed_times(at.y, slant))
+        }
+    }
+    if scale != 0x10000 {
+        for i in 0..p.points.len() {
+            p.points[i].x = fixed_times(p.points[i].x, scale)
+            p.points[i].y = fixed_times(p.points[i].y, scale)
+        }
+    }
     let facts = box_of(p.points)
     facts.advance = if font.type1 {
         (fixed_rounded(p.advance.to_i64()) >> 16).to_i32()
     } else if font.advances is .Some(metrics) {
         glyph_metrics(metrics, program.data, glyph).1
     } else {
-        (width.wrapping_add(0x8000) >> 16).to_i16().to_i32()
+        fixed_times(fixed_times((width.wrapping_add(0x8000) >> 16).to_i16().to_i32(), wide), scale)
     }
     .Found(facts)
 }

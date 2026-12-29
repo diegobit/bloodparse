@@ -1,0 +1,448 @@
+/// Colour spaces that a file describes: those with a profile (ICCBased), with inks (Separation, DeviceN), with a list of colours
+/// (Indexed), with light (CalRGB, CalGray, Lab) and those of patterns.
+/// Ported from PDFium's cpdf_colorspace.cpp, cpdf_indexedcs.cpp, cpdf_patterncs.cpp, cpdf_iccprofile.cpp and cpdf_docpagedata.cpp.
+///
+/// What isn't understood is `Other`, and gives no colour.
+namespace bloodparse;
+
+/// The spaces that a page's commands set.
+struct ColorSpaces {
+    priv list: Vec<FileSpace> = []
+    /// Where the list of each stands in the file, so that it isn't read again.
+    priv places: Vec<u32> = []
+}
+
+priv enum FileSpace {
+    Inks(InkSpace)
+    /// Separation with the ink None, which has no colour.
+    NoInk
+    Listed(ListedSpace)
+    Light(LightSpace)
+    /// Patterns without colours of their own are drawn in a colour of the space below.
+    Tint(ColorSpaceKind)
+}
+
+/// Indexed: a number from 0 to `highest` for a colour of the space `base`.
+priv struct ListedSpace {
+    base: ColorSpaceKind
+    parts: u64
+    highest: i32
+    colors: Vec<u8> = []
+    /// What the bytes 0 and 255 stand for: the least, and how much more.
+    from: [f32; 4] = [0.0; 4]
+    more: [f32; 4] = [1.0; 4]
+}
+
+/// CalRGB.
+priv struct LightSpace {
+    gamma: Option<[f32; 3]> = .None
+    matrix: Option<[f32; 9]> = .None
+    /// From light to red, green and blue.
+    back: [f32; 9]
+}
+
+/// The profiles of a file, over all pages.
+pub struct KeptProfiles {
+    priv list: Vec<ColorProfile> = []
+    /// What the profile of a stream is: its place in `list`, or one of the numbers below.
+    priv known: Map<u32, u32> = Map.new()
+    /// How many bytes are kept.
+    priv size: u64 = 0
+}
+
+priv const SRGB_PROFILE: u32 = 0xFFFFFFFF
+priv const REFUSED_PROFILE: u32 = 0xFFFFFFFE
+priv const UNSURE_PROFILE: u32 = 0xFFFFFFFD
+
+/// The most that are kept.
+priv const MOST_KEPT_PROFILES: u64 = 256
+priv const MOST_KEPT_PROFILE_BYTES: u64 = 1 << 26
+
+/// Whether so much is kept that the next page might have no room.
+fn KeptProfiles.is_half_full(k: KeptProfiles) -> bool {
+    k.list.len() > MOST_KEPT_PROFILES / 2 || k.size > MOST_KEPT_PROFILE_BYTES / 2
+}
+
+/// The most spaces of the file that are understood on a page, and how deep they may lie in each other.
+priv const MOST_FILE_SPACES: u64 = 256
+priv const DEEPEST_SPACE: u64 = 6
+
+/// PDFium's `GetStockCSForName`.
+priv fn stock_space(name: [u8]) -> Option<ColorSpaceKind> {
+    if std.bytes.eq(name, b"DeviceGray") || std.bytes.eq(name, b"G") { return .Some(.Gray) }
+    if std.bytes.eq(name, b"DeviceRGB") || std.bytes.eq(name, b"RGB") { return .Some(.Rgb) }
+    if std.bytes.eq(name, b"DeviceCMYK") || std.bytes.eq(name, b"CMYK") { return .Some(.Cmyk) }
+    if std.bytes.eq(name, b"Pattern") { return .Some(.Pattern) }
+    .None
+}
+
+/// The space that `v` describes. `None` if PDFium has none for it either, and leaves the space as it was.
+fn ColorSpaces.load(mut s: ColorSpaces, mut f: PdfFile, v: PdfValue) -> Option<ColorSpaceKind> fails { Refusal } { s.load_at(mut f, v, 0, false)? }
+
+/// `depth` is how many spaces are around it. Those below inks and in place of a profile are `strict`: PDFium takes no list of one
+/// there but that of a plain name.
+priv fn ColorSpaces.load_at(mut s: ColorSpaces, mut f: PdfFile, v: PdfValue, depth: u64, strict: bool) -> Option<ColorSpaceKind> fails { Refusal } {
+    if depth > DEEPEST_SPACE { return .Some(.Other) }
+    match v {
+        .Name(_) => return stock_space(f.store.bytes_of(v))
+        .List(r) => {
+            if r.count == 0 { return .None }
+            // a list of one name is that name
+            if r.count == 1 {
+                let only = f.item(v, 0)?
+                if strict { return if only.is_name() { stock_space(f.store.bytes_of(only)) } else if only is .Text(_) { .Some(.Other) } else { .None } }
+                return s.load_at(mut f, only, depth + 1, false)?
+            }
+            for i in 0..s.places.len() {
+                if s.places[i] == r.from { return .Some(.File(i.to_u32())) }
+            }
+        }
+        // PDFium looks there for any name of a plain space
+        .Stream(_) => return if strict { .Some(.Other) } else { .None }
+        _ => return .None
+    }
+    let kind = f.item(v, 0)?
+    if !kind.is_name() { return .Some(.Other) }
+    let name = f.store.bytes_of(kind)
+    if std.bytes.eq(name, b"I") { return s.load_listed(mut f, v, depth)? }
+    if name.len() < 4 { return if std.bytes.eq(name, b"Lab") { f.load_light(v, .Lab)? } else { .None } }
+    // PDFium goes by the first 4 letters
+    let start = name[..4].to_vec()
+    if std.bytes.eq(start, b"ICCB") { return s.load_profiled(mut f, v, depth)? }
+    if std.bytes.eq(start, b"Inde") { return s.load_listed(mut f, v, depth)? }
+    if std.bytes.eq(start, b"Sepa") || std.bytes.eq(start, b"Devi") { return s.load_inks(mut f, v, start[0] == 'S', depth)? }
+    // the white point has to be there, but it and the curve don't count
+    if std.bytes.eq(start, b"CalG") { return f.load_light(v, .Gray)? }
+    if std.bytes.eq(start, b"CalR") { return s.load_cal_rgb(mut f, v)? }
+    if std.bytes.eq(start, b"Patt") {
+        let below = f.item(v, 1)?
+        let k = match s.load_at(mut f, below, depth + 1, false)? {
+            .None => return .Some(.Pattern)
+            .Some(k) => k
+        }
+        if k == .Pattern { return .None }
+        return if k == .Other { .Some(k) } else { .Some(s.add(v, .Tint(k))) }
+    }
+    .None
+}
+
+/// Notes a space that `v` describes.
+priv fn ColorSpaces.add(mut s: ColorSpaces, v: PdfValue, move space: FileSpace) -> ColorSpaceKind {
+    let .List(r) = v else { return .Other }
+    if s.list.len() >= MOST_FILE_SPACES { return .Other }
+    s.list.push(move space)
+    s.places.push(r.from)
+    .File((s.list.len() - 1).to_u32())
+}
+
+/// Whether a space below others has numbers that any space can give, and isn't itself of inks or a list.
+priv fn ColorSpaces.is_plain(s: ColorSpaces, k: ColorSpaceKind) -> bool {
+    match k {
+        .File(i) => s.list[i.to_u64()] is .Light(_)
+        .Pattern => false
+        _ => true
+    }
+}
+
+priv fn PdfFile.white_point(mut f: PdfFile, v: PdfValue) -> Option<[f32; 3]> fails { Refusal } {
+    let white = f.get(f.item(v, 1)?, b"WhitePoint")?
+    if list_len(white) != 3 { return .None }
+    let w: [f32; 3] = [0.0; 3]
+    for i in 0..3 { w[i] = f.item(white, i)?.as_float() ?? 0.0 }
+    // PDFium doesn't take one that isn't as it should be
+    if w[0] > 0.0 && w[1] == 1.0 && w[2] > 0.0 { .Some(w) } else { .None }
+}
+
+/// Lab and CalGray, whose colours are always the same.
+priv fn PdfFile.load_light(mut f: PdfFile, v: PdfValue, k: ColorSpaceKind) -> Option<ColorSpaceKind> fails { Refusal } {
+    let settings = f.item(v, 1)?
+    if settings.is_stream() { return .Some(.Other) }
+    if f.white_point(v)? is .Some(_) { .Some(k) } else { .None }
+}
+
+priv fn ColorSpaces.load_cal_rgb(mut s: ColorSpaces, mut f: PdfFile, v: PdfValue) -> Option<ColorSpaceKind> fails { Refusal } {
+    let settings = f.item(v, 1)?
+    if settings.is_stream() { return .Some(.Other) }
+    let Option.Some(white) = f.white_point(v)? else { return .None }
+    let space = LightSpace { back: rgb_of_light(white) }
+    let gamma = f.get(settings, b"Gamma")?
+    if gamma.is_list() {
+        let g: [f32; 3] = [0.0; 3]
+        for i in 0..3 { g[i] = f.item(gamma, i)?.as_float() ?? 0.0 }
+        space.gamma = .Some(g)
+    }
+    let matrix = f.get(settings, b"Matrix")?
+    if matrix.is_list() {
+        let m: [f32; 9] = [0.0; 9]
+        for i in 0..9 { m[i] = f.item(matrix, i)?.as_float() ?? 0.0 }
+        space.matrix = .Some(m)
+    }
+    .Some(s.add(v, .Light(move space)))
+}
+
+priv fn ColorSpaces.load_listed(mut s: ColorSpaces, mut f: PdfFile, v: PdfValue, depth: u64) -> Option<ColorSpaceKind> fails { Refusal } {
+    if list_len(v) < 4 { return .None }
+    let below = f.item(v, 1)?
+    // a list of one is what is in it, but one may also be in itself
+    for _ in 0..DEEPEST_SPACE {
+        if list_len(below) == 1 { below = f.item(below, 0)? }
+    }
+    let base = match s.load_at(mut f, below, depth + 1, false)? {
+        .None | .Some(.Pattern) => return .None
+        .Some(.Other) => return .Some(.Other)
+        .Some(.File(i)) if s.list[i.to_u64()] is .Listed(_) => return .None
+        .Some(.File(i)) if s.list[i.to_u64()] is .Tint(_) => return .None
+        .Some(k) => k
+    }
+    let parts = s.parts(f.profiles, base)
+    if parts > 4 { return .Some(.Other) }
+    let space = ListedSpace { base, parts, highest: std.num.clamp(f.item(v, 2)?.as_int() ?? 0, 0, 255) }
+    if base == .Lab {
+        space.more[0] = 100.0
+        let range = f.get(f.item(below, 1)?, b"Range")?
+        for i in 1..3u64 {
+            let from: f32 = -100.0
+            let to: f32 = 100.0
+            if range.is_list() {
+                from = f.item(range, i * 2 - 2)?.as_float() ?? 0.0
+                to = f.item(range, i * 2 - 1)?.as_float() ?? 0.0
+            }
+            // one the wrong way round counts as that of the lightness
+            space.from[i] = if from <= to { from } else { 0.0 }
+            space.more[i] = if from <= to { to - from } else { 100.0 }
+        }
+    }
+    let table = f.item(v, 3)?
+    let most = 256 * parts
+    match table {
+        // PDFium has the word null as an object, and a list of nothing
+        .Null => if !f.raw_item(v, 3).is_null() { return .Some(.Other) }
+        .Text(_) => {
+            let d = f.store.bytes_of(table)
+            space.colors = d[..std.num.min(d.len(), most)].to_vec()
+        }
+        .Stream(_) => {
+            // one that can't be unpacked is no reason to leave the page
+            let Result.Ok(d) = try f.unpack(table) else { return .Some(.Other) }
+            space.colors = d.view_of()[..std.num.min(d.len(), most)].to_vec()
+        }
+        _ => {}
+    }
+    .Some(s.add(v, .Listed(move space)))
+}
+
+priv fn ColorSpaces.load_inks(mut s: ColorSpaces, mut f: PdfFile, v: PdfValue, is_one: bool, depth: u64) -> Option<ColorSpaceKind> fails { Refusal } {
+    let names = f.item(v, 1)?
+    if is_one && f.store.is_name(names, b"None") { return .Some(s.add(v, .NoInk)) }
+    if is_one && !names.is_name() { return .Some(.Other) }
+    if !is_one && list_len(names) == 0 { return .None }
+    let below = f.item(v, 2)?
+    let base = match s.load_at(mut f, below, depth + 1, true)? {
+        .None => return .None
+        .Some(k) => k
+    }
+    if base == .Other { return .Some(base) }
+    if !s.is_plain(base) { return .None }
+    let Option.Some(inks) = f.ink_space(v, base, s.parts(f.profiles, base))? else { return .Some(.Other) }
+    .Some(s.add(v, .Inks(move inks)))
+}
+
+priv fn ColorSpaces.load_profiled(mut s: ColorSpaces, mut f: PdfFile, v: PdfValue, depth: u64) -> Option<ColorSpaceKind> fails { Refusal } {
+    let profile = f.item(v, 1)?
+    let .Stream(place) = profile else { return .None }
+    let parts = f.int(profile, b"N")?
+    let device: ColorSpaceKind = match parts {
+        1 => .Gray
+        3 => .Rgb
+        4 => .Cmyk
+        _ => return .None
+    }
+    let known = f.profiles.known.get(place) ?? UNSURE_PROFILE
+    if known == UNSURE_PROFILE && !f.profiles.known.contains(place) {
+        known = f.read_profile(profile, parts.to_u64())
+        f.profiles.known.insert(place, known)
+    }
+    if known == SRGB_PROFILE { return .Some(.Rgb) }
+    if known == UNSURE_PROFILE { return .Some(.Other) }
+    if known != REFUSED_PROFILE { return .Some(.Profile(known)) }
+    // without a profile PDFium takes another space that the file names, or a plain one
+    let other = f.get(profile, b"Alternate")?
+    if other.is_null() { return .Some(device) }
+    let k = match s.load_at(mut f, other, depth + 1, true)? {
+        .None | .Some(.Pattern) => return .Some(device)
+        .Some(k) => k
+    }
+    if k == .Other { return .Some(k) }
+    if s.parts(f.profiles, k) != parts.to_u64() { return .Some(device) }
+    // these would count as a space with a profile where they lie below another
+    .Some(if k == .Lab || !s.is_plain(k) { .Other } else { k })
+}
+
+/// Reads a profile and keeps it. What it is, as in `KeptProfiles.known`.
+priv fn PdfFile.read_profile(mut f: PdfFile, v: PdfValue, parts: u64) -> u32 {
+    // the page is read again with room for its own, and refused if they are too many by themselves
+    if f.profiles.list.len() >= MOST_KEPT_PROFILES {
+        f.is_spent = true
+        return UNSURE_PROFILE
+    }
+    // one that can't be unpacked is no reason to leave the page
+    let Result.Ok(d) = try f.unpack(v) else { return UNSURE_PROFILE }
+    // PDFium takes this one for plain RGB
+    if parts == 3 && d.len() == 3144 && std.bytes.eq(d.view_of()[400..417], b"sRGB IEC61966-2.1") { return SRGB_PROFILE }
+    let size = d.len()
+    if size > MOST_KEPT_PROFILE_BYTES - f.profiles.size {
+        f.is_spent = true
+        return UNSURE_PROFILE
+    }
+    let p = try { read_color_profile(move d, parts)? } catch {
+        ProfileTrouble.Refused => return REFUSED_PROFILE
+        ProfileTrouble.Unsure => return UNSURE_PROFILE
+    }
+    f.profiles.size += size
+    f.profiles.list.push(move p)
+    (f.profiles.list.len() - 1).to_u32()
+}
+
+// ---- Colours
+
+/// How many numbers a colour of the space `k` has; 0 if they give none.
+fn ColorSpaces.parts(s: ColorSpaces, profiles: KeptProfiles, k: ColorSpaceKind) -> u64 {
+    match k {
+        .Profile(i) => profiles.list[i.to_u64()].parts
+        .File(i) => match s.list[i.to_u64()] {
+            .Inks(x) => x.inks
+            .Listed(_) | .NoInk => 1
+            .Light(_) => 3
+            .Tint(_) => 0
+        }
+        _ => k.parts()
+    }
+}
+
+/// How much work a colour of the space `k` is.
+fn ColorSpaces.cost(s: ColorSpaces, k: ColorSpaceKind) -> u64 {
+    match k {
+        .Profile(_) => 64
+        .File(i) => match s.list[i.to_u64()] {
+            .Inks(x) => x.cost() + s.cost(x.base)
+            .Listed(x) => 4 + s.cost(x.base)
+            .Tint(x) => s.cost(x)
+            .Light(_) => 16
+            .NoInk => 1
+        }
+        _ => 1
+    }
+}
+
+/// The space below, if `k` is one for patterns without colours of their own.
+fn ColorSpaces.tint_of(s: ColorSpaces, k: ColorSpaceKind) -> Option<ColorSpaceKind> {
+    let .File(i) = k else { return .None }
+    match s.list[i.to_u64()] {
+        .Tint(base) => .Some(base)
+        _ => .None
+    }
+}
+
+/// In place of a colour in 24 bits: PDFium has none for these numbers. It draws white then, or what a pattern without colour is.
+const NO_COLOR: u32 = 0xFE000000
+
+/// The colour that the numbers `v` are in the space `k`, in 24 bits, or `NO_COLOR` or `UNKNOWN_COLOR`.
+fn ColorSpaces.color(s: ColorSpaces, profiles: KeptProfiles, k: ColorSpaceKind, v: [f32; 16]) -> u32 {
+    let four: [f32; 4] = [v[0], v[1], v[2], v[3]]
+    match k {
+        .Profile(i) => profiles.list[i.to_u64()].color(four)
+        .File(i) => match s.list[i.to_u64()] {
+            .Inks(x) => {
+                if !x.has_power() {
+                    let Option.Some(r) = x.amounts(v, 0.0) else { return UNKNOWN_COLOR }
+                    return s.color(profiles, x.base, r)
+                }
+                // both ways that it may be rounded have to give the same colour
+                let Option.Some(low) = x.amounts(v, -POWER_DOUBT) else { return UNKNOWN_COLOR }
+                let Option.Some(high) = x.amounts(v, POWER_DOUBT) else { return UNKNOWN_COLOR }
+                let color = s.color(profiles, x.base, low)
+                if color == s.color(profiles, x.base, high) { color } else { UNKNOWN_COLOR }
+            }
+            .Listed(x) => {
+                if v[0].is_nan() { return UNKNOWN_COLOR }
+                // what doesn't fit a whole number is out of the list, however the processor rounds it
+                if !(v[0] > -1.0 && v[0] < 256.0) || v[0].to_i32() > x.highest { return NO_COLOR }
+                let at = v[0].to_i32().to_u64() * x.parts
+                if at + x.parts > x.colors.len() { return NO_COLOR }
+                let r: [f32; 16] = [0.0; 16]
+                for i in 0..x.parts { r[i] = x.from[i] + x.more[i] * x.colors[at + i].to_f32() / 255.0 }
+                s.color(profiles, x.base, r)
+            }
+            .Light(x) => x.color([v[0], v[1], v[2]])
+            .NoInk => NO_COLOR
+            .Tint(_) => UNKNOWN_COLOR
+        }
+        _ => k.color(four)
+    }
+}
+
+/// `CPDF_CalRGB::GetRGB`.
+priv fn LightSpace.color(s: LightSpace, v: [f32; 3]) -> u32 {
+    let Option.Some(g) = s.gamma else { return s.color_of_light(v) }
+    // the last bit of a power depends on the C library, so where it is close both have to give the same colour
+    let low: [f32; 3] = [0.0; 3]
+    let high: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        let y = std.f64.pow(v[i].to_f64(), g[i].to_f64())
+        low[i] = (y * (1.0 - POWER_DOUBT)).to_f32()
+        high[i] = (y * (1.0 + POWER_DOUBT)).to_f32()
+    }
+    let color = s.color_of_light(low)
+    if low[0] == high[0] && low[1] == high[1] && low[2] == high[2] { return color }
+    for i in 1..8u32 {
+        let x: [f32; 3] = [0.0; 3]
+        for k in 0..3u32 { x[k.to_u64()] = if i >> k & 1 == 1 { high[k.to_u64()] } else { low[k.to_u64()] } }
+        if s.color_of_light(x) != color { return UNKNOWN_COLOR }
+    }
+    color
+}
+
+priv fn LightSpace.color_of_light(s: LightSpace, v: [f32; 3]) -> u32 {
+    let x = v
+    if s.matrix is .Some(m) {
+        for i in 0..3 { x[i] = m[i] * v[0] + m[i + 3] * v[1] + m[i + 6] * v[2] }
+    }
+    let r = times_3by3(s.back, x)
+    if r[0].is_nan() || r[1].is_nan() || r[2].is_nan() { return UNKNOWN_COLOR }
+    light_byte(r[0]) << 16 | light_byte(r[1]) << 8 | light_byte(r[2])
+}
+
+/// The matrix by which `XYZ_to_sRGB_WhitePoint` makes red, green and blue of light, for a white point.
+priv fn rgb_of_light(white: [f32; 3]) -> [f32; 9] {
+    let one: f32 = 1.0
+    let (rx, ry, gx, gy, bx, by): (f32, f32, f32, f32, f32, f32) = (0.64, 0.33, 0.30, 0.60, 0.15, 0.06)
+    let m: [f32; 9] = [rx, gx, bx, ry, gy, by, one - rx - ry, one - gx - gy, one - bx - by]
+    let sum = times_3by3(inverse_3by3(m), white)
+    let whole: [f32; 9] = [0.0; 9]
+    let none: f32 = 0.0
+    for r in 0..3 {
+        let (a, b, c) = (m[r * 3], m[r * 3 + 1], m[r * 3 + 2])
+        whole[r * 3] = a * sum[0] + b * none + c * none
+        whole[r * 3 + 1] = a * none + b * sum[1] + c * none
+        whole[r * 3 + 2] = a * none + b * none + c * sum[2]
+    }
+    inverse_3by3(whole)
+}
+
+priv fn times_3by3(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    let r: [f32; 3] = [0.0; 3]
+    for i in 0..3 { r[i] = m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2] }
+    r
+}
+
+/// `Matrix_3by3::Inverse`.
+priv fn inverse_3by3(m: [f32; 9]) -> [f32; 9] {
+    let (a, b, c, d, e, f, g, h, i) = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8])
+    let det = a * (e * i - f * h) - b * (i * d - f * g) + c * (d * h - e * g)
+    if det.abs() < 1.1920929e-7 { return [0.0; 9] }
+    [
+        (e * i - f * h) / det, -(b * i - c * h) / det, (b * f - c * e) / det
+        -(d * i - f * g) / det, (a * i - c * g) / det, -(a * f - c * d) / det
+        (d * h - e * g) / det, -(a * h - b * g) / det, (a * e - b * d) / det
+    ]
+}

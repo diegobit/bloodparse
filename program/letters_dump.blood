@@ -189,7 +189,7 @@ priv fn middle(mut times: Vec<u64>) -> Option<f64> {
 }
 
 /// What our reader and PDFium say differently of a page's size and rotation, or why our reader doesn't have its commands.
-priv fn layer_problem(mut r: OwnReader, i: u64, page: PageH) -> Option<str> needs { Pdfium } {
+priv fn layer_problem(mut r: OwnWorker, i: u64, page: PageH) -> Option<str> needs { Pdfium } {
     let own = r.pages[i]
     let b = RectF {}
     let _ = Pdfium.bounding_box(page, mut b)
@@ -206,7 +206,7 @@ priv fn layer_problem(mut r: OwnReader, i: u64, page: PageH) -> Option<str> need
     .None
 }
 
-priv fn write_line(line: str) needs { std.sys.Stdio } fails { CommandError } {
+fn write_line(line: str) needs { std.sys.Stdio } fails { CommandError } {
     try { std.sys.Stdio.write_out("$line\n")? } catch { e => fail io_failed(e) }
 }
 
@@ -222,11 +222,13 @@ fn compare_letters(path: str, rounds: u64) needs { Pdfium, GlyphShapes, std.sys.
     let copy = data.clone()
     let start = std.sys.Clock.now()
     // one, or none if it left the file
-    let readers: Vec<OwnReader> = []
-    try { readers.push(OwnReader.open(move copy, .None)?) } catch { e => { file.reason = .Some(refusal_name(e)) } }
+    let docs: Vec<OwnDocument> = []
+    try { docs.push(OwnDocument.open(move copy, .None)?) } catch { e => { file.reason = .Some(refusal_name(e)) } }
     file.open_ms = milliseconds(std.sys.Clock.now() - start)
-    let own_count: u64 = if readers.is_empty() { 0 } else { readers[0].pages.len() }
-    if !readers.is_empty() { file.pages = .Some(own_count) }
+    let own_count: u64 = if docs.is_empty() { 0 } else { docs[0].pages.len() }
+    let readers: Vec<OwnWorker> = []
+    if !docs.is_empty() { readers.push(docs[0].worker()) }
+    if !docs.is_empty() { file.pages = .Some(own_count) }
 
     let before = std.sys.Clock.now()
     let loaded = Pdfium.load(data, .None)
@@ -249,7 +251,7 @@ fn compare_letters(path: str, rounds: u64) needs { Pdfium, GlyphShapes, std.sys.
         let took: u64 = 0
         if i < own_count {
             let t = std.sys.Clock.now()
-            try { ours = .Some(readers[0].drawn_letters(i)?) } catch { e => { line.reason = .Some(refusal_name(e)) } }
+            try { ours = .Some(readers[0].drawn_letters(docs[0], i)?) } catch { e => { line.reason = .Some(refusal_name(e)) } }
             took = std.sys.Clock.now() - t
             file.all_ms += milliseconds(took)
         }
@@ -317,18 +319,20 @@ fn compare_letters(path: str, rounds: u64) needs { Pdfium, GlyphShapes, std.sys.
 /// Reads every page with our reader only, as a parse does.
 fn read_letters_alone(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
     let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
-    let r = try { OwnReader.open(move data, .None)? } catch { e => return write_line(refusal_name(e))? }
+    let doc = try { OwnDocument.open(move data, .None)? } catch { e => return write_line(refusal_name(e))? }
+    let r = doc.worker()
     let left: u64 = 0
     for i in 0..r.pages.len() {
-        if (try r.page(i, PageOptions { links: true, struct_nodes: true }, true)) is .Err(_) { left += 1 }
+        if (try r.page(doc, i, PageOptions { links: true, struct_nodes: true }, true)) is .Err(_) { left += 1 }
     }
     write_line("${r.pages.len()} pages, $left left")?
 }
 
 /// The same with our reader.
 priv fn read_with_own(move data: Vec<u8>, pages: Vec<u64>) needs { std.sys.Fs } fails { Refusal } {
-    let r = OwnReader.open(move data, .None)?
-    for i in pages { let _ = r.letters(i)? }
+    let doc = OwnDocument.open(move data, .None)?
+    let r = doc.worker()
+    for i in pages { let _ = r.letters(doc, i)? }
 }
 
 /// Opens the file with PDFium and reads the characters of some pages, only for the time it takes.

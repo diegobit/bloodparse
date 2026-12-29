@@ -154,7 +154,7 @@ page with PDFium, and stops with an error that says which page or option needs i
 Some things still need PDFium: the pictures for OCR, screenshots and table models, and the options for form fields,
 annotations, image files and most other extras. With `auto`, PDFium does all that. `blood` refuses it, but for the pictures for OCR, which
 PDFium draws there too. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
-looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with right-to-left text.
+looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with vertical text.
 
 Some fonts hide what their glyphs mean. If `LITEPARSE_FONT_DB_DIR` names a folder with a database of glyph shapes in
 LiteParse's format, such glyphs are looked up there. No database comes with this.

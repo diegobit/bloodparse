@@ -1,0 +1,94 @@
+/// The box of a shading whose colours lie on a mesh of triangles or patches (kinds 4 to 7). Ported from GetShadingBBox in
+/// PDFium's cpdf_streamcontentparser.cpp, and from cpdf_meshstream.cpp.
+namespace bloodparse;
+
+/// A stream read by bits. Behind its end every number is 0, and reading one there moves nothing.
+priv struct MeshBits { data: Vec<u8>, at: u64 = 0 }
+
+@inline
+priv fn MeshBits.left(b: MeshBits) -> u64 { (b.data.len() * 8).saturating_sub(b.at) }
+
+/// The next `n` bits, 32 at the most.
+priv fn MeshBits.take(mut b: MeshBits, n: u64) -> u32 {
+    if n > b.left() { return 0 }
+    let (value, have) = (0u64, 0u64)
+    let byte = b.at / 8
+    let skipped = b.at % 8
+    while have < skipped + n {
+        value = value << 8 | b.data[byte].to_u64()
+        byte += 1
+        have += 8
+    }
+    b.at += n
+    (value >> (have - skipped - n) & ((1u64 << n) - 1)).to_u32()
+}
+
+/// How many numbers a colour has in a space that is certain to be one PDFium takes.
+priv fn PdfFile.mesh_colors(mut f: PdfFile, space: PdfValue) -> u64 fails { Refusal } {
+    if f.store.is_name(space, b"DeviceGray") { return 1 }
+    if f.store.is_name(space, b"DeviceRGB") { return 3 }
+    if f.store.is_name(space, b"DeviceCMYK") { return 4 }
+    if !space.is_list() || list_len(space) < 2 || !f.store.is_name(f.item(space, 0)?, b"ICCBased") { fail .Command }
+    let profile = f.item(space, 1)?
+    let n = if profile.is_stream() { f.int(profile, b"N")? } else { 0 }
+    if n != 1 && n != 3 && n != 4 { fail .Command }
+    n.to_u64()
+}
+
+/// The box around the points of the mesh in `v`, moved by `matrix`. An empty one for a mesh that isn't as it should be.
+fn PdfFile.mesh_box(mut f: PdfFile, v: PdfValue, kind: i32, matrix: Matrix) -> RectF fails { Refusal } {
+    // Its functions would have to be looked at, and PDFium takes a mesh without a stream only the second time.
+    if !v.is_stream() || !f.get(v, b"Function")?.is_null() { fail .Command }
+    let space = f.get(v, b"ColorSpace")?
+    let colors = f.mesh_colors(space)?
+    let of_place = f.int(v, b"BitsPerCoordinate")?
+    let of_color = f.int(v, b"BitsPerComponent")?
+    let of_flag = f.int(v, b"BitsPerFlag")?
+    let has_flags = kind != 5
+    if !(of_place is 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32) || !(of_color is 1 | 2 | 4 | 8 | 12 | 16) { return RectF {} }
+    if has_flags && !(of_flag is 2 | 4 | 8) { return RectF {} }
+    let decode = f.get(v, b"Decode")?
+    if !decode.is_list() || list_len(decode) != 4 + colors * 2 { return RectF {} }
+    let from: [f32; 4] = [0.0; 4]
+    for i in 0u64..4 { from[i] = f.item(decode, i)?.as_float() ?? 0.0 }
+    let (wide, high) = (from[1] - from[0], from[3] - from[2])
+    let bits = MeshBits { data: f.unpack(v)? }
+    let place_bits = of_place.to_u64()
+    let color_bits = of_color.to_u64() * colors
+    let most = ((1u64 << place_bits) - 1).to_f32()
+
+    let is_patch = kind >= 6
+    let points: i32 = if kind == 7 { 16 } else if kind == 6 { 12 } else { 1 }
+    let corners: i32 = if is_patch { 4 } else { 1 }
+    let box = RectF {}
+    let any = false
+    while bits.left() > 0 {
+        if has_flags {
+            if bits.left() < of_flag.to_u64() { break }
+            // A patch that goes on from another has fewer points. PDFium takes them off again for each such patch.
+            if bits.take(of_flag.to_u64()) & 3 != 0 && is_patch {
+                points -= 4
+                corners -= 2
+            }
+        }
+        for _ in 0..std.num.max(points, 0) {
+            if bits.left() / 2 < place_bits { break }
+            let (x, y) = (bits.take(place_bits).to_f32() * wide, bits.take(place_bits).to_f32() * high)
+            let p = if place_bits == 32 {
+                ((from[0].to_f64() + x.to_f64() / 4294967295.0).to_f32(), (from[2].to_f64() + y.to_f64() / 4294967295.0).to_f32())
+            } else {
+                (from[0] + x / most, from[2] + y / most)
+            }
+            if any {
+                box.take_in(p)
+            } else {
+                box = RectF { left: p.0, bottom: p.1, right: p.0, top: p.1 }
+                any = true
+            }
+        }
+        if corners < 0 { break }
+        bits.at += color_bits * corners.to_u64()
+        if !is_patch { bits.at = (bits.at + 7) / 8 * 8 }
+    }
+    matrix.moved_box(box)
+}

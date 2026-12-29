@@ -78,9 +78,8 @@ priv fn has_many_gaps(x: CffIndex, data: [u8]) -> bool {
     gaps > 100
 }
 
-/// Whether the offsets go up from 1 and stay in the data. FreeType repairs others in ways that aren't done here, and an
-/// empty string has the text of the next there, so `with_empty` says whether those are fine.
-priv fn CffIndex.is_orderly(x: CffIndex, data: [u8], with_empty: bool, mut looked: u64) -> bool {
+/// Whether the offsets go up from 1 and stay in the data. FreeType repairs others in ways that aren't done here.
+priv fn CffIndex.is_orderly(x: CffIndex, data: [u8], mut looked: u64) -> bool {
     if x.count == 0 { return true }
     looked += x.count.to_u64()
     if looked > MOST_CFF_OFFSETS { return false }
@@ -88,15 +87,36 @@ priv fn CffIndex.is_orderly(x: CffIndex, data: [u8], with_empty: bool, mut looke
     if before != 1 { return false }
     for i in 1..=x.count {
         let next = x.offset(data, i)
-        if next < before || (next == before && !with_empty) { return false }
+        if next < before { return false }
         before = next
     }
     true
 }
 
-/// The matrix of a font or a part of one, if all it does is scale, and maybe make letters lean.
+/// FreeType gives an empty string the text of the next one that isn't: which that is for each, or nothing if all have text.
+/// For those at the end it is the count.
+priv fn full_strings(x: CffIndex, data: [u8]) -> Vec<u32> {
+    let any = false
+    for i in 0..x.count {
+        if x.offset(data, i) == x.offset(data, i + 1) { any = true }
+    }
+    if !any { return [] }
+    let next = Vec.filled<u32>(x.count.to_u64(), x.count)
+    for back in 1..=x.count {
+        let i = x.count - back
+        if x.offset(data, i) != x.offset(data, i + 1) {
+            next[i.to_u64()] = i
+        } else if i + 1 < x.count {
+            next[i.to_u64()] = next[i.to_u64() + 1]
+        }
+    }
+    next
+}
+
+/// The matrix of a font or a part of one, if all it does is scale, and maybe make letters lean: how it makes them wider and
+/// moves them to the side for each unit up, then higher, all as 16.16 of `units`.
 @derive(Copy)
-priv struct CffScale { given: bool = false, factor: i64 = 0x10000, units: i64 = 0, slant: i32 = 0 }
+priv struct CffScale { given: bool = false, wide: i64 = 0x10000, slant: i64 = 0, high: i64 = 0x10000, units: i64 = 0 }
 
 /// What is used of a DICT.
 priv struct CffDict {
@@ -379,40 +399,74 @@ priv fn cff_scaled(b: [u8], at: u64) -> (i64, i64) {
     (if r.negative { -value } else { value }, exponent)
 }
 
-/// `.None` for a matrix that does more than scale both ways alike and lean, or one that FreeType would replace.
+/// `.None` for a matrix that turns or moves letters or changes their shape a lot, or one that FreeType would replace.
 priv fn cff_matrix(b: [u8], args: [u64; 6]) -> Option<CffScale> {
-    let (xx, xx_power) = cff_scaled(b, args[0])
-    let (yy, yy_power) = cff_scaled(b, args[3])
     for i in [1u64, 4, 5] {
         if cff_scaled(b, args[i]).0 != 0 { return .None }
     }
-    if xx != yy || xx_power != yy_power || xx <= 0 || xx > 0x7FFFFFFF || xx_power > 0 || xx_power < -9 { return .None }
-    let (xy, xy_power) = cff_scaled(b, args[2])
-    let slant: i64 = 0
-    if xy != 0 {
-        // Only the usual kind: 0.001, and less than that to the side.
-        if xx != 0x10000 || xy_power > xx_power || xx_power - xy_power > 9 { return .None }
-        let by = CFF_TENS[(xx_power - xy_power).to_u64()]
-        slant = (if xy < 0 { xy - by / 2 } else { xy + by / 2 }) / by
-        if slant > 0x10000 || slant < -0x10000 { return .None }
+    let (wide, wide_power) = cff_scaled(b, args[0])
+    let (slant, slant_power) = cff_scaled(b, args[2])
+    let (high, high_power) = cff_scaled(b, args[3])
+    if wide <= 0 || high <= 0 { return .None }
+    let most = std.num.max(wide_power, high_power)
+    let least = std.num.min(wide_power, high_power)
+    if slant != 0 {
+        most = std.num.max(most, slant_power)
+        least = std.num.min(least, slant_power)
     }
-    .Some(CffScale { given: true, factor: xx, units: CFF_TENS[(-xx_power).to_u64()], slant: slant.to_i32() })
+    if most > 0 || most < -9 || most - least > 9 { return .None }
+    let s = CffScale {
+        given: true
+        wide: over_tens(wide, most - wide_power)
+        slant: if slant == 0 { 0 } else { over_tens(slant, most - slant_power) }
+        high: over_tens(high, most - high_power)
+        units: CFF_TENS[(-most).to_u64()]
+    }
+    // FreeType has a limit for odd ones, which is further out.
+    if s.high <= 0 || s.high > 0x7FFFFFFF || s.wide > s.high * 2 || s.wide * 2 < s.high || s.slant.abs() > s.high { return .None }
+    .Some(s)
 }
 
-/// Makes the factor 1, and changes the units to fit.
+/// Divides by a power of ten and rounds.
+priv fn over_tens(value: i64, power: i64) -> i64 {
+    let by = CFF_TENS[power.to_u64()]
+    (if value < 0 { value - by / 2 } else { value + by / 2 }) / by
+}
+
+priv fn CffScale.is_plain(s: CffScale) -> bool { s.wide == 0x10000 && s.slant == 0 }
+
+/// Makes the height 1, and changes the rest to fit.
 priv fn CffScale.evened(s: CffScale) -> CffScale {
-    if s.factor == 0x10000 || s.factor <= 0 { return s }
-    CffScale { given: s.given, factor: 0x10000, units: fixed_quotient(s.units, s.factor) }
+    if s.high == 0x10000 || s.high <= 0 { return s }
+    CffScale {
+        given: s.given
+        wide: fixed_quotient(s.wide, s.high)
+        slant: fixed_quotient(s.slant, s.high)
+        high: 0x10000
+        units: fixed_quotient(s.units, s.high)
+    }
 }
 
-/// The product of the font's matrix and that of a part of it, as units. The font's is even already.
-priv fn part_units(whole: CffScale, part: CffScale) -> i64 {
-    if !part.given { return whole.units }
-    if !whole.given { return part.evened().units }
+/// The matrix of a part of a font, together with that of the font, which is even already.
+priv fn part_scale(whole: CffScale, part: CffScale) -> CffScale {
+    if !part.given { return whole }
+    if !whole.given { return part.evened() }
     let by: i64 = if whole.units > 1 && part.units > 1 { std.num.min(whole.units, part.units) } else { 1 }
-    let factor = (part.factor + by / 2) / by
-    if factor <= 0 || part.units > 1_000_000_000 || whole.units > 1_000_000_000 { return 0 }
-    CffScale { given: true, factor, units: (part.units * whole.units + by / 2) / by }.evened().units
+    CffScale {
+        given: true
+        wide: matrix_product(whole.wide, part.wide, by)
+        slant: matrix_product(whole.wide, part.slant, by) + matrix_product(whole.slant, part.high, by)
+        high: matrix_product(whole.high, part.high, by)
+        units: (part.units * whole.units + by / 2) / by
+    }.evened()
+}
+
+/// Both are less than 2^32 and one is less than 2^18, so that this can't overflow.
+priv fn matrix_product(a: i64, b: i64, by: i64) -> i64 {
+    let over = a.abs() * b.abs()
+    let divisor = by << 16
+    let q = (over + divisor / 2) / divisor
+    if (a < 0) != (b < 0) { -q } else { q }
 }
 
 /// Reads the CFF font that starts at `base`.
@@ -425,7 +479,7 @@ priv fn read_cff_program(data: [u8], base: u64, wrapper: Option<SfntWrapper>) ->
     let strings = read_index(data, tops.end)?
     let globals = read_index(data, strings.end)?
     if names.count == 0 || names.count > tops.count || names.count > 1 { return .None }
-    if !strings.is_orderly(data, false, mut looked) || !globals.is_orderly(data, true, mut looked) { return .None }
+    if !strings.is_orderly(data, mut looked) || !globals.is_orderly(data, mut looked) { return .None }
 
     let (top_start, top_end) = index_piece(tops, data, 0)?
     let top = read_cff_dict(data, top_start, top_end, false)?
@@ -439,19 +493,21 @@ priv fn read_cff_program(data: [u8], base: u64, wrapper: Option<SfntWrapper>) ->
     if !top.scale.given { top.scale.units = units }
     top.scale = top.scale.evened()
     if top.scale.units < 1 || top.scale.units > 0xFFFF { return .None }
-    // How the matrices of a font and its parts, or of the tables around it, go together then: too odd.
-    if top.scale.slant != 0 && (whole || top.has_cids) { return .None }
+    // How the matrix and the tables around the font go together then: too odd.
+    if whole && !top.scale.is_plain() { return .None }
 
     let font = CharstringFont {
         glyphs: .Index(glyphs)
         globals: .Index(globals)
         global_bias: subr_bias(globals.count)
-        slant: top.scale.slant
     }
     if top.has_cids {
-        read_cff_parts(data, base, top, glyphs.count, mut font, mut looked)?
+        read_cff_parts(data, base, top, whole, glyphs.count, mut font, mut looked)?
     } else {
-        font.parts.push(read_cff_part(data, base, top, mut looked)?)
+        let part = read_cff_part(data, base, top, mut looked)?
+        part.wide = top.scale.wide.to_i32()
+        part.slant = top.scale.slant.to_i32()
+        font.parts.push(part)
     }
 
     let p = FontProgram {
@@ -481,7 +537,8 @@ priv fn read_cff_program(data: [u8], base: u64, wrapper: Option<SfntWrapper>) ->
     }
     if !top.has_cids {
         p.names = Vec.with_capacity(p.sids.len())
-        for sid in p.sids { p.names.push(sid_name(data, strings, sid.to_u32())) }
+        let full = full_strings(strings, data)
+        for sid in p.sids { p.names.push(sid_name(data, strings, full, sid.to_u32())) }
     }
     p.data = data.to_vec()
     if !post_names_fit(p) { return .None }
@@ -543,7 +600,7 @@ priv fn read_cff_part(data: [u8], base: u64, dict: CffDict, mut looked: u64) -> 
     if inner.subrs != 0 {
         if inner.subrs < 0 { return .None }
         let subrs = read_index(data, start + inner.subrs.to_u64())?
-        if !subrs.is_orderly(data, true, mut looked) { return .None }
+        if !subrs.is_orderly(data, mut looked) { return .None }
         part.subrs = .Index(subrs)
         part.bias = subr_bias(subrs.count)
     }
@@ -552,7 +609,7 @@ priv fn read_cff_part(data: [u8], base: u64, dict: CffDict, mut looked: u64) -> 
 
 /// The parts of a font with CIDs, and which glyph is in which.
 priv fn read_cff_parts(
-    data: [u8], base: u64, top: CffDict, count: u32, mut font: CharstringFont, mut looked: u64
+    data: [u8], base: u64, top: CffDict, whole: bool, count: u32, mut font: CharstringFont, mut looked: u64
 ) -> Option<()> {
     if top.parts <= 0 || top.part_select <= 0 { return .None }
     let parts = read_index(data, base + top.parts.to_u64())?
@@ -560,9 +617,17 @@ priv fn read_cff_parts(
     for i in 0..parts.count {
         let (start, end) = index_piece(parts, data, i)?
         let dict = read_cff_dict(data, start, end, false)?
-        if dict.scale.slant != 0 || part_units(top.scale, dict.scale) != top.scale.units { return .None }
+        let scale = part_scale(top.scale, dict.scale)
+        let same_units = scale.units == top.scale.units
+        if scale.units * 64 < top.scale.units || scale.units > 1_000_000_000 { return .None }
+        if scale.wide > 0x40000 || scale.slant.abs() > 0x40000 { return .None }
+        if whole && !(same_units && scale.is_plain()) { return .None }
         // FreeType takes a part that says it has CIDs itself for a font of them, and doesn't look at its Private DICT
-        font.parts.push(if dict.has_cids { CharstringPart {} } else { read_cff_part(data, base, dict, mut looked)? })
+        let part = if dict.has_cids { CharstringPart {} } else { read_cff_part(data, base, dict, mut looked)? }
+        part.wide = scale.wide.to_i32()
+        part.slant = scale.slant.to_i32()
+        if !same_units { part.scale = (((top.scale.units << 16) + scale.units / 2) / scale.units).to_i32() }
+        font.parts.push(part)
     }
     let at = base + top.part_select.to_u64()
     if at >= data.len() { return .None }
@@ -645,9 +710,13 @@ priv fn read_charset(data: [u8], base: u64, offset: i64, count: u32) -> Option<V
     .Some(sids)
 }
 
-priv fn sid_name(data: [u8], strings: CffIndex, sid: u32) -> NameSource {
+/// `full` is from `full_strings`.
+priv fn sid_name(data: [u8], strings: CffIndex, full: Vec<u32>, sid: u32) -> NameSource {
     if sid < 391 { return .Standard(sid.to_u16()) }
-    let .Some((start, end)) = index_piece(strings, data, sid - 391) else { return .None }
+    let i = sid - 391
+    if i.to_u64() < full.len() { i = full[i.to_u64()] }
+    if i == strings.count && sid - 391 < i { return .Bytes(0, 0) }
+    let .Some((start, end)) = index_piece(strings, data, i) else { return .None }
     let length: u64 = 0
     while start + length < end && data[start + length] != 0 { length += 1 }
     .Bytes(start.to_u32(), length.to_u32())

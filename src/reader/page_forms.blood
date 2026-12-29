@@ -28,11 +28,20 @@ pub struct KeptForms {
 priv const MOST_KEPT_COMMANDS: u64 = 64_000_000
 priv const MOST_KEPT_FORMS: u64 = 20_000
 
+/// Drops the forms if so many are kept that the next page might have no room.
+fn PdfFile.make_room_for_forms(mut f: PdfFile) {
+    if f.kept.size > MOST_KEPT_COMMANDS / 2 || f.kept.forms.len() > MOST_KEPT_FORMS / 2 { f.kept = KeptForms {} }
+}
+
 /// Reads the form that a stream is, unless it is there. Its place in `kept.forms`.
 fn PdfFile.keep_form(mut f: PdfFile, stream: u32) -> u64 fails { Refusal } {
     if f.kept.places.get_view(stream) is .Some(i) { return i.to_u64() }
-    if (f.kept.size > MOST_KEPT_COMMANDS || f.kept.forms.len() >= MOST_KEPT_FORMS) && !(f.kept.forms.any { x => x.is_open }) {
-        f.kept = KeptForms {}
+    if f.kept.size > MOST_KEPT_COMMANDS || f.kept.forms.len() >= MOST_KEPT_FORMS {
+        if !f.is_fresh {
+            f.is_spent = true
+            fail .TooLarge
+        }
+        if !(f.kept.forms.any { x => x.is_open }) { f.kept = KeptForms {} }
     }
     let v: PdfValue = .Stream(stream)
     let form = KeptForm { stream }

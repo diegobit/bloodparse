@@ -29,23 +29,24 @@ priv fn add_drawn(mut p: DrawnPage, mut runs: Map<u64, u64>, objects: Vec<ObjH>,
         let mcid = Pdfium.object_mcid(o)
         let clip = drawn_clip(mut p.paths, o)
         let matrix = object_matrix(o) ?? Matrix {}
+        let (r, g, b, a) = (0u32, 0u32, 0u32, 0u32)
+        let _ = Pdfium.object_fill(o, mut r, mut g, mut b, mut a)
+        let fill: DrawnColor = .Rgba((r << 24) | (g << 16) | (b << 8) | a)
+        let _ = Pdfium.object_stroke(o, mut r, mut g, mut b, mut a)
+        let stroke: DrawnColor = .Rgba((r << 24) | (g << 16) | (b << 8) | a)
         let part: DrawnPart = .Run(0)
         if kind == OBJ_TEXT {
             part = .Run(p.runs.len().to_u32())
-            p.runs.push(TextRun { matrix, form, bounds, clip, mcid })
+            p.runs.push(TextRun { matrix, form, bounds, clip, mcid, fill, stroke })
             runs.insert(o.id(), p.runs.len())
         } else if kind == OBJ_IMAGE {
             part = .Image(p.paths.images.len().to_u32())
             p.paths.images.push(DrawnImage { matrix, bounds, form, clip, mcid })
         } else if kind == OBJ_PATH {
             part = .Path(p.paths.paths.len().to_u32())
-            let (fill_mode, stroke, width) = (0i32, 0i32, 0f32)
-            let _ = Pdfium.path_mode(o, mut fill_mode, mut stroke)
+            let (fill_mode, stroked, width) = (0i32, 0i32, 0f32)
+            let _ = Pdfium.path_mode(o, mut fill_mode, mut stroked)
             let _ = Pdfium.object_stroke_width(o, mut width)
-            let (r, g, b, a) = (0u32, 0u32, 0u32, 0u32)
-            let _ = Pdfium.object_fill(o, mut r, mut g, mut b, mut a)
-            let fill: DrawnColor = .Rgba((r << 24) | (g << 16) | (b << 8) | a)
-            let _ = Pdfium.object_stroke(o, mut r, mut g, mut b, mut a)
             let first = p.paths.points.len().to_u32()
             for i in 0..Pdfium.path_count(o) {
                 if Pdfium.path_segment(o, i) is .Some(h) { p.paths.points.push(drawn_segment(h)) }
@@ -54,10 +55,10 @@ priv fn add_drawn(mut p: DrawnPage, mut runs: Map<u64, u64>, objects: Vec<ObjH>,
                 first
                 count: p.paths.points.len().to_u32() - first
                 fill_mode
-                is_stroked: stroke != 0
+                is_stroked: stroked != 0
                 line_width: width
                 fill
-                stroke: .Rgba((r << 24) | (g << 16) | (b << 8) | a)
+                stroke
                 matrix
                 bounds
                 form

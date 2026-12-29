@@ -1,0 +1,154 @@
+/// PDFium (chromium/8193) gives the same colours for these spaces.
+namespace bloodparse;
+
+priv fn hex_of(d: [u8]) -> str {
+    let out = ""
+    for b in d { out.push(std.text.fmt_hex_u64_upper(b.to_u64(), 2)) }
+    out
+}
+
+/// Sets green, then the space `S` and a colour of it, and gives the colour that comes out.
+priv fn color_after(space: str, commands: str) -> str fails { Refusal } { color_by(space, commands, INK_FUNCTION)? }
+
+/// The colour of half the ink that `function` makes grey of.
+priv fn ink_color(function: str) -> str fails { Refusal } { color_by("[/Separation/Ink/DeviceGray 4 0 R]", ".5", function)? }
+
+/// The same as `color_after`, with a function as object 4.
+priv fn color_by(space: str, commands: str, function: str) -> str fails { Refusal } {
+    let data = file_of([
+        "<</Type/Catalog>>"
+        "<</ColorSpace<</S 3 0 R>>/Pattern<</T<</PatternType 1/PaintType 1>>/U<</PatternType 1/PaintType 2>>>>>>"
+        space.clone()
+        function.clone()
+        LIGHT_SPACE
+        grey_profile([461])
+        "<</N 3/Alternate 5 0 R/Length 1>>stream\nx\nendstream"
+        "<</N 1/Alternate/DeviceRGB/Length 1>>stream\nx\nendstream"
+        "<</N 1/Alternate[/Separation/Ink/DeviceRGB 4 0 R]/Length 1>>stream\nx\nendstream"
+        "<</N 2/Length 1>>stream\nx\nendstream"
+        "[11 0 R]"
+    ])
+    let f = PdfFile.open(data, .None)?
+    fill_set_by(mut f, "/S cs $commands scn")?
+}
+
+/// The colour of a path after green was set and then `commands` with the resources of object 2.
+priv fn fill_set_by(mut f: PdfFile, commands: str) -> str fails { Refusal } {
+    let fonts = DocumentFonts {}
+    let w = Drawing { operands: [Operand {}; 16], names: [KnownName {}; 64], resources: f.object(2)? }
+    w.page.forms.push(DrawnForm {})
+    w.page_resources = w.resources
+    w.marks.push(ContentMark {})
+    provide { std.sys.MemFs } { w.run_commands(mut f, mut fonts, std.bytes.of_str("0 .5 0 rg $commands 0 0 1 1 re f"))? }
+    let .Rgba(x) = w.page.paths.paths[0].fill else { return "?" }
+    std.text.fmt_hex_u64_upper((x >> 8).to_u64(), 6)
+}
+
+/// A stream object with a grey profile.
+priv fn grey_profile(curve: [u16]) -> str {
+    let grey = hex_of(made_profile("GRAY", "XYZ ", 2, [("kTRC", made_curve(curve))]))
+    "<</N 1/Filter/ASCIIHexDecode/Length ${grey.len() + 1}>>stream\n$grey>\nendstream"
+}
+
+test "a profile isn't taken for one that was forgotten" {
+    let data = file_of([
+        "<</Type/Catalog>>", "<</ColorSpace<</A[/ICCBased 3 0 R]/B[/ICCBased 4 0 R]>>>>", grey_profile([461]), grey_profile([900, 20000, 65535])
+    ])
+    let alone = PdfFile.open(data, .None)?
+    let second = fill_set_by(mut alone, "/B cs .5 scn")?
+    let f = PdfFile.open(data, .None)?
+    let first = fill_set_by(mut f, "/A cs .5 scn")?
+    assert first != second
+    f.start_anew()
+    assert fill_set_by(mut f, "/B cs .5 scn")? == second
+    assert fill_set_by(mut f, "/A cs .5 scn")? == first
+}
+
+priv const LIGHT_SPACE: str = "[/CalRGB<</WhitePoint[.9505 1 1.089]/Gamma[2.2 1.8 1]/Matrix[.4124 .2126 .0193 .3576 .7152 .1192 .1805 .0722 .9505]>>]"
+priv const INK_FUNCTION: str = "<</FunctionType 2/Domain[0 1]/N 1/C0[1 0 .2]/C1[0 .5 1]>>"
+
+test "colours of the spaces that a file describes" {
+    let cases: [(str, str, str); 34] = [
+        ("[/ICCBased 6 0 R]", ".5", "919191")
+        ("[/ICCBased 6 0 R]", "1 0 0", "FFFFFF")
+        ("[/ICCBased 6 0 R]", "-3", "000000")
+        ("[[/ICCBased 6 0 R]]", ".25", "505050")
+        // no profile, but another space, or none that fits
+        ("[/ICCBased 7 0 R]", ".5 .25 .75", "8051E0")
+        ("[/ICCBased 8 0 R]", ".5", "808080")
+        ("[/CalGray<</WhitePoint[1 1 1]/Gamma 3>>]", ".5", "808080")
+        (LIGHT_SPACE, ".5 .25 .75", "8051E0")
+        (LIGHT_SPACE, "1 1 1", "FFFFFF")
+        ("[/CalRGB<</WhitePoint[1 1 1]>>]", ".5 .25 .75", "DC22ED")
+        ("[/Indexed/DeviceRGB 2<000000 FF8000 0102>]", "0", "000000")
+        ("[/Indexed/DeviceRGB 2<000000 FF8000 0102>]", "1.9", "FF8000")
+        ("[/Indexed/DeviceRGB 2<000000 FF8000 0102>]", "2", "FFFFFF")
+        ("[/Indexed/DeviceRGB 2<000000 FF8000 0102>]", "3", "FFFFFF")
+        ("[/Indexed/DeviceRGB 2<000000 FF8000 0102>]", "-.5", "000000")
+        ("[/Indexed/DeviceRGB 2<000000 FF8000 0102>]", "-1", "FFFFFF")
+        ("[/I[/Lab<</WhitePoint[.9 1 .8]/Range[-50 50 20 -20]>>]5<80FF0040>]", "0", "C44F79")
+        ("[/Indexed 5 0 R 1<80FF0040 10>]", "0", "81FF00")
+        ("[/Indexed[/ICCBased 6 0 R]300<4080>]", "1", "929292")
+        ("[/Indexed[/Separation/Ink/DeviceRGB 4 0 R]1<0080>]", "1", "7F4099")
+        ("[/Indexed/DeviceGray 1 null]", "0", "FFFFFF")
+        ("[/Separation/Ink 5 0 R 4 0 R]", ".5", "8051CB")
+        ("[/Separation/Ink[/ICCBased 6 0 R]<</FunctionType 2/Domain[0 1]/N 1>>]", ".5", "919191")
+        ("[/Separation/None/DeviceRGB 4 0 R]", ".5", "FFFFFF")
+        ("/RGB", "1 .5 0", "FF8000")
+        // patterns, with a colour of the space below
+        ("[/Pattern/DeviceRGB]", ".5 0 1 /T", "8000FF")
+        ("[/Pattern/DeviceRGB]", "1 /T", "FF0000")
+        ("[/Pattern/DeviceRGB]", "/T", "000000")
+        ("[/Pattern[/Separation/None/DeviceGray 4 0 R]]", "1 /T", "BFBFBF")
+        ("[/Pattern[/Separation/None/DeviceGray 4 0 R]]", "1 /U", "FFFFFF")
+        // what isn't understood
+        ("[/ICCBased 9 0 R]", ".5", "?")
+        ("[/Pattern/DeviceRGB]", "1 1 1 /T scn /T", "?")
+        ("[[[[[[[[/DeviceGray]]]]]]]]", ".5", "?")
+        ("[/Indexed 11 0 R 1<00>]", ".5", "?")
+    ]
+    for c in cases { assert "${c.0} ${c.1} ${color_after(c.0, c.1)?}" == "${c.0} ${c.1} ${c.2}" }
+}
+
+test "spaces that PDFium doesn't take leave the one that is set" {
+    let spaces = [
+        "[/CalRGB<</WhitePoint[1 .9 1]>>]", "[/CalGray 1]", "[/Indexed/DeviceRGB 1]", "[/Indexed[/Indexed/DeviceRGB 1<00>]1<00>]"
+        "[/Separation/Ink[[/CalGray<</WhitePoint[1 1 1]>>]]4 0 R]", "[/Separation/Ink[/Separation/None/DeviceGray 4 0 R]4 0 R]"
+        "[/ICCBased 1]", "[/ICCBased 10 0 R]", "[/Foo 1 2]", "[]", "/Foo", "[/DeviceN[]/DeviceGray 4 0 R]"
+    ]
+    for s in spaces { assert "$s ${color_after(s, "1")?}" == "$s 008000" }
+}
+
+test "steps and powers between inks and colours" {
+    let cases: [(str, str); 9] = [
+        ("{cvr .3 mul}", "26")
+        ("{4 mul cvi 4 div}", "80")
+        ("{3 mul dup truncate sub}", "80")
+        ("{3 mul ceiling 4 div}", "80")
+        ("{3 mul round 4 div exch pop 1 exch}", "80")
+        ("{3 mul floor 7 2 idiv add 8 div}", "80")
+        ("{pop 7 4 mod 6 and 1 or 5 xor 12 div}", "80")
+        ("{pop 0 not 1 not add .25 sqrt mul}", "80")
+        ("{pop 2 0 idiv 3 0 mod add}", "00")
+    ]
+    for c in cases {
+        let f = "<</FunctionType 4/Domain[0 1]/Range[0 1]/Length ${c.0.len()}>>stream\n${c.0}\nendstream"
+        assert "${c.0} ${ink_color(f)?}" == "${c.0} ${c.1.repeat(3)}"
+    }
+    assert ink_color("<</FunctionType 2/Domain[0 1]/N 2.2/C0[.1]/C1[.9]>>")? == "464646"
+    // there is no power
+    assert ink_color("<</FunctionType 2/Domain[0 1]/C0[.1]/C1[.9]>>")? == "?"
+}
+
+test "a space that stands in for a plain one counts if it is there" {
+    let cases: [(str, str); 5] = [
+        ("", "FF0000"), ("/DefaultRGB 99 0 R", "FF0000"), ("/DefaultRGB/DeviceGray", "FFFFFF")
+        // PDFium keeps the space before then, and so its colour of three numbers
+        ("/DefaultRGB null", "FF0000"), ("/DefaultRGB[/Lab<<>>]", "FF0000")
+    ]
+    for c in cases {
+        let data = file_of(["<</Type/Catalog>>", "<</ColorSpace<<${c.0}>>>>"])
+        let f = PdfFile.open(data, .None)?
+        assert "${c.0} ${fill_set_by(mut f, "/DeviceRGB cs 1 0 0 scn")?}" == "${c.0} ${c.1}"
+    }
+}

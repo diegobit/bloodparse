@@ -8,7 +8,8 @@ namespace bloodparse;
 
 /// PDFium goes this many steps up from an element.
 priv const HIGHEST_CLIMB: u64 = 32
-/// How much all pages may take together: pieces of content looked at, and bytes written.
+/// How much a page may take: pieces of content looked at, and bytes written. The elements that are there already count too
+/// (`OwnWorker`).
 priv const MOST_TAG_WORK: u64 = 100_000_000
 /// How many pieces of content all elements may have.
 priv const MOST_CONTENTS: u64 = 20_000_000
@@ -54,7 +55,11 @@ pub struct TagTree {
     priv contents: Vec<(u32, i32)> = []
     priv page_count: u64 = 0
     priv work: u64 = 0
+    /// Something was refused because of all the work before.
+    is_spent: bool = false
 }
+
+fn TagTree.is_half_spent(t: TagTree) -> bool { t.is_spent || t.work > MOST_TAG_WORK / 2 }
 
 /// That of a document without tags.
 pub fn TagTree.empty() -> TagTree { TagTree {} }
@@ -73,9 +78,9 @@ pub fn PdfFile.tag_tree(mut f: PdfFile, page_count: u64) -> TagTree fails { Refu
     t.parents = f.number_tree(parents)?
     let roles = f.dict_for(root, b"RoleMap")?
     if !roles.is_null() { t.roles = f.name_list(roles)? }
-    t.places = Vec.filled(f.places.len(), 0u32)
-    t.slots = Vec.filled(f.places.len(), 0u32)
-    t.tops = Vec.filled(f.places.len(), 0u32)
+    t.places = Vec.filled(f.object_count(), 0u32)
+    t.slots = Vec.filled(f.object_count(), 0u32)
+    t.tops = Vec.filled(f.object_count(), 0u32)
     if kids.is_dict() { set_slot(mut t.tops, raw_kids, 0) } else {
         for i in 0..list_len(kids) { set_slot(mut t.tops, f.raw_item(kids, i), i) }
     }
@@ -179,7 +184,10 @@ priv fn own_content(mut f: PdfFile, kids: PdfValue) -> Vec<i32> fails { Refusal 
 }
 
 priv fn TagTree.spend_tag_work(mut t: TagTree, work: u64) fails { Refusal } {
-    if work > MOST_TAG_WORK - t.work { fail .TooLarge }
+    if work > MOST_TAG_WORK - t.work {
+        t.is_spent = true
+        fail .TooLarge
+    }
     t.work += work
 }
 

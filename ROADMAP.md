@@ -359,10 +359,10 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       those: on arXiv 2005.14165, two such pages take 1.9 and 1.2 s by themselves, and most with a chart 0.2 s. Painting over the lines that are fine would
       do, if what is read of the others gets no worse
 - [ ] Our own PDF reader, in place of PDFium for the text (`--pdf-reader auto`, [ARCHITECTURE.md](ARCHITECTURE.md#our-own-pdf-reader)). An
-      experiment, and off by default. Of 34,668 pages from the tests of PDF programs, contracts and other collections, it read 33,944,
+      experiment, and off by default. Of 34,668 pages from the tests of PDF programs, contracts and other collections, it read 34,130,
       with the same characters as PDFium on every one, and left the others to PDFium (`scripts/compare_readers.py`)
-  - [x] Text, with the fonts in the file and those that PDFium has itself, links, bookmarks, tags, lines, places of pictures,
-        encrypted files, and whether a page needs OCR
-  - [ ] Right-to-left and vertical text, ready-made maps for Chinese, Japanese and Korean, colours with a profile
+  - [x] Text, also from right to left, with the fonts in the file, those that PDFium has itself and those of the machine, links,
+        bookmarks, tags, lines, places of pictures, colours with a profile, encrypted files, and whether a page needs OCR
+  - [ ] Vertical text, ready-made maps for Chinese, Japanese and Korean
   - [ ] Form fields, annotations and the other extras, image files
   - [ ] Pictures of pages, for OCR and screenshots

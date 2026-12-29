@@ -13,8 +13,9 @@ priv fn drawn_from(commands: str, resources: str, more: [str]) -> str {
     ]
     for o in more { objects.push(o.clone()) }
     try {
-        let r = OwnReader.open(pdf_of(objects), .None)?
-        let p = draw_page(mut r.file, mut r.fonts, r.pages[0])?
+        let doc = OwnDocument.open(pdf_of(objects), .None)?
+        let r = doc.worker()
+        let p = provide { std.sys.MemFs } { draw_page(mut r.file, mut r.fonts, r.pages[0])? }
         "${p.paths.paths.len()} paths, ${p.forms.len() - 1} forms"
     } catch { e => "$e" }
 }
@@ -87,9 +88,11 @@ priv fn drawn_late(commands: str, resources: str, more: [str]) -> str {
     let d = pdf_of(objects)
     let len = d.len()
     try {
-        let r = OwnReader.open(d, .None)?
+        let doc = OwnDocument.open(d, .None)?
+        let r = doc.worker()
         r.file.count_read((1 << 29) + len * 12)?
-        "${draw_page(mut r.file, mut r.fonts, r.pages[0])?.paths.paths.len()} paths"
+        let p = provide { std.sys.MemFs } { draw_page(mut r.file, mut r.fonts, r.pages[0])? }
+        "${p.paths.paths.len()} paths"
     } catch { e => "$e" }
 }
 

@@ -1,89 +1,153 @@
 /// Our own PDF reader: a file's pages without PDFium. A page that it doesn't fully understand is a `Refusal`.
+///
+/// What opening a document finds doesn't change any more, so that several tasks can read its pages at once, each with an
+/// `OwnWorker` of its own. What a page gives, or why it is refused, never depends on which pages its worker read before:
+///
+/// - What a worker keeps for the next page only saves work. So a page that is read within the limits, with all counted that its
+///   worker has done since it began, would be within them alone too.
+/// - A page that goes over a limit is read again by itself, the worker having forgotten all, and only that counts.
+/// - A worker that has used up half of a limit forgets all before the next page, so that this is seldom needed.
 namespace bloodparse;
 
-pub struct OwnReader {
-    file: PdfFile
+/// An open document.
+pub struct OwnDocument {
+    priv data: Vec<u8>
+    priv opened: OpenedFile
     pages: Vec<FilePage>
-    fonts: DocumentFonts = DocumentFonts {}
-    /// Read when the first page asks for them.
-    priv labels: Option<PageLabels> = .None
-    priv tags: Option<TagTree> = .None
-    priv right_to_left: Option<bool> = .None
+    priv labels: Result<PageLabels, Refusal>
+    priv right_to_left: Result<bool, Refusal>
 }
 
-pub fn OwnReader.open(move data: Vec<u8>, password: Option<str>) -> OwnReader fails { Refusal } {
-    let file = PdfFile.open_with(move data, password)?
+/// Reads the pages of an `OwnDocument`, one after another. It keeps the fonts and all else that the next page may need too.
+pub struct OwnWorker {
+    file: PdfFile
+    pages: [FilePage]
+    fonts: DocumentFonts = DocumentFonts {}
+    /// Read when the first page asks for them.
+    priv tags: Option<TagTree> = .None
+    /// A page has been read. What was read before, such as bookmarks, was counted in another way.
+    priv has_begun: bool = false
+}
+
+pub fn OwnDocument.open(move data: Vec<u8>, password: Option<str>) -> OwnDocument fails { Refusal } {
+    let (opened, pages, labels, right_to_left) = open_own_file(data, password)?
+    OwnDocument { data: move data, opened: move opened, pages: move pages, labels: move labels, right_to_left }
+}
+
+priv fn open_own_file(data: [u8], password: Option<str>) -> (OpenedFile, Vec<FilePage>, Result<PageLabels, Refusal>, Result<bool, Refusal>) fails { Refusal } {
+    let file = PdfFile.open(data, password)?
     let pages = file.pages()?
-    OwnReader { file: move file, pages: move pages }
+    let labels = try file.page_labels()
+    let right_to_left = try file.reads_right_to_left()
+    // both would be refused only for what came before
+    if file.ran_out() { fail .TooLarge }
+    let count = pages.len()
+    ((move file).opened_file(data, count), move pages, move labels, right_to_left)
+}
+
+pub fn OwnDocument.worker(d: OwnDocument) -> OwnWorker from { d } {
+    OwnWorker { file: d.opened.worker(d.data), pages: d.pages }
+}
+
+/// Makes sure that the next page has at least half of what a page may use.
+priv fn OwnWorker.begin_page(mut w: OwnWorker) {
+    if !w.has_begun || w.file.is_half_spent() || w.fonts.is_half_spent() { w.start_anew() }
+    w.has_begun = true
+    w.file.make_room_for_forms()
+    if w.tags is .Some(t) && t.is_half_spent() { w.tags = .None }
+}
+
+priv fn OwnWorker.start_anew(mut w: OwnWorker) {
+    w.file.start_anew()
+    w.fonts = DocumentFonts {}
+    w.tags = .None
+}
+
+/// Whether the page that was just read has to be read again. `.TooLarge` if it takes too much by itself.
+priv fn OwnWorker.reads_again(mut w: OwnWorker) -> bool fails { Refusal } {
+    let was_fresh = w.file.is_fresh
+    w.file.is_fresh = false
+    if w.file.ran_out() || w.fonts.is_spent || (w.tags is .Some(t) && t.is_spent) {
+        w.start_anew()
+        if was_fresh { fail .TooLarge }
+        return true
+    }
+    false
 }
 
 /// What page `index`, counted from 0, draws.
-pub fn OwnReader.draw(mut r: OwnReader, index: u64) -> DrawnPage needs { std.sys.Fs } fails { Refusal } {
-    if index >= r.pages.len() { fail .Damaged }
-    let page = r.pages[index]
-    match try draw_page(mut r.file, mut r.fonts, page) {
-        .Ok(drawn) => drawn
-        .Err(e) => {
-            // which fonts this machine has is looked up only for a file that lacks one
-            if !r.file.installed.is_wanted { fail e }
-            r.file.installed.read()
-            r.fonts.refused.clear()
-            draw_page(mut r.file, mut r.fonts, page)?
-        }
+pub fn OwnWorker.draw(mut w: OwnWorker, index: u64) -> DrawnPage needs { std.sys.Fs } fails { Refusal } {
+    if index >= w.pages.len() { fail .Damaged }
+    w.begin_page()
+    loop {
+        let read = try draw_page(mut w.file, mut w.fonts, w.pages[index])
+        if !w.reads_again()? { return read? }
     }
 }
 
 /// The characters of page `index`, counted from 0, and what the page draws.
-fn OwnReader.drawn_letters(mut r: OwnReader, index: u64) -> (DrawnPage, PageLetters) needs { std.sys.Fs } fails { Refusal } {
-    if index >= r.pages.len() { fail .Damaged }
-    let drawn = r.draw(index)?
-    if r.is_right_to_left()? { drawn.right_to_left = true }
-    let letters = page_letters(mut drawn, r.fonts.fonts)?
+priv fn OwnWorker.read_letters(mut w: OwnWorker, doc: OwnDocument, index: u64) -> (DrawnPage, PageLetters) needs { std.sys.Fs } fails { Refusal } {
+    let drawn = draw_page(mut w.file, mut w.fonts, w.pages[index])?
+    if doc.right_to_left? { drawn.right_to_left = true }
+    // the runs were measured when they were drawn
+    let letters = measured_page_letters(drawn, w.fonts.fonts)?
     (move drawn, move letters)
 }
 
-priv fn OwnReader.is_right_to_left(mut r: OwnReader) -> bool fails { Refusal } {
-    if r.right_to_left is .Some(known) { return known }
-    let answer = r.file.reads_right_to_left()?
-    r.right_to_left = .Some(answer)
-    answer
-}
-
 /// The characters of page `index`, counted from 0.
-pub fn OwnReader.letters(mut r: OwnReader, index: u64) -> PageLetters needs { std.sys.Fs } fails { Refusal } {
-    let (_, letters) = r.drawn_letters(index)?
+pub fn OwnWorker.letters(mut w: OwnWorker, doc: OwnDocument, index: u64) -> PageLetters needs { std.sys.Fs } fails { Refusal } {
+    let (_, letters) = w.drawn_letters(doc, index)?
     letters
 }
 
-/// Page `index`, counted from 0, as `extract_page_with` gives it. That function says what each step is for. `with_complexity`
-/// also judges whether it needs OCR.
-fn OwnReader.page(mut r: OwnReader, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
-    if index >= r.pages.len() { fail .Damaged }
-    let from = r.pages[index]
-    r.file.check_fields(from)?
-    let (drawn, letters) = r.drawn_letters(index)?
+/// The same with what the page draws.
+fn OwnWorker.drawn_letters(mut w: OwnWorker, doc: OwnDocument, index: u64) -> (DrawnPage, PageLetters) needs { std.sys.Fs } fails { Refusal } {
+    if index >= w.pages.len() { fail .Damaged }
+    w.begin_page()
+    loop {
+        let read = try w.read_letters(doc, index)
+        if !w.reads_again()? { return read? }
+    }
+}
+
+/// Page `index`, counted from 0, of `doc`, which the worker is of, as `extract_page_with` gives it. `with_complexity` also
+/// judges whether it needs OCR.
+fn OwnWorker.page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
+    if index >= w.pages.len() { fail .Damaged }
+    w.begin_page()
+    loop {
+        let read = try w.read_page(doc, index, options, with_complexity)
+        if !w.reads_again()? { return read? }
+    }
+}
+
+/// Reads a page once. `extract_page_with` says what each step is for.
+priv fn OwnWorker.read_page(mut w: OwnWorker, doc: OwnDocument, index: u64, options: PageOptions, with_complexity: bool) -> (ExtractedPage, Option<PageComplexity>) needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
+    let from = w.pages[index]
+    w.file.check_fields(from)?
+    let (drawn, letters) = w.read_letters(doc, index)?
     let turns = if drawn.rotation == 0 { 0u8 } else { own_upright_turns(drawn, letters)? }
     if turns != 0 {
         // the order of the text can depend on how the page is turned
         drawn.rotation = (drawn.rotation + turns.to_i32()) % 4
-        letters = page_letters(mut drawn, r.fonts.fonts)?
+        letters = measured_page_letters(drawn, w.fonts.fonts)?
     }
-    let view = r.file.page_view(from, turns)?
+    let view = w.file.page_view(from, turns)?
     let g = view.geometry
     let number = index + 1
 
-    let links = if options.links { r.file.page_links(from, view)? } else { [] }
+    let links = if options.links { w.file.page_links(from, view)? } else { [] }
     let paths = own_page_paths(drawn, view)?
     // left out where PDFium's side leaves them out, as underlines decide which texts are joined
     let graphics = if options.graphics { paths.graphics } else { [] }
     let struct_nodes: Vec<StructNode> = []
     if options.struct_nodes {
-        if r.tags.is_none() { r.tags = .Some(r.file.tag_tree(r.pages.len())?) }
-        if r.tags is .Some(_) {
-            let tags = r.tags.take()
+        if w.tags.is_none() { w.tags = .Some(w.file.tag_tree(w.pages.len())?) }
+        if w.tags is .Some(_) {
+            let tags = w.tags.take()
             if move tags is .Some(t) {
-                let nodes = try t.page_nodes(mut r.file, from, own_marked_boxes(drawn, view))
-                r.tags = .Some(move t)
+                let nodes = try t.page_nodes(mut w.file, from, own_marked_boxes(drawn, view))
+                w.tags = .Some(move t)
                 struct_nodes = nodes?
             }
         }
@@ -94,16 +158,17 @@ fn OwnReader.page(mut r: OwnReader, index: u64, options: PageOptions, with_compl
     let text = options.text
     let extra_words = !text.emit_word_boxes && (has_text_lines(graphics) || !links.is_empty())
     if extra_words { text.emit_word_boxes = true }
-    let own = r.fonts.own_letters(drawn, move letters, g.view)?
+    let own = w.fonts.own_letters(drawn, move letters, g.view)?
     own.image_rules = own_image_rules(drawn, view)
     own.under_picture = own_picture_covers_text(drawn, view)
     let overhang: Vec<Rect> = []
-    let items = page_text_items(.Own(move own), g, r.is_right_to_left()?, .Some(paths.rules), text, mut overhang)
+    let items = page_text_items(.Own(move own), g, doc.right_to_left?, .Some(paths.rules), text, mut overhang)
     finish_items(mut items, links, graphics, extra_words)
 
-    if r.labels.is_none() { r.labels = .Some(r.file.page_labels()?) }
-    let label: Option<str> = .None
-    if r.labels is .Some(l) { label = l.label(mut r.file, index)? }
+    let label: Option<str> = match doc.labels {
+        .Ok(l) => l.label(mut w.file, index)?
+        .Err(e) => fail e
+    }
     let page = Page {
         page_number: number
         auto_upright_turns: turns
@@ -117,6 +182,6 @@ fn OwnReader.page(mut r: OwnReader, index: u64, options: PageOptions, with_compl
         image_refs
     }
     let complexity: Option<PageComplexity> = .None
-    if with_complexity { complexity = .Some(own_complexity(mut r.file, from, drawn, view, counts, page)?) }
+    if with_complexity { complexity = .Some(own_complexity(mut w.file, from, drawn, view, counts, page)?) }
     (ExtractedPage { page, flattened: false, geometry: g }, complexity)
 }

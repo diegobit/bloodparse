@@ -5,7 +5,8 @@
 /// `CheckFontMetrics`, `CPDF_FaceBasedSimpleFont`, `CPDF_SimpleFont`, `CPDF_Type1Font` and `CPDF_TrueTypeFont`. PDFium works out
 /// all 256 codes when it opens a font; here that is done for a code when a page shows it, but for what other codes depend on.
 /// PDFium for the Mac finds the glyphs of a Type 1 font in another way if CoreText can open the font, which can't be known here.
-/// So there a code for which the two ways differ is refused.
+/// So there a code for which the two ways differ is refused, but only where that would show: when a page shows it in this font, or
+/// when a step after the reader asks for its width, or for the name or number of its glyph.
 namespace bloodparse;
 
 priv const FIXED_PITCH: u32 = 1
@@ -26,6 +27,8 @@ priv enum CodeWay {
     Type1Symbols
     /// Type 1: by name, else by character.
     Type1Names
+    /// Type 1, if a TrueType font that is installed stands in for it: by the characters of the names.
+    Type1Characters
     /// TrueType: by name and character, with the map that `NameMap` tells.
     TrueTypeNames(NameMap)
     /// TrueType: by the codes of a map for symbols.
@@ -46,7 +49,14 @@ priv enum NameMap { Characters, Macintosh, Symbols, Other }
 
 /// Where the characters of a TrueType font come from that has a map of codes.
 @derive(Copy, Eq, Show)
-priv enum CodeLetters { Nothing, Names, Macintosh, Codes }
+priv enum CodeLetters {
+    Nothing
+    Names
+    Macintosh
+    Codes
+    /// By the font's own names, else by the list of the encoding. Without one they are those of the Macintosh if true.
+    Listed(bool)
+}
 
 /// What is needed to look up a code. The rest is in the font's `ReaderFont`.
 pub struct SimpleFont {
@@ -65,8 +75,8 @@ pub struct SimpleFont {
     /// Widths that aren't given are the program's.
     priv uses_own_widths: bool = false
     priv all_capitals: bool = false
-    /// Codes that PDFium for the Mac might take for something else are refused.
-    priv like_mac: bool = false
+    /// What PDFium for the Mac might take for something else is refused.
+    like_mac: bool = false
 }
 
 /// What a font's dictionaries say of it, before its program is looked at.
@@ -107,7 +117,7 @@ fn PdfFile.font_text(mut f: PdfFile, v: PdfValue, key: [u8]) -> Vec<u8> fails { 
 }
 
 /// Opens a Type1, MMType1 or TrueType font.
-fn load_simple_font(mut f: PdfFile, dict: PdfValue, truetype: bool) -> (ReaderFont, SimpleFont, FontFacts) fails { Refusal } {
+fn load_simple_font(mut f: PdfFile, dict: PdfValue, truetype: bool) -> (ReaderFont, SimpleFont, FontFacts) needs { std.sys.Fs } fails { Refusal } {
     let about = FontDescription { name: f.font_text(dict, b"BaseFont")?, truetype }
     let descriptor = f.get(dict, b"FontDescriptor")?
     // PDFium takes the dictionary of a stream here too
@@ -154,11 +164,13 @@ fn load_simple_font(mut f: PdfFile, dict: PdfValue, truetype: bool) -> (ReaderFo
         about.name = without_subset_prefix(move about.name)
     } else {
         if !own_widths && about.flags & FIXED_PITCH == 0 && has_one_width(widths) { about.flags |= FIXED_PITCH }
-        program = .Some(load_standard_font(about.name, truetype, about.flags, mut f.installed)?)
+        let weight = font_weight(about) ?? 400
+        program = .Some(load_stand_in(AbsentFont {
+            name: about.name.clone(), is_truetype: truetype, flags: about.flags, italic_angle: about.italic_angle
+            weight: if weight < 100 || weight > 900 { 400 } else { weight }
+        }, mut f.installed)?)
     }
     let .Some(p) = program else { fail .FontNotEmbedded }
-    // PDFium takes such a font's glyphs in a way of its own
-    if !embedded && !truetype && p.is_truetype { fail .FontNotEmbedded }
     if about.flags & SYMBOLIC == 0 { encoding = .Standard }
     let names = f.read_simple_encoding(dict, encoding, about.name, about.flags, embedded, p.is_truetype)?
     let s = SimpleFont {
@@ -167,12 +179,18 @@ fn load_simple_font(mut f: PdfFile, dict: PdfValue, truetype: bool) -> (ReaderFo
         all_capitals: about.flags & ALL_CAPITALS != 0, like_mac: !truetype && f.installed.like_mac
     }
     if !(s.to_unicode.base is .None) { fail .FontProgram }
-    if truetype { s.choose_truetype_way(mut f, dict, about.flags)? } else { s.choose_type1_way(about.flags) }
+    if truetype {
+        s.choose_truetype_way(mut f, dict, about.flags)?
+    } else if !embedded && s.program.is_truetype {
+        s.choose_installed_way()?
+    } else {
+        s.choose_type1_way(about.flags)
+    }
     let r = ReaderFont { codes: Vec.filled(256, CodeFacts {}) }
     s.set_metrics(mut about, mut r)?
-    r.space = s.find_space(false)
-    if s.like_mac && s.find_space(true) != r.space { fail .FontKind }
-    if r.space is .Some(c) { s.see_space(mut r, c)? }
+    r.space = s.find_space()
+    if s.like_mac && s.find_space_by(true) != r.space { fail .FontKind }
+    if r.space is .Some(c) { r.codes[c.to_u64()].width = s.width_of(mut r, c)? }
     let facts = FontFacts {
         base_name: std.text.from_utf8_lossy(about.name)
         kind: if truetype { .TrueType } else { .Type1 }
@@ -363,9 +381,12 @@ priv fn is_named_before(first_names: Vec<(u64, str)>, code: u64) -> bool {
     false
 }
 
-/// Counts work for a font against what the file may still unpack.
+/// Counts work for a font against what may still be unpacked.
 fn PdfFile.count_font_reading(mut f: PdfFile, n: u64) fails { Refusal } {
-    if n > f.unpack_left { fail .TooLarge }
+    if n > f.unpack_left {
+        f.is_spent = true
+        fail .TooLarge
+    }
     f.unpack_left -= n
 }
 
@@ -410,7 +431,7 @@ priv fn SimpleFont.use_map(mut s: SimpleFont, i: u64) {
 }
 
 /// The first part of `CPDF_Type1Font::LoadGlyphMap`.
-priv fn SimpleFont.choose_type1_way(mut s: SimpleFont, flags: u32) {
+fn SimpleFont.choose_type1_way(mut s: SimpleFont, flags: u32) {
     let count = s.program.maps.len()
     let first_is_unicode = count > 0 && (s.program.maps[0].platform == 0 || s.program.maps[0].platform == 2
         || (s.program.maps[0].platform == 3 && (s.program.maps[0].encoding_id == 1 || s.program.maps[0].encoding_id == 10)))
@@ -423,6 +444,23 @@ priv fn SimpleFont.choose_type1_way(mut s: SimpleFont, flags: u32) {
     let by_character = s.program.default_map()
     s.letters = if by_character.is_some() { .Names } else { .Codes }
     if by_character.is_some() { s.map = by_character }
+}
+
+/// The same for a TrueType font that is installed.
+fn SimpleFont.choose_installed_way(mut s: SimpleFont) fails { Refusal } {
+    if s.program.map_with(3, 0) is .Some(symbols) {
+        s.use_map(symbols)
+        s.way = .SymbolCodes
+        if s.finds_any_glyph() { return }
+    }
+    if s.program.default_map() is .Some(m) {
+        s.map = .Some(m)
+    } else if s.way != .SymbolCodes {
+        // PDFium has the map that it last used then, perhaps for another font
+        fail .FontNotEmbedded
+    }
+    s.way = .Type1Characters
+    if s.encoding.base is .Builtin { s.encoding.base = .Standard }
 }
 
 /// `CPDF_TrueTypeFont::DetermineEncoding`.
@@ -448,7 +486,10 @@ fn SimpleFont.choose_truetype_way(mut s: SimpleFont, mut f: PdfFile, dict: PdfVa
             s.way = .Counted(font_int(f.get(dict, b"FirstChar")?))
             return
         }
-        s.way = .TrueTypeNames(s.choose_name_map(flags))
+        let kind = s.choose_name_map(flags)
+        // PDFium has the map that it last used then, perhaps for another font
+        if !s.embedded && kind is .Other { fail .FontNotEmbedded }
+        s.way = .TrueTypeNames(kind)
         return
     }
     if s.program.map_with(3, 0) is .Some(symbols) {
@@ -467,11 +508,9 @@ fn SimpleFont.choose_truetype_way(mut s: SimpleFont, mut f: PdfFile, dict: PdfVa
         if s.embedded || s.finds_any_glyph() { return }
     }
     if s.program.default_map() is .Some(m) {
-        // what PDFium does with a font from elsewhere depends on more
-        if !s.embedded { fail .FontNotEmbedded }
         s.map = .Some(m)
         s.way = .Characters
-        s.letters = .Codes
+        s.letters = if s.embedded { .Codes } else { .Listed(s.letters is .Macintosh) }
         if s.finds_any_glyph() { return }
     }
     s.way = .Numbers
@@ -502,6 +541,7 @@ priv fn SimpleFont.finds_any_glyph(s: SimpleFont) -> bool {
     for code in 0..256 {
         let glyph = match s.way {
             .SymbolCodes => s.symbol_glyph(code.to_u32())
+            .Characters => s.found_glyph(code.to_u32(), false).0
             _ => s.mapped_glyph(code.to_u32())
         }
         if glyph != 0 { return true }
@@ -529,11 +569,9 @@ priv fn SimpleFont.symbol_glyph(s: SimpleFont, code: u32) -> u32 {
 /// The character of a glyph's name, 0 if it has none.
 priv fn plain_letter_of_name(name: [u8]) -> u32 { letter_of_name(name) & ~VARIANT }
 
-/// The glyph of `code` and its character by the encoding, 0 if there is none.
-fn SimpleFont.glyph_and_letter(s: SimpleFont, code: u32) -> (u32, u32) { s.found_glyph(code, false) }
-
-/// The same, or with `by_mac` how PDFium for the Mac has it with a font that CoreText opens.
-priv fn SimpleFont.found_glyph(s: SimpleFont, code: u32, by_mac: bool) -> (u32, u32) {
+/// The glyph of `code` and its character by the encoding, 0 if there is none. `by_mac` is for how PDFium for the Mac has it with a
+/// font that CoreText opens.
+fn SimpleFont.found_glyph(s: SimpleFont, code: u32, by_mac: bool) -> (u32, u32) {
     let at = code.to_u64()
     if at < s.encoding.names.len() && !s.encoding.names[at].is_empty() {
         return s.glyph_and_letter_of(code, s.encoding.names[at], plain_letter_of_name(s.encoding.names[at]), by_mac)
@@ -564,7 +602,15 @@ priv fn SimpleFont.glyph_and_letter_of(s: SimpleFont, code: u32, name: str, lett
         .TrueTypeNames(kind) => s.truetype_named_glyph(kind, code, name, letter)
         .SymbolCodes => (s.symbol_glyph(code), s.sourced_letter(code, letter))
         .MacCodes => (s.mapped_glyph(code), s.sourced_letter(code, letter))
-        .Characters => (s.mapped_glyph(code), code)
+        .Characters => {
+            let c = s.sourced_letter(code, letter)
+            (s.mapped_glyph(c), c)
+        }
+        .Type1Characters => {
+            if name.len() == 0 { return (NOT_SET, 0) }
+            let glyph = s.mapped_glyph(letter)
+            if glyph == 0 && name == ".notdef" { (s.mapped_glyph(' '), ' ') } else { (glyph, letter) }
+        }
         .Numbers => (code, s.sourced_letter(code, letter))
         .Counted(first) => {
             if first < 0 || first > 255 { return (NOT_SET, 0) }
@@ -579,6 +625,16 @@ priv fn SimpleFont.sourced_letter(s: SimpleFont, code: u32, letter: u32) -> u32 
         .Names => letter
         .Macintosh => MAC_ROMAN_LETTERS[code].to_u32()
         .Codes => code
+        .Listed(is_mac) => {
+            let at = code.to_u64()
+            if at < s.encoding.names.len() && !s.encoding.names[at].is_empty() {
+                letter
+            } else if s.encoding.base is .Builtin {
+                if is_mac { MAC_ROMAN_LETTERS[code].to_u32() } else { 0 }
+            } else {
+                s.encoding.base.letter(code.to_u8())
+            }
+        }
     }
 }
 
@@ -624,6 +680,14 @@ fn SimpleFont.settled_glyph_by(s: SimpleFont, code: u32, by_mac: bool) -> (u32, 
         }
     }
     (glyph, letter, width)
+}
+
+/// The width that `see` finds for a code, where the file gives it and it doesn't depend on the glyph.
+fn SimpleFont.given_width(s: SimpleFont, code: u32) -> Option<i32> {
+    if code >= 256 || s.all_capitals || (s.uses_own_widths && !s.embedded) { return .None }
+    let width = s.widths[code.to_u64()]
+    if width != NOT_SET { return .Some(width.to_i32()) }
+    if s.uses_own_widths { .None } else { .Some(0) }
 }
 
 /// PDFium's `LoadCharMetrics`, `GetCharWidth` and `GetCharBBox`.
@@ -672,48 +736,62 @@ fn SimpleFont.see(s: SimpleFont, mut r: ReaderFont, code: u32) fails { Refusal }
     if r.codes[code.to_u64()].is_known { return }
     let (glyph, letter, width) = s.settled_glyph(code)
     let facts = s.measure(glyph, width, false, mut r.glyph_work)?
+    let is_same_letter = true
     if s.like_mac {
         let (other, other_letter, other_width) = s.settled_glyph_by(code, true)
-        if other != glyph || other_letter != letter { fail .FontKind }
-        // the same glyph and width measure the same, but for the space that stands in
-        if (other_width != width || glyph == NOT_SET) && s.measure(other, other_width, true, mut r.glyph_work)? != facts { fail .FontKind }
+        // The number of the glyph counts only for its name and its character in the program, which are asked for on their own.
+        // The same glyph and width measure the same, but for the space that stands in.
+        if (other != glyph || other_width != width || glyph == NOT_SET)
+            && s.measure(other, other_width, true, mut r.glyph_work)? != facts { fail .FontKind }
+        is_same_letter = other_letter == letter
     }
     if letter != 0 { facts.unicode = letter }
-    s.to_unicode.apply(code, mut facts, mut r.longer)
+    // what the map says counts more than the letter
+    if !s.to_unicode.apply(code, mut facts, mut r.longer) && !is_same_letter { fail .FontKind }
     facts.is_known = true
     r.codes[code.to_u64()] = facts
 }
 
-/// Looks up the width of the code for the space, which isn't seen yet if that is all that is sure.
-priv fn SimpleFont.see_space(s: SimpleFont, mut r: ReaderFont, code: u32) fails { Refusal } {
-    let (glyph, _, width) = s.settled_glyph(code)
-    let facts = s.measure(glyph, width, false, mut r.glyph_work)?
-    if s.like_mac {
-        let (other, _, other_width) = s.settled_glyph_by(code, true)
-        if s.measure(other, other_width, true, mut r.glyph_work)?.width != facts.width { fail .FontKind }
-        if !r.codes[code.to_u64()].is_known { r.codes[code.to_u64()].width = facts.width }
-        return
+/// The width of `code`, which may be sure where its glyph isn't, as for a space that the font doesn't have.
+fn SimpleFont.width_of(s: SimpleFont, mut r: ReaderFont, code: u32) -> i32 fails { Refusal } {
+    if code >= 256 { fail .FontProgram }
+    let at = code.to_u64()
+    if r.codes[at].is_known { return r.codes[at].width }
+    if !s.like_mac {
+        s.see(mut r, code)?
+        return r.codes[at].width
     }
-    s.see(mut r, code)?
+    // all of it is remembered if that is sure, as each page asks again
+    if (try s.see(mut r, code)) is .Ok(_) { return r.codes[at].width }
+    let (glyph, _, width) = s.settled_glyph(code)
+    let (other, _, other_width) = s.settled_glyph_by(code, true)
+    let found = s.measure(glyph, width, false, mut r.glyph_work)?.width
+    if s.measure(other, other_width, true, mut r.glyph_work)?.width != found { fail .FontKind }
+    found
 }
 
-/// Sets the characters of `facts` to what the map says of `code`, if it says anything.
-fn ToUnicode.apply(m: ToUnicode, code: u32, mut facts: CodeFacts, mut longer: Vec<Vec<u32>>) {
+/// Sets the characters of `facts` to what the map says of `code`. Whether it says anything.
+fn ToUnicode.apply(m: ToUnicode, code: u32, mut facts: CodeFacts, mut longer: Vec<Vec<u32>>) -> bool {
     match m.look_up(code) {
-        .Missing => {}
+        .Missing => return false
         .One(c) => facts.unicode = c
         .Several { from, count } => {
-            if count == 0 { return }
+            if count == 0 { return false }
             facts.unicode = m.texts[from.to_u64()]
-            if count == 1 { return }
-            longer.push(m.texts.view_of()[from.to_u64()..from.to_u64() + count.to_u64()].to_vec())
-            facts.longer = longer.len().to_u32()
+            if count > 1 {
+                longer.push(m.texts.view_of()[from.to_u64()..from.to_u64() + count.to_u64()].to_vec())
+                facts.longer = longer.len().to_u32()
+            }
         }
     }
+    true
 }
 
-/// The code that PDFium takes for the space, to see from its width how wide gaps are. With `by_mac` as PDFium for the Mac may have it.
-fn SimpleFont.find_space(s: SimpleFont, by_mac: bool) -> Option<u32> {
+/// The code that PDFium takes for the space, to see from its width how wide gaps are.
+fn SimpleFont.find_space(s: SimpleFont) -> Option<u32> { s.find_space_by(false) }
+
+/// The same, or with `by_mac` how PDFium for the Mac may have it.
+priv fn SimpleFont.find_space_by(s: SimpleFont, by_mac: bool) -> Option<u32> {
     // a code that the font can't have has the width of code 0
     if s.to_unicode.space != 0 { return .Some(if s.to_unicode.space > 255 { 0 } else { s.to_unicode.space }) }
     for code in 0..256 {
@@ -747,18 +825,24 @@ fn ReaderFont.set_line_box(mut r: ReaderFont, ascent: i32, descent: i32, bottom:
     r.descent = if top > bottom { std.num.max(descent, bottom) } else { descent }
 }
 
-/// The number of the glyph that `code` shows: FPDFFont_GetCharGlyphIndex, but for -1.
-fn SimpleFont.glyph_number(s: SimpleFont, code: u32) -> Option<u32> {
+/// The number of the glyph that `code` shows: FPDFFont_GetCharGlyphIndex, but for -1. With `by_mac` as PDFium for the Mac may have it.
+fn SimpleFont.glyph_number(s: SimpleFont, code: u32, by_mac: bool) -> Option<u32> {
     if code > 255 { return .None }
-    let glyph = s.settled_glyph(code).0
+    let glyph = s.settled_glyph_by(code, by_mac).0
     if glyph == NOT_SET { .None } else { .Some(glyph) }
 }
 
 /// The name of a code's glyph, by the PDF and else by the font program: FPDFFont_GetCharGlyphName.
-fn SimpleFont.name_of_code(s: SimpleFont, code: u32) -> Option<str> {
+fn SimpleFont.name_of_code(s: SimpleFont, code: u32) -> Option<str> fails { Refusal } {
     let own = s.encoding.own_name(code)
     if own.is_some() { return own }
-    let glyph = s.glyph_number(code)?
+    let name = s.name_of_glyph(s.glyph_number(code, false))
+    if s.like_mac && s.name_of_glyph(s.glyph_number(code, true)) != name { fail .FontKind }
+    name
+}
+
+priv fn SimpleFont.name_of_glyph(s: SimpleFont, number: Option<u32>) -> Option<str> {
+    let glyph = number?
     // the first glyph is the one for what a font doesn't have, whatever its name
     if glyph == 0 { return .None }
     let name = s.program.glyph_name(glyph)

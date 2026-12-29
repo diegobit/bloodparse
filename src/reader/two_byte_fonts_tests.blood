@@ -71,7 +71,7 @@ priv fn boxes_font(boxes: Vec<[i64; 4]>) -> Vec<u8> {
 }
 
 /// A file with a catalog, a page without text, and `objects` from number 4 on.
-priv fn file_with(objects: Vec<Vec<u8>>) -> PdfFile fails { Refusal } {
+priv fn file_with(objects: Vec<Vec<u8>>) -> Vec<u8> {
     let d: Vec<u8> = b"%PDF-1.4\n"
     let all: Vec<Vec<u8>> = [
         b"<</Type/Catalog/Pages 2 0 R>>"
@@ -94,7 +94,7 @@ priv fn file_with(objects: Vec<Vec<u8>>) -> PdfFile fails { Refusal } {
         d.append_copy(std.bytes.of_str("$digits 00000 n \n"))
     }
     d.append_copy(std.bytes.of_str("trailer <</Size ${all.len() + 1}/Root 1 0 R>>\nstartxref\n$start\n%%EOF\n"))
-    PdfFile.open(move d)?
+    d
 }
 
 priv fn as_stream(d: [u8]) -> Vec<u8> {
@@ -108,16 +108,17 @@ priv fn as_stream(d: [u8]) -> Vec<u8> {
 /// font file, 8 `map` and 9 the `ToUnicode` map.
 priv fn open_made_up(outer: str, inner: str, descriptor: str, map: [u8], characters: [u8]) -> (ReaderFont, TwoByteFont, FontFacts) fails { Refusal } {
     let font = boxes_font([[0, 0, 0, 0], [50, -100, 550, 640], [10, 0, 500, 700], [20, 20, 30, 30]])
-    let f = file_with([
+    let data = file_with([
         std.bytes.of_str("<</Type/Font/Subtype/Type0/DescendantFonts[5 0 R]/ToUnicode 9 0 R$outer>>")
         std.bytes.of_str("<</Type/Font/Subtype/CIDFontType2/FontDescriptor 6 0 R$inner>>")
         std.bytes.of_str("<</Type/FontDescriptor/FontFile2 7 0 R$descriptor>>")
         as_stream(font)
         as_stream(map)
         as_stream(characters)
-    ])?
+    ])
+    let f = PdfFile.open(data, .None)?
     let font_dict = f.object(4)?
-    load_two_byte_font(mut f, font_dict)?
+    provide { std.sys.MemFs } { load_two_byte_font(mut f, font_dict)? }
 }
 
 priv const IDENTITY: str = "/Encoding/Identity-H"
@@ -183,14 +184,33 @@ test "the space is the last code that has one" {
     assert r.space == .Some(2) && r.facts(2).width == 333
 }
 
-test "a font for Japanese without a map has only the characters that are certain" {
+test "a font for Japanese without a map has the characters of its glyph numbers" {
     let (r, t, _) = open_made_up(IDENTITY, "/CIDSystemInfo<</Ordering(Japan1)>>", HEIGHTS, b"", b"")?
     assert r.space == .Some(1) && r.facts(1).unicode == ' '
-    assert facts_of(mut r, mut t, 34)?.unicode == 'A'
-    assert facts_of(mut r, mut t, 0)?.unicode == 0xFFFD
-    assert (try facts_of(mut r, mut t, 61)).err() == .Some(.FontProgram)
-    assert (try facts_of(mut r, mut t, 843)).err() == .Some(.FontProgram)
-    assert !r.facts(843).is_known
+    assert facts_of(mut r, mut t, 34)?.unicode == 'A' && facts_of(mut r, mut t, 0)?.unicode == 0xFFFD
+    assert facts_of(mut r, mut t, 61)?.unicode == 0xA5 && facts_of(mut r, mut t, 843)?.unicode == 0x3042
+    // One without a character, and one past the end
+    assert facts_of(mut r, mut t, 8061)?.unicode == NO_UNICODE && facts_of(mut r, mut t, 15444)?.unicode == NO_UNICODE
+}
+
+test "a map that names one of PDFium's lists" {
+    let map = b"/Adobe-Korea1-UCS2 usecmap 1 beginbfchar <0022> <0062> endbfchar "
+    let (r, t, _) = open_made_up(IDENTITY, "", HEIGHTS, b"", map)?
+    assert facts_of(mut r, mut t, 34)?.unicode == 'b' && facts_of(mut r, mut t, 35)?.unicode == 'B'
+    assert facts_of(mut r, mut t, 18352)?.unicode == 0
+}
+
+test "the lists of characters are PDFium's" {
+    // The sums are of the numbers in its files.
+    for (set, count, sum) in [
+        (BaseSet.Gb1, GB1_COUNT, 2371379844u32), (.Cns1, CNS1_COUNT, 71243224u32), (.Japan1, JAPAN1_COUNT, 2831427148u32)
+        (.Korea1, KOREA1_COUNT, 106727418u32)
+    ] {
+        let letters = asian_letters(set)
+        let found: u32 = 0
+        for c in letters { found = found.wrapping_mul(31).wrapping_add(c.to_u32()) }
+        assert letters.len() == count && found == sum
+    }
 }
 
 test "a map in the file gives glyph numbers" {
@@ -264,17 +284,16 @@ test "the work of a map is limited" {
 }
 
 test "one of PDFium's own fonts stands in for one that isn't in the file" {
-    let f = file_with([
+    let data = file_with([
         b"<</Type/Font/Subtype/Type0/DescendantFonts[5 0 R]/ToUnicode 7 0 R/Encoding/Identity-H>>"
         b"<</Type/Font/Subtype/CIDFontType2/BaseFont/Tahoma/FontDescriptor 6 0 R/DW 700>>"
         b"<</Type/FontDescriptor/Flags 32/Ascent 1000/Descent -206/FontBBox[-600 -208 1338 1034]>>"
         as_stream(b"2 beginbfchar <0003> <0041> <0004> <4E00> endbfchar ")
-    ])?
+    ])
+    let f = PdfFile.open(data, .None)?
     let dict = f.object(4)?
-    // not before it is known which fonts the machine has
-    assert (try load_two_byte_font(mut f, dict)).err() == .Some(.FontNotEmbedded) && f.installed.is_wanted
     f.installed = InstalledFonts { was_read: true }
-    let (r, t, facts) = load_two_byte_font(mut f, dict)?
+    let (r, t, facts) = provide { std.sys.MemFs } { load_two_byte_font(mut f, dict)? }
     assert facts.base_name == "Tahoma" && !facts.embedded && facts.type_ascent == 1000
     let sans = built_in_font(GENERIC_SANS_FONT)
     assert t.glyph_of_code(3) == .Some(sans.glyph_named("A"))
@@ -284,6 +303,7 @@ test "one of PDFium's own fonts stands in for one that isn't in the file" {
     assert t.glyph_of_code(4) is .None && facts_of(mut r, mut t, 4)?.top == 0
     // without a character the code is the glyph's number
     assert t.glyph_of_code(5) == .Some(5) && t.glyph_of_code(0) is .None
-    f.installed = InstalledFonts { names: [b"Tahoma".to_vec()], was_read: true }
-    assert (try load_two_byte_font(mut f, dict)).err() == .Some(.FontNotEmbedded)
+    // an installed one can't be read
+    f.installed = fonts_named(["Tahoma"])
+    provide { std.sys.MemFs } { assert (try load_two_byte_font(mut f, dict)).err() == .Some(.FontNotEmbedded) }
 }

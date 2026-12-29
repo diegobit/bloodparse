@@ -32,9 +32,6 @@ fn DrawnPage.open_inline_mark(mut p: DrawnPage, outer: u32, store: ValueStore, d
     p.add_mark(outer, params, text, store.bytes_of(text))?
 }
 
-/// The mark that `EMC` goes back to.
-fn DrawnPage.mark_around(p: DrawnPage, mark: u32) -> u32 { if mark == 0 { 0 } else { p.marks[mark.to_u64() - 1].before } }
-
 /// Begins marked content that has `text`, whose bytes are given too.
 fn DrawnPage.add_mark(mut p: DrawnPage, outer: u32, params: u64, text: PdfValue, bytes: [u8]) -> u32 fails { Refusal } {
     let mark = DrawnMark { before: outer, depth: 1, params }
@@ -70,12 +67,12 @@ priv fn ActualText.of(bytes: [u8]) -> ActualText {
     ActualText {
         is_blank: !read.is_empty() && !(read.any { c => !is_whitespace(c) || is_thin_space(c) })
         is_shown: chars.any { c => c < 0xFFFD && is_shown_char(c) }
-        is_hard: (chars.any { c => is_hard_char(c) }) || (read.any { c => is_hard_char(c) })
+        is_hard: is_turned_span(read) && (read.any { c => is_mark(c) })
+        may_be_cluster: is_cluster_text(read) && (is_turned_span(read) || !(read.any { c => is_rtl_char(c) }))
+        turned: if is_turned_span(read) { move read } else { [] }
         chars
     }
 }
-
-priv fn is_hard_char(c: u32) -> bool { is_right_to_left(c) || is_rtl_char(c) || is_mark(c) }
 
 /// Whether PDFium shows a character of an /ActualText as it is. Any other is a space.
 @inline

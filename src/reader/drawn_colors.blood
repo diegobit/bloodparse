@@ -7,20 +7,22 @@ namespace bloodparse;
 @derive(Copy, Eq, Show)
 enum ColorSpaceKind {
     Gray, Rgb, Cmyk, Lab, Pattern, Other
-    /// Inks of the file, by the place of the space in `Drawing.inks`.
-    Inks(u32)
+    /// With a profile, by its place in `PdfFile.profiles`.
+    Profile(u32)
+    /// Another that the file describes, by its place in `Drawing.spaces`.
+    File(u32)
 }
 
 /// In place of a colour in 24 bits: it can't be told here.
 const UNKNOWN_COLOR: u32 = 0xFF000000
 
-/// How many numbers a colour has.
+/// How many numbers a colour has. 0 for the spaces that `ColorSpaces` knows about.
 fn ColorSpaceKind.parts(k: ColorSpaceKind) -> u64 {
     match k {
         .Gray => 1
         .Rgb | .Lab => 3
         .Cmyk => 4
-        .Pattern | .Other | .Inks(_) => 0
+        .Pattern | .Other | .Profile(_) | .File(_) => 0
     }
 }
 
@@ -35,7 +37,7 @@ fn ColorSpaceKind.color(k: ColorSpaceKind, v: [f32; 4]) -> u32 {
         .Rgb => color_byte(v[0]) << 16 | color_byte(v[1]) << 8 | color_byte(v[2])
         .Cmyk => cmyk_color([color_byte(v[0]), color_byte(v[1]), color_byte(v[2]), color_byte(v[3])])
         .Lab => lab_color(v[0], v[1], v[2])
-        .Pattern | .Other | .Inks(_) => UNKNOWN_COLOR
+        .Pattern | .Other | .Profile(_) | .File(_) => UNKNOWN_COLOR
     }
 }
 
@@ -88,7 +90,7 @@ priv fn lab_color(lightness: f32, a: f32, b: f32) -> u32 {
 }
 
 /// An amount of light between 0 and 1 as a byte of sRGB.
-priv fn light_byte(x: f32) -> u32 {
+fn light_byte(x: f32) -> u32 {
     let step = (std.f32.min(std.f32.max(x, 0.0), 1.0) * 1023.0).to_u64()
     if step < 192 { SRGB_DARK[step].to_u32() } else { SRGB_LIGHT[step / 4 - 48].to_u32() }
 }

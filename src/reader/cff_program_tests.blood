@@ -1,5 +1,8 @@
 namespace bloodparse;
 
+/// The glyph of a font with CIDs, 0 if there is none for the CID.
+priv fn glyph_of_cid(p: FontProgram, cid: u64) -> u32 { if cid < p.cid_glyphs.len() { p.cid_glyphs[cid].to_u32() } else { 0 } }
+
 priv fn cff_index(pieces: Vec<Vec<u8>>) -> Vec<u8> {
     let out = shorts([pieces.len().to_i32()])
     if pieces.is_empty() { return out }
@@ -100,10 +103,20 @@ test "the matrix of a CFF font" {
     assert p.units_per_em == 2000 && box_text(p, 1) == "25 50 175 300 200"
     let leaning: Vec<u8> = [30, 0xA0, 0x01, 0xFF, 139, 30, 0xA0, 0x00, 0x2F, 30, 0xA0, 0x01, 0xFF, 139, 139, 12, 7]
     assert box_text(read_font_program(named_cff(leaning)).get()?, 1) == "70 100 470 600 400"
-    // Turned, or only as wide
+    // Turned, and half as wide as high
     let turned: Vec<u8> = [30, 0xA0, 0x01, 0xFF, 30, 0xA0, 0x00, 0x2F, 139, 30, 0xA0, 0x01, 0xFF, 139, 139, 12, 7]
     let narrow: Vec<u8> = [30, 0xA0, 0x01, 0xFF, 139, 139, 30, 0xA0, 0x02, 0xFF, 139, 139, 12, 7]
-    assert read_font_program(named_cff(turned)).is_none() && read_font_program(named_cff(narrow)).is_none()
+    assert read_font_program(named_cff(turned)).is_none()
+    let p = read_font_program(named_cff(narrow)).get()?
+    assert p.units_per_em == 500 && box_text(p, 1) == "50 200 350 1200 400"
+}
+
+test "empty strings in a CFF font" {
+    // The glyphs have the names 391 to 394. An empty one has the text of the next, and those at the end have none.
+    let font = cff_font([], ["", "", "one", ""], [0, 1, 135, 1, 137, 1, 138], cff_glyphs(), [], [], [], [])
+    let p = read_font_program(font).get()?
+    assert p.glyph_name(1) == "one" && p.glyph_name(2) == "one" && p.glyph_name(3) == ""
+    check_survives(font)
 }
 
 test "a CFF font with CIDs" {
@@ -112,8 +125,21 @@ test "a CFF font with CIDs" {
     let font = cff_font(head, [], [0, 0, 5, 0, 6, 0, 9], cff_glyphs(), [], [], [[]], [0, 0, 0, 7, 0])
     let p = read_font_program(font).get()?
     assert !p.has_glyph_names && p.maps.is_empty() && p.glyph_name(5) == ""
-    assert p.glyph_count == 10 && p.cid_glyph(5) == 1 && p.cid_glyph(9) == 3 && p.cid_glyph(7) == 0
+    assert p.glyph_count == 10 && glyph_of_cid(p, 5) == 1 && glyph_of_cid(p, 9) == 3 && glyph_of_cid(p, 7) == 0
     assert box_text(p, 5) == "50 100 350 600 -99" && box_text(p, 6) == "missing" && box_text(p, 7) == "missing"
+    check_survives(font)
+}
+
+test "a CFF font whose parts have a matrix" {
+    let head: Vec<u8> = [139, 139, 139, 12, 30]
+    // 0.0005, and in the other part 0.0005, 0.0001 to the side and 0.001 high
+    let small: Vec<u8> = [30, 0xA0, 0x00, 0x5F, 139, 139, 30, 0xA0, 0x00, 0x5F, 139, 139, 12, 7]
+    let leaning: Vec<u8> = [30, 0xA0, 0x00, 0x5F, 139, 30, 0xA0, 0x00, 0x1F, 30, 0xA0, 0x01, 0xFF, 139, 139, 12, 7]
+    let glyphs = cff_glyphs()
+    glyphs[2] = glyphs[1].clone()
+    let font = cff_font(head, [], [0, 0, 5, 0, 6, 0, 9], glyphs, [], [], [small, leaning], [0, 0, 0, 1, 0])
+    let p = read_font_program(font).get()?
+    assert p.units_per_em == 1000 && box_text(p, 5) == "25 50 175 300 -49" && box_text(p, 6) == "35 100 235 600 -49"
     check_survives(font)
 }
 

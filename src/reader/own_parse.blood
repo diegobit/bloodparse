@@ -36,14 +36,15 @@ pub fn Refusal.message(r: Refusal) -> str {
 
 /// Reads the pages with `numbers`, counted from 1, or those that `config` chooses. `only_all` stops at the first that is left over.
 fn read_own_parts(move data: Vec<u8>, config: LiteParseConfig, targets: Option<Set<u32>>, max_pages: u64, only_all: bool) -> OwnParts needs { Pdfium, GlyphShapes, std.sys.Fs } fails { Refusal } {
-    let reader = OwnReader.open(move data, config.password)?
-    let total = reader.pages.len().to_u32()
+    let doc = OwnDocument.open(move data, config.password)?
+    let reader = doc.worker()
+    let total = doc.pages.len().to_u32()
     let out = OwnParts {
         total_pages: total
         creator: reader.file.info_text(b"Creator")?
         producer: reader.file.info_text(b"Producer")?
         // nobody will read them, and finding them can take long
-        bookmarks: if config.outline_unused && !config.extract_blocks { [] } else { reader.file.bookmarks(PageNumbers.of(reader.pages))? }
+        bookmarks: if config.outline_unused && !config.extract_blocks { [] } else { reader.file.bookmarks(PageNumbers.of(doc.pages))? }
     }
     let options = PageOptions.from_config(config)
     let with_complexity = config.ocr_enabled || config.include_complexity
@@ -52,7 +53,7 @@ fn read_own_parts(move data: Vec<u8>, config: LiteParseConfig, targets: Option<S
         if count >= max_pages { break }
         if targets is .Some(t) && !t.contains(i + 1) { continue }
         count += 1
-        match (try reader.page(i.to_u64(), options, with_complexity)) {
+        match (try reader.page(doc, i.to_u64(), options, with_complexity)) {
             .Ok(read) => {
                 let (page, complexity) = read
                 out.pages.push(move page)

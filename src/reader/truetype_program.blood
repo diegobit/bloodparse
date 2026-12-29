@@ -59,11 +59,12 @@ priv const TRICKY_NAMES: [str; 15] = [
     "DFMing", "DLC", "HuaTian", "MingLi", "MingMedium", "Ming(for"
 ]
 
-/// Larger tables than usual, variations, other kinds of glyphs, and coloured pictures of them. PDFium's FreeType is built
-/// without `EBLC` and `bloc`, the plain pictures for small sizes.
-priv const UNREAD_TABLES: [str; 18] = [
-    "GLYF", "LOCA", "MAXP", "HHEA", "HMTX", "VHEA", "VMTX", "DMAP", "CFF2", "VARC", "hvgl", "fvar", "gvar", "sbix", "CBLC",
-    "CBDT", "bhed", "SING"
+/// Larger tables than usual, other kinds of glyphs, and coloured pictures of them. PDFium's FreeType is built without `EBLC`
+/// and `bloc`, the plain pictures for small sizes. Tables with variations (`fvar`, `gvar`) don't matter: PDFium leaves an
+/// embedded font as it is, and the glyphs in `glyf` are those of the font without any.
+priv const UNREAD_TABLES: [str; 16] = [
+    "GLYF", "LOCA", "MAXP", "HHEA", "HMTX", "VHEA", "VMTX", "DMAP", "CFF2", "VARC", "hvgl", "sbix", "CBLC", "CBDT", "bhed",
+    "SING"
 ]
 
 priv fn find_table(tables: Vec<SfntTable>, tag: [u8]) -> Option<SfntTable> {
@@ -74,15 +75,23 @@ priv fn find_table(tables: Vec<SfntTable>, tag: [u8]) -> Option<SfntTable> {
     .None
 }
 
+priv fn find_empty_table(tables: Vec<SfntTable>, tag: [u8]) -> Option<SfntTable> {
+    let wanted = be32(tag, 0)?
+    for t in tables {
+        if t.tag == wanted && t.size == 0 { return .Some(t) }
+    }
+    .None
+}
+
 /// The tables that FreeType uses: those inside the file, the first of each name. `.None` for a font that it refuses, or
-/// one with tables of kinds that change what a glyph is.
-priv fn read_table_list(data: [u8], is_cff: bool) -> Option<Vec<SfntTable>> {
+/// one with tables of kinds that change what a glyph is. The list is at `from`.
+priv fn read_table_list(data: [u8], from: u64, is_cff: bool) -> Option<Vec<SfntTable>> {
     let tables: Vec<SfntTable> = []
-    let count = be16(data, 4)?
-    if data.len() < 12 || count > MOST_FONT_TABLES { return .None }
+    let count = be16(data, from + 4)?
+    if data.len() - from < 12 || count > MOST_FONT_TABLES { return .None }
     let has_head = false
     for i in 0..count.to_u64() {
-        let rec = 12 + i * 16
+        let rec = from + 12 + i * 16
         if rec + 16 > data.len() {
             if is_cff { return .None }
             break
@@ -112,9 +121,10 @@ priv fn read_table_list(data: [u8], is_cff: bool) -> Option<Vec<SfntTable>> {
     if tables.is_empty() || (!has_head && !is_cff) { .None } else { .Some(tables) }
 }
 
-priv fn read_sfnt_program(data: [u8]) -> Option<FontProgram> {
-    let is_cff = data[0] == 'O'
-    let tables = read_table_list(data, is_cff)?
+/// Reads the font whose list of tables is at `from`, which isn't 0 in a collection of fonts.
+priv fn read_sfnt_program(data: [u8], from: u64) -> Option<FontProgram> {
+    let is_cff = data[from] == 'O'
+    let tables = read_table_list(data, from, is_cff)?
     let cff = find_table(tables, b"CFF ")
     if is_cff && find_table(tables, b"head") is .None {
         // As PDF files have it. FreeType doesn't look at a `cmap` table then.
@@ -177,7 +187,8 @@ priv fn read_sfnt_program(data: [u8]) -> Option<FontProgram> {
             p.maps.push(CharMap { platform: 3, encoding_id: 1, encoding: .Unicode, codes: .Letters(letters) })
         }
     }
-    let glyf = find_table(tables, b"glyf")?
+    // A font whose glyphs are all empty may have an empty table.
+    let glyf = find_table(tables, b"glyf") ?? find_empty_table(tables, b"glyf")?
     // A table can't be where the file starts. FreeType thinks that there is none then.
     if glyf.start == 0 { return .None }
     let loca = find_table(tables, b"loca")?

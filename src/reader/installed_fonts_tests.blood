@@ -44,21 +44,123 @@ test "font files in folders give the names that PDFium knows them by" {
         installed.read_folders(["/fonts", "/not there"])
         assert installed.was_read
         assert !installed.is_unsure
-        assert installed.names.len() == 2
-        assert installed.has("Arial")
-        assert installed.has("Deja Bold Italic")
-        assert installed.has_similar("deja-bold,italic")
-        assert !installed.has("Other")
+        assert installed.fonts.len() == 2
+        assert installed.named("Arial") == .Some(0) && installed.named("Deja Bold Italic") == .Some(1)
+        let deja = installed.fonts[1]
+        assert deja.is_bold && deja.is_italic && !deja.is_serif && deja.path == "/fonts/more/b.OTF"
+        assert installed.similar("deja-bold,italic")? == .Some(1)
+        assert installed.named("Other") == .None
     }
 }
 
-test "a family is found inside a name unless a small letter follows" {
-    let installed = InstalledFonts { names: [b"Arial Black".to_vec(), b"Courierx".to_vec()], was_read: true }
-    assert installed.may_have("Arial")
-    assert installed.may_have("Black")
-    assert !installed.may_have("Courier")
-    assert !installed.may_have("Verdana")
-    assert installed.may_have("")
+/// Installed fonts with these names, all in one folder. The place of each in the list is that in the order of names.
+fn fonts_named(names: Vec<str>) -> InstalledFonts {
+    let f = InstalledFonts { was_read: true, like_mac: false }
+    for n in names {
+        let name = std.bytes.of_str(n)
+        f.fonts.push(InstalledFont {
+            is_bold: name_holds(name, b"Bold"), is_italic: name_holds(name, b"Italic"), is_serif: name_holds(name, b"Serif"), name
+            path: "/fonts/$n.ttf"
+        })
+    }
+    f.settle_names()
+    f
+}
+
+priv fn best_name(f: InstalledFonts, family: str, w: FontWish) -> str {
+    if (try f.best(std.bytes.of_str(family), w)) is .Err(_) { return "unsure" }
+    if (try f.best(std.bytes.of_str(family), w)) is .Ok(found) && found is .Some(i) { std.text.from_utf8_lossy(f.fonts[i].name) } else { "" }
+}
+
+test "what PDFium takes for a family depends on the style, and a small letter may not follow the name" {
+    let f = fonts_named(["Arial", "Arial Bold", "Arial Bold Italic", "Arialx", "Courier New", "Verdana Bold", "Verdana Italic"])
+    assert best_name(f, "Helvetica-Bold", FontWish {}) == "Arial Bold"
+    assert best_name(f, "Arial", FontWish {}) == "Arial"
+    assert best_name(f, "Arial", FontWish { is_bold: true, is_italic: true }) == "Arial Bold Italic"
+    // one that is there by its name has no more than a small advantage
+    assert best_name(f, "Verdana", FontWish { is_italic: true }) == "Verdana Italic"
+    assert best_name(f, "Aria", FontWish {}) == ""
+    assert best_name(f, "Aria", FontWish { is_fixed: true }) == "Courier New"
+    assert best_name(f, "Times-Roman", FontWish { is_serif: true }) == ""
+    assert best_name(f, "Arial", FontWish { symbols: true }) == ""
+    f.like_mac = true
+    assert best_name(f, "Arial", FontWish { is_bold: true }) == "Arial Bold"
+    // for the Mac it looks for whole names only
+    assert best_name(f, "Verdana", FontWish { is_italic: true }) == "Verdana Italic"
+    assert best_name(f, "Verdana", FontWish {}) == ""
+    assert best_name(f, "Arial", FontWish { is_italic: true }) == "Arial"
+    assert best_name(f, "Other", FontWish { is_fixed: true }) == "Courier New"
+    assert best_name(f, "Times-Roman", FontWish { is_fixed: true }) == ""
+}
+
+test "a name that several fonts have is only answered if it is sure which is first" {
+    let f = InstalledFonts { was_read: true }
+    for (name, path, folder) in [("A", "/x/a.ttf", 0u64), ("B", "/x/b.ttf", 0), ("A", "/y/a.ttf", 1), ("B", "/x/c.ttf", 0)] {
+        f.fonts.push(InstalledFont { name: [name.byte(0)], path: path.clone(), folder })
+    }
+    f.settle_names()
+    assert f.fonts.len() == 2 && !f.is_unsure
+    assert f.fonts[0].path == "/x/a.ttf" && !f.fonts[0].is_double && f.fonts[1].is_double
+    // two that differ in more than their glyphs matter to a family in their name, but not for the Mac
+    let f = fonts_named(["Deja Bold", "Deja Bold", "Other"])
+    f.fonts[0].varies = true
+    assert best_name(f, "Deja", FontWish {}) == "unsure" && best_name(f, "Other", FontWish {}) == "Other"
+    f.like_mac = true
+    assert best_name(f, "Deja", FontWish {}) == ""
+    let f = InstalledFonts { was_read: true }
+    for is_bold in [true, false] { f.fonts.push(InstalledFont { name: b"A".to_vec(), path: "$is_bold", is_bold }) }
+    f.settle_names()
+    assert f.fonts.len() == 1 && f.fonts[0].varies
+    let f = fonts_named(["Deja Vu", "DejaVu", "Other"])
+    assert (try f.similar(b"Deja-Vu")).err() == .Some(.FontNotEmbedded)
+    assert f.similar(b"other")? == .Some(2)
+    assert f.similar(b"Nothing")? == .None
+}
+
+/// A collection with this font twice, first at 20.
+priv fn collection_of(font: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"ttcf".to_vec()
+    for n in [0x10000u64, 2, 20, 20 + font.len()] { put_number(mut out, n, 4) }
+    for k in 0u64..2 {
+        let start = out.len()
+        out.push_bytes(font)
+        for i in 0..font_number(font, 4, 2) {
+            let at = 12 + i * 16 + 8
+            let place = font_number(font, at, 4) + start
+            for b in 0u64..4 { out[start + at + b] = (place >> ((3 - b) * 8) & 0xFF).to_u8() }
+        }
+    }
+    out
+}
+
+test "the program of an installed font is read from its file once, also from a collection" {
+    provide { std.sys.MemFs } {
+        let font = boxes_font([[0, 0, 0, 0], [50, -100, 550, 640]])
+        std.sys.Fs.make_dir_all("/fonts")?
+        std.sys.Fs.write("/fonts/A.ttf", font)?
+        std.sys.Fs.write("/fonts/B.ttf", collection_of(font))?
+        std.sys.Fs.write("/fonts/D.ttf", b"ttcf\0\x01\0\0\0\0\0\x01\xFF\xFF\xFF\xF0")?
+        let f = fonts_named(["A", "B", "C", "D"])
+        f.fonts[3].is_in_collection = true
+        f.fonts[1].is_in_collection = true
+        for i in 0u64..2 {
+            let p = f.program(i)?
+            assert p.is_truetype && p.glyph_count == 2
+            assert measured_glyph(p, 1) == .Found(GlyphFacts { advance: 600, left: 50, bottom: -99, right: 550, top: 640 })
+        }
+        std.sys.Fs.write("/fonts/A.ttf", b"")?
+        assert (try f.program(0)) is .Ok(_)
+        assert (try f.program(2)).err() == .Some(.FontNotEmbedded)
+        assert (try f.program(3)).err() == .Some(.FontNotEmbedded)
+        // what earlier pages used up doesn't count for a page that is read again
+        f.bytes_left = font.len()
+        assert (try f.program(1)).err() == .Some(.TooLarge) && f.is_spent && f.is_half_spent()
+        f.start_anew()
+        assert (try f.program(1)) is .Ok(_)
+        assert !f.is_spent && !f.is_half_spent()
+        f.fonts[0].is_double = true
+        assert (try f.program(0)).err() == .Some(.FontNotEmbedded)
+    }
 }
 
 test "a name table that ends too soon has no names" {

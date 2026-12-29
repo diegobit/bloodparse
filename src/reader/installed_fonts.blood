@@ -1,19 +1,64 @@
-/// The names of the fonts installed on this machine, read from the folders and in the way that PDFium does it. For a font
-/// that a PDF only names, PDFium may take one of them (core/fxge/cfx_folderfontinfo.cpp). Here they only serve to tell that
-/// it won't.
+/// The fonts installed on this machine, read from the folders and in the way that PDFium does it. For a font that a PDF only
+/// names, PDFium may take one of them (core/fxge/cfx_folderfontinfo.cpp, linux/fx_linux_impl.cpp, apple/capple_platform.cpp).
+///
+/// The order in which a folder lists its files can decide what PDFium takes, and it isn't known here. So a name that two files
+/// of the same folder have, or a folder that PDFium may stop reading halfway, isn't answered.
 namespace bloodparse;
 
+/// A font in a file. A collection has several.
+struct InstalledFont {
+    /// Its family, and its style unless that is Regular. PDFium knows it by this name.
+    name: Vec<u8>
+    /// Its PostScript name, if the other one isn't in ASCII.
+    postscript: Vec<u8> = []
+    path: str = ""
+    is_in_collection: bool = false
+    is_bold: bool = false
+    is_italic: bool = false
+    is_serif: bool = false
+    /// Whether its `OS/2` table says that it has symbols.
+    has_symbols: bool = false
+    /// Another one has the same name, and which of them PDFium meets first can't be told.
+    is_double: bool = false
+    /// And they say different things of themselves.
+    varies: bool = false
+    /// The place of its folder in the list of folders.
+    priv folder: u64 = 0
+}
+
+/// What PDFium asks for besides the name of a family.
+@derive(Copy)
+struct FontWish {
+    is_bold: bool = false
+    is_italic: bool = false
+    is_serif: bool = false
+    is_script: bool = false
+    is_fixed: bool = false
+    /// Only a font with symbols will do.
+    symbols: bool = false
+}
+
+priv struct FontFile {
+    path: str
+    /// Empty if it couldn't be read.
+    data: Vec<u8>
+}
+
 pub struct InstalledFonts {
-    /// The names of the faces, some with their PostScript names as well.
-    names: Vec<Vec<u8>> = []
+    /// In the order of their names.
+    fonts: Vec<InstalledFont> = []
     /// The folders have been read, which is only done for a font that needs it.
     was_read: bool = false
-    /// A font was refused because the folders haven't been read: with `read` and another try it may be found.
-    is_wanted: bool = false
     /// Something was found that isn't understood, so there may be more.
     is_unsure: bool = false
     /// PDFium for the Mac chooses in another way.
     like_mac: bool = is_on_mac()
+    /// The files that have been read, each once.
+    priv files: Vec<FontFile> = []
+    /// How many bytes of font files may still be copied.
+    priv bytes_left: u64 = MOST_INSTALLED_BYTES
+    /// A font was refused because of those before it.
+    is_spent: bool = false
 }
 
 priv fn is_on_mac() -> bool { std.os.target() is .MacOs }
@@ -23,18 +68,17 @@ priv const DEEPEST_FONT_FOLDER: u64 = 12
 priv const MOST_FONT_NAME_BYTES: u64 = 4_000_000
 /// As much of a file as is read at once. It mostly has the table of contents.
 priv const FONT_FILE_START: u64 = 1024
-
-/// For a place without files, such as a web page: there PDFium finds no fonts either.
-pub fn InstalledFonts.none() -> InstalledFonts { InstalledFonts { was_read: true } }
+/// A larger file is left to PDFium.
+priv const MOST_FONT_FILE_BYTES: u64 = 40_000_000
+/// Each font of a document has a copy of the file that stands in for it.
+priv const MOST_INSTALLED_BYTES: u64 = 150_000_000
 
 /// Reads the folders, unless that has been done.
-pub fn InstalledFonts.read(mut f: InstalledFonts) needs { std.sys.Fs } {
+fn InstalledFonts.read(mut f: InstalledFonts) needs { std.sys.Fs } {
     if f.was_read { return }
-    f.is_wanted = false
     let folders: Vec<str> = match std.os.target() {
-        .Linux | .Wasm => [
-            "/usr/share/fonts", "/usr/share/X11/fonts/Type1", "/usr/share/X11/fonts/TTF", "/usr/local/share/fonts"
-        ]
+        .Linux => ["/usr/share/fonts", "/usr/share/X11/fonts/Type1", "/usr/share/X11/fonts/TTF", "/usr/local/share/fonts"]
+        .Wasm => []
         // PDFium doesn't know what ~ means either
         .MacOs => ["~/Library/Fonts", "/Library/Fonts", "/System/Library/Fonts"]
         .Windows => {
@@ -45,57 +89,203 @@ pub fn InstalledFonts.read(mut f: InstalledFonts) needs { std.sys.Fs } {
     f.read_folders(folders)
 }
 
+/// The file, empty if it can't be read or is too large.
+priv fn whole_font_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.size(file)?
+        if size <= MOST_FONT_FILE_BYTES {
+            while out.len() < size {
+                if std.sys.Fs.read_at(file, out.len(), size - out.len(), mut out)? == 0 { break }
+            }
+            if out.len() != size { out.clear() }
+        }
+    } catch { std.sys.IoError { .. } => out.clear() }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Forgets the files that were read, and counts anew.
+fn InstalledFonts.start_anew(mut f: InstalledFonts) {
+    f.files.clear()
+    f.bytes_left = MOST_INSTALLED_BYTES
+    f.is_spent = false
+}
+
+fn InstalledFonts.is_half_spent(f: InstalledFonts) -> bool { f.bytes_left < MOST_INSTALLED_BYTES / 2 }
+
+/// The program of a font in `fonts`.
+fn InstalledFonts.program(mut f: InstalledFonts, font: u64) -> FontProgram needs { std.sys.Fs } fails { Refusal } {
+    let path = f.fonts[font].path.clone()
+    if f.fonts[font].is_double { fail .FontNotEmbedded }
+    let at: u64 = 0
+    while at < f.files.len() && f.files[at].path != path { at += 1 }
+    if at == f.files.len() {
+        let data = whole_font_file(path)
+        f.files.push(FontFile { path: move path, data: move data })
+    }
+    let size = f.files[at].data.len()
+    if size < 16 { fail .FontNotEmbedded }
+    if size > f.bytes_left {
+        f.is_spent = true
+        fail .TooLarge
+    }
+    f.bytes_left -= size
+    // PDFium means to find the right font of a collection, but always takes the first
+    let start = if f.fonts[font].is_in_collection { font_number(f.files[at].data, 12, 4) } else { 0 }
+    let .Some(p) = read_font_program_at(f.files[at].data, start) else { fail .FontNotEmbedded }
+    p
+}
+
 fn InstalledFonts.read_folders(mut f: InstalledFonts, folders: Vec<str>) needs { std.sys.Fs } {
     f.was_read = true
     let files: u64 = 0
     let buffer = std.bytes.Bytes.new()
-    for folder in folders { f.read_folder(folder, 0, mut files, mut buffer) }
+    for i in 0..folders.len() { f.read_folder(folders[i], i, 0, mut files, mut buffer) }
+    f.settle_names()
 }
 
-/// Whether PDFium may take one of these for a font family: it holds the name, and no small letter follows.
-fn InstalledFonts.may_have(f: InstalledFonts, family: [u8]) -> bool {
-    if f.is_unsure || family.len() == 0 { return true }
-    for name in f.names {
-        let at = std.bytes.find(name, 0, name.len(), family)
-        if at >= name.len() { continue }
-        let after = at + family.len()
-        if after >= name.len() || name[after] < 'a' || name[after] > 'z' { return true }
+/// Sorts the fonts by name and leaves one of each name, as the first that PDFium meets counts.
+fn InstalledFonts.settle_names(mut f: InstalledFonts) {
+    let all = std.mem.take(mut f.fonts)
+    // equal ones stay in order
+    all.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    for one in move all {
+        let n = f.fonts.len()
+        if n == 0 || f.fonts[n - 1].name != one.name {
+            f.fonts.push(move one)
+            continue
+        }
+        let first = f.fonts[n - 1]
+        if first.folder != one.folder || (first.path == one.path && !first.is_double) { continue }
+        let is_other = first.is_bold != one.is_bold || first.is_italic != one.is_italic || first.has_symbols != one.has_symbols
+        f.fonts[n - 1].is_double = true
+        if is_other { f.fonts[n - 1].varies = true }
     }
-    false
 }
 
-/// Whether one has this name, but for spaces, hyphens, commas and capitals.
-fn InstalledFonts.has_similar(f: InstalledFonts, name: [u8]) -> bool {
-    if f.is_unsure { return true }
-    if f.names.is_empty() { return false }
+/// The font with exactly this name: `GetFont`.
+fn InstalledFonts.named(f: InstalledFonts, name: [u8]) -> Option<u64> {
+    let low: u64 = 0
+    let high = f.fonts.len()
+    while low < high {
+        let mid = (low + high) / 2
+        match std.bytes.cmp(f.fonts[mid].name, name) {
+            .Equal => return .Some(mid)
+            .Less => low = mid + 1
+            .Greater => high = mid
+        }
+    }
+    .None
+}
+
+/// The font whose name is this one but for spaces, hyphens, commas and capitals: `MatchInstalledFonts`. Refused if there are
+/// several.
+fn InstalledFonts.similar(f: InstalledFonts, name: [u8]) -> Option<u64> fails { Refusal } {
+    let found: Option<u64> = .None
+    if f.fonts.is_empty() { return found }
     let wanted = bare_font_name(name)
-    for n in f.names {
-        if bare_font_name(n) == wanted { return true }
+    for i in 0..f.fonts.len() {
+        let n = f.fonts[i]
+        let is_foreign = !n.postscript.is_empty() || !is_ascii_name(n.name)
+        if !is_same_bare_name(n.name, wanted) && !(is_foreign && is_same_bare_name(n.postscript, wanted)) { continue }
+        // PDFium knows such a font under this name only in some cases
+        if is_foreign || found.is_some() { fail .FontNotEmbedded }
+        found = .Some(i)
     }
-    false
+    found
 }
 
-fn InstalledFonts.has(f: InstalledFonts, name: [u8]) -> bool {
-    if f.is_unsure { return true }
-    for n in f.names {
-        if n == name { return true }
+/// The font that PDFium takes for a family, one of `STANDARD_FONTS` or another: `MapFont`.
+fn InstalledFonts.best(f: InstalledFonts, family: [u8], w: FontWish) -> Option<u64> fails { Refusal } {
+    for i in 0..INSTALLED_FONT_NAMES.len() {
+        if family != std.bytes.of_str(STANDARD_FONTS[i]) { continue }
+        let font = f.named(INSTALLED_FONT_NAMES[i])
+        // PDFium for the Mac looks no further
+        if font.is_some() || f.like_mac { return font }
     }
-    false
+    let found = if f.like_mac { f.named_for_mac(family, w) } else { f.most_alike(family, w)? }
+    if found.is_none() && w.is_fixed && !w.symbols { return f.named("Courier New") }
+    found
+}
+
+priv fn InstalledFonts.named_for_mac(f: InstalledFonts, family: [u8], w: FontWish) -> Option<u64> {
+    if !name_holds(family, b"Bold") && !name_holds(family, b"Italic") {
+        let styled = family.to_vec()
+        if w.is_bold { styled.push_bytes(b" Bold") }
+        if w.is_italic { styled.push_bytes(b" Italic") }
+        let font = f.named(styled)
+        if font.is_some() { return font }
+    }
+    f.named(family)
+}
+
+/// Of the fonts that have the family in their name, the first that is most like the one asked for: `FindFont`.
+priv fn InstalledFonts.most_alike(f: InstalledFonts, family: [u8], w: FontWish) -> Option<u64> fails { Refusal } {
+    let found = f.named(family)
+    let best: u32 = 0
+    if found is .Some(i) {
+        if f.fonts[i].varies { fail .FontNotEmbedded }
+        if w.symbols && !f.fonts[i].has_symbols { found = .None } else { best = f.fonts[i].likeness(w) + 4 }
+        if best == 68 { return found }
+    }
+    for i in 0..f.fonts.len() {
+        let n = f.fonts[i]
+        if n.varies && has_family(n.name, family) { fail .FontNotEmbedded }
+        if w.symbols && !n.has_symbols { continue }
+        let likeness = n.likeness(w) + (if n.name.len() == family.len() { 4 } else { 0 })
+        if likeness > best && has_family(n.name, family) {
+            best = likeness
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// `SimilarityScore`. It never knows a font as one like handwriting or with one width.
+priv fn InstalledFont.likeness(n: InstalledFont, w: FontWish) -> u32 {
+    (if n.is_bold == w.is_bold { 16u32 } else { 0 }) + (if n.is_italic == w.is_italic { 16 } else { 0 })
+        + (if n.is_serif == w.is_serif { 16 } else { 0 }) + (if w.is_script { 0 } else { 8 }) + (if w.is_fixed { 0 } else { 8 })
+}
+
+/// Whether `name` holds that of the family, and no small letter follows.
+priv fn has_family(name: [u8], family: [u8]) -> bool {
+    let at = std.bytes.find(name, 0, name.len(), family)
+    if at >= name.len() { return false }
+    let after = at + family.len()
+    after >= name.len() || name[after] < 'a' || name[after] > 'z'
+}
+
+priv fn is_ascii_name(name: [u8]) -> bool {
+    for b in name {
+        if b >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn is_same_bare_name(name: [u8], bare: [u8]) -> bool {
+    // most differ in length or at the start, and bare names are at most as long
+    name.len() >= bare.len() && std.bytes.eq(bare_font_name(name), bare)
 }
 
 /// PDFium's `TT_NormalizeName`.
 priv fn bare_font_name(name: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(name.len())
+    let has_plus = false
     for b in name {
         if b == ' ' || b == '-' || b == ',' { continue }
-        if b == '+' && !out.is_empty() { break }
+        if b == '+' && !has_plus {
+            if !out.is_empty() { break }
+            has_plus = true
+        }
         out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
     }
     out
 }
 
 priv fn InstalledFonts.read_folder(
-    mut f: InstalledFonts, folder: str, depth: u64, mut files: u64, mut buffer: std.bytes.Bytes
+    mut f: InstalledFonts, folder: str, from: u64, depth: u64, mut files: u64, mut buffer: std.bytes.Bytes
 ) needs { std.sys.Fs } {
     let listing = std.sys.Fs.list_lossless(folder) catch {
         std.sys.IoError { kind, .. } => {
@@ -111,18 +301,31 @@ priv fn InstalledFonts.read_folder(
     for entry in listing.entries {
         if f.is_unsure { return }
         let path = "$folder/${entry.name}"
-        if !(entry.kind is .File) { f.read_folder(path, depth + 1, mut files, mut buffer) }
-        if entry.kind is .Dir || !is_font_file(entry.name) { continue }
+        let kind = if entry.kind is .Symlink { kind_behind_link(path) } else { Option.Some(entry.kind) }
+        if kind is .None {
+            // PDFium reads no more of a folder after a link that leads nowhere
+            f.is_unsure = true
+            return
+        }
+        if kind is .Some(.Dir) { f.read_folder(path, from, depth + 1, mut files, mut buffer) }
+        if kind is .Some(.Dir) || !is_font_file(entry.name) { continue }
         files += 1
         if files > MOST_FONT_FILES {
             f.is_unsure = true
             return
         }
-        f.read_file(path, mut buffer) catch {
+        f.read_file(path, from, mut buffer) catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .NotFound | .Denied | .NotPermitted | .IsDir) { f.is_unsure = true }
             }
         }
+    }
+}
+
+priv fn kind_behind_link(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(about) => .Some(about.kind)
+        .Err(_) => .None
     }
 }
 
@@ -134,13 +337,13 @@ priv fn is_font_file(name: [u8]) -> bool {
         || end[1] | 32 == 'o' && end[2] | 32 == 't' && last == 'f')
 }
 
-priv fn InstalledFonts.read_file(mut f: InstalledFonts, path: str, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn InstalledFonts.read_file(mut f: InstalledFonts, path: str, from: u64, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(path, .ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move file)
     buffer.clear()
     let _ = std.sys.Fs.read_at(file, 0, FONT_FILE_START, mut buffer)?
     if buffer.len() < 12 { return }
-    if !std.bytes.starts_with(buffer.view_of(), b"ttcf") { return f.read_face(file, 0, buffer.view_of())? }
+    if !std.bytes.starts_with(buffer.view_of(), b"ttcf") { return f.read_face(file, path, from, 0, buffer.view_of())? }
     let count = font_number(buffer.view_of(), 8, 4)
     if count > 1000 {
         f.is_unsure = true
@@ -149,7 +352,7 @@ priv fn InstalledFonts.read_file(mut f: InstalledFonts, path: str, mut buffer: s
     let start = buffer.view_of().to_vec()
     let places = file_part(file, start, 12, count * 4)?
     if places.len() < count * 4 { return }
-    for i in 0..count { f.read_face(file, font_number(places, i * 4, 4), start)? }
+    for i in 0..count { f.read_face(file, path, from, font_number(places, i * 4, 4), start)? }
 }
 
 /// `len` bytes of a file from `at` on, or those that there are. `start` is what has been read of it.
@@ -160,42 +363,58 @@ priv fn file_part(file: std.os.Fd, start: [u8], at: u64, len: u64) -> Vec<u8> ne
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// The names of the face whose table of contents is at `at`.
-priv fn InstalledFonts.read_face(mut f: InstalledFonts, file: std.os.Fd, at: u64, start: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Reads what the font whose table of contents is at `at` says of itself: `ReportFace`.
+priv fn InstalledFonts.read_face(
+    mut f: InstalledFonts, file: std.os.Fd, path: str, folder: u64, at: u64, start: [u8]
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     let head = file_part(file, start, at, 12)?
     if head.len() < 12 { return }
     let count = font_number(head, 4, 2)
     let tables = file_part(file, start, at + 12, count * 16)?
     if tables.len() < count * 16 { return }
-    for i in 0..count {
-        if tables[i * 16..i * 16 + 4] != b"name" { continue }
-        let len = font_number(tables, i * 16 + 12, 4)
-        if len > MOST_FONT_NAME_BYTES {
-            f.is_unsure = true
-            return
-        }
-        let table = file_part(file, start, font_number(tables, i * 16 + 8, 4), len)?
-        if table.len() < len { return }
-        f.add_names(table)
+    let .Some((from, len)) = font_table_place(tables, b"name") else { return }
+    if len > MOST_FONT_NAME_BYTES {
+        f.is_unsure = true
         return
     }
+    let names = file_part(file, start, from, len)?
+    if names.len() < len { return }
+    let .Some(font) = installed_font_of(names) else { return }
+    if font_table_place(tables, b"OS/2") is .Some((from, len)) && len >= 86 {
+        let about = file_part(file, start, from + 78, 4)?
+        let size = std.sys.Fs.size(file)?
+        font.has_symbols = about.len() == 4 && from + len <= size && about[0] >= 0x80
+    }
+    font.path = path.clone()
+    font.is_in_collection = at > 0
+    font.folder = folder
+    f.fonts.push(move font)
 }
 
-priv fn InstalledFonts.add_names(mut f: InstalledFonts, table: [u8]) {
-    let name = name_in_table(table, 1)
-    if name.is_empty() { return }
-    let style = name_in_table(table, 2)
+/// Where a table is, by the entries of a table of contents.
+priv fn font_table_place(tables: [u8], tag: [u8]) -> Option<(u64, u64)> {
+    for i in 0..tables.len() / 16 {
+        if tables[i * 16..i * 16 + 4] == tag { return .Some((font_number(tables, i * 16 + 8, 4), font_number(tables, i * 16 + 12, 4))) }
+    }
+    .None
+}
+
+/// What a name table says of a font, if that has a name.
+fn installed_font_of(names: [u8]) -> Option<InstalledFont> {
+    let name = name_in_table(names, 1)
+    if name.is_empty() { return .None }
+    let style = name_in_table(names, 2)
     if style != b"Regular" {
         name.push(' ')
         for b in style { name.push(b) }
     }
-    let is_ascii = true
-    for b in name {
-        if b >= 0x80 { is_ascii = false }
-    }
-    // Under a name in another script, PDFium also knows a font by its PostScript name
-    if !is_ascii { f.names.push(name_in_table(table, 6)) }
-    f.names.push(move name)
+    .Some(InstalledFont {
+        postscript: if is_ascii_name(name) { [] } else { name_in_table(names, 6) }
+        is_bold: name_holds(style, b"Bold")
+        is_italic: name_holds(style, b"Italic") || name_holds(style, b"Oblique")
+        is_serif: name_holds(name, b"Serif")
+        name
+    })
 }
 
 /// PDFium's `GetNameFromTT`: the first name of a kind for the Macintosh or Windows, as UTF-8 if it was in UTF-16.

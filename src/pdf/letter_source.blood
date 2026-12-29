@@ -25,6 +25,8 @@ pub struct OwnLetters {
     fonts: Vec<PdfFont> = []
     clips: ObjectClips = ObjectClips {}
     spaces: DroppedSpaces = DroppedSpaces { read: true }
+    /// The runs that stand for right-to-left text.
+    spans: Map<u64, Span> = Map.new()
     /// Images so thin that they are lines of a formula.
     image_rules: Vec<TexRule> = []
     /// A picture of the whole page is drawn over all of the text.
@@ -43,6 +45,18 @@ priv fn OwnLetters.run_of(o: OwnLetters, i: u64) -> Option<u64> {
     if c.object == 0 || c.is_generated() { .None } else { .Some(c.object - 1) }
 }
 
+/// Whether letter `i` is a space that PDFium made up within a run, which has the matrix of the run's form.
+priv fn OwnLetters.has_form_matrix(o: OwnLetters, i: u64) -> bool {
+    let c = o.letters.chars[i]
+    if c.is_generated() { return c.object != 0 }
+    let (low, high) = (0u64, o.letters.turned_spaces.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if o.letters.turned_spaces[middle] < i { low = middle + 1 } else { high = middle }
+    }
+    low < o.letters.turned_spaces.len() && o.letters.turned_spaces[low] == i
+}
+
 /// Where letter `i` stands on its baseline, in the page's units.
 pub fn LetterSource.origin(s: LetterSource, i: u64) -> Option<(f32, f32)> needs { Pdfium } {
     match s {
@@ -58,7 +72,10 @@ pub fn LetterSource.origin(s: LetterSource, i: u64) -> Option<(f32, f32)> needs 
 pub fn LetterSource.angle(s: LetterSource, i: u64) -> f32 needs { Pdfium } {
     match s {
         .Pdfium(_, text) => Pdfium.char_angle(text, i.to_i32())
-        .Own(o) => if o.run_of(i) is .Some(r) { o.runs[r].angle } else { 0.0 }
+        .Own(o) => {
+            if o.has_form_matrix(i) { return writing_angle(o.runs[o.letters.chars[i].object - 1].form) }
+            if o.run_of(i) is .Some(r) { o.runs[r].angle } else { 0.0 }
+        }
     }
 }
 
@@ -72,7 +89,7 @@ pub fn LetterSource.matrix(s: LetterSource, i: u64) -> Option<Matrix> needs { Pd
             let c = o.letters.chars[i]
             if c.object == 0 { return .Some(Matrix {}) }
             let run: view RunFacts = o.runs[c.object - 1]
-            .Some(if c.is_generated() { run.form } else { run.matrix })
+            .Some(if o.has_form_matrix(i) { run.form } else { run.matrix })
         }
     }
 }
@@ -90,6 +107,11 @@ pub fn LetterSource.shown_font_name(s: LetterSource, i: u64) -> Option<str> need
         .Pdfium(_, text) => read_font_info(text, i.to_i32()).name
         .Own(o) => if o.run_of(i) is .Some(r) { o.runs[r].meta.font_name.clone() } else { .None }
     }
+}
+
+/// The page's right-to-left /ActualText, looked up on first use where it is PDFium's.
+pub fn LetterSource.actual_text(s: LetterSource) -> ActualTextOrder {
+    if s is .Own(o) { ActualTextOrder { read: true, spans: o.spans.clone() } } else { ActualTextOrder {} }
 }
 
 /// An empty font table. Our own reader's has the page's fonts already, none of their glyphs looked at.
@@ -146,7 +168,7 @@ pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, s: LetterSource, i:
         .Own(o) => {
             cache.meta = if object == 0 { ObjTextMeta {} } else { o.runs[object - 1].meta.clone() }
             // asked for a made-up space first, PDFium gives the run that one's size
-            if object != 0 && o.letters.chars[i].is_generated() { cache.meta.scale_y = .Some(decompose_scale(o.runs[object - 1].form).1) }
+            if object != 0 && o.has_form_matrix(i) { cache.meta.scale_y = .Some(decompose_scale(o.runs[object - 1].form).1) }
         }
     }
     cache.object = object

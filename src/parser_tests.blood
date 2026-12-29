@@ -392,9 +392,8 @@ priv fn configs_for_readers() -> Vec<LiteParseConfig> {
     [plain(), signals, words, markdown, blocks]
 }
 
-/// The fixtures that our reader leaves to PDFium: one has form fields that show text, the others a shape whose colour is given with
-/// a profile. All others it has to read.
-const LEFT_TO_PDFIUM: [str; 4] = ["filled_acroform", "sample", "sample_rotated_180", "sample_rotated_90cw"]
+/// The fixture that our reader leaves to PDFium, as it has form fields that show text. All others it has to read.
+const LEFT_TO_PDFIUM: str = "filled_acroform"
 
 /// With `.Auto` every fixture is read, and with `.Blood` those that are left to PDFium are an error.
 test "our own reader finds what PDFium finds" {
@@ -414,7 +413,7 @@ test "our own reader finds what PDFium finds" {
                 c.pdf_reader = .Blood
                 let own = all_found(data, c)
                 // whether an annotation shows text is only asked for the signals
-                let is_left = (LEFT_TO_PDFIUM[..].any { n => n == name }) || (name == "annotation_text" && c.include_complexity)
+                let is_left = name == LEFT_TO_PDFIUM || (name == "annotation_text" && c.include_complexity)
                 let is_right = if is_left { own.starts_with(OWN_READER_REFUSES) } else { own == expected }
                 assert "$name $is_right" == "$name true"
             }
@@ -433,7 +432,7 @@ test "with OCR on, our own reader finds what PDFium finds" {
             assert "$name ${all_found(data, c) == expected}" == "$name true"
             c.pdf_reader = .Blood
             let own = all_found(data, c)
-            assert "$name ${if name == "sample" { own.starts_with(OWN_READER_REFUSES) } else { own == expected }}" == "$name true"
+            assert "$name ${own == expected}" == "$name true"
         }
     }
 }
@@ -449,6 +448,51 @@ test "both readers give the same signals" {
             if name == "complexity/ocr_signals_2" || name == "pdf/sample" { continue }
             let alone = format_complexity(document_complexity(.Bytes(data), LiteParseConfig { quiet: true, pdf_reader: .Blood })?, false)
             assert "$name ${alone == expected}" == "$name true"
+        }
+    }
+}
+
+test "clusters of marked content are left to PDFium, and other texts of it are not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        // each says that it stands for the first two letters of Hindi, or for a short word of Hebrew
+        let hindi = "/Span << /ActualText <FEFF09150940> >> BDC"
+        let hebrew = "/Span << /ActualText <FEFF05D905D5> >> BDC"
+        let one = "BT /F1 12 Tf 72 700 Td (a) Tj ET"
+        let other = "BT /F1 12 Tf 78.7 700 Td (b) Tj ET"
+        let cases: [(str, bool); 7] = [
+            ("$hindi $one $other EMC", true), ("$hebrew $one $other EMC", true), ("$hindi $one 78 700 5 5 re f EMC", true), ("$hebrew /Inner BMC $one EMC $other EMC", true)
+            ("$hindi $one EMC $hindi $other EMC", false), ("$hebrew $one EMC $other", false), ("$hebrew 10 10 m 20 20 l n $one EMC", false)
+        ]
+        for c in cases {
+            let data = one_page_pdf("Helvetica", c.0)
+            let expected = all_found(data, plain())
+            assert "${c.0} ${all_found(data, LiteParseConfig { pdf_reader: .Auto, ..plain() }) == expected}" == "${c.0} true"
+            let own = all_found(data, LiteParseConfig { pdf_reader: .Blood, ..plain() })
+            assert "${c.0} ${own.starts_with(OWN_READER_REFUSES)}" == "${c.0} ${c.1}"
+            assert c.1 || own == expected
+        }
+    }
+}
+
+test "fonts that macOS numbered anew read the same with our own reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let program = ""
+        for b in type1_font(PLAIN_MATRIX, ["return"], tiny_glyphs(), 4) { program.push(std.text.fmt_hex_u64_upper(b.to_u64(), 2)) }
+        let map = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <21> <23> <0021> endbfrange endcmap end end"
+        let data = pdf_of([
+            "<< /Type /Catalog /Pages 2 0 R >>"
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Tiny /FirstChar 33 /LastChar 35 /Widths [600 600 600] /ToUnicode 6 0 R /FontDescriptor 7 0 R /Encoding << /Type /Encoding /Differences [33 /f_f /ccaron /rcaron] >> >>"
+            stream_of("BT /F1 12 Tf 72 700 Td (!\\042#) Tj ET")
+            stream_of(map)
+            "<< /Type /FontDescriptor /FontName /ABCDEF+Tiny /Flags 4 /FontBBox [0 0 600 700] /ItalicAngle 0 /Ascent 700 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 8 0 R >>"
+            "<< /Length ${program.len() + 1} /Filter /ASCIIHexDecode >>\nstream\n$program>\nendstream"
+        ])
+        let expected = parse_bytes(data, plain())?
+        assert expected.pages[0].text == "ffčř"
+        for reader in [PdfReader.Auto, PdfReader.Blood] {
+            assert all_found(data, LiteParseConfig { pdf_reader: reader, ..plain() }) == all_found(data, plain())
         }
     }
 }

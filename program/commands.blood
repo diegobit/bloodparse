@@ -247,6 +247,8 @@ struct DumpCommand {
     fonts: bool
     /// Whether our own PDF reader finds the same labels, links, tags and bookmarks as PDFium, and how long both take
     page_facts: bool
+    /// Whether our own PDF reader gives the same for a page whichever pages it read before
+    page_order: bool
     /// With --letters: how many more rounds to measure the time with
     @cli.Command(default: "0") rounds: u64 = 0
     /// With --letters: read with our own reader only, to tell which of the two a file stops
@@ -624,7 +626,7 @@ priv fn dump_screenshots(path: str) needs { Pdfium, Resvg, Tesseract, OnnxRuntim
 }
 
 /// SHA-256, in hexadecimal.
-priv fn hex_digest(data: [u8]) -> str {
+fn hex_digest(data: [u8]) -> str {
     let out = ""
     for b in std.crypto.sha256(data) { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
     out
@@ -718,6 +720,10 @@ fn run_dump(c: DumpCommand) -> u8 needs { Pdfium, Resvg, Tesseract, OnnxRuntime,
     }
     if c.letters {
         if c.alone { read_letters_alone(c.file)? } else { compare_letters(c.file, c.rounds)? }
+        return 0
+    }
+    if c.page_order {
+        compare_page_orders(c.file)?
         return 0
     }
     if c.page_facts {

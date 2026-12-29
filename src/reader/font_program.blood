@@ -97,12 +97,22 @@ priv const MOST_FONT_BYTES: u64 = 64_000_000
 pub fn read_font_program(data: [u8]) -> Option<FontProgram> {
     if data.len() < 4 || data.len() > MOST_FONT_BYTES { return .None }
     match be32(data, 0)? {
-        0x00010000 | 0x00020000 | 0x74727565 | 0x4F54544F => read_sfnt_program(data)
+        0x00010000 | 0x00020000 | 0x74727565 | 0x4F54544F => read_sfnt_program(data, 0)
         _ => if data[0] == '%' || data[0] == 0x80 {
             read_type1_program(data)
         } else {
             read_cff_program(data, 0, .None)
         }
+    }
+}
+
+/// Reads the font that starts at `start` in a file. That isn't 0 only in a collection of fonts.
+fn read_font_program_at(data: [u8], start: u64) -> Option<FontProgram> {
+    if start == 0 { return read_font_program(data) }
+    if data.len() > MOST_FONT_BYTES || start >= data.len() { return .None }
+    match be32(data, start)? {
+        0x00010000 | 0x00020000 | 0x74727565 | 0x4F54544F => read_sfnt_program(data, start)
+        _ => .None
     }
 }
 
@@ -114,13 +124,7 @@ pub fn FontProgram.normalized(p: FontProgram, value: i32) -> i32 {
     std.num.clamp(scaled, -0x80000000, 0x7FFFFFFF).to_i32()
 }
 
-/// The box and advance of a glyph. Each call works it out anew.
-pub fn FontProgram.glyph_measure(p: FontProgram, glyph: u32) -> GlyphMeasure {
-    let work: u64 = 0
-    p.measure_glyph(glyph, mut work)
-}
-
-/// The same, and adds to `work` how many commands and points it took, as a small file can ask for very many.
+/// The box and advance of a glyph. Each call works it out anew, and adds to `work` how many commands and points it took, as a small file can ask for very many.
 fn FontProgram.measure_glyph(p: FontProgram, glyph: u32, mut work: u64) -> GlyphMeasure {
     let found = match p.shapes {
         .Charstrings(font) => {
@@ -203,11 +207,6 @@ pub fn FontProgram.glyph_name(p: FontProgram, glyph: u32) -> str {
             out
         }
     }
-}
-
-/// The glyph of a CFF font with CIDs, 0 if there is none for the CID. `glyph_measure` takes the CID, not this.
-pub fn FontProgram.cid_glyph(p: FontProgram, cid: u32) -> u32 {
-    if cid.to_u64() < p.cid_glyphs.len() { p.cid_glyphs[cid.to_u64()].to_u32() } else { 0 }
 }
 
 /// The first glyph with a name, whether FreeType would say so or not.

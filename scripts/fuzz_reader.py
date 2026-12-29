@@ -627,7 +627,8 @@ def finding(path):
                 continue
             what = ", ".join(sorted({x["field"] for x in d})) if d else (p["layer"] or p["reason"])
             return "differs: " + re.sub(r"-?\d[\d.e+-]*", "N", what), False
-        if (p.get("layer") or "").split(":")[0] in ("box", "rotation"):
+        # a box that is refused, such as a damaged one, is no difference
+        if (p.get("layer") or "").split(":")[0] in ("box", "rotation") and "PDFium's" in p["layer"]:
             return "differs: " + p["layer"].split(":")[0], False
     # a page may take us longer than PDFium, but not far longer. A page that we leave costs what PDFium takes for it as well
     whole = json.loads(out.splitlines()[-1]) if out.strip() else {}

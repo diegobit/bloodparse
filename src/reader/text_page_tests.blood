@@ -1,6 +1,15 @@
 /// The expected texts and boxes are what PDFium (chromium/8193) gives for PDFs with this font and these pages.
 namespace bloodparse;
 
+/// The characters of a page. It fills `x` of each code and `bounds` of each run.
+priv fn page_letters(mut p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails { Refusal } {
+    check_runs(p, fonts)?
+    for r in 0..p.runs.len() {
+        let _ = measure_run(mut p, r, fonts[p.runs[r].font.to_u64()])
+    }
+    measured_page_letters(p, fonts)?
+}
+
 /// A font with a few letters. `f` is the ligature fi, `m` stands for "xyz" and `u` for no character.
 priv fn small_font() -> ReaderFont {
     let f = ReaderFont { codes: Vec.filled(256, CodeFacts {}), space: .Some(' '), ascent: 800, descent: -200 }
@@ -179,7 +188,7 @@ test "a run is as long as its advances and spaces, and its box holds its strokes
     let p = small_page()
     show_like(mut p, "a b", TextRun { char_space: 1.0, word_space: 2.0, matrix: Matrix { e: 10.0, f: 100.0 } })
     p.codes[1].kerning = 100.0
-    assert measure_run(mut p, 0, small_font()) == 16.5
+    assert measure_run(mut p, 0, small_font()).0 == 16.5
     assert p.codes.map { c => c.x } == [0.0, 6.0, 10.5]
     let b = p.runs[0].bounds
     assert (b.left, b.bottom, b.right, b.top) == (10.2, 99.9, 25.2, 107.0)
@@ -201,20 +210,85 @@ test "what isn't put in order here is refused" {
     assert refusal_of(mut p, [small_font()]) == .None
 
     let font = small_font()
-    font.codes['b'].unicode = 0x5D0
-    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
-    // a mark that PDFium turns around with the Arabic letters beside it
-    let font = small_font()
-    font.codes['b'].unicode = 0x65F
-    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
-    let font = small_font()
-    font.longer[0].push(0x627)
-    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
-    let font = small_font()
     font.vertical = true
     assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
-    p.right_to_left = true
-    assert refusal_of(mut p, [small_font()]) == .Some(Refusal.TextOrder)
+    // PDFium cuts a character above U+FFFF in half there
+    let font = small_font()
+    font.codes['b'].unicode = 0x1F600
+    assert refusal_of(mut p, [font.clone()]) == .None
+    font.codes['m'] = CodeFacts { unicode: 0x5D0, width: 500, right: 480, top: 700 }
+    let p = small_page()
+    show_at(mut p, "mb", 10.0, 100.0)
+    assert refusal_of(mut p, [font]) == .Some(Refusal.TextOrder)
+}
+
+/// `small_font` with alef, bet and gimel for `A`, `B` and `C`, a lam in the form it has at the start of a word for `D`, and
+/// the one character for "Allah" for `E`.
+priv fn turned_font() -> ReaderFont {
+    let f = small_font()
+    let letters: [(u8, u32); 9] = [
+        ('A', 0x5D0), ('B', 0x5D1), ('C', 0x5D2), ('D', 0xFEDF), ('E', 0xFDF2), ('(', '('), (')', ')'), ('1', '1'), ('2', '2')
+    ]
+    for l in letters { f.codes[l.0] = CodeFacts { unicode: l.1, width: 500, left: 20, right: 480, top: 700 } }
+    f
+}
+
+/// The text of a page in `turned_font`, with the letters' codes for them.
+priv fn bidi_text(mut p: DrawnPage) -> str fails { Refusal } {
+    let out = ""
+    for c in page_letters(mut p, [turned_font()])?.chars {
+        match c.unicode {
+            0x5D0 => out.push("A")
+            0x5D1 => out.push("B")
+            0x5D2 => out.push("C")
+            u => out.push_char(as_char(u))
+        }
+    }
+    out
+}
+
+test "right-to-left text comes in the order it is read" {
+    let cases: [(str, str, str); 5] = [
+        ("ABC", "CBA", "CBA"), ("ab (CBA) 12 A", "A 12 (ABC) ab", "A 12 (ABC) ab"), ("ab ca cb BA", "ab ca cb AB", "AB cb ca ab")
+        ("DE A", from_chars(['A', ' ', 0x627, 0x644, 0x644, 0x647, 0x644]), from_chars(['A', ' ', 0x627, 0x644, 0x644, 0x647, 0x644]))
+        // PDFium leaves a line without such letters as it is, whatever the document says
+        ("ab-12 c", "ab-12 c", "ab-12 c")
+    ]
+    for c in cases {
+        let p = small_page()
+        show_at(mut p, c.0, 10.0, 100.0)
+        assert bidi_text(mut p)? == c.1
+        p.right_to_left = true
+        assert bidi_text(mut p)? == c.2
+    }
+}
+
+/// The run is drawn with an alef, so that its "d " is turned around, on a line that has no such letter.
+test "turning a run around leaves no two spaces next to each other" {
+    let p = small_page()
+    show_at(mut p, "ab ", 10.0, 100.0)
+    show_at(mut p, "A", 40.0, 100.0)
+    p.actual_texts.push(ActualText { chars: ['d', ' '], is_shown: true })
+    p.marks.push(DrawnMark { is_own: true, text: 1 })
+    p.runs[1].mark = 1
+    assert bidi_text(mut p)? == "ab d"
+}
+
+test "right-to-left text that a matrix mirrors is in order already" {
+    for m in [Matrix { a: -1.0, e: 200.0, f: 100.0 }, Matrix { a: -1.0, d: -1.0, e: 200.0, f: 100.0 }] {
+        let p = small_page()
+        show_like(mut p, "ABC a", TextRun { matrix: m })
+        assert bidi_text(mut p)? == "CBA a"
+    }
+}
+
+test "a space made up in right-to-left text has its form's matrix" {
+    let p = small_page()
+    show_at(mut p, "CBA", 10.0, 100.0)
+    p.codes[1].kerning = -800.0
+    let got = page_letters(mut p, [turned_font()])?
+    assert text_seen(got) == "${from_chars([0x5D0])}' '${from_chars([0x5D1])}'${from_chars([0x5D2])}'"
+    assert got.turned_spaces == [1]
 }
 
 test "a page that doesn't fit together is refused" {

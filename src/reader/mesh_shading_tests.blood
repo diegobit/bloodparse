@@ -1,0 +1,33 @@
+/// PDFium (chromium/8193) finds the same boxes.
+namespace bloodparse;
+
+priv fn mesh_seen(kind: i32, keys: str, data: str) -> str fails { Refusal } {
+    let file = file_of(["<</Type/Catalog>>", "<<$keys/Length ${data.len()}>>stream\n$data\nendstream"])
+    let f = PdfFile.open(file, .None)?
+    let v = f.object(2)?
+    let b = f.mesh_box(v, kind, Matrix { a: 2.0, d: 1.0, e: 10.0 })?
+    "${b.left.to_i32()} ${b.bottom.to_i32()} ${b.right.to_i32()} ${b.top.to_i32()}"
+}
+
+test "the box of a mesh" {
+    let keys = "/ColorSpace/DeviceGray/BitsPerCoordinate 4/BitsPerComponent 8/BitsPerFlag 8/Decode[0 15 0 30 0 1]"
+    // Triangles: a flag, a point and a colour, three times, then a cut one. `1` is the point 3 and 1, `B` 4 and 2, `r` 7 and 2.
+    assert mesh_seen(4, keys, "\u{0}1x\u{0}Bx\u{0}rx\u{0}")? == "16 2 24 4"
+    // Without flags
+    assert mesh_seen(5, keys, "1xBxrx")? == "16 2 24 4"
+    // A patch of 12 points and 4 colours, and one that goes on from it with 8 points and 2 colours
+    assert mesh_seen(6, keys, "\u{0}333333333333xxxx\u{1}44444444xx")? == "16 6 16 8"
+    // The next of those has only 4 points for PDFium, and the last isn't read.
+    assert mesh_seen(6, keys, "\u{0}333333333333xxxx\u{1}44444444xx\u{1}5555\u{1}\u{0}")? == "16 6 16 10"
+    assert mesh_seen(7, keys, "\u{0}3333333333333333xxxx")? == "16 6 16 6"
+}
+
+test "a mesh that isn't as it should be" {
+    let keys = "/ColorSpace/DeviceGray/BitsPerCoordinate 4/BitsPerComponent 8/BitsPerFlag 8"
+    assert mesh_seen(4, "$keys/Decode[0 15 0 30]", "\u{0}1x")? == "0 0 0 0"
+    assert mesh_seen(4, "/ColorSpace/DeviceGray/BitsPerCoordinate 5/BitsPerComponent 8/BitsPerFlag 8/Decode[0 1 0 1 0 1]", "abc")? == "0 0 0 0"
+    // No points give a box at the place that the matrix has for 0.
+    assert mesh_seen(4, "$keys/Decode[0 15 0 30 0 1]", "")? == "10 0 10 0"
+    assert (try mesh_seen(4, "$keys/Function 1 0 R/Decode[0 15 0 30 0 1]", "abc")).err() == .Some(.Command)
+    assert (try mesh_seen(4, "/ColorSpace[/Indexed/DeviceRGB 1(abcdef)]", "abc")).err() == .Some(.Command)
+}

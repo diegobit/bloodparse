@@ -96,7 +96,7 @@ test "parts that are scaled up again and again are refused before they overflow"
     let glyphs: Vec<Vec<u8>> = [line_glyph(0, 0, 32000, 700)]
     for i in 0i32..40 { glyphs.push(shorts([-1, 0, 0, 0, 0, 0xB, i, 0, 0, 0x7FFF])) }
     let p = read_font_program(sfnt_file(glyph_tables(segment_map(), glyphs))).get()?
-    assert p.glyph_measure(4) is .Found
+    assert measured_glyph(p, 4) is .Found
     for glyph in [18u32, 40] { assert box_text(p, glyph) == "unsure" }
     // each level goes over the points again
     let (one, four) = (0u64, 0u64)
@@ -154,7 +154,7 @@ test "names in post" {
 }
 
 test "TrueType fonts that aren't read" {
-    for other in ["fvar", "CFF2", "sbix", "CBDT"] {
+    for other in ["CFF2", "sbix", "CBDT"] {
         let tables = tiny_tables(segment_map())
         tables.push((other.clone(), [0u8, 0, 0, 0]))
         assert read_font_program(sfnt_file(tables)).is_none()
@@ -166,6 +166,18 @@ test "TrueType fonts that aren't read" {
         }
         assert "$missing ${read_font_program(sfnt_file(tables)).is_none()}" == "$missing true"
     }
+}
+
+test "a TrueType font without shapes" {
+    let tables: Vec<(str, Vec<u8>)> = []
+    for (name, data) in tiny_tables(segment_map()) {
+        tables.push((name.clone(), if name == "glyf" { [] } else { data.clone() }))
+    }
+    // Nor do tables for variations matter.
+    tables.push(("fvar", [0u8, 0, 0, 0]))
+    let p = read_font_program(sfnt_file(tables)).get()?
+    assert p.units_per_em == 2000 && p.ascender == 1600 && p.glyph_count == 5
+    assert box_text(p, 0) == "0 0 0 0 300" && box_text(p, 1) == "0 0 0 0 500" && box_text(p, 5) == "missing"
 }
 
 test "broken TrueType fonts" { check_survives(sfnt_file(tiny_tables(segment_map()))) }

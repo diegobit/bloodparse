@@ -111,3 +111,35 @@ test "each font name has one place for its spaces" {
     assert spaces.place("B") == 1 && spaces.place("A") == 0
     assert spaces.fonts.len() == 2
 }
+
+/// Whether a font is garbage that has `bad` codes for private use after `good` letters, beside a font of ten letters.
+priv fn is_garbage(good: u64, bad: u64) -> bool {
+    let chars: Vec<RawChar> = []
+    let fonts: Vec<Option<u64>> = []
+    for _ in 0..10u64 {
+        chars.push(RawChar { unicode: 'x' })
+        fonts.push(.Some(0))
+    }
+    for i in 0..good + bad {
+        chars.push(RawChar { unicode: if i < good { 'a' } else { 0xE001 } })
+        fonts.push(.Some(3))
+        // neither spaces nor what PDFium makes up count
+        chars.push(RawChar { unicode: ' ' })
+        fonts.push(.Some(3))
+        chars.push(RawChar { unicode: 0xE001, kind: CHAR_GENERATED })
+        fonts.push(.Some(3))
+    }
+    let found = garbage_fonts(chars, fonts)
+    assert !found.contains(0)
+    found.contains(3)
+}
+
+test "a font is garbage from a tenth of 20 characters on" {
+    assert is_garbage(18, 2)
+    assert !is_garbage(17, 2)
+    assert !is_garbage(19, 1)
+    assert !is_garbage(19, 2)
+    assert is_garbage(27, 3)
+    assert !is_garbage(28, 3)
+    assert is_garbage(0, 20)
+}

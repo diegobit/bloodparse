@@ -1,11 +1,13 @@
-/// The font that PDFium takes for one whose program isn't in the PDF, if that is one of those it has itself. This follows
-/// `CFX_FontMapper::FindSubstFace` (core/fxge/cfx_fontmapper.cpp). An installed font can win, and then PDFium reads the page.
+/// The font that PDFium takes for one whose program isn't in the PDF: one that is installed on this machine, or one of those
+/// it has itself. This follows `CFX_FontMapper::FindSubstFace` (core/fxge/cfx_fontmapper.cpp).
 ///
 /// For Symbol and ZapfDingbats it never asks for installed fonts. For the other twelve standard names and their aliases it
 /// takes Arial, Times New Roman and Courier New if they are there, as on every Mac. What it finds for no other name it draws
-/// with one of two fonts that can be made bolder and narrower. The boxes of their characters are those of the font as it is
-/// in PDFium, until PDFium draws a page or a glyph with it: then it leaves the font as it last needed it, and so with other
-/// boxes for fonts that are opened later.
+/// with one of two fonts of its own that can be made bolder and narrower.
+///
+/// When PDFium draws a page or a glyph with one of those two, it leaves the font as it last needed it, and gives other boxes
+/// for fonts that are opened later. So what it says depends on what came before. The boxes here are always those of a PDFium
+/// that hasn't drawn yet.
 namespace bloodparse;
 
 /// Places in `STANDARD_FONTS`, which are also those in PDFium's `CFX_StandardFont::Index`.
@@ -16,7 +18,7 @@ const GENERIC_SANS_FONT: u64 = 14
 const GENERIC_SERIF_FONT: u64 = 15
 
 /// The installed fonts that go before the first twelve.
-priv const INSTALLED_FONT_NAMES: [str; 12] = [
+const INSTALLED_FONT_NAMES: [str; 12] = [
     "Courier New", "Courier New Bold", "Courier New Bold Italic", "Courier New Italic", "Arial", "Arial Bold",
     "Arial Bold Italic", "Arial Italic", "Times New Roman", "Times New Roman Bold", "Times New Roman Bold Italic",
     "Times New Roman Italic"
@@ -25,6 +27,10 @@ priv const INSTALLED_FONT_NAMES: [str; 12] = [
 priv const ASKS_FIXED_PITCH: u32 = 1
 priv const ASKS_SERIF: u32 = 2
 priv const ASKS_SYMBOLS: u32 = 4
+priv const ASKS_SCRIPT: u32 = 8
+priv const ASKS_ITALIC: u32 = 64
+/// PDFium's own: the weight and slant of the descriptor count.
+priv const HAS_WEIGHT: u32 = 0x80000
 
 /// SimSun, KaiTi, SimHei, FangSong and NSimSun as they are called in Chinese, in GBK. PDFium looks at the first four bytes.
 priv const CHINESE_NAMES: [[u8; 4]; 5] = [
@@ -36,11 +42,33 @@ priv const CHINESE_NAMES: [[u8; 4]; 5] = [
 priv const NAME_IS_BOLD: u32 = 1
 priv const NAME_IS_ITALIC: u32 = 2
 
-/// The place in `STANDARD_FONTS` of the font that PDFium takes for the font `name`. `flags` are those of its descriptor,
-/// with what `CPDF_Font` makes of them. Weight and slant don't matter for text.
-fn find_standard_font(name: [u8], is_truetype: bool, flags: u32, mut installed: InstalledFonts) -> u64 fails { Refusal } {
+/// What PDFium takes for a font.
+@derive(Copy, Eq, Show)
+enum SubstituteFont {
+    /// The place in `BUILT_IN_FONTS`.
+    BuiltIn(u64)
+    /// The place in the list of installed fonts.
+    Installed(u64)
+}
+
+/// What a PDF says of a font that has no program in it.
+struct AbsentFont {
+    name: Vec<u8>
+    is_truetype: bool = false
+    /// Those of its descriptor, with what `CPDF_Font` makes of them.
+    flags: u32 = 0
+    weight: i32 = 0
+    italic_angle: i32 = 0
+}
+
+/// The font that PDFium takes for `font`.
+fn find_substitute(font: AbsentFont, mut installed: InstalledFonts) -> SubstituteFont needs { std.sys.Fs } fails { Refusal } {
+    let (name, is_truetype, flags): ([u8], bool, u32) = (font.name, font.is_truetype, font.flags)
     if name.len() == 0 || std.bytes.find_byte_opt(name, 0) is .Some(_) { fail .FontNotEmbedded }
     if is_truetype && is_chinese_name(name) { fail .FontNotEmbedded }
+    let counts = flags & HAS_WEIGHT != 0
+    let own_bold = counts && font.weight > 400
+    let own_angle = if counts { font.italic_angle } else { 0 }
     let asked: Vec<u8> = []
     if is_truetype && name[0] == '@' {
         asked = name[1..].to_vec()
@@ -51,8 +79,8 @@ fn find_standard_font(name: [u8], is_truetype: bool, flags: u32, mut installed: 
     }
     asked = without_subset_mark(move asked)
     if standard_font_index(asked) is .Some(i) { asked = std.bytes.of_str(STANDARD_FONTS[i]) }
-    if asked == b"Symbol" && !is_truetype { return SYMBOL_FONT }
-    if asked == b"ZapfDingbats" { return DINGBATS_FONT }
+    if asked == b"Symbol" && !is_truetype { return .BuiltIn(SYMBOL_FONT) }
+    if asked == b"ZapfDingbats" { return .BuiltIn(DINGBATS_FONT) }
 
     let family = asked.clone()
     let style: Vec<u8> = []
@@ -64,8 +92,10 @@ fn find_standard_font(name: [u8], is_truetype: bool, flags: u32, mut installed: 
     }
     let base: Option<u64> = .None
     let looks: u32 = 0
-    let is_fixed = flags & ASKS_FIXED_PITCH != 0
-    let is_serif = flags & ASKS_SERIF != 0
+    let hyphen: Option<u64> = .None
+    let w = FontWish {
+        is_serif: flags & ASKS_SERIF != 0, is_script: flags & ASKS_SCRIPT != 0, is_fixed: flags & ASKS_FIXED_PITCH != 0
+    }
     if standard_font_index(family) is .Some(i) && i < SYMBOL_FONT {
         base = .Some(i)
         looks = match i % 4 {
@@ -74,10 +104,9 @@ fn find_standard_font(name: [u8], is_truetype: bool, flags: u32, mut installed: 
             2 => NAME_IS_BOLD | NAME_IS_ITALIC
             _ => NAME_IS_ITALIC
         }
-        is_fixed = i < 4
-        is_serif = i >= 8
+        w = FontWish { is_fixed: i < 4, is_serif: i >= 8 }
     } else {
-        let hyphen: Option<u64> = if comma.is_some() { .None } else { std.bytes.rfind_byte(family, '-') }
+        hyphen = if comma.is_some() { .None } else { std.bytes.rfind_byte(family, '-') }
         if hyphen is .Some(at) {
             style = family[at + 1..].to_vec()
             family = family[0..at].to_vec()
@@ -87,43 +116,53 @@ fn find_standard_font(name: [u8], is_truetype: bool, flags: u32, mut installed: 
             looks = said
         }
     }
-    if !read_font_style(style, mut looks) {
+    let (is_understood, has_style) = read_font_style(style, mut looks)
+    if !is_understood {
         family = asked.clone()
         base = .None
     }
     if renamed_family(family, looks & NAME_IS_BOLD != 0) is .Some(other) { family = std.bytes.of_str(other) }
 
-    if !installed.was_read {
-        installed.is_wanted = true
-        fail .FontNotEmbedded
+    installed.read()
+    if family.is_empty() || installed.is_unsure { fail .FontNotEmbedded }
+    let same = installed.similar(family)?
+    if same.is_none() && family != asked && comma.is_none() && (hyphen.is_none() || !has_style) {
+        same = installed.similar(asked)?
     }
-    if family.is_empty() || installed.has_similar(family) || installed.has_similar(asked) { fail .FontNotEmbedded }
-    if base is .Some(i) {
-        let styled = if i % 4 != 0 {
-            i
+    w.symbols = flags & ASKS_SYMBOLS != 0 && base.is_none()
+    w.is_italic = looks & NAME_IS_ITALIC != 0
+    w.is_bold = looks & NAME_IS_BOLD != 0
+    if same.is_none() && base.is_none() {
+        if family == b"MyriadPro" {
+            w.is_serif = false
+            if looks & NAME_IS_BOLD == 0 { w.is_bold = own_bold }
         } else {
-            match looks {
-                0 => i
-                1 => i + 1
-                2 => i + 3
-                _ => i + 2
-            }
+            w.is_italic = own_angle != 0
+            w.is_bold = own_bold
         }
-        family = std.bytes.of_str(STANDARD_FONTS[styled])
-        if installed.has(INSTALLED_FONT_NAMES[styled]) || installed.may_have(family)
-            || is_fixed && installed.has(b"Courier New") { fail .FontNotEmbedded }
-        return styled
+        if name_holds_later(asked, b"Narrow") || name_holds_later(asked, b"Condensed") {
+            family = std.bytes.of_str(if installed.like_mac { "ArialNarrow" } else { "LiberationSansNarrow" })
+        }
+        if flags & ASKS_ITALIC != 0 { w.is_italic = true }
+    } else {
+        own_angle = 0
+        if looks == NAME_IS_ITALIC { w.is_bold = own_bold }
+        if same is .Some(i) { family = installed.fonts[i].name.clone() }
+        if base is .Some(i) {
+            if i % 4 == 0 { base = .Some(i + [0u64, 1, 3, 2][looks.to_u64()]) }
+            family = std.bytes.of_str(STANDARD_FONTS[base ?? i])
+        }
     }
-    if family == b"MyriadPro" { is_serif = false }
-    if name_holds_later(asked, b"Narrow") || name_holds_later(asked, b"Condensed") {
-        family = std.bytes.of_str(if std.os.target() is .MacOs { "ArialNarrow" } else { "LiberationSansNarrow" })
+    if installed.best(family, w)? is .Some(i) { return .Installed(i) }
+    if same is .Some(i) { return .Installed(i) }
+    if w.symbols {
+        if asked == b"Symbol" { return .BuiltIn(SYMBOL_FONT) }
+        return find_substitute(AbsentFont {
+            name: family, is_truetype, flags: flags & ~ASKS_SYMBOLS, weight: if w.is_bold { 700 } else { 400 }
+            italic_angle: own_angle
+        }, mut installed)?
     }
-    if installed.may_have(family) || is_fixed && installed.has(b"Courier New") { fail .FontNotEmbedded }
-    if flags & ASKS_SYMBOLS != 0 {
-        if asked == b"Symbol" { return SYMBOL_FONT }
-        return find_standard_font(family, is_truetype, flags & ~ASKS_SYMBOLS, mut installed)?
-    }
-    if is_serif { GENERIC_SERIF_FONT } else { GENERIC_SANS_FONT }
+    .BuiltIn(base ?? if w.is_serif { GENERIC_SERIF_FONT } else { GENERIC_SANS_FONT })
 }
 
 /// Whether a name starts with that of a Chinese font. PDFium reads a TrueType font without a program and with such a name as
@@ -154,8 +193,9 @@ priv fn style_at_end(name: [u8]) -> (u64, u32) {
     (0, 0)
 }
 
-/// `ParseStyles`: adds to `looks` what is after the comma or hyphen of a name. False if it isn't understood.
-priv fn read_font_style(style: [u8], mut looks: u32) -> bool {
+/// `ParseStyles`: adds to `looks` what is after the comma or hyphen of a name. Whether all of it is understood, and whether
+/// there is a style.
+priv fn read_font_style(style: [u8], mut looks: u32) -> (bool, bool) {
     let at: u64 = 0
     let was_bold = false
     while at < style.len() {
@@ -170,20 +210,20 @@ priv fn read_font_style(style: [u8], mut looks: u32) -> bool {
                 break
             }
         }
-        if at == 0 && !is_known { return false }
+        if at == 0 && !is_known { return (false, false) }
         if says & NAME_IS_BOLD != 0 {
             looks |= NAME_IS_BOLD
             was_bold = true
         }
         if says == NAME_IS_ITALIC {
-            if was_bold { return false }
+            if was_bold { return (false, true) }
             looks |= NAME_IS_ITALIC
-            return true
+            return (true, true)
         }
         looks |= says
         at = end + 1
     }
-    true
+    (true, !style.is_empty())
 }
 
 /// `GetFontFamily`: names under which some families are installed.
@@ -201,7 +241,7 @@ priv fn renamed_family(family: [u8], is_bold: bool) -> Option<str> {
     .None
 }
 
-priv fn name_holds(text: [u8], what: [u8]) -> bool { std.bytes.find(text, 0, text.len(), what) < text.len() }
+fn name_holds(text: [u8], what: [u8]) -> bool { std.bytes.find(text, 0, text.len(), what) < text.len() }
 
 /// Whether the first place that has `what` isn't the start.
 priv fn name_holds_later(text: [u8], what: [u8]) -> bool {

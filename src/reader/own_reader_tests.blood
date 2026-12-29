@@ -1,0 +1,110 @@
+/// What a page gives doesn't depend on which pages its worker read before.
+namespace bloodparse;
+
+/// How much page `i` draws, or why it is refused.
+priv fn runs_of_page(mut w: OwnWorker, i: u64) -> str needs { std.sys.Fs } {
+    try { "${w.draw(i)?.runs.len()} runs" } catch { e => "$e" }
+}
+
+/// The pages of a file as a new worker finds each, after a check that they are the same forwards and backwards.
+priv fn pages_in_any_order(objects: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
+    let doc = OwnDocument.open(pdf_of(objects), .None)?
+    let count = doc.pages.len()
+    let alone: Vec<str> = []
+    for i in 0..count {
+        let w = doc.worker()
+        alone.push(runs_of_page(mut w, i))
+    }
+    let (first, second) = (doc.worker(), doc.worker())
+    for i in 0..count {
+        assert runs_of_page(mut first, i) == alone[i]
+        assert runs_of_page(mut second, count - 1 - i) == alone[count - 1 - i]
+    }
+    // and both by turns, all once more
+    for i in 0..count {
+        assert runs_of_page(mut second, i) == alone[i]
+        assert runs_of_page(mut first, count - 1 - i) == alone[count - 1 - i]
+    }
+    alone
+}
+
+priv fn pages_object(first: u64, count: u64) -> str {
+    let kids = ""
+    for i in 0..count { kids.push("${first + i} 0 R ") }
+    "<</Type/Pages/Kids[$kids]/Count $count/MediaBox[0 0 9 9]>>"
+}
+
+test "a page that takes too much is refused wherever it stands, and the others are not" {
+    // each font counts for 51 MB, for its long list of names; each of six pages may use about 180
+    let used: Vec<(u64, u64)> = [(0, 2), (0, 4), (2, 3), (2, 5), (1, 5), (0, 1)]
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", pages_object(3, used.len())]
+    for i in 0..used.len() { objects.push("<</Type/Page/Parent 2 0 R/Contents ${3 + used.len() + i} 0 R/Resources 15 0 R>>") }
+    for u in used {
+        let commands = "BT "
+        for k in u.0..u.1 { commands.push("/F$k 1 Tf (a) Tj ") }
+        objects.push(stream_of("$commands ET"))
+    }
+    let fonts = ""
+    for k in 0..16 { fonts.push("/F$k ${18 + k} 0 R") }
+    objects.push("<</Font<<$fonts>>>>")
+    objects.push("[${std.text.repeat("300 ", 200_000)}]")
+    objects.push(stream_of("500 0 d0"))
+    for _ in 0..16 {
+        objects.push("<</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FontBBox[0 0 9 9]/FirstChar 97/Widths[500]/Encoding<</Differences 16 0 R>>/CharProcs<<>>>>")
+    }
+    provide { std.sys.MemFs } {
+        assert pages_in_any_order(objects)? == ["2 runs", "Refusal.TooLarge", "1 runs", "3 runs", "Refusal.TooLarge", "1 runs"]
+    }
+}
+
+test "objects inside each other are counted also where some have been read" {
+    // the length of each stream is said to be the next stream, which is wrong, so the end is looked for
+    let starts: Vec<u64> = [15, 20, 5, 9, 8, 4, 1, 21]
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", pages_object(3, starts.len())]
+    let first = 3 + starts.len()
+    for s in starts { objects.push("<</Type/Page/Parent 2 0 R/Contents ${first + 24 - s} 0 R>>") }
+    for i in 0..24 { objects.push("<</Length ${first + i + 1} 0 R>>\nstream\n0 g\nendstream") }
+    objects.push("3")
+    provide { std.sys.MemFs } {
+        let found = pages_in_any_order(objects)?
+        for i in 0..starts.len() {
+            // a stream and the number at the end count too
+            assert found[i] == (if starts[i] + 1 > 16 { "Refusal.TooLarge" } else { "0 runs" })
+        }
+    }
+}
+
+test "a stream that is too large for one page is so for all" {
+    // 100 MB, packed to 100 KB; each of 12 pages may use about 80
+    let spaces = std.compress.deflate.deflate_zlib(std.bytes.of_str(std.text.repeat(" ", 100_000_000)))
+    let hex = std.enc.hex_str(spaces)
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", pages_object(3, 12)]
+    for i in 0..12 {
+        let commands: u64 = if i % 4 == 2 { 16 } else { 15 }
+        objects.push("<</Type/Page/Parent 2 0 R/Contents $commands 0 R>>")
+    }
+    objects.push("<</Filter[/AHx/Fl]/Length ${hex.len() + 1}>>\nstream\n$hex>\nendstream")
+    objects.push(stream_of("0 g"))
+    provide { std.sys.MemFs } {
+        let found = pages_in_any_order(objects)?
+        for i in 0..12 { assert found[i] == (if i % 4 == 2 { "0 runs" } else { "Refusal.TooLarge" }) }
+    }
+}
+
+test "too much work for the sizes of glyphs is noted, and no font is refused for good by it" {
+    let data = file_of(["<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"])
+    let f = PdfFile.open(data, .None)?
+    let fonts = DocumentFonts {}
+    provide { std.sys.MemFs } {
+        assert fonts.open(mut f, .Ref(1))? == 0 && !fonts.is_half_spent()
+        fonts.glyph_work = MOST_GLYPH_WORK
+        fonts.see(0, 'x')?
+        assert fonts.is_half_spent() && !fonts.is_spent
+        fonts.glyph_work = MOST_GLYPH_WORK + 1
+        assert (try fonts.see(0, 'y')).err() == .Some(.TooLarge) && fonts.is_spent
+        let another = DocumentFonts { glyph_work: MOST_GLYPH_WORK + 1 }
+        assert (try another.open(mut f, .Ref(1))).err() == .Some(.TooLarge) && another.is_spent
+        another.glyph_work = 0
+        assert another.open(mut f, .Ref(1))? == 0
+    }
+}

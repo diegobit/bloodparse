@@ -33,11 +33,27 @@ pub enum PdfValue {
 }
 
 /// What values point to.
+@derive(Default)
 pub struct ValueStore {
     bytes: Vec<u8> = []
     values: Vec<PdfValue> = []
     /// The items of the lists that are being read.
     priv open: Vec<PdfValue> = []
+    /// Something was refused because of all that was read before.
+    is_full: bool = false
+}
+
+/// Forgets all but the first bytes and values.
+fn ValueStore.cut(mut s: ValueStore, bytes: u64, values: u64) {
+    s.bytes.truncate(bytes)
+    s.values.truncate(values)
+    s.open.clear()
+    s.is_full = false
+}
+
+/// Whether more than half of what there may be, behind the first bytes and values, is there.
+fn ValueStore.is_half_full(s: ValueStore, bytes: u64, values: u64) -> bool {
+    s.is_full || s.values.len() - values > (MOST_VALUES - std.num.min(values, MOST_VALUES)) / 2 || s.bytes.len() - bytes > (MOST_VALUE_BYTES - std.num.min(bytes, MOST_VALUE_BYTES)) / 2
 }
 
 /// How deep lists and dictionaries may lie in each other.
@@ -216,13 +232,10 @@ fn ValueStore.clear(mut s: ValueStore) {
     s.open.clear()
 }
 
+@inline
 priv fn hex_digit_of(c: u8) -> Option<u8> {
-    match c {
-        x if x >= '0' && x <= '9' => .Some(x - '0')
-        x if x >= 'a' && x <= 'f' => .Some(x - 'a' + 10)
-        x if x >= 'A' && x <= 'F' => .Some(x - 'A' + 10)
-        _ => .None
-    }
+    let x = HEX_DIGITS[c]
+    if x < 16 { .Some(x) } else { .None }
 }
 
 /// Adds the text in brackets whose first byte is at `at`, after the bracket, to `out`. Returns the place after it.
@@ -232,7 +245,8 @@ fn read_bracket_text(d: [u8], from: u64, mut out: Vec<u8>) -> u64 fails { Refusa
     loop {
         let start = i
         while i < d.len() && d[i] != ')' && d[i] != '(' && d[i] != '\\' { i += 1 }
-        out.push_bytes(d[start..i])
+        // most texts of a list are one or two bytes long
+        if i - start < 8 { for c in d[start..i] { out.push(c) } } else { out.push_bytes(d[start..i]) }
         if i >= d.len() { fail .Damaged }
         let c = d[i]
         i += 1
@@ -275,6 +289,13 @@ fn read_bracket_text(d: [u8], from: u64, mut out: Vec<u8>) -> u64 fails { Refusa
 /// Adds the text in hexadecimal digits from `from` on, after the bracket, to `out`. Returns the place after it.
 fn read_hex_text(d: [u8], from: u64, mut out: Vec<u8>) -> u64 fails { Refusal } {
     let i = from
+    // mostly there is nothing but digits, in pairs
+    while i + 1 < d.len() {
+        let (a, b) = (HEX_DIGITS[d[i]], HEX_DIGITS[d[i + 1]])
+        if (a | b) >= 16 { break }
+        out.push(a << 4 | b)
+        i += 2
+    }
     let high: Option<u8> = .None
     while i < d.len() {
         let c = d[i]
@@ -337,7 +358,10 @@ priv fn reference_end(d: [u8], from: u64) -> Option<u64> {
 fn read_pdf_value(d: [u8], mut at: u64, mut s: ValueStore, refs: bool, depth: u64) -> PdfValue fails { Refusal } {
     at = skip_blank(d, at)
     if at >= d.len() || depth >= DEEPEST_NESTING { fail .Damaged }
-    if s.values.len() + s.open.len() > MOST_VALUES || s.bytes.len() > MOST_VALUE_BYTES { fail .TooLarge }
+    if s.values.len() + s.open.len() > MOST_VALUES || s.bytes.len() > MOST_VALUE_BYTES {
+        s.is_full = true
+        fail .TooLarge
+    }
     let c = d[at]
     if PDF_BYTES[c] == 4 {
         let to = word_end(d, at)

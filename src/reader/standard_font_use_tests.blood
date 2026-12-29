@@ -6,12 +6,19 @@ priv const TRUETYPE_NAMES: [(str, u64); 5] = [
 ]
 
 priv fn chosen(name: [u8], is_truetype: bool, flags: u32) -> Option<u64> {
-    let installed = InstalledFonts.none()
+    let installed = InstalledFonts { was_read: true }
     chosen_with(name, is_truetype, flags, mut installed)
 }
 
+/// The place among PDFium's own fonts, or 100 more than that among the installed ones.
 priv fn chosen_with(name: [u8], is_truetype: bool, flags: u32, mut installed: InstalledFonts) -> Option<u64> {
-    try find_standard_font(name, is_truetype, flags, mut installed)
+    provide { std.sys.MemFs } {
+        match try find_substitute(AbsentFont { name: name.to_vec(), is_truetype, flags }, mut installed) {
+            .Ok(.BuiltIn(i)) => .Some(i)
+            .Ok(.Installed(i)) => .Some(100 + i)
+            .Err(_) => .None
+        }
+    }
 }
 
 test "without installed fonts, a name leads to one of PDFium's own" {
@@ -34,23 +41,28 @@ test "names that aren't sure are refused" {
     assert chosen([0xCB, 0xCE, 0xCC, 0xE5], false, 32) == .Some(GENERIC_SANS_FONT)
 }
 
-test "an installed font that could win refuses the name, but not Symbol and ZapfDingbats" {
-    let installed = InstalledFonts { names: [b"Arial".to_vec(), b"OpenSymbol".to_vec(), b"Verdana".to_vec()], was_read: true }
-    assert chosen_with("Helvetica", false, 32, mut installed) == .None
+test "an installed font wins, but not over Symbol and ZapfDingbats" {
+    let installed = fonts_named(["Arial", "OpenSymbol", "Verdana"])
+    assert chosen_with("Helvetica", false, 32, mut installed) == .Some(100)
+    // PDFium looks for Arial Bold and then for Helvetica-Bold
     assert chosen_with("Arial-BoldMT", true, 32, mut installed) == .Some(5)
-    assert chosen_with("Verdana-Bold", true, 32, mut installed) == .None
+    assert chosen_with("Verdana-Bold", true, 32, mut installed) == .Some(102)
     assert chosen_with("Times-Roman", false, 32, mut installed) == .Some(8)
     assert chosen_with("Symbol", false, 4, mut installed) == .Some(SYMBOL_FONT)
-    assert chosen_with("Symbol", true, 4, mut installed) == .None
     assert chosen_with("ZapfDingbats", true, 4, mut installed) == .Some(DINGBATS_FONT)
+    // one with symbols has to say so in its file
+    assert chosen_with("Symbol", true, 4, mut installed) == .Some(SYMBOL_FONT)
+    installed.fonts[1].has_symbols = true
+    assert chosen_with("Symbol", true, 4, mut installed) == .Some(101)
     let unsure = InstalledFonts { was_read: true, is_unsure: true }
     assert chosen_with("Helvetica", false, 32, mut unsure) == .None
+    assert chosen_with("ZapfDingbats", false, 4, mut unsure) == .Some(DINGBATS_FONT)
 }
 
-test "before the folders have been read only names that need no answer from them are known" {
+test "the folders are read only for a name that needs it" {
     let installed = InstalledFonts {}
     assert chosen_with("ZapfDingbats", false, 4, mut installed) == .Some(DINGBATS_FONT)
-    assert !installed.is_wanted
-    assert chosen_with("Helvetica", false, 32, mut installed) == .None
-    assert installed.is_wanted
+    assert !installed.was_read
+    chosen_with("Helvetica", false, 32, mut installed)
+    assert installed.was_read
 }

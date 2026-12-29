@@ -2,11 +2,15 @@
 /// letter_source.blood and pdf_fonts.blood.
 namespace bloodparse;
 
+/// How many letters the right-to-left /ActualText of a page's runs may have, together.
+priv const MOST_SPAN_LETTERS: u64 = 1_000_000
+
 /// The letters of a page with the facts of their runs and fonts. `view` is that of the page as it is laid out.
 fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letters: PageLetters, view: Matrix) -> OwnLetters fails { Refusal } {
     let out = OwnLetters { letters: move letters }
     // the place of each font of the document in `out.fonts`, once it has one
     let places: Vec<Option<u64>> = Vec.filled(d.fonts.len(), .None)
+    out.runs.reserve(drawn.runs.len())
     for run in drawn.runs {
         // a white line behind white text is no underline, so a wrong colour could change more than itself
         if run.fill is .Unknown || run.stroke is .Unknown { fail .Color }
@@ -22,6 +26,14 @@ fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letter
     }
     d.find_widths(mut out, places)?
     d.look_up_glyphs(drawn, mut out, places)?
+    // all runs of a marked content have its whole text
+    let left = MOST_SPAN_LETTERS
+    for i in 0..drawn.runs.len() {
+        let .Some(s) = d.turned_span(drawn, i)? else { continue }
+        if s.reported.len() > left { fail .TooLarge }
+        left -= s.reported.len()
+        out.spans.insert(i + 1, move s)
+    }
     out.clips = drawn.text_clips()
     out.spaces = undrawn_spaces(drawn, view)
     out
@@ -30,15 +42,17 @@ fn DocumentFonts.own_letters(mut d: DocumentFonts, drawn: DrawnPage, move letter
 /// The width of every code of the page in each of its fonts, whose places in `out.fonts` are `places`.
 priv fn DocumentFonts.find_widths(mut d: DocumentFonts, mut out: OwnLetters, places: Vec<Option<u64>>) fails { Refusal } {
     let highest: u32 = 0
-    for c in out.letters.chars { highest = std.num.max(highest, c.code) }
+    for i in 0..out.letters.chars.len() { highest = std.num.max(highest, out.letters.chars[i].code) }
     if highest > 0xFFFF { fail .FontProgram }
     let codes: Vec<u32> = []
     // 1 more than the place of each code in `codes`
     let known: Vec<u32> = Vec.filled(highest.to_u64() + 1, 0)
-    for c in out.letters.chars {
-        let at = c.code.to_u64()
+    out.places.reserve(out.letters.chars.len())
+    for i in 0..out.letters.chars.len() {
+        let code = out.letters.chars[i].code
+        let at = code.to_u64()
         if known[at] == 0 {
-            codes.push(c.code)
+            codes.push(code)
             known[at] = codes.len().to_u32()
         }
         out.places.push(known[at] - 1)
@@ -52,8 +66,7 @@ priv fn DocumentFonts.find_widths(mut d: DocumentFonts, mut out: OwnLetters, pla
         for code in codes {
             // a font whose codes have one byte takes any other for 0
             let asked = if code > 0xFF && !d.fonts[font.to_u64()].two_bytes { 0 } else { code }
-            d.see(font, asked)?
-            out.widths.widths.push(d.fonts[font.to_u64()].facts(asked).width)
+            out.widths.widths.push(d.width_of(font, asked)?)
         }
     }
 }
@@ -68,12 +81,10 @@ priv fn writing_angle(m: Matrix) -> f32 {
 
 /// The width that `space_width` finds: of code 32, or else of the font's space, for which PDFium takes code 0 if it has none.
 fn DocumentFonts.own_space_width(mut d: DocumentFonts, font: u32) -> i32 fails { Refusal } {
-    let i = font.to_u64()
-    d.see(font, 0x20)?
-    if d.fonts[i].facts(0x20).width > 0 { return d.fonts[i].facts(0x20).width }
-    let space = d.fonts[i].space ?? 0
-    d.see(font, space)?
-    d.fonts[i].facts(space).width
+    let width = d.width_of(font, 0x20)?
+    if width > 0 { return width }
+    let space = d.fonts[font.to_u64()].space ?? 0
+    d.width_of(font, space)?
 }
 
 /// The font as `FontTable.of_object` makes it.
@@ -139,7 +150,7 @@ priv fn DocumentFonts.look_up_glyphs(mut d: DocumentFonts, drawn: DrawnPage, mut
         if looked[at] { continue }
         looked[at] = true
         let f: view PdfFont = out.fonts[at]
-        if f.embedded && !f.buggy_name && !f.kind.is_composite() && found[at].has_unicode && d.is_renumbered(drawn.runs[r].font) {
+        if f.embedded && !f.buggy_name && !f.kind.is_composite() && found[at].has_unicode && d.is_renumbered(drawn.runs[r].font)? {
             found[at].renumbered = true
             trusted[at] = false
         }
@@ -150,27 +161,85 @@ priv fn DocumentFonts.look_up_glyphs(mut d: DocumentFonts, drawn: DrawnPage, mut
             if !found[i].has_unicode { trusted[i] = false }
         }
     }
-    if !(trusted.any { t => !t }) && !(out.letters.chars.any { c => c.kind == CHAR_UNMAPPED || is_odd_char(c.unicode) }) { return }
-    let fonts: Vec<Option<u64>> = []
-    for c in out.letters.chars { fonts.push(if c.object == 0 { .None } else { out.runs[c.object - 1].meta.font }) }
-    let garbage = garbage_fonts(out.letters.chars, fonts)
-    for i in 0..fonts.len() {
-        let .Some(at) = fonts[i] else { continue }
-        let c = out.letters.chars[i]
-        if trusted[at] && c.kind != CHAR_UNMAPPED && !is_odd_char(c.unicode) && !garbage.contains(at) { continue }
+    // where the characters are that no font is trusted with, and whether any speaks against its font
+    let odd: Vec<u64> = []
+    let is_suspicious = false
+    for i in 0..out.letters.chars.len() {
+        let c: view RawChar = out.letters.chars[i]
+        if c.unicode >= ' ' && c.unicode < 0x7F && c.kind != CHAR_UNMAPPED { continue }
+        if c.kind == CHAR_UNMAPPED || is_odd_char(c.unicode) { odd.push(i) }
+        if is_suspicious_unicode(c.unicode) && !is_space_code(c.unicode) { is_suspicious = true }
+    }
+    if odd.is_empty() && !(trusted.any { t => !t }) { return }
+    if is_suspicious {
+        let garbage = garbage_fonts(out.letters.chars, out.fonts_of_letters())
+        for at in 0..trusted.len() { if garbage.contains(at) { trusted[at] = false } }
+    }
+    let all_trusted = !(trusted.any { t => !t })
+    for k in 0..(if all_trusted { odd.len() } else { out.letters.chars.len() }) {
+        let i = if all_trusted { odd[k] } else { k }
+        let c: view RawChar = out.letters.chars[i]
+        if c.object == 0 { continue }
+        let .Some(at) = out.runs[c.object - 1].meta.font else { continue }
+        if trusted[at] && c.kind != CHAR_UNMAPPED && !is_odd_char(c.unicode) { continue }
         if !found[at].seen.insert(c.code) { continue }
         let font = drawn.runs[c.object - 1].font
-        if d.glyph_name(font, c.code) is .Some(name) { found[at].names.insert(c.code, name) }
-        if d.glyph_char(font, c.code) is .Some(u) { found[at].chars.insert(c.code, u) }
+        if d.glyph_name(font, c.code)? is .Some(name) { found[at].names.insert(c.code, name) }
+        if d.glyph_char(font, c.code)? is .Some(u) { found[at].chars.insert(c.code, u) }
     }
     for at in 0..out.fonts.len() { out.fonts[at].glyphs = .Known(std.mem.take(mut found[at])) }
 }
 
 /// The same as `is_renumbered` for PDFium's fonts.
-priv fn DocumentFonts.is_renumbered(d: DocumentFonts, font: u32) -> bool {
-    if !starts_new_numbers(d.glyph_name(font, 33)) { return false }
-    !is_numbered_from_one(Vec.from_fn(8) { k => d.glyph_name(font, 1 + k.to_u32()) })
-        && is_numbered_anew(Vec.from_fn(94) { k => d.glyph_name(font, 33 + k.to_u32()) })
+priv fn DocumentFonts.is_renumbered(mut d: DocumentFonts, font: u32) -> bool fails { Refusal } {
+    if !starts_new_numbers(d.glyph_name(font, 33)?) { return false }
+    if is_numbered_from_one(d.glyph_names(font, 1, 8)?) { return false }
+    is_numbered_anew(d.glyph_names(font, 33, 94)?)
+}
+
+/// The names of `count` glyphs from the code `first` on.
+priv fn DocumentFonts.glyph_names(mut d: DocumentFonts, font: u32, first: u32, count: u32) -> Vec<Option<str>> fails { Refusal } {
+    let out: Vec<Option<str>> = []
+    for code in first..first + count { out.push(d.glyph_name(font, code)?) }
+    out
+}
+
+/// The right-to-left /ActualText of run `i`, as `rtl_span` finds it.
+priv fn DocumentFonts.turned_span(mut d: DocumentFonts, drawn: DrawnPage, i: u64) -> Option<Span> fails { Refusal } {
+    let run = drawn.runs[i]
+    if run.mark == 0 { return .None }
+    let text = drawn.marks[run.mark.to_u64() - 1].text
+    if text == 0 || drawn.actual_texts[text.to_u64() - 1].turned.is_empty() { return .None }
+    let reported = reported_chars(drawn.actual_texts[text.to_u64() - 1].turned)
+    let codes = drawn.codes[run.first.to_u64()..(run.first + run.count).to_u64()].to_vec()
+    codes.sort_by { a, b => total_cmp(a.x, b.x) }
+    let units: Vec<Vec<u32>> = []
+    // a run without a glyph whose letters are known stays as it is
+    if codes.len() >= 2 {
+        for c in codes {
+            let letters = letters_of_name(d.glyph_name(run.font, c.code)?)
+            if letters.is_empty() && d.glyph_char(run.font, c.code)? is .Some(u) && is_valid_char(u) { letters = [u] }
+            let .Some(known) = plain_text(letters) else { break }
+            units.push(move known)
+        }
+    }
+    let logical: Option<Vec<u32>> = if codes.len() >= 2 && units.len() == codes.len() { visual_to_logical(reported, units) } else { .None }
+    .Some(Span { reported, logical, cluster: .None, first: i + 1 })
+}
+
+/// The place of each letter's font in `fonts`.
+priv fn OwnLetters.fonts_of_letters(o: OwnLetters) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.with_capacity(o.letters.chars.len())
+    let (last, font) = (0u64, Option<u64>.None)
+    for i in 0..o.letters.chars.len() {
+        let object = o.letters.chars[i].object
+        if object != last {
+            last = object
+            font = if object == 0 { .None } else { o.runs[object - 1].meta.font }
+        }
+        out.push(font)
+    }
+    out
 }
 
 /// The spaces that PDFium leaves out of the page's text: what `read_dropped_spaces` finds. Runs in forms don't count there.

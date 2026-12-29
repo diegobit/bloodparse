@@ -4,7 +4,8 @@ const FONT_IS_ODD: Option<Refusal> = .Some(.FontKind)
 
 /// What the font that object 1 is gets refused for by its values. Object 9 isn't there, 2 is a stream and 3 a name.
 priv fn values_refusal(font: str) -> Option<Refusal> fails { Refusal } {
-    let f = file_of_objects([font.clone(), "<</Flags 4/Length 1>>stream\nx\nendstream", "/WinAnsiEncoding", "null"])?
+    let data = file_of_objects([font.clone(), "<</Flags 4/Length 1>>stream\nx\nendstream", "/WinAnsiEncoding", "null"])
+    let f = PdfFile.open(data, .None)?
     let dict = f.object(1)?
     (try f.check_font_values(dict)).err()
 }
@@ -60,13 +61,15 @@ test "so is one with two bytes per code" {
 
 test "a TrueType font with a Chinese name has two bytes per code unless it has a FontFile2" {
     for key in ["FontFile", "FontFile3"] {
-        let f = file_of_objects([
+        let data = file_of_objects([
             "<</Subtype/TrueType/BaseFont/#CB#CE#CC#E5/FontDescriptor<</$key 2 0 R>>>>", "<</Length 1>>stream\nx\nendstream"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let fonts = DocumentFonts.new()
-        assert (try fonts.open(mut f, .Ref(1))).err() == .Some(.FontKind)
+        provide { std.sys.MemFs } { assert (try fonts.open(mut f, .Ref(1))).err() == .Some(.FontKind) }
     }
-    let f = file_of_objects(["<</Subtype/TrueType/BaseFont/#CB#CE#CC#E5>>"])?
+    let data = file_of_objects(["<</Subtype/TrueType/BaseFont/#CB#CE#CC#E5>>"])
+    let f = PdfFile.open(data, .None)?
     let fonts = DocumentFonts.new()
-    assert (try fonts.open(mut f, .Ref(1))).err() == .Some(.FontKind)
+    provide { std.sys.MemFs } { assert (try fonts.open(mut f, .Ref(1))).err() == .Some(.FontKind) }
 }

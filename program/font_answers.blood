@@ -49,7 +49,7 @@ priv fn ProgramTables.char_of(mut t: ProgramTables, font: FontH, mut sum: Option
 }
 
 /// The first differences of a page. `ours` and `text` have the same characters. A refusal is one that a parse meets only here.
-fn answer_differences(mut r: OwnReader, i: u64, drawn: DrawnPage, ours: PageLetters, page: PageH, text: TextH, mut programs: ProgramTables) -> Vec<LetterDifference> needs { Pdfium, GlyphShapes } fails { Refusal } {
+fn answer_differences(mut r: OwnWorker, i: u64, drawn: DrawnPage, ours: PageLetters, page: PageH, text: TextH, mut programs: ProgramTables) -> Vec<LetterDifference> needs { Pdfium, GlyphShapes } fails { Refusal } {
     let view = r.file.page_view(r.pages[i], 0)?
     let g = view.geometry
     let chars = ours.chars.clone()
@@ -116,12 +116,17 @@ fn answer_differences(mut r: OwnReader, i: u64, drawn: DrawnPage, ours: PageLett
         let .Pdfium(handle) = its_table.fonts[h].glyphs else { continue }
         let own_font = drawn.runs[x.object - 1].font
         r.fonts.see(own_font, x.code)?
-        c.same("glyph_name", text_or_none(r.fonts.glyph_name(own_font, x.code)), text_or_none(its_table.fonts[h].glyphs.name(x.code)))
-        c.same("glyph_index", "${r.fonts.glyph_number(own_font, x.code)}", "${Pdfium.font_glyph_index(handle, x.code)}")
+        // where one of these isn't sure, a parse that asks for it leaves the page
+        if (try r.fonts.glyph_name(own_font, x.code)) is .Ok(name) {
+            c.same("glyph_name", text_or_none(name), text_or_none(its_table.fonts[h].glyphs.name(x.code)))
+        }
+        if (try r.fonts.glyph_number(own_font, x.code)) is .Ok(glyph) {
+            c.same("glyph_index", "$glyph", "${Pdfium.font_glyph_index(handle, x.code)}")
+        }
         let sum = sums.lookup(h) ?? .None
         let its_char = programs.char_of(handle, mut sum, x.code)
         sums.insert(h, sum)
-        c.same("glyph_char", "${r.fonts.glyph_char(own_font, x.code)}", "$its_char")
+        if (try r.fonts.glyph_char(own_font, x.code)) is .Ok(own_char) { c.same("glyph_char", "$own_char", "$its_char") }
     }
     // a run that goes on in another font asks its first one for the width of the other's codes
     for (f, h) in pairs.entries() {

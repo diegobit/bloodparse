@@ -1,0 +1,43 @@
+/// `dump --page-order`: whether our own PDF reader gives the same for a page whichever pages its worker read before.
+namespace bloodparse;
+
+/// All that a page gives, or why it is refused.
+priv fn all_of_page(mut w: OwnWorker, doc: OwnDocument, i: u64) -> str needs { Pdfium, GlyphShapes, std.sys.Fs } {
+    let read = try w.page(doc, i, PageOptions { links: true, struct_nodes: true }, true)
+    let whole = match read {
+        .Ok(r) => "${std.json.encode(r.0.page)} ${std.json.encode(r.1)} ${geometry_text(r.0.geometry)}"
+        .Err(e) => return refusal_name(e)
+    }
+    // they would fill the memory for a long document
+    "${whole.len()} ${hex_digest(std.bytes.of_str(whole))}"
+}
+
+/// Reads all pages forwards, backwards, and each with a new worker, and names those that aren't the same each time.
+fn compare_page_orders(path: str) needs { Pdfium, GlyphShapes, std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_failed(e) }
+    let doc = try { OwnDocument.open(move data, .None)? } catch { e => return write_line("refused: ${refusal_name(e)}")? }
+    let count = doc.pages.len()
+    let forwards: Vec<str> = []
+    let w = doc.worker()
+    for i in 0..count { forwards.push(all_of_page(mut w, doc, i)) }
+    let differences: u64 = 0
+    let back = doc.worker()
+    for k in 0..count {
+        let i = count - 1 - k
+        let other = all_of_page(mut back, doc, i)
+        if other != forwards[i] {
+            differences += 1
+            write_line("page ${i + 1}: forwards ${forwards[i]}, backwards $other")?
+        }
+    }
+    for i in 0..count {
+        let new = doc.worker()
+        let other = all_of_page(mut new, doc, i)
+        if other != forwards[i] {
+            differences += 1
+            write_line("page ${i + 1}: forwards ${forwards[i]}, alone $other")?
+        }
+    }
+    let refused = forwards.filter({ f => !f.contains(" ") }).len()
+    write_line("$count pages, $refused refused, $differences differences")?
+}

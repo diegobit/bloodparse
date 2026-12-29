@@ -229,8 +229,8 @@ test("the reader of PDFs", async () => {
   assert.throws(() => new LiteParse({ pdfReader: "mupdf" }), /^Error: invalid pdfReader: mupdf \(expected 'pdfium', 'auto', or 'blood'\)$/);
   const read = (pdfReader, name, options) => new LiteParse({ ...QUIET, includeComplexity: true, pdfReader, ...options }).parse(pdf(name));
   // our own reader reads the first without PDFium, and leaves the page of the second to it
-  for (const name of ["diagonal_column", "sample"]) assert.deepEqual(await read("auto", name), await read("pdfium", name), name);
+  for (const name of ["diagonal_column", "filled_acroform"]) assert.deepEqual(await read("auto", name), await read("pdfium", name), name);
   assert.deepEqual(await read("blood", "diagonal_column"), await read("pdfium", "diagonal_column"));
-  await assert.rejects(read("blood", "sample"), /own PDF reader can't read page 1/);
+  await assert.rejects(read("blood", "filled_acroform"), /own PDF reader can't read page 1/);
   await assert.rejects(read("blood", "diagonal_column", { extractAnnotations: true }), /needs PDFium, so pdf_reader can't be blood/);
 });

@@ -16,10 +16,11 @@ priv const MOST_STEPS: u64 = 4096
 /// PDFium's stack holds no more, and drops what is pushed on top.
 priv const MOST_STACKED: u64 = 100
 
-/// A colour space of inks: how many it has, the plain space below it and the function between them, the last of `functions`.
+/// A colour space of inks: how many it has, the space below it, how many numbers that wants, and the function between them, the last of `functions`.
 struct InkSpace {
     inks: u64 = 0
     base: ColorSpaceKind = .Gray
+    priv parts: u64 = 1
     functions: Vec<InkFunction> = []
 }
 
@@ -35,6 +36,7 @@ struct InkFunction {
     /// The result for 0 and that for 1, or the range of each result.
     priv low: Vec<f32> = []
     priv high: Vec<f32> = []
+    priv exponent: f32 = 1.0
     /// Two numbers for each input or function.
     priv encode: Vec<f32> = []
     priv sizes: Vec<u32> = []
@@ -53,6 +55,11 @@ priv enum InkStep {
     Go(u32)
     GoIfZero(u32)
     Add, Sub, Mul, Div, Neg, Abs, Dup, Exch, Pop, Copy, Index, Roll, Eq, Ne, Gt, Ge, Lt, Le
+    /// As a number with a point, which all are here.
+    Same
+    /// As a whole number.
+    Whole
+    Ceiling, Floor, Round, Sqrt, Idiv, Mod, And, Or, Xor, Not
 }
 
 /// The numbers of a list.
@@ -63,14 +70,14 @@ priv fn PdfFile.floats(mut f: PdfFile, v: PdfValue) -> Vec<f32> fails { Refusal 
     out
 }
 
-/// Reads a Separation or DeviceN space whose plain space is `base`. `None` if something about it isn't understood.
-fn PdfFile.ink_space(mut f: PdfFile, v: PdfValue, base: ColorSpaceKind) -> Option<InkSpace> fails { Refusal } {
+/// Reads a Separation or DeviceN space above the space `base`, whose colours have `parts` numbers. `None` if something about it isn't understood.
+fn PdfFile.ink_space(mut f: PdfFile, v: PdfValue, base: ColorSpaceKind, parts: u64) -> Option<InkSpace> fails { Refusal } {
     let names = f.item(v, 1)?
     let is_one = f.store.is_name(f.item(v, 0)?, b"Separation")
     if is_one && (!names.is_name() || f.store.is_name(names, b"None")) { return .None }
     if !is_one && !names.is_list() { return .None }
-    let s = InkSpace { base, inks: if is_one { 1 } else { list_len(names) } }
-    if s.inks == 0 || s.inks > MOST_INKS || base.parts() == 0 { return .None }
+    let s = InkSpace { base, parts, inks: if is_one { 1 } else { list_len(names) } }
+    if s.inks == 0 || s.inks > MOST_INKS || parts == 0 { return .None }
     match try f.add_ink_function(mut s.functions, f.item(v, 3)?, 0) {
         .Ok(is_known) => {
             if !is_known { return .None }
@@ -79,7 +86,7 @@ fn PdfFile.ink_space(mut f: PdfFile, v: PdfValue, base: ColorSpaceKind) -> Optio
         .Err(_) => return .None
     }
     let last = s.functions.len() - 1
-    if s.functions[last].inputs != s.inks || s.functions[last].outputs < base.parts() { return .None }
+    if s.functions[last].inputs != s.inks || s.functions[last].outputs < parts { return .None }
     .Some(s)
 }
 
@@ -106,9 +113,10 @@ priv fn PdfFile.add_ink_function(mut f: PdfFile, mut all: Vec<InkFunction>, v: P
 
 priv fn PdfFile.read_straight(mut f: PdfFile, mut g: InkFunction, v: PdfValue) -> bool fails { Refusal } {
     g.kind = .Straight
-    // another exponent is a power, whose last bit depends on the C library
     // PDFium takes none behind a reference
-    if f.look(v, b"N")?.as_float() != .Some(1.0) || g.inputs != 1 { return false }
+    let Option.Some(n) = f.look(v, b"N")?.as_float() else { return false }
+    if g.inputs != 1 { return false }
+    g.exponent = n
     let low = f.get(v, b"C0")?
     let high = f.get(v, b"C1")?
     g.low = f.floats(low)?
@@ -264,10 +272,12 @@ priv fn PdfFile.read_steps(mut f: PdfFile, mut g: InkFunction, v: PdfValue) -> b
     }
 }
 
-priv const STEP_NAMES: [(str, InkStep); 20] = [
+priv const STEP_NAMES: [(str, InkStep); 33] = [
     ("add", .Add), ("sub", .Sub), ("mul", .Mul), ("div", .Div), ("neg", .Neg), ("abs", .Abs), ("dup", .Dup)
     ("exch", .Exch), ("pop", .Pop), ("copy", .Copy), ("index", .Index), ("roll", .Roll), ("eq", .Eq), ("ne", .Ne)
     ("gt", .Gt), ("ge", .Ge), ("lt", .Lt), ("le", .Le), ("true", .Push(1.0)), ("false", .Push(0.0))
+    ("cvr", .Same), ("cvi", .Whole), ("truncate", .Whole), ("ceiling", .Ceiling), ("floor", .Floor), ("round", .Round), ("sqrt", .Sqrt)
+    ("idiv", .Idiv), ("mod", .Mod), ("and", .And), ("or", .Or), ("xor", .Xor), ("not", .Not)
 ]
 
 priv fn step_of(word: [u8]) -> Option<InkStep> {
@@ -289,16 +299,28 @@ fn InkSpace.cost(s: InkSpace) -> u64 {
     sum
 }
 
-/// The colour that the amounts of inks `v` make.
-fn InkSpace.color(s: InkSpace, v: [f32]) -> u32 {
-    let Option.Some(r) = ink_result(s.functions, s.functions.len() - 1, v) else { return UNKNOWN_COLOR }
-    let parts: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
-    for i in 0..s.base.parts() { parts[i] = r[i] }
-    s.base.color(parts)
+/// How far off a power of a C library may be before it is rounded to a float, as a part of it.
+const POWER_DOUBT: f64 = 0.000000006
+
+/// Whether a colour has a power in it, whose last bit depends on the C library.
+fn InkSpace.has_power(s: InkSpace) -> bool {
+    for g in s.functions {
+        if g.kind == .Straight && g.exponent != 1.0 { return true }
+    }
+    false
+}
+
+/// The numbers for the space below that the amounts of inks `v` make. A power is made larger by `doubt` as a part of it. There is
+/// no more than one on the way to a colour.
+fn InkSpace.amounts(s: InkSpace, v: [f32], doubt: f64) -> Option<[f32; 16]> {
+    let Option.Some(r) = ink_result(s.functions, s.functions.len() - 1, v, doubt) else { return .None }
+    let out: [f32; 16] = [0.0; 16]
+    for i in 0..s.parts { out[i] = r[i] }
+    .Some(out)
 }
 
 /// `CPDF_Function::Call`.
-priv fn ink_result(all: [InkFunction], k: u64, v: [f32]) -> Option<Vec<f32>> {
+priv fn ink_result(all: [InkFunction], k: u64, v: [f32], doubt: f64) -> Option<Vec<f32>> {
     let x: Vec<f32> = []
     for i in 0..all[k].inputs {
         let (from, to) = (all[k].domains[i * 2], all[k].domains[i * 2 + 1])
@@ -308,13 +330,15 @@ priv fn ink_result(all: [InkFunction], k: u64, v: [f32]) -> Option<Vec<f32>> {
     let out: Vec<f32> = []
     match all[k].kind {
         .Straight => {
-            for i in 0..all[k].outputs { out.push(all[k].low[i] + x[0] * (all[k].high[i] - all[k].low[i])) }
+            let y = x[0]
+            if all[k].exponent != 1.0 { y = (std.f64.pow(y.to_f64(), all[k].exponent.to_f64()) * (1.0 + doubt)).to_f32() }
+            for i in 0..all[k].outputs { out.push(all[k].low[i] + y * (all[k].high[i] - all[k].low[i])) }
         }
         .Stitched => {
             let i: u64 = 0
             while i + 1 < all[k].parts.len() && !(x[0] < all[k].bounds[i + 1]) { i += 1 }
             let inner: Vec<f32> = [between(x[0], all[k].bounds[i], all[k].bounds[i + 1], all[k].encode[i * 2], all[k].encode[i * 2 + 1])]
-            let Option.Some(r) = ink_result(all, all[k].parts[i], inner) else { return .None }
+            let Option.Some(r) = ink_result(all, all[k].parts[i], inner, doubt) else { return .None }
             out = move r
         }
         .Sampled => {
@@ -331,6 +355,7 @@ priv fn ink_result(all: [InkFunction], k: u64, v: [f32]) -> Option<Vec<f32>> {
             out[i] = clamped(out[i], from, to)
         }
     }
+    for y in out { if !y.is_finite() { return .None } }
     .Some(out)
 }
 
@@ -408,6 +433,30 @@ priv fn InkFunction.run_steps(g: InkFunction, x: [f32], mut out: Vec<f32>) -> bo
             .Abs => {
                 let a = stack_pop(mut stack)
                 stack_push(mut stack, a.abs())
+            }
+            .Same => {}
+            .Whole | .Ceiling | .Floor | .Round | .Sqrt | .Not => {
+                let a = stack_pop(mut stack)
+                stack_push(mut stack, match step {
+                    .Whole => a.to_i32().to_f32()
+                    .Ceiling => a.ceil()
+                    .Floor => a.floor()
+                    .Round => (a + 0.5).floor()
+                    .Sqrt => a.sqrt()
+                    _ => if a.to_i32() == 0 { 1.0 } else { 0.0 }
+                })
+            }
+            .Idiv | .Mod | .And | .Or | .Xor => {
+                let b = stack_pop(mut stack).to_i32()
+                let a = stack_pop(mut stack).to_i32()
+                stack_push(mut stack, (match step {
+                    // the lowest number has no opposite
+                    .Idiv => if b == 0 || (b == -1 && a == -2147483648) { 0 } else { a / b }
+                    .Mod => if b == 0 || b == -1 { 0 } else { a % b }
+                    .And => a & b
+                    .Or => a | b
+                    _ => a ^ b
+                }).to_f32())
             }
             .Dup => {
                 let a = stack_pop(mut stack)

@@ -3,7 +3,8 @@
 /// Everything is as in PDFium (cpdf_cidfont.cpp, cpdf_cmap.cpp and cpdf_cmapparser.cpp), also where that differs from the
 /// PDF standard. Left to PDFium are vertical writing, the ready-made maps for Chinese, Japanese and Korean, codes of
 /// different lengths in one font, and fonts without a program in the file that an installed font could stand in for, or that are
-/// for Chinese, Japanese or Korean.
+/// for Chinese, Japanese or Korean. Those in the file have the characters of PDFium's lists where no map gives others.
+/// PDFium for the Mac takes other characters only for some that are left to it.
 namespace bloodparse;
 
 /// What is needed to look up a code of such a font. The rest is in its `ReaderFont`.
@@ -13,16 +14,15 @@ pub struct TwoByteFont {
     priv numbers: Vec<u16> = []
     /// The place in the font program of each glyph number, two bytes each, if there is such a list.
     priv places: Option<Vec<u8>> = .None
-    priv script: AsianScript = .None
+    /// The set that the glyph numbers are of, whose characters count for codes that `characters` doesn't have.
+    priv script: BaseSet = .None
+    /// The characters of that set, or of the one that `characters` names, once one was needed.
+    priv asian: Vec<u16> = []
     priv characters: ToUnicode
     priv program: FontProgram
     /// Set if the program isn't the file's own: the map in it that gives the glyph of a character.
     priv letters: Option<u64> = .None
 }
-
-/// The Asian scripts for which PDFium has lists of the characters that glyph numbers stand for.
-@derive(Copy, Eq, Show)
-priv enum AsianScript { None, Japanese, Other }
 
 /// The widths of glyph numbers from `first` to `last`.
 @derive(Copy)
@@ -42,14 +42,14 @@ struct GlyphWidths {
 priv const TWO_BYTE_CODES: u64 = 65536
 
 /// Opens the Type0 font that `dict` is.
-fn load_two_byte_font(mut f: PdfFile, dict: PdfValue) -> (ReaderFont, TwoByteFont, FontFacts) fails { Refusal } {
+fn load_two_byte_font(mut f: PdfFile, dict: PdfValue) -> (ReaderFont, TwoByteFont, FontFacts) needs { std.sys.Fs } fails { Refusal } {
     let inner_list = f.get(dict, b"DescendantFonts")?
     if list_len(inner_list) != 1 { fail .FontKind }
     let inner = f.item(inner_list, 0)?
     if !inner.is_dict() { fail .FontKind }
     let encoding = f.get(dict, b"Encoding")?
     let map = CodeMap {}
-    let script = AsianScript.None
+    let script = BaseSet.None
     if encoding.is_stream() {
         let d = f.unpack(encoding)?
         f.count_font_reading(TWO_BYTE_CODES * 2)?
@@ -78,7 +78,10 @@ fn load_two_byte_font(mut f: PdfFile, dict: PdfValue) -> (ReaderFont, TwoByteFon
         if encoding.is_stream() || list.is_stream() || f.has_asian_ordering(inner)? { fail .FontNotEmbedded }
         // PDFium has a way of its own for these
         if std.bytes.starts_with(about.name, b"CourierStd") { fail .FontNotEmbedded }
-        let other = load_standard_font(about.name, !is_type0, about.flags, mut f.installed)?
+        let other = load_stand_in(AbsentFont {
+            name: about.name.clone(), is_truetype: !is_type0, flags: about.flags, italic_angle: about.italic_angle
+            weight: if about.stem.abs() > std.i32.MAX / 5 { 400 } else { about.stem * 5 }
+        }, mut f.installed)?
         let .Some(map) = other.default_map() else { fail .FontNotEmbedded }
         (move other, Option.Some(map))
     }
@@ -86,11 +89,15 @@ fn load_two_byte_font(mut f: PdfFile, dict: PdfValue) -> (ReaderFont, TwoByteFon
     let places: Option<Vec<u8>> = .None
     if list.is_stream() { places = .Some(f.unpack(list)?) }
     let characters = f.read_to_unicode(dict)?
+    // Each font may unpack a list of characters.
+    if !(script is .None) || !(characters.base is .None) { f.count_font_reading(MOST_ASIAN_LETTERS * 2)? }
+    let asian: Vec<u16> = if characters.base is .None { [] } else { asian_letters(characters.base) }
     let t = TwoByteFont {
         widths: move widths
         numbers: std.mem.take(mut map.numbers)
         places: move places
         script
+        asian: move asian
         characters: move characters
         program: move program
         letters
@@ -149,12 +156,14 @@ priv fn PdfFile.has_asian_ordering(mut f: PdfFile, inner: PdfValue) -> bool fail
 }
 
 /// Which list of characters PDFium has for the glyph numbers of `inner`.
-priv fn PdfFile.script_of(mut f: PdfFile, inner: PdfValue) -> AsianScript fails { Refusal } {
+priv fn PdfFile.script_of(mut f: PdfFile, inner: PdfValue) -> BaseSet fails { Refusal } {
     let info = f.get(inner, b"CIDSystemInfo")?
     let ordering = f.get(info, b"Ordering")?
     let name = f.store.bytes_of(ordering)
-    if std.bytes.eq(name, b"Japan1") { return .Japanese }
-    if std.bytes.eq(name, b"GB1") || std.bytes.eq(name, b"CNS1") || std.bytes.eq(name, b"Korea1") { return .Other }
+    if std.bytes.eq(name, b"Japan1") { return .Japan1 }
+    if std.bytes.eq(name, b"GB1") { return .Gb1 }
+    if std.bytes.eq(name, b"CNS1") { return .Cns1 }
+    if std.bytes.eq(name, b"Korea1") { return .Korea1 }
     .None
 }
 
@@ -164,6 +173,11 @@ fn see_two_byte_code(mut t: TwoByteFont, mut r: ReaderFont, code: u32) fails { R
     if r.facts(code).is_known { return }
     let facts = t.look_up(mut r.longer, code, mut r.glyph_work)?
     if r.two_bytes { r.add_code(code, facts) } else { r.codes[code.to_u64()] = facts }
+}
+
+/// The width that `see_two_byte_code` finds for a code, which depends on nothing else.
+fn TwoByteFont.given_width(t: TwoByteFont, code: u32) -> Option<i32> {
+    if code >= 65536 { .None } else { .Some(t.widths.of(t.number_of(code))) }
 }
 
 /// Keeps the facts of a code that hasn't been seen.
@@ -187,7 +201,7 @@ fn TwoByteFont.glyph_of_code(t: TwoByteFont, code: u32) -> Option<u32> {
     if t.numbers.len() > 0 && code >= 65536 { return .None }
     if t.letters is .Some(map) {
         // a font that stands in for another is asked by character, and by number only if there is none
-        let letter: u32 = match t.characters.look_up(code) {
+        let letter: u32 = match t.mapped(code) {
             .One(c) => c
             .Several { from, count } if count > 0 => t.characters.texts[from.to_u64()]
             _ => 0
@@ -230,7 +244,7 @@ priv fn TwoByteFont.look_up(mut t: TwoByteFont, mut longer: Vec<Vec<u32>>, code:
     let facts = CodeFacts {
         width: t.widths.of(t.number_of(code)), left: b.left, bottom: b.bottom, right: b.right, top: b.top, is_known: true
     }
-    match t.characters.look_up(code) {
+    match t.mapped(code) {
         .One(c) => {
             facts.unicode = c
             return facts
@@ -242,21 +256,55 @@ priv fn TwoByteFont.look_up(mut t: TwoByteFont, mut longer: Vec<Vec<u32>>, code:
             facts.longer = longer.len().to_u32()
             return facts
         }
-        .Several { .. } => {}
-        // the map asks for one of PDFium's lists
-        .Missing => { if !(t.characters.base is .None) { fail .FontProgram } }
+        .Several { .. } | .Missing => {}
     }
-    facts.unicode = t.script.character(code)?
+    if !(t.script is .None) {
+        if t.asian.is_empty() { t.asian = asian_letters(t.script) }
+        let letter = asian_letter(t.asian, code)
+        if letter != 0 { facts.unicode = letter }
+    }
     facts
 }
 
-/// The character of a code that the font's own map doesn't have.
-priv fn AsianScript.character(s: AsianScript, code: u32) -> u32 fails { Refusal } {
-    if s is .None { return NO_UNICODE }
-    if code == 0 { return 0xFFFD }
-    // the first glyphs of all four lists are those of ASCII; the rest would need PDFium's lists
-    if code > 95 || (s is .Japanese && (code == 61 || code == 93 || code == 95)) { fail .FontProgram }
-    code + 31
+/// What the font's own map has for `code`, or the list that the map names: PDFium's `CPDF_ToUnicodeMap::Lookup`.
+priv fn TwoByteFont.mapped(t: TwoByteFont, code: u32) -> MappedCode {
+    let found = t.characters.look_up(code)
+    if found is .Missing && !(t.characters.base is .None) { .One(asian_letter(t.asian, code)) } else { found }
+}
+
+/// 0 for a glyph number that has no character: PDFium's `UnicodeFromCID`.
+priv fn asian_letter(letters: Vec<u16>, code: u32) -> u32 {
+    let i = (code & 0xFFFF).to_u64()
+    if i < letters.len() { letters[i].to_u32() } else { 0 }
+}
+
+/// How many characters the longest list has.
+priv const MOST_ASIAN_LETTERS: u64 = GB1_COUNT
+
+/// PDFium's list of the characters that the glyph numbers of a set stand for.
+priv fn asian_letters(set: BaseSet) -> Vec<u16> {
+    match set {
+        .None => []
+        .Gb1 => unpack_letters(GB1_LETTERS)
+        .Cns1 => unpack_letters(CNS1_LETTERS)
+        .Japan1 => unpack_letters(JAPAN1_LETTERS)
+        .Korea1 => unpack_letters(KOREA1_LETTERS)
+    }
+}
+
+/// Each character is packed as the difference to the one before.
+priv fn unpack_letters(lines: [str]) -> Vec<u16> {
+    let packed: Vec<u8> = []
+    for line in lines { packed.append_move(std.enc.base64_decode_vec(line, .Standard) catch { _ => [] }) }
+    let options = std.compress.deflate.Options { max_out: MOST_ASIAN_LETTERS * 2, size_hint: MOST_ASIAN_LETTERS * 2 }
+    let bytes = std.compress.deflate.inflate(packed, options) catch { _ => [] }
+    let letters: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    let letter: u16 = 0
+    for i in 0..bytes.len() / 2 {
+        letter = letter.wrapping_add(bytes[i * 2].to_u16() | bytes[i * 2 + 1].to_u16() << 8)
+        letters.push(letter)
+    }
+    letters
 }
 
 // Widths

@@ -1,0 +1,193 @@
+/// How many bytes a picture packed as a fax takes among a page's commands, which only unpacking it tells.
+/// Ported from PDFium's faxmodule.cpp, for Group 4 (T.6), the kind that is used in PDF files.
+namespace bloodparse;
+
+priv struct InlineFax {
+    data: [u8]
+    /// The next bit, and how many there are.
+    at: u64 = 0
+    size: u64
+    runs: FaxRuns
+    /// For each pixel of the row above and of this one, whether it is white.
+    above: Vec<bool>
+    row: Vec<bool>
+}
+
+/// The most pixels of such a picture. Each takes time, though a row may need only one bit.
+priv const MOST_FAX_PIXELS: u64 = 1 << 26
+
+/// How a picture is packed as a fax.
+@derive(Copy)
+struct FaxFacts {
+    columns: i64
+    rows: i64
+    /// Rows may end with a mark, or at a whole byte.
+    ends_lines: bool = false
+    is_aligned: bool = false
+}
+
+/// What the parameters `params` say of a picture whose own size is `width` and `height`.
+fn fax_facts(values: ValueStore, params: PdfValue, width: i64, height: i64) -> FaxFacts fails { Refusal } {
+    // Without parameters it would be of another kind.
+    let .Dict(dict) = params else { fail .Filter }
+    if (values.entry(dict, b"K").as_int() ?? 0) >= 0 { fail .Filter }
+    let columns = (values.entry(dict, b"Columns").as_int() ?? 1728).to_i64()
+    let rows = (values.entry(dict, b"Rows").as_int() ?? 0).to_i64()
+    if columns == 0 { columns = width }
+    if rows == 0 || rows > 65535 { rows = height }
+    // PDFium makes no picture of other sizes.
+    if width < 0 || height < 0 || width > 65535 || height > 65535 || columns <= 0 || columns > 65535 || rows <= 0 || rows > 65535 {
+        fail .Filter
+    }
+    FaxFacts {
+        columns, rows, ends_lines: is_set_flag(values.entry(dict, b"EndOfLine"))
+        is_aligned: is_set_flag(values.entry(dict, b"EncodedByteAlign"))
+    }
+}
+
+priv fn is_set_flag(v: PdfValue) -> bool { if v is .Flag(x) { x } else { (v.as_int() ?? 0) != 0 } }
+
+/// How many bytes PDFium reads of the picture that `d` starts with.
+fn PdfFile.inline_fax_length(mut f: PdfFile, d: [u8], facts: FaxFacts) -> u64 fails { Refusal } {
+    let columns = facts.columns
+    let pixels = (columns * facts.rows).to_u64()
+    if pixels > MOST_FAX_PIXELS || d.len() >= 1 << 28 { fail .TooLarge }
+    f.count_font_reading(pixels / 2)?
+    let width = columns.to_u64()
+    let x = InlineFax {
+        data: d, size: d.len() * 8, runs: FaxRuns.new(), above: Vec.filled(width, true), row: Vec.filled(width, true)
+    }
+    let is_aligned = facts.is_aligned
+    for _ in 0..facts.rows {
+        x.skip_line_end()
+        if x.at >= x.size { break }
+        for i in 0..width { x.row[i] = true }
+        x.read_row(columns)
+        std.mem.swap(mut x.above, mut x.row)
+        if facts.ends_lines { x.skip_line_end() }
+        if is_aligned && x.at < x.size {
+            // Once something stands before the next byte, PDFium no longer goes there.
+            let end = (x.at + 7) / 8 * 8
+            let is_clear = true
+            for at in x.at..end { if x.bit(at) { is_clear = false } }
+            if is_clear { x.at = end } else { is_aligned = false }
+        }
+    }
+    std.num.min((x.at + 7) / 8, d.len())
+}
+
+@inline
+priv fn InlineFax.bit(x: InlineFax, at: u64) -> bool { x.data[at / 8] & (0x80u8 >> (at % 8).to_u8()) != 0 }
+
+/// The next bit, or `None` at the end.
+@inline
+priv fn InlineFax.next(mut x: InlineFax) -> Option<bool> {
+    if x.at >= x.size { return .None }
+    x.at += 1
+    .Some(x.bit(x.at - 1))
+}
+
+/// PDFium's `FaxSkipEOL`: passes over 11 zeros or more with the 1 behind them.
+priv fn InlineFax.skip_line_end(mut x: InlineFax) {
+    let start = x.at
+    while x.next() is .Some(is_one) {
+        if is_one {
+            if x.at - start <= 11 { x.at = start }
+            return
+        }
+    }
+}
+
+/// How long the next run is, one code or several: `None` where there is no code, or if it is longer than a row.
+priv fn InlineFax.run(mut x: InlineFax, white: bool, columns: i64) -> Option<i64> {
+    let sum: i64 = 0
+    loop {
+        let bits: u64 = 0
+        for at in x.at..x.at + 13 { bits = bits << 1 | (if at < x.size && x.bit(at) { 1u64 } else { 0 }) }
+        let found = if white { x.runs.white[bits] } else { x.runs.black[bits] }
+        // The longest codes have 12 bits for white and 13 for black.
+        let length: u64 = if found != 0 { (found & 15).to_u64() } else if white { 12 } else { 13 }
+        if x.at + length > x.size {
+            x.at = x.size
+            return .None
+        }
+        x.at += length
+        if found == 0 { return .None }
+        sum += (found >> 4).to_i64()
+        if sum > columns { return .None }
+        if found >> 4 < 64 { return .Some(sum) }
+    }
+}
+
+/// The first pixel of the row above that is `white` or not, from `at` on.
+priv fn InlineFax.find(x: InlineFax, columns: i64, at: i64, white: bool) -> i64 {
+    for i in at..columns { if x.above[i.to_u64()] == white { return i } }
+    columns
+}
+
+/// PDFium's `FaxG4FindB1B2`.
+priv fn InlineFax.turns(x: InlineFax, columns: i64, from: i64, white: bool) -> (i64, i64) {
+    let first = from < 0 || x.above[from.to_u64()]
+    let b1 = x.find(columns, from + 1, !first)
+    if b1 >= columns { return (columns, columns) }
+    if first != white {
+        b1 = x.find(columns, b1 + 1, first)
+        first = !first
+    }
+    if b1 >= columns { return (columns, columns) }
+    (b1, x.find(columns, b1 + 1, first))
+}
+
+priv fn InlineFax.blacken(mut x: InlineFax, columns: i64, from: i64, to: i64) {
+    for i in std.num.max(from, 0)..std.num.min(to, columns) { x.row[i.to_u64()] = false }
+}
+
+/// PDFium's `FaxG4GetRow`. It stops wherever something isn't as it should be, and the next row goes on from there.
+priv fn InlineFax.read_row(mut x: InlineFax, columns: i64) -> Option<()> {
+    let from: i64 = -1
+    let white = true
+    loop {
+        let delta: i64 = 0
+        if !x.next()? {
+            let (one, two) = (x.next()?, x.next()?)
+            if one {
+                delta = if two { 1 } else { -1 }
+            } else if two {
+                let first = x.run(white, columns)?
+                if from < 0 { first += 1 }
+                let middle = from + first
+                if !white { x.blacken(columns, from, middle) }
+                let end = middle + x.run(!white, columns)?
+                if white { x.blacken(columns, middle, end) }
+                from = end
+                if from >= columns { return .None }
+                continue
+            } else if x.next()? {
+                let (_, b2) = x.turns(columns, from, white)
+                if !white { x.blacken(columns, from, b2) }
+                if b2 >= columns { return .None }
+                from = b2
+                continue
+            } else {
+                let (one, two) = (x.next()?, x.next()?)
+                if one {
+                    delta = if two { 2 } else { -2 }
+                } else if two {
+                    delta = if x.next()? { 3 } else { -3 }
+                } else if x.next()? {
+                    x.at += 3
+                    continue
+                } else {
+                    x.at += 5
+                    return .None
+                }
+            }
+        }
+        let (b1, _) = x.turns(columns, from, white)
+        let to = b1 + delta
+        if !white { x.blacken(columns, from, to) }
+        if to >= columns || from >= to { return .None }
+        from = to
+        white = !white
+    }
+}

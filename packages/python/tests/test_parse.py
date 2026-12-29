@@ -265,11 +265,11 @@ def test_the_reader_of_pdfs(pdfs):
         return parser.parse(pdfs / f"{name}.pdf")
 
     # our own reader reads the first without PDFium, and leaves the page of the second to it
-    for name in ["diagonal_column", "sample"]:
+    for name in ["diagonal_column", "filled_acroform"]:
         assert read(name, "auto") == read(name, "pdfium")
     assert read("diagonal_column", "blood") == read("diagonal_column", "pdfium")
     with pytest.raises(ParseError, match="own PDF reader can't read page 1"):
-        read("sample", "blood")
+        read("filled_acroform", "blood")
     with pytest.raises(ParseError, match="needs PDFium, so pdf_reader can't be blood"):
         read("diagonal_column", "blood", extract_annotations=True)
     with pytest.raises(ValueError):

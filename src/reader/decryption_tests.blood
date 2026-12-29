@@ -126,7 +126,7 @@ priv fn sealed_facts(data: Vec<u8>, password: Option<str>) -> str {
 }
 
 priv fn sealed_facts_of(data: Vec<u8>, password: Option<str>) -> str fails { Refusal } {
-    let f = PdfFile.open_with(data.clone(), password)?
+    let f = PdfFile.open(data, password)?
     let pages = f.pages()?
     let maker = f.info_text(b"Creator")? ?? "nobody"
     let commands = std.text.from_utf8_lossy(f.page_commands(pages[0])?)
@@ -172,12 +172,13 @@ test "encrypted files open with either password, and with no other" {
 
 test "metadata that aren't encrypted are left as they are" {
     for coded in [SEALED_R4_RC4, SEALED_R4_AES] {
-        let f = PdfFile.open_with(sealed_file(coded), .Some("user"))?
+        let data = sealed_file(coded)
+        let f = PdfFile.open(data, .Some("user"))?
         let metadata = f.get(f.catalog()?, b"Metadata")?
         assert metadata is .Stream(_)
         if metadata is .Stream(s) {
             let stream = f.streams[s.to_u64()]
-            assert !stream.is_sealed && std.bytes.eq(f.data.view_of()[stream.from..stream.to], b"<x/>")
+            assert !stream.is_sealed && std.bytes.eq(f.data[stream.from..stream.to], b"<x/>")
         }
     }
 }
@@ -261,4 +262,17 @@ test "RC4 gives what its well-known examples do" {
     let d = b"Plaintext".to_vec()
     rc4(b"Key", mut d)
     assert d == std.enc.hex_decode_vec("bbf316e8d940af0ad3")?
+}
+
+test "all who read an encrypted file have its key, also after they forgot what they read" {
+    for (coded, password) in [(SEALED_R3, "user"), (SEALED_R4_AES, "own"), (SEALED_R6, "päss")] {
+        let doc = OwnDocument.open(sealed_file(coded), .Some(password.clone()))?
+        let (one, other) = (doc.worker(), doc.worker())
+        for _ in 0..2 {
+            assert std.bytes.eq(one.file.page_commands(doc.pages[0])?, b"1 0 0 rg 0 0 5 5 re f")
+            assert std.bytes.eq(other.file.page_commands(doc.pages[0])?, b"1 0 0 rg 0 0 5 5 re f")
+            assert one.file.info_text(b"Creator")? == .Some("A maker")
+            one.file.start_anew()
+        }
+    }
 }

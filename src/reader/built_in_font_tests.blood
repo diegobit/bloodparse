@@ -34,8 +34,8 @@ test "a glyph is found by its name and has its box" {
     let p = built_in_font(4)
     assert p.glyph_named("A") == 1
     assert p.glyph_name(1) == "A"
-    assert p.glyph_measure(1) == .Found(GlyphFacts { advance: 667, left: 14, bottom: 0, right: 654, top: 718 })
-    assert p.glyph_measure(p.glyph_count) == .Missing
+    assert measured_glyph(p, 1) == .Found(GlyphFacts { advance: 667, left: 14, bottom: 0, right: 654, top: 718 })
+    assert measured_glyph(p, p.glyph_count) == .Missing
     assert p.glyph_name(p.glyph_count) == ""
     assert (p.normalized(p.bottom), p.normalized(p.top), p.normalized(p.ascender)) == (-224, 945, 945)
     let symbol = built_in_font(SYMBOL_FONT)
@@ -43,12 +43,14 @@ test "a glyph is found by its name and has its box" {
     // This name isn't among those that CFF fonts take for granted
     assert symbol.glyph_name(63) == "alpha"
     assert symbol.glyph_named("alpha") == 63
-    assert symbol.glyph_measure(63) == .Found(GlyphFacts { advance: 631, left: 41, bottom: -17, right: 622, top: 500 })
+    assert measured_glyph(symbol, 63) == .Found(GlyphFacts { advance: 631, left: 41, bottom: -17, right: 622, top: 500 })
 }
 
 test "a font without a program is one of PDFium's own" {
-    let installed = InstalledFonts.none()
-    let p = load_standard_font("ArialMT", true, 32, mut installed)?
-    assert !p.is_truetype
-    assert p.glyph_named("A") == 1
+    provide { std.sys.MemFs } {
+        let installed = InstalledFonts { was_read: true }
+        let p = load_stand_in(AbsentFont { name: b"ArialMT".to_vec(), is_truetype: true, flags: 32 }, mut installed)?
+        assert !p.is_truetype
+        assert p.glyph_named("A") == 1
+    }
 }

@@ -45,19 +45,32 @@ priv fn is_scan_text(chars: [RawChar]) -> bool {
 /// The fonts whose Unicode map is garbage: a tenth or more of at least 20 characters are
 /// control or private-use codes. `fonts` holds each character's font.
 fn garbage_fonts(chars: [RawChar], fonts: [Option<u64>]) -> Set<u64> {
-    let total: Map<u64, u64> = Map.new()
-    let bad: Map<u64, u64> = Map.new()
+    // for each font, how many characters it has and how many of them are such codes
+    let counts: Vec<(u64, u64)> = []
+    // the fonts that may be garbage: fewer than two are no tenth of 20
+    let left: u64 = 0
     for i in 0..chars.len() {
-        let c = chars[i]
-        if c.is_generated() || is_space_code(c.unicode) { continue }
+        let c: view RawChar = chars[i]
+        if !is_suspicious_unicode(c.unicode) || c.kind == CHAR_GENERATED || is_space_code(c.unicode) { continue }
         let .Some(f) = fonts[i] else { continue }
-        total.insert(f, (total.lookup(f) ?? 0) + 1)
-        if is_suspicious_unicode(c.unicode) { bad.insert(f, (bad.lookup(f) ?? 0) + 1) }
+        while counts.len() <= f { counts.push((0, 0)) }
+        counts[f].1 += 1
+        if counts[f].1 == 2 { left += 1 }
     }
     let out: Set<u64> = Set.new()
-    for f in total.keys_view() {
-        let n = total.lookup(f) ?? 0
-        if n >= 20 && (bad.lookup(f) ?? 0) * 10 >= n { let _ = out.insert(f) }
+    for i in 0..chars.len() {
+        if left == 0 { return out }
+        let c: view RawChar = chars[i]
+        if c.kind == CHAR_GENERATED || is_space_code(c.unicode) { continue }
+        let .Some(f) = fonts[i] else { continue }
+        if f >= counts.len() { continue }
+        counts[f].0 += 1
+        // this one has too many others
+        if counts[f].1 >= 2 && counts[f].0 == counts[f].1 * 10 + 1 { left -= 1 }
+    }
+    for f in 0..counts.len() {
+        let (n, bad) = counts[f]
+        if n >= 20 && bad * 10 >= n { let _ = out.insert(f) }
     }
     out
 }

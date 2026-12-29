@@ -59,8 +59,11 @@ puts null, missing objects and values of another kind into the dictionaries of f
 files as they are, and `--hostile --times` runs files made by hand to do harm, such as ones that unpack to 300 MB.
 `bp dump --letters --alone FILE` reads with our reader only. That tells which of the two a file stops.
 
-`bp dump --page-facts FILE` compares what isn't text: the pages' size, labels, links, tags, lines, pictures and whether they need OCR, and
-the document's bookmarks. It writes a line for each part of a page that is refused or `differs`, and how many microseconds our
+`bp dump --page-order FILE` reads all pages with our reader forwards, backwards, and each with a new worker, and names every page
+that isn't the same each time, or isn't refused for the same reason. There must be none.
+
+`bp dump --page-facts FILE` compares what isn't text: the pages' size, labels, links, tags, lines, pictures, colours and whether they
+need OCR, and the document's bookmarks. It writes a line for each part of a page that is refused or `differs`, and how many microseconds our
 reader and PDFium took for each part.
 
 ## Of other things
@@ -122,10 +125,12 @@ Edit the script, not the file.
 |:---|:---|
 | `tables.blood` | `gen_tables.py`, which needs `rustc` |
 | `file_signatures.blood` | `gen_signatures.py` |
+| `asian_letters.blood` | `gen_asian_letters.py`, from a checkout of PDFium |
 | `bidi_tables.blood` | `gen_bidi_tables.py` |
 | `cmyk_colors.blood` | `gen_cmyk_colors.py`, from a checkout of PDFium |
 | `encoding_tables.blood` | `gen_encoding_tables.py`, from a checkout of PDFium |
 | `letter_tables.blood` | `gen_letter_tables.py`, which asks the PDFium in `vendor/lib` |
+| `letter_ways.blood` | `gen_letter_ways.py`, from a checkout of PDFium |
 | `tessdata_files.blood` | `gen_tessdata_files.py` |
 | `standard_fonts.blood` | `gen_standard_fonts.py`, which needs PDFium's source and freetype-py |
 

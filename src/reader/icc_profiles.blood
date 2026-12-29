@@ -1,0 +1,814 @@
+/// Colours of ICC profiles, as PDFium shows them: it has Little CMS make 8 bits of sRGB of 8 bits of grey, RGB or CMYK.
+///
+/// Ported from Little CMS 2.19.1 with PDFium's changes (cmsio0.c, cmsio1.c, cmstypes.c, cmsgamma.c, cmslut.c, cmsintrp.c,
+/// cmsopt.c, cmscnvrt.c, cmssamp.c, cmspcs.c) and from PDFium's icc_transform.cpp. It rounds in many places, and each is
+/// kept: a colour is the same byte for byte. What a profile may hold and isn't read here is `Unsure`.
+namespace bloodparse;
+
+/// Why there are no colours.
+@derive(Copy, Eq, Show)
+enum ProfileTrouble {
+    /// Little CMS doesn't take the profile either, and PDFium does without it.
+    Refused
+    /// It isn't understood here.
+    Unsure
+}
+
+/// A profile that can be used.
+struct ColorProfile {
+    /// How many numbers a colour has: 1, 3 or 4.
+    parts: u64
+    /// The tables stay where they are in the profile.
+    priv data: Vec<u8>
+    priv stages: Vec<ProfileStage>
+    priv way: ProfileWay = .Stages
+}
+
+/// How Little CMS goes through the stages.
+priv enum ProfileWay {
+    /// One after the other.
+    Stages
+    /// Curves, a matrix and curves: with 14 bits after the point.
+    Shaper([i64; 9])
+    /// Only curves, for red, green and blue: these are the results for each byte.
+    Joined(Vec<u8>)
+    /// Nothing changes.
+    Same
+}
+
+priv enum ProfileStage {
+    Curves(Vec<ProfileCurve>)
+    Matrix(ProfileMatrix)
+    Grid(ProfileGrid)
+    LabToLight
+    LightToLab
+}
+
+@derive(Copy, Eq)
+priv enum ProfileCurve {
+    /// How many numbers there are, where they start, and how many bytes each has.
+    Table(u64, u64, u64)
+    /// The kind, as Little CMS counts them, and its numbers. -4 goes backwards.
+    Formula(i32, [f64; 7])
+}
+
+priv struct ProfileMatrix {
+    /// How many numbers come in: 1 or 3.
+    from: u64 = 3
+    v: [f64; 9]
+    plus: Option<[f64; 3]> = .None
+    /// It brings Lab of version 2 to that of version 4, and isn't joined with others.
+    is_lab_step: bool = false
+}
+
+/// A grid of colours: each has 3 numbers, of `width` bytes.
+priv struct ProfileGrid {
+    from: u64
+    at: u64
+    width: u64
+    points: [u64; 4]
+}
+
+/// Larger profiles aren't read.
+const MOST_PROFILE_BYTES: u64 = 1 << 24
+priv const MOST_PROFILE_TAGS: u64 = 100
+
+/// The most that light is written as: 1 + 32767/32768.
+priv const MOST_LIGHT: f64 = 1.999969482421875
+/// The white that profiles count from.
+priv const WHITE_X: f64 = 0.9642
+priv const WHITE_Z: f64 = 0.8249
+
+/// From light to red, green and blue of sRGB, as `cmsCreate_sRGBProfile` and `BuildRGBOutputMatrixShaper` work it out.
+priv const LIGHT_TO_SRGB: [f64; 9] = [
+    6.2682770806964117, -3.2343685646958003, -0.98137315321833429
+    -1.9574671393474465, 3.8322017178972452, 0.066865778013620189
+    0.14392565943970465, -0.45798075856798298, 2.8114645655935195
+]
+
+/// The curve of sRGB, backwards.
+priv const SRGB_CURVE: ProfileCurve = .Formula(-4, [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0])
+
+// ---- What a profile holds
+
+/// Reads the numbers of a profile one after the other. Behind its end Little CMS gives up.
+priv struct ProfileReader {
+    at: u64
+}
+
+priv fn ProfileReader.whole(mut r: ProfileReader, d: [u8], n: u64) -> u32 fails { ProfileTrouble } {
+    if r.at > d.len() || d.len() - r.at < n { fail .Refused }
+    let v: u32 = 0
+    for i in 0..n { v = v << 8 | d[r.at + i].to_u32() }
+    r.at += n
+    v
+}
+
+/// A number with 16 bits after the point.
+priv fn ProfileReader.fixed(mut r: ProfileReader, d: [u8]) -> f64 fails { ProfileTrouble } {
+    let v = r.whole(d, 4)?.to_i64()
+    (if v >= 1 << 31 { v - (1 << 32) } else { v }).to_f64() / 65536.0
+}
+
+/// Four letters as a number.
+priv fn letters(name: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..4 { v = v << 8 | name.byte(i).to_u32() }
+    v
+}
+
+priv struct ProfileTag {
+    name: u32
+    at: u64
+    size: u64
+}
+
+/// What the profile says about itself.
+priv struct ProfileHead {
+    is_v4: bool
+    space: u32
+    /// Its colours are made Lab, and not XYZ.
+    to_lab: bool
+    tags: Vec<ProfileTag>
+}
+
+priv fn ProfileHead.find(h: ProfileHead, name: str) -> Option<ProfileTag> {
+    let want = letters(name)
+    for t in h.tags {
+        if t.name == want { return .Some(ProfileTag { name: t.name, at: t.at, size: t.size }) }
+    }
+    .None
+}
+
+/// `_cmsReadHeader`.
+priv fn read_profile_head(d: [u8], parts: u64) -> ProfileHead fails { ProfileTrouble } {
+    let r = ProfileReader { at: 0 }
+    if d.len() < 132 { fail .Refused }
+    let size = r.whole(d, 4)?.to_u64()
+    r.at = 8
+    let version = std.num.min(r.whole(d, 1)?, 9) << 8
+    let second = r.whole(d, 1)?
+    version |= std.num.min(second >> 4, 9) << 4 | std.num.min(second & 15, 9)
+    r.at = 12
+    let class = r.whole(d, 4)?
+    let space = r.whole(d, 4)?
+    let to = r.whole(d, 4)?
+    r.at = 36
+    if r.whole(d, 4)? != letters("acsp") || version > 0x500 { fail .Refused }
+    let known = match parts {
+        1 => space == letters("GRAY")
+        3 => space == letters("RGB ")
+        _ => space == letters("CMYK")
+    }
+    if !known {
+        if space == letters("GRAY") || space == letters("RGB ") || space == letters("CMYK") { fail .Refused }
+        fail .Unsure
+    }
+    r.at = 128
+    let count = r.whole(d, 4)?.to_u64()
+    if count > MOST_PROFILE_TAGS { fail .Refused }
+    let tags: Vec<ProfileTag> = []
+    let end = std.num.min(size, d.len())
+    for _ in 0..count {
+        let name = r.whole(d, 4)?
+        let at = r.whole(d, 4)?.to_u64()
+        let size = r.whole(d, 4)?.to_u64()
+        if at != 0 && size != 0 && at + size <= end { tags.push(ProfileTag { name, at, size }) }
+    }
+    for i in 0..tags.len() {
+        for k in 0..i { if tags[i].name == tags[k].name { fail .Refused } }
+    }
+    let is_plain = class == 0 || class == letters("mntr") || class == letters("prtr") || class == letters("scnr") || class == letters("spac")
+    if !is_plain || (to != letters("XYZ ") && to != letters("Lab ")) { fail .Unsure }
+    let h = ProfileHead { is_v4: version >= 0x400, space, to_lab: to == letters("Lab "), tags }
+    // tables of floats come first
+    if h.find("D2B0") is .Some(_) || h.find("D2B1") is .Some(_) { fail .Unsure }
+    h
+}
+
+/// Goes to a tag and reads its type.
+priv fn ProfileHead.open(h: ProfileHead, d: [u8], name: str, mut r: ProfileReader) -> u32 fails { ProfileTrouble } {
+    let Option.Some(t) = h.find(name) else { fail .Refused }
+    if t.size < 8 { fail .Refused }
+    r.at = t.at
+    let kind = r.whole(d, 4)?
+    let _ = r.whole(d, 4)?
+    kind
+}
+
+/// A curve behind its type: `Type_Curve_Read` and `Type_ParametricCurve_Read`.
+priv fn read_curve(d: [u8], kind: u32, mut r: ProfileReader) -> ProfileCurve fails { ProfileTrouble } {
+    let v: [f64; 7] = [0.0; 7]
+    // the second is a mistake of old profiles by Monaco
+    if kind == letters("curv") || kind == 0x9478EE00 {
+        let n = r.whole(d, 4)?.to_u64()
+        if n > 0x7FFF { fail .Refused }
+        if n > 1 {
+            let at = r.at
+            if at + n * 2 > d.len() { fail .Refused }
+            r.at += n * 2
+            return .Table(n, at, 2)
+        }
+        v[0] = if n == 0 { 1.0 } else { r.whole(d, 2)?.to_f64() / 256.0 }
+        return .Formula(1, v)
+    }
+    if kind != letters("para") { fail .Refused }
+    let form = r.whole(d, 2)?
+    let _ = r.whole(d, 2)?
+    if form > 4 { fail .Refused }
+    let counts: [u64; 5] = [1, 3, 4, 5, 7]
+    for i in 0..counts[form.to_u64()] { v[i] = r.fixed(d)? }
+    .Formula(form.to_i32() + 1, v)
+}
+
+/// The curves of a profile without tables of colours.
+priv fn ProfileHead.curve(h: ProfileHead, d: [u8], name: str) -> ProfileCurve fails { ProfileTrouble } {
+    let r = ProfileReader { at: 0 }
+    let kind = h.open(d, name, mut r)?
+    read_curve(d, kind, mut r)?
+}
+
+/// Stages that are put together, and how many numbers come out of the last.
+priv struct StageList {
+    stages: Vec<ProfileStage> = []
+    out: u64
+}
+
+priv fn StageList.add(mut l: StageList, move s: ProfileStage, from: u64, to: u64) fails { ProfileTrouble } {
+    if from != l.out { fail .Refused }
+    l.out = to
+    l.stages.push(move s)
+}
+
+/// A table of colours and what stands around it (`lut8Type` and `lut16Type`), whose numbers have `width` bytes.
+priv fn read_lut(d: [u8], mut r: ProfileReader, width: u64, mut l: StageList) fails { ProfileTrouble } {
+    let from = r.whole(d, 1)?.to_u64()
+    let to = r.whole(d, 1)?.to_u64()
+    let points = r.whole(d, 1)?.to_u64()
+    let _ = r.whole(d, 1)?
+    // Little CMS notices only if something uses these numbers
+    if from != l.out || to != 3 { fail .Unsure }
+    if points == 1 { fail .Refused }
+    let m = ProfileMatrix { v: [0.0; 9] }
+    for i in 0..9 { m.v[i] = r.fixed(d)? }
+    if from == 3 && !is_near_one(m.v, 1.0 / 65535.0) { l.add(.Matrix(move m), 3, 3)? }
+    let counts: [u64; 2] = [256, 256]
+    if width == 2 {
+        for i in 0..2 {
+            counts[i] = r.whole(d, 2)?.to_u64()
+            if counts[i] > 0x7FFF || counts[i] == 1 { fail .Refused }
+        }
+    }
+    read_tables(d, mut r, from, counts[0], width, mut l)?
+    if points != 0 {
+        let g = ProfileGrid { from, at: r.at, width, points: [points; 4] }
+        r.at += g.size(d)?
+        l.add(.Grid(move g), from, 3)?
+    }
+    read_tables(d, mut r, to, counts[1], width, mut l)?
+}
+
+/// `n` curves of `count` numbers.
+priv fn read_tables(d: [u8], mut r: ProfileReader, n: u64, count: u64, width: u64, mut l: StageList) fails { ProfileTrouble } {
+    if count == 0 { return }
+    let curves: Vec<ProfileCurve> = []
+    for _ in 0..n {
+        if r.at + count * width > d.len() { fail .Refused }
+        curves.push(.Table(count, r.at, width))
+        r.at += count * width
+    }
+    l.add(.Curves(move curves), n, n)?
+}
+
+/// How many bytes a grid takes. All of them have to be there.
+priv fn ProfileGrid.size(g: ProfileGrid, d: [u8]) -> u64 fails { ProfileTrouble } {
+    let n = g.width * 3
+    for i in 0..g.from {
+        if g.points[i] < 2 { fail .Refused }
+        n *= g.points[i]
+    }
+    if g.at > d.len() || n > d.len() - g.at { fail .Refused }
+    n
+}
+
+/// The newer kind of table (`lutAToBType`). Its parts stand anywhere.
+priv fn read_new_lut(d: [u8], mut r: ProfileReader, mut l: StageList) fails { ProfileTrouble } {
+    let base = (r.at - 8).to_u32()
+    let from = r.whole(d, 1)?.to_u64()
+    let to = r.whole(d, 1)?.to_u64()
+    let _ = r.whole(d, 2)?
+    if from != l.out || to != 3 { fail .Unsure }
+    let places: [u32; 5] = [0; 5]
+    let place: [u64; 5] = [0; 5]
+    for i in 0..5 {
+        places[i] = r.whole(d, 4)?
+        place[i] = base.wrapping_add(places[i]).to_u64()
+    }
+    // the last curves, the matrix, the middle curves, the grid and the first curves
+    if places[4] != 0 { read_curves_at(d, place[4], from, mut l)? }
+    if places[3] != 0 {
+        r.at = place[3]
+        let g = ProfileGrid { from, at: 0, width: 0, points: [0; 4] }
+        for i in 0..16 {
+            let n = r.whole(d, 1)?.to_u64()
+            if n == 1 { fail .Refused }
+            if i < 4 { g.points[i] = n }
+        }
+        g.width = r.whole(d, 1)?.to_u64()
+        let _ = r.whole(d, 3)?
+        if g.width != 1 && g.width != 2 { fail .Refused }
+        g.at = r.at
+        let _ = g.size(d)?
+        l.add(.Grid(move g), from, 3)?
+    }
+    if places[2] != 0 { read_curves_at(d, place[2], 3, mut l)? }
+    if places[1] != 0 {
+        r.at = place[1]
+        let m = ProfileMatrix { v: [0.0; 9] }
+        for i in 0..9 { m.v[i] = r.fixed(d)? }
+        let plus: [f64; 3] = [0.0; 3]
+        for i in 0..3 { plus[i] = r.fixed(d)? }
+        m.plus = .Some(plus)
+        l.add(.Matrix(move m), 3, 3)?
+    }
+    if places[0] != 0 { read_curves_at(d, place[0], 3, mut l)? }
+}
+
+/// Curves one after the other, each from a place that 4 divides.
+priv fn read_curves_at(d: [u8], at: u64, n: u64, mut l: StageList) fails { ProfileTrouble } {
+    let r = ProfileReader { at }
+    let curves: Vec<ProfileCurve> = []
+    for _ in 0..n {
+        let kind = r.whole(d, 4)?
+        let _ = r.whole(d, 4)?
+        curves.push(read_curve(d, kind, mut r)?)
+        r.at = (r.at + 3) / 4 * 4
+        if r.at > d.len() { fail .Refused }
+    }
+    l.add(.Curves(move curves), n, n)?
+}
+
+/// The stages from the profile's colours to light or Lab: `_cmsReadInputLUT`. `table` is the table that is wanted first.
+priv fn ProfileHead.read_stages(h: ProfileHead, d: [u8], parts: u64, table: str) -> Vec<ProfileStage> fails { ProfileTrouble } {
+    let l = StageList { out: parts }
+    let name = if h.find(table) is .Some(_) { table } else { "A2B0" }
+    if h.find(name) is .Some(_) {
+        let r = ProfileReader { at: 0 }
+        let kind = h.open(d, name, mut r)?
+        if kind == letters("mft2") {
+            read_lut(d, mut r, 2, mut l)?
+            let k = 65535.0 / 65280.0
+            if h.to_lab { l.add(.Matrix(ProfileMatrix { v: [k, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, k], is_lab_step: true }), 3, 3)? }
+        } else if kind == letters("mft1") {
+            read_lut(d, mut r, 1, mut l)?
+        } else if kind == letters("mAB ") {
+            read_new_lut(d, mut r, mut l)?
+        } else { fail .Refused }
+        if l.stages.is_empty() { fail .Unsure }
+        // a table of nothing but its input
+        if l.out != 3 { fail .Refused }
+        return l.stages
+    }
+    if parts == 4 { fail .Refused }
+    if parts == 1 {
+        let c = h.curve(d, "kTRC")?
+        if h.to_lab {
+            // the curve gives the lightness, and the hues are none
+            let none: ProfileCurve = .Formula(5, [1.0, 0.0, 0.0, 0.0, -1.0, 32896.0 / 65535.0, 0.0])
+            l.add(.Matrix(ProfileMatrix { from: 1, v: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }), 1, 3)?
+            l.add(.Curves([c, none, none]), 3, 3)?
+            return l.stages
+        }
+        l.add(.Curves([c]), 1, 1)?
+        let k = 1.0 / MOST_LIGHT
+        l.add(.Matrix(ProfileMatrix { from: 1, v: [k * WHITE_X, k, k * WHITE_Z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }), 1, 3)?
+        return l.stages
+    }
+    let m = ProfileMatrix { v: [0.0; 9] }
+    let names: [str; 3] = ["rXYZ", "gXYZ", "bXYZ"]
+    for i in 0..3 {
+        let r = ProfileReader { at: 0 }
+        let kind = h.open(d, names[i], mut r)?
+        // the second is a mistake of old profiles by Corbis
+        if kind != letters("XYZ ") && kind != 0x17A505B8 { fail .Refused }
+        for k in 0..3 { m.v[k * 3 + i] = r.fixed(d)? * (1.0 / MOST_LIGHT) }
+    }
+    l.add(.Curves([h.curve(d, "rTRC")?, h.curve(d, "gTRC")?, h.curve(d, "bTRC")?]), 3, 3)?
+    l.add(.Matrix(move m), 3, 3)?
+    if h.to_lab { l.add(.LightToLab, 3, 3)? }
+    l.stages
+}
+
+// ---- Putting them together
+
+/// Reads a profile for colours of `parts` numbers.
+fn read_color_profile(move data: Vec<u8>, parts: u64) -> ColorProfile fails { ProfileTrouble } {
+    if data.len() > MOST_PROFILE_BYTES { fail .Unsure }
+    let h = read_profile_head(data, parts)?
+    let stages = h.read_stages(data, parts, "A2B0")?
+    let black = h.black(data, parts)?
+    if h.to_lab { stages.push(.LabToLight) }
+    match black_stage(black) {
+        .Some(m) => stages.push(.Matrix(move m))
+        .None => {}
+    }
+    stages.push(.Matrix(ProfileMatrix { v: LIGHT_TO_SRGB }))
+    stages.push(.Curves([SRGB_CURVE, SRGB_CURVE, SRGB_CURVE]))
+    join_stages(mut stages)
+    for s in stages {
+        if s is .Matrix(m) {
+            for x in m.v { if !(x.abs() < 1.0e9) { fail .Unsure } }
+        }
+    }
+    let p = ColorProfile { parts, data, stages }
+    p.choose_way()?
+    p
+}
+
+/// The darkest colour as light: `cmsDetectBlackPoint`.
+priv fn ProfileHead.black(h: ProfileHead, d: [u8], parts: u64) -> [f64; 3] fails { ProfileTrouble } {
+    let has_curves = match parts {
+        1 => h.find("kTRC") is .Some(_)
+        3 => h.find("rXYZ") is .Some(_) && h.find("gXYZ") is .Some(_) && h.find("bXYZ") is .Some(_) && h.find("rTRC") is .Some(_) && h.find("gTRC") is .Some(_) && h.find("bTRC") is .Some(_)
+        _ => false
+    }
+    if h.is_v4 && !has_curves { return [0.00336, 0.0034731, 0.00287] }
+    let stages = try { h.read_stages(d, parts, if h.is_v4 { "A2B1" } else { "A2B0" })? } catch {
+        ProfileTrouble.Refused => return [0.0, 0.0, 0.0]
+        ProfileTrouble.Unsure => fail .Unsure
+    }
+    if !h.to_lab { stages.push(.LightToLab) }
+    join_stages(mut stages)
+    let dark: f32 = if parts == 4 { 1.0 } else { 0.0 }
+    let v = run_stages(stages, d, [dark, dark, dark, dark])
+    let lightness = v[0].to_f64() * 100.0
+    if lightness.is_nan() { fail .Unsure }
+    // one that is light where it should be dark is taken for a negative
+    if lightness > 95.0 || lightness < 0.0 { lightness = 0.0 } else if lightness > 50.0 { lightness = 50.0 }
+    let black = light_of_lab(lightness, v[1].to_f64() * 255.0 - 128.0, v[2].to_f64() * 255.0 - 128.0)
+    for x in black { if !(x.abs() < 1000.0) { fail .Unsure } }
+    black
+}
+
+/// Brings the darkest colour to that of sRGB, which leaves white where it is: `ComputeBlackPointCompensation`.
+/// `None` if they are the same, or almost.
+priv fn black_stage(black: [f64; 3]) -> Option<ProfileMatrix> {
+    // sRGB's own black, on the same way
+    let v = lab_of_light([0.0, 0.0, 0.0, 0.0])
+    let own = light_of_lab(std.f64.max(v[0].to_f64() * 100.0, 0.0), v[1].to_f64() * 255.0 - 128.0, v[2].to_f64() * 255.0 - 128.0)
+    if black[0] == own[0] && black[1] == own[1] && black[2] == own[2] { return .None }
+    let white: [f64; 3] = [WHITE_X, 1.0, WHITE_Z]
+    let m = ProfileMatrix { v: [0.0; 9] }
+    let plus: [f64; 3] = [0.0; 3]
+    let change: f64 = 0.0
+    for i in 0..3 {
+        let t = black[i] - white[i]
+        m.v[i * 4] = (own[i] - white[i]) / t
+        plus[i] = -white[i] * (own[i] - black[i]) / t / MOST_LIGHT
+        change += (m.v[i * 4] - 1.0).abs()
+    }
+    for x in plus { change += x.abs() }
+    if change < 0.002 { return .None }
+    m.plus = .Some(plus)
+    .Some(m)
+}
+
+/// Whether a matrix changes nothing, up to `most`.
+priv fn is_near_one(v: [f64; 9], most: f64) -> bool {
+    for i in 0..9 {
+        let one: f64 = if i % 4 == 0 { 1.0 } else { 0.0 }
+        if !((one - v[i]).abs() < most) { return false }
+    }
+    true
+}
+
+/// Drops steps to Lab and back, and joins matrices next to each other: `PreOptimize`, as far as what is read here has something for it.
+priv fn join_stages(mut stages: Vec<ProfileStage>) {
+    let i: u64 = 0
+    while i + 1 < stages.len() {
+        if stages[i] is .LightToLab && stages[i + 1] is .LabToLight {
+            drop_stage(mut stages, i + 1)
+            drop_stage(mut stages, i)
+        }
+        i += 1
+    }
+    i = 0
+    while i + 1 < stages.len() {
+        let joined: Option<[f64; 9]> = .None
+        if stages[i] is .Matrix(a) && stages[i + 1] is .Matrix(b) && !a.is_lab_step && !b.is_lab_step {
+            // Little CMS stops at the first pair that it can't join
+            if a.plus is .Some(_) || b.plus is .Some(_) || a.from != 3 { return }
+            let v: [f64; 9] = [0.0; 9]
+            for r in 0..3 {
+                for c in 0..3 { v[r * 3 + c] = b.v[r * 3] * a.v[c] + b.v[r * 3 + 1] * a.v[3 + c] + b.v[r * 3 + 2] * a.v[6 + c] }
+            }
+            joined = .Some(v)
+        }
+        let Option.Some(v) = joined else {
+            i += 1
+            continue
+        }
+        drop_stage(mut stages, i + 1)
+        stages[i] = .Matrix(ProfileMatrix { v })
+        // the 0.00001 of `CloseEnoughFloat` is a float
+        if is_near_one(v, 0.00001f32.to_f64()) { drop_stage(mut stages, i) }
+    }
+}
+
+priv fn drop_stage(mut stages: Vec<ProfileStage>, i: u64) { let _ = try stages.remove(i) }
+
+/// Little CMS has faster ways for some stages, which round otherwise: `OptimizeByJoiningCurves` and `OptimizeMatrixShaper`.
+priv fn ColorProfile.choose_way(mut p: ColorProfile) fails { ProfileTrouble } {
+    if p.parts != 3 { return }
+    let only_curves = true
+    for s in p.stages { if !(s is .Curves(_)) { only_curves = false } }
+    if !only_curves {
+        if p.stages.len() != 3 { return }
+        let fixed: [i64; 9] = [0; 9]
+        match p.stages[1] {
+            .Matrix(m) => {
+                if !(p.stages[0] is .Curves(_)) || m.plus is .Some(_) { return }
+                if is_near_one(m.v, 1.0 / 65535.0) { only_curves = true }
+                for i in 0..9 {
+                    if !(m.v[i].abs() < 131071.0) { fail .Unsure }
+                    fixed[i] = (m.v[i] * 16384.0 + 0.5).floor().to_i64()
+                }
+            }
+            _ => return
+        }
+        if !only_curves {
+            p.way = .Shaper(fixed)
+            return
+        }
+        drop_stage(mut p.stages, 1)
+    }
+    p.join_curves()?
+}
+
+/// Makes one curve of several, of 4096 numbers, and takes from it what each byte gives.
+priv fn ColorProfile.join_curves(mut p: ColorProfile) fails { ProfileTrouble } {
+    let out: Vec<u8> = Vec.filled(768, 0)
+    let is_same = true
+    for part in 0..3 {
+        // the three are often one
+        if part > 0 && p.has_same_curves(part) {
+            for i in 0..256 { out[part * 256 + i] = out[(part - 1) * 256 + i] }
+            continue
+        }
+        let table: Vec<u32> = Vec.with_capacity(4096)
+        for i in 0..4096u64 {
+            let x = (i.to_f64() / 4095.0).to_f32()
+            for s in p.stages {
+                if s is .Curves(c) { x = c[part].at(p.data, x) }
+            }
+            if x.is_nan() { fail .Unsure }
+            table.push(profile_word(x.to_f64() * 65535.0))
+            let plain = profile_word(i.to_f64() * 65535.0 / 4095.0)
+            if table[i].to_i64() - plain.to_i64() > 15 || plain.to_i64() - table[i].to_i64() > 15 { is_same = false }
+        }
+        for i in 0..256u32 {
+            let (cell, rest) = grid_cell(i * 257, 4096)
+            let v = if i == 255 { table[4095] } else { between_words(rest, table[cell], table[cell + 1]) }
+            out[part * 256 + i.to_u64()] = byte_of_word(v)
+        }
+    }
+    p.way = if is_same { .Same } else { .Joined(move out) }
+}
+
+/// Whether the curves for `part` are those for the one before.
+priv fn ColorProfile.has_same_curves(p: ColorProfile, part: u64) -> bool {
+    for s in p.stages {
+        if s is .Curves(c) && c[part] != c[part - 1] { return false }
+    }
+    true
+}
+
+// ---- Colours
+
+/// The colour in 24 bits that the numbers `v` are.
+fn ColorProfile.color(p: ColorProfile, v: [f32; 4]) -> u32 {
+    let bytes: [u32; 4] = [0; 4]
+    for i in 0..p.parts {
+        if v[i].is_nan() { return UNKNOWN_COLOR }
+        // not rounded, but cut off
+        bytes[i] = std.f32.min(std.f32.max(v[i] * 255.0, 0.0), 255.0).to_u32()
+    }
+    p.color_of_bytes(bytes)
+}
+
+fn ColorProfile.color_of_bytes(p: ColorProfile, v: [u32; 4]) -> u32 {
+    match p.way {
+        .Same => v[0] << 16 | v[1] << 8 | v[2]
+        .Joined(t) => t[v[0].to_u64()].to_u32() << 16 | t[256 + v[1].to_u64()].to_u32() << 8 | t[512 + v[2].to_u64()].to_u32()
+        .Shaper(m) => p.shaped(m, v)
+        .Stages => {
+            let x: [f32; 4] = [0.0; 4]
+            for i in 0..4 { x[i] = (v[i] * 257).to_f32() / 65535.0 }
+            let r = run_stages(p.stages, p.data, x)
+            let color: u32 = 0
+            for i in 0..3 {
+                if r[i].is_nan() { return UNKNOWN_COLOR }
+                color = color << 8 | byte_of_word(profile_word(r[i].to_f64() * 65535.0)).to_u32()
+            }
+            color
+        }
+    }
+}
+
+/// `MatShaperEval16`: numbers with 14 bits after the point.
+priv fn ColorProfile.shaped(p: ColorProfile, m: [i64; 9], v: [u32; 4]) -> u32 {
+    let ProfileStage.Curves(first) = p.stages[0] else { return UNKNOWN_COLOR }
+    let ProfileStage.Curves(last) = p.stages[2] else { return UNKNOWN_COLOR }
+    let x: [i64; 3] = [0; 3]
+    for i in 0..3 {
+        let y = first[i].at(p.data, (v[i].to_f64() / 255.0).to_f32()).to_f64()
+        if !(y > -131071.0) { return UNKNOWN_COLOR }
+        x[i] = if y < 131072.0 { (y * 16384.0 + 0.5).floor().to_i64() } else { 0x7FFFFFFF }
+        x[i] = std.num.clamp(x[i], -0x10000000, 0x0FFFFFFF)
+    }
+    let color: u32 = 0
+    for i in 0..3 {
+        let sum = (m[i * 3] * x[0] + m[i * 3 + 1] * x[1] + m[i * 3 + 2] * x[2] + 0x2000) >> 14
+        let y = last[i].at(p.data, (std.num.clamp(sum, 0, 16384).to_f64() / 16384.0).to_f32()).to_f64()
+        if y.is_nan() { return UNKNOWN_COLOR }
+        color = color << 8 | byte_of_word(profile_word(std.f64.min(std.f64.max(y, 0.0), 1.0) * 65535.0)).to_u32()
+    }
+    color
+}
+
+/// A number as 16 bits: `_cmsQuickSaturateWord`.
+priv fn profile_word(x: f64) -> u32 {
+    let y = x + 0.5
+    if !(y > 0.0) { 0 } else if y >= 65535.0 { 65535 } else { y.to_u32() }
+}
+
+priv fn byte_of_word(v: u32) -> u8 { ((v * 65281 + 8388608) >> 24).to_u8() }
+
+/// Between which of `n` points a number of 16 bits is, and how far behind the first of them.
+priv fn grid_cell(v: u32, n: u64) -> (u64, i32) {
+    let x = v.to_u64() * (n - 1)
+    let x = x + (x + 0x7FFF) / 0xFFFF
+    (x >> 16, (x & 0xFFFF).to_i32())
+}
+
+/// `LinearInterp`.
+priv fn between_words(rest: i32, from: u32, to: u32) -> u32 {
+    let x = to.wrapping_sub(from).wrapping_mul(rest.to_u32()).wrapping_add(0x8000)
+    (x >> 16).wrapping_add(from) & 0xFFFF
+}
+
+/// The number `i` of a table, as 16 bits.
+priv fn table_word(d: [u8], at: u64, width: u64, i: u64) -> u32 {
+    if width == 1 { d[at + i].to_u32() * 257 } else { d[at + i * 2].to_u32() << 8 | d[at + i * 2 + 1].to_u32() }
+}
+
+/// Where the curves of Little CMS end.
+priv const FARTHEST: f32 = 1.0e22
+
+/// `cmsEvalToneCurveFloat`, but for what isn't a number, such as infinity times 0 in a matrix. That stays one through all
+/// stages, so that the profile or the colour is refused: what Little CMS makes of it is up to the processor.
+priv fn ProfileCurve.at(c: ProfileCurve, d: [u8], x: f32) -> f32 {
+    if x.is_nan() { return x }
+    match c {
+        .Table(n, at, width) => {
+            let v = profile_word(x.to_f64() * 65535.0)
+            let (cell, rest) = grid_cell(v, n)
+            let y = if v == 0xFFFF { table_word(d, at, width, n - 1) } else {
+                between_words(rest, table_word(d, at, width, cell), table_word(d, at, width, cell + 1))
+            }
+            (y.to_f64() / 65535.0).to_f32()
+        }
+        .Formula(kind, v) => {
+            if !(x > -FARTHEST && x <= FARTHEST) { return -FARTHEST }
+            let y = curve_formula(kind, v, x.to_f64())
+            if y == std.f64.INFINITY { FARTHEST } else if y == -std.f64.INFINITY { -FARTHEST } else { y.to_f32() }
+        }
+    }
+}
+
+/// Numbers nearer to 0 count as 0 where something is divided by them.
+priv const NEARLY_ZERO: f64 = 0.0001
+
+/// `DefaultEvalParametricFn`, for the kinds that a profile may have and for sRGB's backwards.
+priv fn curve_formula(kind: i32, v: [f64; 7], x: f64) -> f64 {
+    let e = v[1] * x + v[2]
+    match kind {
+        1 => if x >= 0.0 { std.f64.pow(x, v[0]) } else if (v[0] - 1.0).abs() < NEARLY_ZERO { x } else { 0.0 }
+        2 => if v[1].abs() >= NEARLY_ZERO && x >= -v[2] / v[1] && e > 0.0 { std.f64.pow(e, v[0]) } else { 0.0 }
+        3 => {
+            if v[1].abs() < NEARLY_ZERO { return 0.0 }
+            if !(x >= std.f64.max(-v[2] / v[1], 0.0)) { return v[3] }
+            if e > 0.0 { std.f64.pow(e, v[0]) + v[3] } else { 0.0 }
+        }
+        4 => if !(x >= v[4]) { x * v[3] } else if e > 0.0 { std.f64.pow(e, v[0]) } else { 0.0 }
+        5 => if !(x >= v[4]) { x * v[3] + v[6] } else if e > 0.0 { std.f64.pow(e, v[0]) + v[5] } else { v[5] }
+        _ => {
+            let from = std.f64.pow(v[1] * v[4] + v[2], v[0])
+            if x >= from { (std.f64.pow(x, 1.0 / v[0]) - v[2]) / v[1] } else { x / v[3] }
+        }
+    }
+}
+
+/// Goes through the stages one after the other: `_LUTeval16` and `_LUTevalFloat`.
+priv fn run_stages(stages: [ProfileStage], d: [u8], v: [f32; 4]) -> [f32; 4] {
+    let x = v
+    for s in stages {
+        match s {
+            .Curves(c) => { for i in 0..c.len() { x[i] = c[i].at(d, x[i]) } }
+            .Matrix(m) => {
+                let old = x
+                for r in 0..3 {
+                    let sum: f64 = 0.0
+                    for i in 0..m.from { sum += old[i].to_f64() * m.v[r * m.from + i] }
+                    if m.plus is .Some(plus) { sum += plus[r] }
+                    x[r] = sum.to_f32()
+                }
+            }
+            .Grid(g) => x = g.color(d, x)
+            .LabToLight => {
+                let light = light_of_lab(x[0].to_f64() * 100.0, x[1].to_f64() * 255.0 - 128.0, x[2].to_f64() * 255.0 - 128.0)
+                for i in 0..3 { x[i] = (light[i] / MOST_LIGHT).to_f32() }
+            }
+            .LightToLab => x = lab_of_light(x)
+        }
+    }
+    x
+}
+
+/// `cmsLab2XYZ`.
+priv fn light_of_lab(lightness: f64, a: f64, b: f64) -> [f64; 3] {
+    let y = (lightness + 16.0) / 116.0
+    [cubed(y + 0.002 * a) * WHITE_X, cubed(y), cubed(y - 0.005 * b) * WHITE_Z]
+}
+
+priv fn cubed(t: f64) -> f64 { if t <= 24.0 / 116.0 { 108.0 / 841.0 * (t - 16.0 / 116.0) } else { t * t * t } }
+
+/// `EvaluateXYZ2Lab`.
+priv fn lab_of_light(v: [f32; 4]) -> [f32; 4] {
+    let x = cube_root(v[0].to_f64() * MOST_LIGHT / WHITE_X)
+    let y = cube_root(v[1].to_f64() * MOST_LIGHT)
+    let z = cube_root(v[2].to_f64() * MOST_LIGHT / WHITE_Z)
+    [((116.0 * y - 16.0) / 100.0).to_f32(), ((500.0 * (x - y) + 128.0) / 255.0).to_f32(), ((200.0 * (y - z) + 128.0) / 255.0).to_f32(), 0.0]
+}
+
+priv fn cube_root(t: f64) -> f64 {
+    let limit: f64 = 24.0 / 116.0 * (24.0 / 116.0) * (24.0 / 116.0)
+    if t <= limit { 841.0 / 108.0 * t + 16.0 / 116.0 } else { std.f64.pow(t, 1.0 / 3.0) }
+}
+
+// ---- Grids
+
+/// `EvaluateCLUTfloatIn16`: between the points around, in 16 bits. As in `ProfileCurve.at`, one that isn't a number stays so.
+priv fn ProfileGrid.color(g: ProfileGrid, d: [u8], v: [f32; 4]) -> [f32; 4] {
+    for i in 0..g.from { if v[i].is_nan() { return [v[i]; 4] } }
+    let rest: [i32; 4] = [0; 4]
+    // how far apart the points are along each number, in numbers; 0 at the end
+    let step: [u64; 4] = [0; 4]
+    let far: u64 = 3
+    let at: u64 = 0
+    for k in 0..g.from {
+        let i = g.from - 1 - k
+        let word = profile_word(v[i].to_f64() * 65535.0)
+        let (cell, behind) = grid_cell(word, g.points[i])
+        rest[i] = behind
+        at += cell * far
+        step[i] = if word == 0xFFFF { 0 } else { far }
+        far *= g.points[i]
+    }
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..3 {
+        let word = match g.from {
+            1 => between_words(rest[0], g.word(d, at + i), g.word(d, at + step[0] + i))
+            3 => g.between_points(d, at + i, [rest[0], rest[1], rest[2]], [step[0], step[1], step[2]])
+            _ => {
+                let near = g.between_points(d, at + i, [rest[1], rest[2], rest[3]], [step[1], step[2], step[3]])
+                let next = g.between_points(d, at + step[0] + i, [rest[1], rest[2], rest[3]], [step[1], step[2], step[3]])
+                between_words(rest[0], near, next)
+            }
+        }
+        out[i] = word.to_f32() / 65535.0
+    }
+    out
+}
+
+priv fn ProfileGrid.word(g: ProfileGrid, d: [u8], i: u64) -> u32 { table_word(d, g.at, g.width, i) }
+
+/// `TetrahedralInterp16`: from the point `at` along the number that is farthest behind its point, then the next, then the last.
+priv fn ProfileGrid.between_points(g: ProfileGrid, d: [u8], at: u64, rest: [i32; 3], step: [u64; 3]) -> u32 {
+    let order: [u64; 3] = if rest[0] >= rest[1] {
+        if rest[1] >= rest[2] { [0, 1, 2] } else if rest[2] >= rest[0] { [2, 0, 1] } else { [0, 2, 1] }
+    } else {
+        if rest[0] >= rest[2] { [1, 0, 2] } else if rest[1] >= rest[2] { [1, 2, 0] } else { [2, 1, 0] }
+    }
+    let first = g.word(d, at)
+    let before = first.to_i32()
+    let place = at
+    let sum: i32 = 0x8001
+    for k in order {
+        place += step[k]
+        let next = g.word(d, place).to_i32()
+        sum = sum.wrapping_add((next - before).wrapping_mul(rest[k]))
+        before = next
+    }
+    ((first.to_i64() + (sum.wrapping_add(sum >> 16) >> 16).to_i64()) & 0xFFFF).to_u32()
+}

@@ -48,7 +48,7 @@ priv fn own_pages(data: Vec<u8>) -> str {
 }
 
 priv fn own_pages_of(data: Vec<u8>) -> str fails { Refusal } {
-    let f = PdfFile.open(data.clone())?
+    let f = PdfFile.open(data, .None)?
     let out = ""
     for p in f.pages()? {
         let b = f.view_box(p)?
@@ -129,6 +129,17 @@ test "as in PDFium, an entry of a table that frees an object is passed over" {
 priv fn RawFile.packed_page(mut r: RawFile, holder: u64, number: u64, width: u64) {
     let body = "$number 0 <</Type/Page/Parent 2 0 R/MediaBox[0 0 $width 100]>>"
     r.object(holder, "<</Type/ObjStm/N 1/First ${"$number 0 ".len()}/Length ${body.len()}>>\nstream\n$body\nendstream")
+}
+
+test "a stream inside an object stream, where none may be, is left to PDFium, which reads it" {
+    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 100]>>"
+    for (behind, is_refused) in [("", false), ("\nstreams", false), (" % a remark\nstream\nq Q\nendstream", true), ("stream", true)] {
+        let r = started_file()
+        let body = "3 0 $page$behind"
+        r.object(5, "<</Type/ObjStm/N 1/First 4/Length ${body.len()}>>\nstream\n$body\nendstream")
+        let at = r.table_stream(6, [(1, 1, r.at(1), 0), (2, 1, r.at(2), 0), (3, 2, 5, 0), (5, 1, r.at(5), 0)], "/Size 7/Root 1 0 R")
+        assert own_pages(r.done(at)) == (if is_refused { "Refusal.Damaged" } else { "300.0x100.0" })
+    }
 }
 
 /// Adds a table that is a stream, as object `number`. Each row: the object's number, 1 or 2, and two values. Its place.
@@ -255,7 +266,8 @@ test "what is unpacked over and over is counted, also where it is refused" {
     let hex = std.enc.hex_str(spaces)
     r.object(9, "<</Filter[/AHx/Fl]/Length ${hex.len() + 1}>>\nstream\n$hex>\nendstream")
     let at = r.table(numbers, "/Size 110/Root 1 0 R")
-    let f = PdfFile.open(r.done(at))?
+    let data = r.done(at)
+    let f = PdfFile.open(data, .None)?
     let (unpacked, refused) = (0u64, 0u64)
     for p in f.pages()? {
         if (try f.page_commands(p)) is .Ok(_) { unpacked += 1 } else { refused += 1 }
@@ -362,7 +374,8 @@ test "a file that is cut off anywhere, or has a changed byte, doesn't stop the p
 }
 
 test "what is null is there, and what leads nowhere isn't" {
-    let f = PdfFile.open(small_file(["<</A null/B 99 0 R/C 3 0 R/D 4 0 R/N 5>>", "null", "/x"]))?
+    let data = small_file(["<</A null/B 99 0 R/C 3 0 R/D 4 0 R/N 5>>", "null", "/x"])
+    let f = PdfFile.open(data, .None)?
     let v = f.object(2)?
     assert f.direct_for(v, b"A")? is .Some(.Null) && f.direct_for(v, b"B")? is .None && f.direct_for(v, b"X")? is .None
     assert f.direct_for(v, b"D")? is .Some(.Name(_)) && (try f.direct_for(v, b"C")) is .Err(.Damaged)
@@ -372,7 +385,8 @@ test "what is null is there, and what leads nowhere isn't" {
 
 test "a filter that is no name leaves the bytes as they are" {
     let packed: fn(str) -> str = { more => "<</Length 3$more>>\nstream\nabc\nendstream" }
-    let f = PdfFile.open(small_file([packed(""), packed("/Filter null"), packed("/Filter 99 0 R"), packed("/Filter[/A85(x)]"), packed("/Filter 5")]))?
+    let data = small_file([packed(""), packed("/Filter null"), packed("/Filter 99 0 R"), packed("/Filter[/A85(x)]"), packed("/Filter 5")])
+    let f = PdfFile.open(data, .None)?
     for (n, want) in [(2u32, "abc"), (3, "abc"), (4, "abc"), (5, "Refusal.Filter"), (6, "abc")] {
         let v = f.object(n)?
         let got = match try f.unpack(v) {
@@ -386,10 +400,11 @@ test "a filter that is no name leaves the bytes as they are" {
 test "a stream whose rows would be too long is refused, also where nothing is taken from them" {
     let packed = std.enc.hex_str(std.compress.deflate.deflate_zlib(b"0 0 m"))
     for c in [("/Colors 32/Columns 2", true), ("/Columns 268435455", true), ("/Columns 268435456", false), ("/Columns 2000000000/Colors 2000000000", false)] {
-        let f = PdfFile.open(pdf_of([
+        let data = pdf_of([
             "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R>>"
             "<</Filter[/AHx/Fl]/DecodeParms[null<<${c.0}>>]/Length ${packed.len() + 1}>>\nstream\n$packed>\nendstream"
-        ]))?
+        ])
+        let f = PdfFile.open(data, .None)?
         let page = f.pages()?[0]
         match try f.page_commands(page) {
             .Ok(_) => { assert c.1 }

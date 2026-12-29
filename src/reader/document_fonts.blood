@@ -18,6 +18,8 @@ pub struct DocumentFonts {
     refused: Map<u32, Refusal> = Map.new()
     /// How much work the sizes of glyphs were, for all fonts.
     priv glyph_work: u64 = 0
+    /// A font was refused because of the work for those before it.
+    is_spent: bool = false
 }
 
 /// What a font counts for among the bytes that a file may unpack, for the memory that it takes.
@@ -53,15 +55,24 @@ pub struct FontFacts {
 
 fn DocumentFonts.new() -> DocumentFonts { DocumentFonts {} }
 
+priv fn DocumentFonts.check_work(mut d: DocumentFonts) fails { Refusal } {
+    if d.glyph_work <= MOST_GLYPH_WORK { return }
+    d.is_spent = true
+    fail .TooLarge
+}
+
+/// Whether the sizes of glyphs were so much work that the next page might run out of what they may be.
+fn DocumentFonts.is_half_spent(d: DocumentFonts) -> bool { d.glyph_work > MOST_GLYPH_WORK / 2 }
+
 /// Opens the font that `v` is, a reference or a dictionary, unless it has been. Its place in `fonts`.
-fn DocumentFonts.open(mut d: DocumentFonts, mut f: PdfFile, v: PdfValue) -> u32 fails { Refusal } {
+fn DocumentFonts.open(mut d: DocumentFonts, mut f: PdfFile, v: PdfValue) -> u32 needs { std.sys.Fs } fails { Refusal } {
     let dict = f.resolve(v)?
     // PDFium takes Helvetica then
     let .Dict(place) = dict else { fail .FontKind }
     if d.opened.lookup(place.from) is .Some(k) { return k }
     if d.refused.lookup(place.from) is .Some(e) { fail e }
     let k = d.fonts.len().to_u32()
-    if d.glyph_work > MOST_GLYPH_WORK { fail .TooLarge }
+    d.check_work()?
     try { d.load(mut f, dict)? } catch {
         e => {
             d.refused.insert(place.from, e)
@@ -75,7 +86,7 @@ fn DocumentFonts.open(mut d: DocumentFonts, mut f: PdfFile, v: PdfValue) -> u32 
 }
 
 /// `CPDF_Font::Create`.
-priv fn DocumentFonts.load(mut d: DocumentFonts, mut f: PdfFile, dict: PdfValue) fails { Refusal } {
+priv fn DocumentFonts.load(mut d: DocumentFonts, mut f: PdfFile, dict: PdfValue) needs { std.sys.Fs } fails { Refusal } {
     f.count_font_reading(FONT_WORK)?
     let kind = f.get(dict, b"Subtype")?
     if !kind.is_name() { fail .FontKind }
@@ -113,7 +124,7 @@ priv fn DocumentFonts.load(mut d: DocumentFonts, mut f: PdfFile, dict: PdfValue)
 fn DocumentFonts.see(mut d: DocumentFonts, font: u32, code: u32) fails { Refusal } {
     let i = font.to_u64()
     if d.fonts[i].facts(code).is_known { return }
-    if d.glyph_work > MOST_GLYPH_WORK { fail .TooLarge }
+    d.check_work()?
     let before = d.fonts[i].glyph_work
     match d.sources[i] {
         .Simple(k) => d.simple[k.to_u64()].see(mut d.fonts[i], code)?
@@ -123,18 +134,43 @@ fn DocumentFonts.see(mut d: DocumentFonts, font: u32, code: u32) fails { Refusal
     d.glyph_work += d.fonts[i].glyph_work - before
 }
 
+/// The width of a code, which the page needn't show in this font: FPDFFont_GetGlyphWidthFromCharCode at size 1000. The
+/// rest is looked up only if the width depends on it, and needn't be sure.
+fn DocumentFonts.width_of(mut d: DocumentFonts, font: u32, code: u32) -> i32 fails { Refusal } {
+    let i = font.to_u64()
+    let known = d.fonts[i].facts(code)
+    if known.is_known { return known.width }
+    let given: Option<i32> = match d.sources[i] {
+        .Simple(k) => d.simple[k.to_u64()].given_width(code)
+        .TwoByte(k) => d.two_byte[k.to_u64()].given_width(code)
+        .Type3(_) => .None
+    }
+    if given is .Some(width) { return width }
+    if d.sources[i] is .Simple(k) {
+        d.check_work()?
+        let before = d.fonts[i].glyph_work
+        let width = d.simple[k.to_u64()].width_of(mut d.fonts[i], code)?
+        d.glyph_work += d.fonts[i].glyph_work - before
+        return width
+    }
+    d.see(font, code)?
+    d.fonts[i].facts(code).width
+}
+
 /// The name of the glyph that `code` shows: FPDFFont_GetCharGlyphName.
-fn DocumentFonts.glyph_name(d: DocumentFonts, font: u32, code: u32) -> Option<str> {
+fn DocumentFonts.glyph_name(d: DocumentFonts, font: u32, code: u32) -> Option<str> fails { Refusal } {
     match d.sources[font.to_u64()] {
-        .Simple(k) => d.simple[k.to_u64()].name_of_code(code)
+        .Simple(k) => d.simple[k.to_u64()].name_of_code(code)?
         .Type3(k) => d.drawn[k.to_u64()].name_of_code(code)
         .TwoByte(k) => d.two_byte[k.to_u64()].glyph_name_of(code)
     }
 }
 
 /// The character that the font program's own table gives the glyph of `code`.
-fn DocumentFonts.glyph_char(mut d: DocumentFonts, font: u32, code: u32) -> Option<u32> {
-    let glyph = d.shown_glyph(font, code)?
+fn DocumentFonts.glyph_char(mut d: DocumentFonts, font: u32, code: u32) -> Option<u32> fails { Refusal } {
+    let glyph = d.shown_glyph(font, code, false)
+    let other = if d.is_like_mac(font) { d.shown_glyph(font, code, true) } else { glyph }
+    if glyph.is_none() && other.is_none() { return .None }
     if !d.glyph_chars.contains(font) {
         let chars: Option<Map<u32, u32>> = match d.sources[font.to_u64()] {
             .Simple(k) => d.simple[k.to_u64()].characters_of_glyphs()
@@ -145,21 +181,31 @@ fn DocumentFonts.glyph_char(mut d: DocumentFonts, font: u32, code: u32) -> Optio
     }
     let .Some(found) = d.glyph_chars.get_view(font) else { return .None }
     let .Some(chars) = found else { return .None }
-    chars.lookup(glyph)
+    let letter: Option<u32> = if glyph is .Some(g) { chars.lookup(g) } else { .None }
+    let other_letter: Option<u32> = if other is .Some(g) { chars.lookup(g) } else { .None }
+    if letter != other_letter { fail .FontKind }
+    letter
 }
 
-/// The number of the glyph that `code` shows.
-priv fn DocumentFonts.shown_glyph(d: DocumentFonts, font: u32, code: u32) -> Option<u32> {
+/// Whether PDFium for the Mac may take other glyphs for the font's codes.
+priv fn DocumentFonts.is_like_mac(d: DocumentFonts, font: u32) -> bool {
+    if d.sources[font.to_u64()] is .Simple(k) { d.simple[k.to_u64()].like_mac } else { false }
+}
+
+/// The number of the glyph that `code` shows, or with `by_mac` how PDFium for the Mac may have it.
+priv fn DocumentFonts.shown_glyph(d: DocumentFonts, font: u32, code: u32, by_mac: bool) -> Option<u32> {
     match d.sources[font.to_u64()] {
-        .Simple(k) => d.simple[k.to_u64()].glyph_number(code)
+        .Simple(k) => d.simple[k.to_u64()].glyph_number(code, by_mac)
         .TwoByte(k) => d.two_byte[k.to_u64()].glyph_of_code(code)
         .Type3(_) => .None
     }
 }
 
 /// FPDFFont_GetCharGlyphIndex.
-fn DocumentFonts.glyph_number(d: DocumentFonts, font: u32, code: u32) -> i32 {
-    if d.shown_glyph(font, code) is .Some(g) { g.to_i32() } else { -1 }
+fn DocumentFonts.glyph_number(d: DocumentFonts, font: u32, code: u32) -> i32 fails { Refusal } {
+    let glyph = d.shown_glyph(font, code, false)
+    if d.is_like_mac(font) && d.shown_glyph(font, code, true) != glyph { fail .FontKind }
+    if glyph is .Some(g) { g.to_i32() } else { -1 }
 }
 
 /// The checksum of a TrueType or OpenType program, to compare it with PDFium's.

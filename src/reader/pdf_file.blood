@@ -38,7 +38,13 @@ priv struct ObjectStream {
     bytes: Vec<u8>
     /// The number and the place of each object in it.
     objects: Vec<(u32, u64)>
+    /// How many objects inside each other were read for it.
+    height: u64
 }
+
+/// Of an object that has been read, its number, and how many objects inside each other that took.
+@derive(Copy)
+priv struct ReadNote { number: u32, height: u32 }
 
 /// A page, with what it takes over from the groups it is in.
 @derive(Copy)
@@ -52,17 +58,24 @@ pub struct FilePage {
     rotate: PdfValue = .Null
 }
 
-/// An open file.
+/// An open file, with what has been read of it. Several can read the same bytes: `OpenedFile.worker`.
 pub struct PdfFile {
-    data: Vec<u8>
+    /// From the header on.
+    data: [u8]
     store: ValueStore = ValueStore {}
     streams: Vec<FileStream> = []
-    priv places: Vec<EntryPlace> = []
+    /// Where the objects are. `None` while the file is being opened, which fills `new_places`.
+    priv places: Option<[EntryPlace]> = .None
+    priv new_places: Vec<EntryPlace> = []
     /// For each object, 1 more than its place in `objects`; 0 if it hasn't been read.
     priv read: Vec<u32> = []
     priv objects: Vec<PdfValue> = []
+    /// For each of `objects`.
+    priv notes: Vec<ReadNote> = []
+    /// Those that opening the file unpacked, and those since.
+    priv first_streams: Option<[ObjectStream]> = .None
     priv object_streams: Vec<ObjectStream> = []
-    /// For each object stream that has been unpacked, by its number, its place there.
+    /// For each object stream that has been unpacked, by its number, its place in both, one behind the other.
     priv opened: Map<u32, u64> = Map.new()
     /// The trailer of the newest table.
     trailer: ValueRange = ValueRange {}
@@ -76,8 +89,21 @@ pub struct PdfFile {
     priv has_junk: bool
     /// How many bytes may still be read.
     priv read_left: u64
+    /// How many bytes may still be unpacked.
+    priv unpack_left: u64
+    /// Something was refused because of what had been read before it: what may be read, unpacked or kept was used up.
+    is_spent: bool = false
+    /// All but what opening the file read was forgotten right before this page, so what is used up is the page's own.
+    is_fresh: bool = false
+    /// What there was when the file had been opened.
+    priv start: FileStart = FileStart {}
+    /// The streams that didn't fit into what was left, by the numbers of their objects, with how much that was. They won't fit
+    /// into less either, so this stays when all else is forgotten.
+    priv misfits: Map<u32, u64> = Map.new()
     /// The forms that pages drew.
     kept: KeptForms = KeptForms {}
+    /// The colour profiles that pages used.
+    profiles: KeptProfiles = KeptProfiles {}
     /// For the fonts whose programs the file lacks.
     installed: InstalledFonts = InstalledFonts {}
     /// For an encrypted file, once its tables have been read.
@@ -89,11 +115,115 @@ pub struct PdfFile {
     /// How many pages there are, once they have been read.
     page_count: u64 = 0
     priv scratch: std.compress.deflate.InflateScratch
-    /// How many bytes may still be unpacked.
-    priv unpack_left: u64
     /// How many objects are being read inside each other.
     priv depth: u64 = 0
+    /// How many were, at most, for the object that is being read.
+    priv height: u64 = 0
 }
+
+/// How much had been read when the file had been opened.
+@derive(Copy)
+priv struct FileStart { bytes: u64 = 0, values: u64 = 0, streams: u64 = 0, objects: u64 = 0, object_streams: u64 = 0, pages: u64 = 1 }
+
+/// What opening a file found, to begin reading its pages with. It doesn't change any more.
+pub struct OpenedFile {
+    /// Where the header is.
+    priv from: u64
+    priv store: ValueStore
+    priv streams: Vec<FileStream>
+    priv places: Vec<EntryPlace>
+    priv read: Vec<u32>
+    priv objects: Vec<PdfValue>
+    priv notes: Vec<ReadNote>
+    priv object_streams: Vec<ObjectStream>
+    priv opened: Map<u32, u64>
+    priv trailer: ValueRange
+    priv trailers: Vec<ValueRange>
+    priv decryption: Option<Decryption>
+    priv plain_object: u32
+    priv page_count: u64
+}
+
+/// Ends the opening of the file that `data` is, which has `page_count` pages.
+fn PdfFile.opened_file(move f: PdfFile, data: [u8], page_count: u64) -> OpenedFile {
+    OpenedFile {
+        from: data.len() - f.data.len()
+        store: std.mem.take(mut f.store)
+        streams: std.mem.take(mut f.streams)
+        places: std.mem.take(mut f.new_places)
+        read: std.mem.take(mut f.read)
+        objects: std.mem.take(mut f.objects)
+        notes: std.mem.take(mut f.notes)
+        object_streams: std.mem.take(mut f.object_streams)
+        opened: std.mem.take(mut f.opened)
+        trailer: f.trailer
+        trailers: std.mem.take(mut f.trailers)
+        decryption: std.mem.take(mut f.decryption)
+        plain_object: f.plain_object
+        page_count
+    }
+}
+
+/// Starts to read the file, which `data` is. What this reads is its own, so several can at once.
+fn OpenedFile.worker(o: OpenedFile, data: [u8]) -> PdfFile from { o, data } {
+    let own = data[o.from..]
+    PdfFile {
+        data: own
+        store: o.store.clone()
+        streams: o.streams.clone()
+        places: .Some(o.places)
+        read: o.read.clone()
+        objects: o.objects.clone()
+        notes: o.notes.clone()
+        first_streams: .Some(o.object_streams)
+        opened: o.opened.clone()
+        trailer: o.trailer
+        trailers: o.trailers.clone()
+        decryption: o.decryption.clone()
+        plain_object: o.plain_object
+        page_count: o.page_count
+        has_junk: o.from > 0
+        read_left: most_read(own)
+        unpack_left: most_unpacked(own)
+        start: FileStart {
+            bytes: o.store.bytes.len(), values: o.store.values.len(), streams: o.streams.len(), objects: o.objects.len()
+            object_streams: o.object_streams.len(), pages: o.page_count
+        }
+        scratch: std.compress.deflate.InflateScratch.new()
+    }
+}
+
+/// Forgets all that was read since the file was opened, but for which fonts are installed, and starts to count anew what
+/// a page may use.
+fn PdfFile.start_anew(mut f: PdfFile) {
+    let s = f.start
+    f.store.cut(s.bytes, s.values)
+    f.streams.truncate(s.streams)
+    for i in s.objects..f.notes.len() { f.read[f.notes[i].number.to_u64()] = 0 }
+    f.notes.truncate(s.objects)
+    f.objects.truncate(s.objects)
+    for i in 0..f.object_streams.len() { let _ = f.opened.remove(f.object_streams[i].number) }
+    f.object_streams.clear()
+    f.kept = KeptForms {}
+    // they are known by the place of their stream, which another gets now
+    f.profiles = KeptProfiles {}
+    f.installed.start_anew()
+    f.read_left = f.most_read_for_page()
+    f.unpack_left = f.most_unpacked_for_page()
+    f.is_spent = false
+    f.is_fresh = true
+}
+
+/// Whether something was refused because of what had been read before it.
+fn PdfFile.ran_out(f: PdfFile) -> bool { f.is_spent || f.store.is_full || f.installed.is_spent }
+
+/// Whether so much was read that the next page might run out of what may be.
+fn PdfFile.is_half_spent(f: PdfFile) -> bool {
+    f.ran_out() || f.installed.is_half_spent() || f.profiles.is_half_full() || f.read_left < f.most_read_for_page() / 2 || f.unpack_left < f.most_unpacked_for_page() / 2 || f.store.is_half_full(f.start.bytes, f.start.values)
+}
+
+/// How many objects the file may have.
+fn PdfFile.object_count(f: PdfFile) -> u64 { f.read.len() }
 
 /// Larger files are left to PDFium, which doesn't read them whole.
 const LARGEST_OWN_FILE: u64 = 1 << 30
@@ -104,25 +234,45 @@ priv const DEEPEST_OBJECT: u64 = 16
 priv const DEEPEST_PAGE_GROUP: u64 = 64
 /// The most that one stream may hold.
 priv const MOST_STREAM_BYTES: u64 = 1 << 28
-/// The most that all may, for a small file; one that is packed well has 100 times its size.
+/// How much may be unpacked to open a small file.
 priv const MOST_FILE_UNPACKED: u64 = 1 << 29
 
 /// How many bytes may be read, those that are read several times counted each time, for a small file.
 priv const MOST_READ: u64 = 1 << 29
 
-/// Opens the file that `data` is, and reads its table of contents.
-fn PdfFile.open(move data: Vec<u8>) -> PdfFile fails { Refusal } { PdfFile.open_with(move data, .None)? }
+/// One that is packed well has 100 times its size.
+priv fn most_unpacked(data: [u8]) -> u64 { MOST_FILE_UNPACKED + data.len() * 100 }
 
-/// The same for a file that may need a password.
-fn PdfFile.open_with(move data: Vec<u8>, password: Option<str>) -> PdfFile fails { Refusal } {
+priv fn most_read(data: [u8]) -> u64 { MOST_READ + data.len() * 20 }
+
+/// What each page may use besides its share, however many there are.
+priv const LEAST_FOR_PAGE: u64 = 1 << 24
+
+/// How much may be unpacked for a page. A small file with many pages that each take much would take forever otherwise. What an
+/// earlier page left for this one counts as if it had been unpacked again (`OwnWorker`).
+priv fn PdfFile.most_unpacked_for_page(f: PdfFile) -> u64 {
+    LEAST_FOR_PAGE + MOST_FILE_UNPACKED / std.num.max(f.start.pages, 1) + f.data.len() * 100
+}
+
+priv fn PdfFile.most_read_for_page(f: PdfFile) -> u64 {
+    LEAST_FOR_PAGE + MOST_READ / std.num.max(f.start.pages, 1) + f.data.len() * 20
+}
+
+priv fn unread_file(data: [u8], start: u64) -> PdfFile from { data } {
+    let own = data[start..]
+    PdfFile {
+        data: own, has_junk: start > 0, scratch: std.compress.deflate.InflateScratch.new()
+        unpack_left: most_unpacked(own), read_left: most_read(own)
+    }
+}
+
+/// Opens the file that `data` is, and reads its table of contents. It may need a password.
+fn PdfFile.open(data: [u8], password: Option<str>) -> PdfFile from { data } fails { Refusal } {
     if data.len() > LARGEST_OWN_FILE { fail .TooLarge }
     if data.len() < 32 { fail .Damaged }
     let start = find_header(data)?
     // places count from the header, whatever stands in front of it
-    let own = if start == 0 { move data } else { data.view_of()[start..].to_vec() }
-    let most = MOST_FILE_UNPACKED + own.len() * 100
-    let own_len = own.len()
-    let f = PdfFile { data: move own, has_junk: start > 0, scratch: std.compress.deflate.InflateScratch.new(), unpack_left: most, read_left: MOST_READ + own_len * 20 }
+    let f = unread_file(data, start)
     let at = find_table_place(f.data)?
     f.read_tables(at)?
     f.start_decryption(std.bytes.of_str(password ?? ""))?
@@ -146,7 +296,10 @@ fn PdfFile.check_other_trailers(f: PdfFile, newest: PdfValue) fails { Refusal } 
 
 /// Counts `n` bytes, or as much other work, as read. What a few bytes of the file make be read over and over could take forever.
 fn PdfFile.count_read(mut f: PdfFile, n: u64) fails { Refusal } {
-    if n > f.read_left { fail .TooLarge }
+    if n > f.read_left {
+        f.is_spent = true
+        fail .TooLarge
+    }
     f.read_left -= n
 }
 
@@ -284,8 +437,8 @@ priv fn PdfFile.read_trailer(mut f: PdfFile, from: u64) -> ValueRange fails { Re
 /// Makes room for the objects up to number `last`.
 priv fn PdfFile.make_places(mut f: PdfFile, last: u64) fails { Refusal } {
     if last >= HIGHEST_OBJECT { fail .TooLarge }
-    while f.places.len() <= last {
-        f.places.push(EntryPlace {})
+    while f.new_places.len() <= last {
+        f.new_places.push(EntryPlace {})
         f.read.push(0)
     }
     f.known = std.num.max(f.known, last + 1)
@@ -293,22 +446,22 @@ priv fn PdfFile.make_places(mut f: PdfFile, last: u64) fails { Refusal } {
 
 /// PDFium's `AddNormal`: an entry with a lower generation than the one before doesn't count.
 priv fn PdfFile.place_in_file(mut f: PdfFile, number: u64, generation: u16, at: u64) {
-    let old = f.places[number]
+    let old = f.new_places[number]
     if old.generation > generation { return }
-    f.places[number] = EntryPlace { kind: .InFile, generation, holds_objects: old.holds_objects, at }
+    f.new_places[number] = EntryPlace { kind: .InFile, generation, holds_objects: old.holds_objects, at }
 }
 
 /// PDFium's `AddCompressed`: object `number` is the one at `index` of the object stream `holder`.
 priv fn PdfFile.place_in_stream(mut f: PdfFile, number: u64, holder: u64, index: u32) {
-    let old = f.places[number]
+    let old = f.new_places[number]
     if old.generation > 0 || old.holds_objects { return }
-    f.places[number] = EntryPlace { kind: .InStream, index, at: holder }
-    f.places[holder].holds_objects = true
+    f.new_places[number] = EntryPlace { kind: .InStream, index, at: holder }
+    f.new_places[holder].holds_objects = true
 }
 
 /// PDFium's `SetFree`.
 priv fn PdfFile.free_place(mut f: PdfFile, number: u64, generation: u16) {
-    f.places[number] = EntryPlace { kind: .Free, generation, holds_objects: f.places[number].holds_objects }
+    f.new_places[number] = EntryPlace { kind: .Free, generation, holds_objects: f.new_places[number].holds_objects }
 }
 
 priv fn PdfFile.add_table(mut f: PdfFile, from: u64) fails { Refusal } {
@@ -322,7 +475,7 @@ priv fn PdfFile.add_table(mut f: PdfFile, from: u64) fails { Refusal } {
         for i in 0..count {
             let e = at + i * 20
             // PDFium passes over the entries of free objects, so that one from an older table still counts
-            if read_table_entry(f.data.view_of()[e..e + 20])? is .Some(place) {
+            if read_table_entry(f.data[e..e + 20])? is .Some(place) {
                 f.place_in_file(first + i, place.generation, place.at)
             }
         }
@@ -408,7 +561,7 @@ priv fn PdfFile.add_packed_table(mut f: PdfFile, packed: u32) fails { Refusal } 
             } else if kind == 2 {
                 // PDFium passes over it if no object has such a high number so far
                 if a >= f.known { fail .Damaged }
-                if a >= f.places.len() { f.make_places(a.to_u64())? }
+                if a >= f.new_places.len() { f.make_places(a.to_u64())? }
                 f.place_in_stream(first + i, a.to_u64(), b)
             }
         }
@@ -424,8 +577,8 @@ priv fn big_number(d: [u8], at: u64, len: u64) -> u32 {
 
 /// PDFium makes a table of contents of its own if the first object isn't where the oldest table says.
 priv fn PdfFile.check_first_place(f: PdfFile) fails { Refusal } {
-    for i in 0..f.places.len() {
-        let p = f.places[i]
+    for i in 0..f.new_places.len() {
+        let p = f.new_places[i]
         if p.kind is .InStream { fail .Damaged }
         if p.kind is .InFile && p.at > 0 {
             if p.at >= f.data.len() { fail .Damaged }
@@ -441,7 +594,7 @@ priv fn PdfFile.object_body(mut f: PdfFile, at: u64, number: u64) -> Option<(u64
     let start = std.num.min(at, f.data.len())
     let from = skip_blank(f.data, start)
     f.count_read(from - start)?
-    let d = f.data.view_of()
+    let d = f.data
     if from >= d.len() || PDF_BYTES[d[from]] != 4 { return .None }
     let (n, a) = read_digits(d, from)?
     let second = skip_blank(d, a)
@@ -498,7 +651,7 @@ priv fn next_line(d: [u8], at: u64) -> u64 {
 priv fn PdfFile.ends_a_stream(mut f: PdfFile, at: u64) -> bool fails { Refusal } {
     let i = skip_blank(f.data, at)
     f.count_read(i - at)?
-    let d = f.data.view_of()
+    let d = f.data
     d.len() - i >= 9 && std.bytes.eq(d[i..i + 9], b"endstream")
 }
 
@@ -506,7 +659,7 @@ priv fn PdfFile.ends_a_stream(mut f: PdfFile, at: u64) -> bool fails { Refusal }
 priv fn PdfFile.find_stream_end(mut f: PdfFile, from: u64) -> u64 fails { Refusal } {
     let i = find_end_word(f.data, from)
     f.count_read(i - from)?
-    let d = f.data.view_of()
+    let d = f.data
     if i >= d.len() { fail .Damaged }
     if i >= from + 2 && d[i - 2] == '\r' && d[i - 1] == '\n' { return i - 2 }
     if d[i - 1] != '\r' && d[i - 1] != '\n' { return i }
@@ -535,17 +688,33 @@ priv fn is_blank_word(d: [u8], at: u64, what: [u8]) -> bool {
 /// The object with a number. One that the file doesn't have where its table says is `Null`, as in PDFium.
 fn PdfFile.object(mut f: PdfFile, number: u32) -> PdfValue fails { Refusal } {
     let n = number.to_u64()
-    if n == 0 || n >= f.places.len() { return .Null }
-    if f.read[n] > 0 { return f.objects[f.read[n].to_u64() - 1] }
-    let p = f.places[n]
+    if n == 0 || n >= f.read.len() { return .Null }
+    if f.read[n] > 0 {
+        let i = f.read[n].to_u64() - 1
+        if f.depth > 0 { f.count_height(f.notes[i].height.to_u64())? }
+        return f.objects[i]
+    }
+    let p = f.place(n)
     if f.depth >= DEEPEST_OBJECT { fail .TooLarge }
+    let outer = std.mem.replace(mut f.height, 0)
     f.depth += 1
     let read = try f.object_at(n, p)
     f.depth -= 1
+    let height = f.height + 1
+    f.height = std.num.max(outer, height)
     let v = read?
     f.objects.push(v)
+    f.notes.push(ReadNote { number, height: height.to_u32() })
     f.read[n] = f.objects.len().to_u32()
     v
+}
+
+priv fn PdfFile.place(f: PdfFile, n: u64) -> EntryPlace { if f.places is .Some(all) { all[n] } else { f.new_places[n] } }
+
+/// Counts what has been read before as if it were read now, inside the objects that are being read: `height` more.
+priv fn PdfFile.count_height(mut f: PdfFile, height: u64) fails { Refusal } {
+    if f.depth + height > DEEPEST_OBJECT { fail .TooLarge }
+    f.height = std.num.max(f.height, height)
 }
 
 /// The object with number `n`, which has not been read yet and whose place is `p`.
@@ -563,22 +732,68 @@ priv fn PdfFile.object_at(mut f: PdfFile, n: u64, p: EntryPlace) -> PdfValue fai
     }
 }
 
+/// Where the object with a number starts, if it is the one at `index`.
+priv fn ObjectStream.place_of(s: ObjectStream, index: u32, number: u32) -> Option<u64> {
+    if index.to_u64() >= s.objects.len() { return .None }
+    let (n, at) = s.objects[index.to_u64()]
+    if n == number { .Some(at) } else { .None }
+}
+
+/// The `k`-th of all object streams that have been unpacked.
+priv fn PdfFile.object_stream(f: PdfFile, k: u64) -> view ObjectStream from { f } {
+    if f.first_streams is .Some(all) && k < all.len() { all[k] } else { f.object_streams[k - f.start.object_streams] }
+}
+
+/// The value at `at` of one of the object streams `first`. `PdfFile` lends what it borrows only as a whole, so the part is taken here.
+priv fn value_in_stream(first: Option<[ObjectStream]>, k: u64, mut at: u64, mut s: ValueStore) -> PdfValue fails { Refusal } {
+    let .Some(all) = first else { fail .Damaged }
+    read_packed_value(all[k].bytes, mut at, mut s)?
+}
+
+/// The value at `at` of an unpacked object stream. No stream may be in there, but PDFium reads one.
+priv fn read_packed_value(d: [u8], mut at: u64, mut s: ValueStore) -> PdfValue fails { Refusal } {
+    let v = read_pdf_value(d, mut at, mut s, true, 0)?
+    if v is .Dict(_) {
+        at = skip_blank(d, at)
+        if is_word(d, at, b"stream") { fail .Damaged }
+    }
+    v
+}
+
+/// Unpacks a part of the file.
+priv fn unpack_part(
+    data: [u8], part: FileStream, filter: StreamFilter, most: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>
+) fails { Refusal } {
+    unpack_stream(data[part.from..part.to], filter, most, mut scratch, mut out)?
+}
+
 priv fn PdfFile.read_packed_object(mut f: PdfFile, number: u32, p: EntryPlace) -> PdfValue fails { Refusal } {
     let k = f.open_object_stream(p.at.to_u32())?
-    if p.index.to_u64() >= f.object_streams[k].objects.len() { return .Null }
-    let (n, at) = f.object_streams[k].objects[p.index.to_u64()]
-    if n != number { return .Null }
+    let shared = f.start.object_streams
+    let .Some(at) = f.object_stream(k).place_of(p.index, number) else { return .Null }
     let i = at
-    let v = read_pdf_value(f.object_streams[k].bytes, mut i, mut f.store, true, 0)?
+    let v = if k < shared {
+        value_in_stream(f.first_streams, k, mut i, mut f.store)?
+    } else {
+        let bytes = std.mem.take(mut f.object_streams[k - shared].bytes)
+        let read = try read_packed_value(bytes, mut i, mut f.store)
+        f.object_streams[k - shared].bytes = move bytes
+        read?
+    }
     f.count_read(i - at)?
     v
 }
 
-/// Unpacks the object stream with a number, if it hasn't been. Its place in `object_streams`.
+/// Unpacks the object stream with a number, if it hasn't been. Its place in `opened`.
 priv fn PdfFile.open_object_stream(mut f: PdfFile, number: u32) -> u64 fails { Refusal } {
-    if f.opened.get_view(number) is .Some(k) { return k }
+    let shared = f.start.object_streams
+    if f.opened.lookup(number) is .Some(k) {
+        f.count_height(f.object_stream(k).height)?
+        return k
+    }
+    let outer = std.mem.replace(mut f.height, 0)
     // one inside another isn't allowed
-    if number.to_u64() >= f.places.len() || !(f.places[number.to_u64()].kind is .InFile) { fail .Damaged }
+    if number.to_u64() >= f.read.len() || !(f.place(number.to_u64()).kind is .InFile) { fail .Damaged }
     let v = f.object(number)?
     let .Stream(s) = v else { fail .Damaged }
     let dict = f.streams[s.to_u64()].dict
@@ -597,9 +812,11 @@ priv fn PdfFile.open_object_stream(mut f: PdfFile, number: u32) -> u64 fails { R
         if n == 0 || n >= HIGHEST_OBJECT || at > d.len() - first.to_u64() { fail .Damaged }
         objects.push((n.to_u32(), first.to_u64() + at))
     }
-    f.object_streams.push(ObjectStream { number, bytes: move d, objects: move objects })
-    f.opened.insert(number, f.object_streams.len() - 1)
-    f.object_streams.len() - 1
+    f.object_streams.push(ObjectStream { number, bytes: move d, objects: move objects, height: f.height })
+    f.height = std.num.max(outer, f.height)
+    let k = shared + f.object_streams.len() - 1
+    f.opened.insert(number, k)
+    k
 }
 
 /// What a value stands for: itself, or what the reference leads to.
@@ -663,8 +880,8 @@ fn PdfFile.direct_for(mut f: PdfFile, v: PdfValue, key: [u8]) -> Option<PdfValue
 
 /// Whether there may be something where the table says that the object with number `n` is.
 priv fn PdfFile.has_object(mut f: PdfFile, n: u64) -> bool fails { Refusal } {
-    if n >= f.places.len() { return false }
-    let p = f.places[n]
+    if n >= f.read.len() { return false }
+    let p = f.place(n)
     match p.kind {
         .Missing | .Free => false
         .InFile => p.at != 0 && f.object_body(p.at, n)? is .Some(_)
@@ -709,9 +926,14 @@ fn PdfFile.unpack(mut f: PdfFile, v: PdfValue) -> Vec<u8> fails { Refusal } {
     // it may be taken as it is each time it is asked for
     f.count_read(stream.to - stream.from)?
     let filters = f.filters_of(v)?
+    let left = f.unpack_left
+    if f.misfits.lookup(stream.number) is .Some(tried) && left <= tried {
+        f.is_spent = true
+        fail .TooLarge
+    }
     let opened: Option<Vec<u8>> = .None
     if stream.is_sealed && f.decryption is .Some(c) {
-        opened = .Some(c.open(stream.number, stream.generation, f.data.view_of()[stream.from..stream.to]))
+        opened = .Some(c.open(stream.number, stream.generation, f.data[stream.from..stream.to]))
         f.count_read(stream.to - stream.from)?
     }
     if opened is .Some(d) && d.is_empty() { return [] }
@@ -721,10 +943,17 @@ fn PdfFile.unpack(mut f: PdfFile, v: PdfValue) -> Vec<u8> fails { Refusal } {
         let most = std.num.min(f.unpack_left, MOST_STREAM_BYTES)
         let next: Vec<u8> = []
         let end = if i == 0 {
-            let packed: [u8] = if opened is .Some(d) { d } else { f.data.view_of()[stream.from..stream.to] }
-            try unpack_stream(packed, filters[i], most, mut f.scratch, mut next)
+            if opened is .Some(d) {
+                try unpack_stream(d, filters[i], most, mut f.scratch, mut next)
+            } else {
+                try unpack_part(f.data, stream, filters[i], most, mut f.scratch, mut next)
+            }
         } else {
             try unpack_stream(out, filters[i], most, mut f.scratch, mut next)
+        }
+        if end is .Err(.TooLarge) && most < MOST_STREAM_BYTES {
+            f.is_spent = true
+            f.misfits.insert(stream.number, left)
         }
         // what was refused took its time too, and might be asked for again
         f.unpack_left -= if end is .Err(.TooLarge) { most } else { std.num.min(f.unpack_left, next.len()) }
@@ -739,9 +968,12 @@ fn PdfFile.unpack(mut f: PdfFile, v: PdfValue) -> Vec<u8> fails { Refusal } {
 /// The bytes of a stream that isn't packed, `opened` if it is encrypted. They count as unpacked, as the file may name it often.
 priv fn PdfFile.as_it_stands(mut f: PdfFile, s: FileStream, move opened: Option<Vec<u8>>) -> Vec<u8> fails { Refusal } {
     let n = if opened is .Some(d) { d.len() } else { s.to - s.from }
-    if n > f.unpack_left { fail .TooLarge }
+    if n > f.unpack_left {
+        f.is_spent = true
+        fail .TooLarge
+    }
     f.unpack_left -= n
-    opened ?? f.data.view_of()[s.from..s.to].to_vec()
+    opened ?? f.data[s.from..s.to].to_vec()
 }
 
 /// How many bytes the zlib stream at the start of `d` takes, and how many it unpacks to.
@@ -749,6 +981,7 @@ fn PdfFile.zlib_length(mut f: PdfFile, d: [u8]) -> (u64, u64) fails { Refusal } 
     let out: Vec<u8> = []
     let options = std.compress.deflate.Options { max_out: std.num.min(f.unpack_left, MOST_STREAM_BYTES), size_hint: 0 }
     let end = try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(d, options, mut f.scratch, mut out)
+    if options.max_out < MOST_STREAM_BYTES && !(end is .Ok(.Complete { .. })) { f.is_spent = true }
     f.unpack_left -= std.num.min(f.unpack_left, out.len())
     match end {
         .Ok(.Complete { consumed, .. }) => (consumed, out.len())
@@ -824,7 +1057,8 @@ fn PdfFile.pages(mut f: PdfFile) -> Vec<FilePage> fails { Refusal } {
     let found: Vec<FilePage> = []
     let seen: Set<u32> = Set.new()
     // PDFium would look there for what a page doesn't say
-    if f.store.has(f.dict_of(f.object(root)?), b"Parent") { fail .Damaged }
+    let top = f.object(root)?
+    if f.store.has(f.dict_of(top), b"Parent") { fail .Damaged }
     f.add_page_group(root, .None, FilePage {}, 0, mut seen, mut found)?
     if found.len() == 0 || f.int(f.object(root)?, b"Count")?.to_i64() != found.len().to_i64() { fail .Damaged }
     // going by such a count, PDFium takes a wrong page for a bookmark, and from then on also for that page's number
@@ -916,7 +1150,7 @@ fn PdfFile.page_commands(mut f: PdfFile, page: FilePage) -> Vec<u8> fails { Refu
     for i in 0..list_len(contents) {
         let part = f.item(contents, i)?
         if part.is_stream() {
-            all.append_move(f.unpack(part)?)
+            all.push_bytes(f.unpack(part)?)
             if all.len() > MOST_STREAM_BYTES { fail .TooLarge }
         }
         all.push(' ')

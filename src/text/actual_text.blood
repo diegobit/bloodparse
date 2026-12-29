@@ -74,8 +74,8 @@ priv fn load_spans(mut o: ActualTextOrder, from: LetterSource, chars: [RawChar])
     if from is .Pdfium(p, _) && !o.clusters.is_empty() { o.blanks = drawn_blanks(p) }
 }
 
-/// What character `i` reads as when it comes from a right-to-left /ActualText span. Our own reader leaves pages with those to
-/// PDFium.
+/// What character `i` reads as when it comes from a right-to-left /ActualText span. Our own reader has found the spans before,
+/// and leaves pages with clusters of them to PDFium.
 pub fn ActualTextOrder.unicode(mut o: ActualTextOrder, from: LetterSource, chars: [RawChar], i: u64) -> Option<u32> needs { Pdfium } {
     // only characters of such spans have no code
     if chars[i].code != 0 || chars[i].is_generated() { return .None }
@@ -477,17 +477,27 @@ priv fn union_bounds(objects: [ObjH]) -> Option<RectF> needs { Pdfium } {
     all
 }
 
+/// Whether a text has right-to-left letters, and no digits or other letters.
+priv fn is_turned_span(cs: [u32]) -> bool {
+    (cs.any { c => is_rtl_char(c) }) && !(cs.any { c => is_numeric(c) || (is_alphanumeric(c) && !is_rtl_char(c)) })
+}
+
 priv fn rtl_span(obj: ObjH, text: str, cluster: Option<RectF>, first: u64, mut fonts: Map<u64, GlyphLetters>) -> Option<Span> needs { Pdfium } {
     let cs = to_chars(text)
     let rtl = cs.any { c => is_rtl_char(c) }
-    if !rtl && cluster.is_none() { return .None }
-    if rtl && (cs.any { c => is_numeric(c) || (is_alphanumeric(c) && !is_rtl_char(c)) }) { return .None }
-    let reported: Vec<u32> = []
-    for c in cs {
-        if c < 0xFFFD { reported.push(if c <= 0x80 && (c < ' ' || c > '~') { ' ' } else { c }) }
-    }
+    if if rtl { !is_turned_span(cs) } else { cluster.is_none() } { return .None }
+    let reported = reported_chars(cs)
     let logical = if rtl { visual_order(obj, reported, mut fonts) } else { Option<Vec<u32>>.None }
     .Some(Span { reported, logical, cluster, first })
+}
+
+/// The characters that PDFium makes of an /ActualText.
+priv fn reported_chars(cs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in cs {
+        if c < 0xFFFD { out.push(if c <= 0x80 && (c < ' ' || c > '~') { ' ' } else { c }) }
+    }
+    out
 }
 
 /// `text` in reading order when it is the texts of the object's glyphs from left to right.
@@ -549,6 +559,18 @@ priv fn plain_letters(c: u32) -> Vec<u32> {
     table_lookup(PLAIN_LETTERS, std.text.fmt_hex_u64_upper(c.to_u64(), 4)) ?? [c]
 }
 
+/// `plain_letters` of all characters, if there are any.
+priv fn plain_text(text: [u32]) -> Option<Vec<u32>> {
+    let letters: Vec<u32> = []
+    for c in text { letters.append_copy(plain_letters(c)) }
+    if letters.is_empty() { .None } else { .Some(letters) }
+}
+
+/// The characters that the name of a glyph stands for, none if it says nothing.
+priv fn letters_of_name(name: Option<str>) -> Vec<u32> {
+    if name is .Some(n) && resolve_glyph_name(n) is .Some(s) { to_chars(s) } else { [] }
+}
+
 /// The letters the glyphs of one font draw.
 @derive(Default)
 pub struct GlyphLetters {
@@ -560,8 +582,7 @@ pub struct GlyphLetters {
 /// The letters of the glyph at `code`, from its name or else the font's character table.
 pub fn GlyphLetters.of_glyph(mut f: GlyphLetters, font: FontH, code: u32) -> Option<Vec<u32>> needs { Pdfium } {
     if f.known.lookup(code) is .Some(known) { return known }
-    let text: Vec<u32> = []
-    if read_glyph_name(font, code) is .Some(name) && resolve_glyph_name(name) is .Some(s) { text = to_chars(s) }
+    let text = letters_of_name(read_glyph_name(font, code))
     if text.is_empty() {
         let glyph = Pdfium.font_glyph_index(font, code)
         if glyph >= 0 {
@@ -572,9 +593,7 @@ pub fn GlyphLetters.of_glyph(mut f: GlyphLetters, font: FontH, code: u32) -> Opt
             if f.glyph_chars is .Some(m) && m.lookup(glyph.to_u32()) is .Some(u) && is_valid_char(u) { text = [u] }
         }
     }
-    let letters: Vec<u32> = []
-    for c in text { letters.append_copy(plain_letters(c)) }
-    let out: Option<Vec<u32>> = if letters.is_empty() { .None } else { .Some(letters) }
+    let out = plain_text(text)
     f.known.insert(code, out.clone())
     out
 }

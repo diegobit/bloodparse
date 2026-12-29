@@ -123,12 +123,11 @@ priv fn pass_to_end_word(d: [u8], mut at: u64) -> bool {
     }
 }
 
-/// With so many pixels of up to `MOST_SURE_PARTS` colours with 32 bits, a picture has less than 2^32 bytes.
+/// So many pixels of up to `MOST_SURE_PARTS` colours with 32 bits have less than 2^32 bits, which PDFium counts in 32.
 priv const MOST_SURE_PIXELS: i64 = 1 << 17
-priv const MOST_SURE_PARTS: u64 = 4096
+priv const MOST_SURE_PARTS: u64 = 1000
 
 /// What a picture among the commands says of itself.
-@derive(Copy)
 priv struct InlineFacts {
     width: i64 = 0
     height: i64 = 0
@@ -136,6 +135,7 @@ priv struct InlineFacts {
     /// How many numbers its colours have, 0 if it names no colour space that is found.
     parts: i64 = 0
     filter: Option<FilterKind> = .None
+    fax: Option<FaxFacts> = .None
     /// Whether rows are taken from differences, which PDFium can't do where there is nothing.
     has_png_rows: bool = false
 }
@@ -216,8 +216,8 @@ fn PdfFile.pass_inline_image(mut f: PdfFile, d: [u8], mut at: u64, resources: [P
     if row >= 1 << 29 || row * facts.height >= 1 << 31 { fail .TooLarge }
     let rest = d[i..]
     let size = (row * facts.height).to_u64()
-    if facts.filter is .Some(filter) {
-        i += f.packed_length(rest, filter, facts.has_png_rows)?
+    if facts.filter is .Some(_) || facts.fax is .Some(_) {
+        i += if facts.fax is .Some(fax) { f.inline_fax_length(rest, fax)? } else { f.packed_length(rest, facts.filter ?? .Flate, facts.has_png_rows)? }
         if !pass_to_end_word(d, mut i) { fail .Command }
         // PDFium has read up to the EI, which it now reads again
     } else {
@@ -269,24 +269,26 @@ priv fn PdfFile.inline_facts(
     facts.height = whole_of(inline_value(d, keys, b"H", b"Height")? ?? .Null).to_i64()
     facts.bits = whole_of(inline_value(d, keys, b"BPC", b"BitsPerComponent")? ?? .Null).to_i64()
     let filter = inline_value(d, keys, b"F", b"Filter")? ?? .Null
-    let is_list = filter is .List(_)
-    if filter is .List(r) { filter = if r.count == 0 { .Null } else { values.values[r.from.to_u64()] } }
+    let params = inline_value(d, keys, b"DP", b"DecodeParms")? ?? .Null
+    if filter is .List(r) {
+        // of a list of filters only the first counts, and only a list says something of it
+        filter = if r.count == 0 { .Null } else { values.values[r.from.to_u64()] }
+        params = if params is .List(p) && p.count > 0 { values.values[p.from.to_u64()] } else { .Null }
+    }
     // PDFium has a text for a number and for true, which names no filter, and takes no short name from a text
     if !(filter is .Null | .Name(_)) { fail .Filter }
     if !filter.is_null() && values.bytes_of(filter).len() > 0 {
         facts.filter = filter_kind(values.bytes_of(filter))
-        // pictures packed as JPEG or fax have to be read to know where they end
-        if facts.filter is .None { fail .Filter }
-        if facts.filter is .Some(.Flate) {
-            let parms = inline_value(d, keys, b"DP", b"DecodeParms")? ?? .Null
-            // of a list of filters only the first counts, and only a list says something of it
-            if is_list {
-                parms = if parms is .List(r) && r.count > 0 { values.values[r.from.to_u64()] } else { .Null }
-            }
-            if parms is .Dict(r) { facts.has_png_rows = has_png_rows(values, r)? }
+        if facts.filter is .None {
+            // pictures packed as JPEG or fax have to be read to know where they end
+            let name = values.bytes_of(filter)
+            if !std.bytes.eq(name, b"CCF") && !std.bytes.eq(name, b"CCITTFaxDecode") { fail .Filter }
+            facts.fax = .Some(fax_facts(values, params, facts.width, facts.height)?)
+        } else if facts.filter is .Some(.Flate) && params is .Dict(r) {
+            facts.has_png_rows = has_png_rows(values, r)?
         }
         // The size is then of no use, but PDFium takes no picture whose size is too large. Whatever its colours, this one's isn't.
-        if facts.width >= 0 && facts.height >= 0 && facts.bits >= 0 && facts.bits <= 32
+        if facts.fax is .None && facts.width >= 0 && facts.height >= 0 && facts.bits >= 0 && facts.bits <= 32
             && facts.width * std.num.max(facts.height, 1) < MOST_SURE_PIXELS {
             if inline_value(d, keys, b"CS", b"ColorSpace")? is .Some(space) { f.check_parts(values, space, resources)? }
             facts.width = 0
@@ -309,11 +311,14 @@ priv fn PdfFile.inline_facts(
     facts
 }
 
+priv fn long_space_name(name: [u8]) -> Vec<u8> { if std.bytes.eq(name, b"I") { b"Indexed".to_vec() } else { name.to_vec() } }
+
 /// Refuses a named colour space with very many colours.
 priv fn PdfFile.check_parts(mut f: PdfFile, values: ValueStore, space: PdfValue, resources: [PdfValue; 2]) fails { Refusal } {
     if !space.is_name() || device_parts(values.bytes_of(space)) is .Some(_) { return }
+    let name = long_space_name(values.bytes_of(space))
     for r in resources {
-        let v = f.get(f.dict_for(r, b"ColorSpace")?, values.bytes_of(space))?
+        let v = f.get(f.dict_for(r, b"ColorSpace")?, name)?
         if v.is_list() && list_len(f.item(v, 1)?) > MOST_SURE_PARTS { fail .TooLarge }
     }
 }
@@ -325,7 +330,7 @@ priv fn PdfFile.named_parts(mut f: PdfFile, name: [u8], resources: [PdfValue; 2]
     for short in ["AHx", "A85", "LZW", "Fl", "RL", "CCF", "DCT"] {
         if std.bytes.eq(name, std.bytes.of_str(short)) { fail .Command }
     }
-    let long = if std.bytes.eq(name, b"I") { b"Indexed".to_vec() } else { name.to_vec() }
+    let long = long_space_name(name)
     let spaces = f.dict_for(resources[0], b"ColorSpace")?
     if spaces.is_null() { spaces = f.dict_for(resources[1], b"ColorSpace")? }
     let .Some(v) = f.direct_for(spaces, long)? else { return 0 }

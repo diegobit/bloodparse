@@ -1,18 +1,19 @@
 namespace bloodparse;
 
 /// A document with one page of 200 by 100, `catalog`, `page` and `more` being added to its catalog, page and objects from 4 on.
-priv fn facts_pdf(catalog: str, page: str, more: [str]) -> PdfFile fails { Refusal } {
+priv fn facts_pdf(catalog: str, page: str, more: [str]) -> Vec<u8> {
     let all: Vec<str> = [
         "<< /Type /Catalog /Pages 2 0 R $catalog >>"
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] $page >>"
     ]
     for m in more { all.push(m.clone()) }
-    PdfFile.open(pdf_of(all))?
+    pdf_of(all)
 }
 
 priv fn labels_of(ranges: str, pages: u64) -> Vec<str> fails { Refusal } {
-    let f = facts_pdf("/PageLabels << /Nums [$ranges] >>", "", [])?
+    let data = facts_pdf("/PageLabels << /Nums [$ranges] >>", "", [])
+    let f = PdfFile.open(data, .None)?
     let labels = f.page_labels()?
     let out: Vec<str> = []
     for i in 0..pages { out.push(labels.label(mut f, i)? ?? "-") }
@@ -44,7 +45,8 @@ test "what many pages, fields and links say again is counted" {
     for i in 0..20_000 { wide.push("/K$i 0") }
     let many = std.text.repeat("4 0 R ", 100_000)
     try {
-        let f = facts_pdf("/PageLabels << /Nums [0 << /P 4 0 R >>] >>", "", ["($long)"])?
+        let data = facts_pdf("/PageLabels << /Nums [0 << /P 4 0 R >>] >>", "", ["($long)"])
+        let f = PdfFile.open(data, .None)?
         let labels = f.page_labels()?
         let end: Option<Refusal> = .None
         for i in 0..1000 {
@@ -65,7 +67,8 @@ test "what many pages, fields and links say again is counted" {
         ]
         for i in 0..looks.len() {
             let zeros = std.text.repeat("\\000", 1_000_000)
-            let f = facts_pdf("", "/Annots [$many]", [looks[i].clone(), "<< /Length ${long.len()} >>\nstream\n$long\nendstream", "($zeros)"])?
+            let data = facts_pdf("", "/Annots [$many]", [looks[i].clone(), "<< /Length ${long.len()} >>\nstream\n$long\nendstream", "($zeros)"])
+            let f = PdfFile.open(data, .None)?
             let page = f.pages()?[0]
             let view = f.page_view(page, 0)?
             let is_refused = if i < 2 { (try f.check_fields(page)) == .Err(.TooLarge) } else { (try f.page_links(page, view)) is .Err(.TooLarge) }
@@ -76,14 +79,16 @@ test "what many pages, fields and links say again is counted" {
 
 test "a Type or Kids that is null is there" {
     try {
-        let f = facts_pdf("", "/Annots [4 0 R 5 0 R]", [
+        let data = facts_pdf("", "/Annots [4 0 R 5 0 R]", [
             "<< /Subtype /Link /Rect [0 0 1 1] /A << /Type null /S /URI /URI (http://a.example) >> >>"
             "<< /Subtype /Link /Rect [0 0 1 1] /A << /S /URI /URI (http://b.example) >> >>"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let page = f.pages()?[0]
         let view = f.page_view(page, 0)?
         assert f.page_links(page, view)?.len() == 1
-        let f = facts_pdf("", "/Kids null", [])?
+        let data = facts_pdf("", "/Kids null", [])
+        let f = PdfFile.open(data, .None)?
         assert (try f.pages()) is .Err(.Damaged)
     } catch { e => { assert "$e" == "" } }
 }
@@ -94,13 +99,14 @@ test "labels out of order are left to PDFium" {
 
 test "bookmarks go by page, by name and by action" {
     try {
-        let f = facts_pdf("/Outlines 4 0 R /Names << /Dests << /Names [(two) [3 0 R /XYZ 10 90 0]] >> >>", "", [
+        let data = facts_pdf("/Outlines 4 0 R /Names << /Dests << /Names [(two) [3 0 R /XYZ 10 90 0]] >> >>", "", [
             "<< /First 5 0 R >>"
             "<< /Title (One) /Dest [3 0 R /Fit] /First 6 0 R /Next 7 0 R >>"
             "<< /Title <FEFF00540077006F> /A << /S /GoTo /D (two) >> >>"
             // leads back to the first
             "<< /Title (Lost) /Dest (nowhere) /Next 5 0 R >>"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let pages = f.pages()?
         let marks = f.bookmarks(PageNumbers.of(pages))?
         assert marks.len() == 2
@@ -111,11 +117,12 @@ test "bookmarks go by page, by name and by action" {
 
 test "links have a box for each line, and the document's base" {
     try {
-        let f = facts_pdf("/URI << /Base (https://a.example/) >>", "/Annots [4 0 R 5 0 R 6 0 R]", [
+        let data = facts_pdf("/URI << /Base (https://a.example/) >>", "/Annots [4 0 R 5 0 R 6 0 R]", [
             "<< /Subtype /Link /Rect [10 10 50 20] /A << /S /URI /URI (page) >> >>"
             "<< /Subtype /Link /Rect [0 0 1 1] /QuadPoints [10 30 40 30 10 20 40 20 10 20 30 20 10 10 30 10] /A << /S /URI /URI (http://b.example) >> >>"
             "<< /Subtype /Link /Rect [0 0 1 1] /A << /S /GoTo >> >>"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let pages = f.pages()?
         let view = f.page_view(pages[0], 0)?
         let links = f.page_links(pages[0], view)?
@@ -127,7 +134,8 @@ test "links have a box for each line, and the document's base" {
 
 test "a page is turned and has a unit" {
     try {
-        let f = facts_pdf("", "/Rotate 90 /UserUnit 2", [])?
+        let data = facts_pdf("", "/Rotate 90 /UserUnit 2", [])
+        let f = PdfFile.open(data, .None)?
         let pages = f.pages()?
         let view = f.page_view(pages[0], 0)?
         assert view.geometry.width == 200.0 && view.geometry.height == 400.0 && view.geometry.rotation == 1
@@ -139,7 +147,8 @@ test "a page is turned and has a unit" {
 test "a form field that shows text is left to PDFium" {
     try {
         for c in [("BT (a) Tj ET", true), ("0 0 5 5 re f", false)] {
-            let f = facts_pdf("", "/Annots [<< /Subtype /Widget /AP << /N 4 0 R >> >>]", [stream_of(c.0)])?
+            let data = facts_pdf("", "/Annots [<< /Subtype /Widget /AP << /N 4 0 R >> >>]", [stream_of(c.0)])
+            let f = PdfFile.open(data, .None)?
             let pages = f.pages()?
             assert (try f.check_fields(pages[0])) == (if c.1 { .Err(.Extras) } else { .Ok(()) })
         }
@@ -148,7 +157,7 @@ test "a form field that shows text is left to PDFium" {
 
 test "tags give a page its headings and what they hold" {
     try {
-        let f = facts_pdf("/MarkInfo << /Marked true >> /StructTreeRoot 4 0 R", "/StructParents 0", [
+        let data = facts_pdf("/MarkInfo << /Marked true >> /StructTreeRoot 4 0 R", "/StructParents 0", [
             "<< /Type /StructTreeRoot /K [5 0 R] /ParentTree << /Nums [0 [7 0 R 6 0 R 7 0 R 8 0 R]] >> /RoleMap << /Title /H1 >> >>"
             "<< /S /Document /P 4 0 R /K [6 0 R 7 0 R] >>"
             "<< /S /Title /P 5 0 R /Pg 3 0 R /K 1 >>"
@@ -156,7 +165,8 @@ test "tags give a page its headings and what they hold" {
             // its parent doesn't know it
             "<< /S /P /P 5 0 R /Pg 3 0 R /K 3 >>"
             "<< >>"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let pages = f.pages()?
         // more than one page, so that only content with the right page counts
         let tags = f.tag_tree(2)?
@@ -176,11 +186,12 @@ test "tags give a page its headings and what they hold" {
 
 test "tags that lead round in circles end" {
     try {
-        let f = facts_pdf("/MarkInfo << /Marked true >> /StructTreeRoot 4 0 R", "/StructParents 0", [
+        let data = facts_pdf("/MarkInfo << /Marked true >> /StructTreeRoot 4 0 R", "/StructParents 0", [
             "<< /K [5 0 R] /ParentTree << /Nums [0 [5 0 R]] >> >>"
             "<< /S /P /P 6 0 R /K 6 0 R >>"
             "<< /S /P /P 5 0 R /K 5 0 R >>"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let pages = f.pages()?
         let tags = f.tag_tree(1)?
         assert tags.page_nodes(mut f, pages[0], Map.new())?.is_empty()
@@ -198,7 +209,8 @@ test "a later trailer takes what it lacks from the one before" {
         let before = first.find("\nxref") ?? 0
         let at = first.len() + 1
         // object 4 is called free, which PDFium doesn't mind in a table
-        let f = PdfFile.open(std.bytes.of_str("$first\nxref\n4 1\n0000000000 00001 f \ntrailer\n<< /Size 5 /Root 1 0 R /Prev ${before + 1} >>\nstartxref\n$at\n%%EOF\n"))?
+        let data = std.bytes.of_str("$first\nxref\n4 1\n0000000000 00001 f \ntrailer\n<< /Size 5 /Root 1 0 R /Prev ${before + 1} >>\nstartxref\n$at\n%%EOF\n")
+        let f = PdfFile.open(data, .None)?
         assert f.info_text(b"Creator")? == .Some("A writer")
     } catch { e => { assert "$e" == "" } }
 }
@@ -258,7 +270,8 @@ test "pictures are cut by their clip, and a scan counts without text only" {
 test "a scan, a filled page and a noted one need OCR" {
     try {
         let view = page_view_of(RectF { left: 0.0, top: 100.0, right: 200.0, bottom: 0.0 }, 0, 1.0)
-        let f = facts_pdf("", "/Annots [4 0 R]", ["<< /Subtype /FreeText /AP << /N 5 0 R >> >>", stream_of("0 0 5 5 re f")])?
+        let data = facts_pdf("", "/Annots [4 0 R]", ["<< /Subtype /FreeText /AP << /N 5 0 R >> >>", stream_of("0 0 5 5 re f")])
+        let f = PdfFile.open(data, .None)?
         let from = f.pages()?[0]
         let page = Page { page_number: 1, page_width: 200.0, page_height: 100.0, text_items: [] }
         let p = DrawnPage { view_box: view.geometry.view_box, forms: [DrawnForm { parts: [.Image(0)] }] }
@@ -283,7 +296,8 @@ test "a scan, a filled page and a noted one need OCR" {
 test "a note with text on a page without is left to PDFium" {
     try {
         let view = page_view_of(RectF { left: 0.0, top: 100.0, right: 200.0, bottom: 0.0 }, 0, 1.0)
-        let f = facts_pdf("", "/Annots [4 0 R]", ["<< /Subtype /FreeText /AP << /N 5 0 R >> >>", stream_of("BT (a) Tj ET")])?
+        let data = facts_pdf("", "/Annots [4 0 R]", ["<< /Subtype /FreeText /AP << /N 5 0 R >> >>", stream_of("BT (a) Tj ET")])
+        let f = PdfFile.open(data, .None)?
         let from = f.pages()?[0]
         let page = Page { page_number: 1, page_width: 200.0, page_height: 100.0, text_items: [] }
         let p = DrawnPage { forms: [DrawnForm {}] }

@@ -21,7 +21,8 @@ priv const COMMAND_OBJECTS: [str; 14] = [
 
 /// Runs `commands` on a page of 200 by 200.
 priv fn drawn_by(commands: str) -> DrawnPage fails { Refusal } {
-    let f = file_of(COMMAND_OBJECTS)?
+    let data = file_of(COMMAND_OBJECTS)
+    let f = PdfFile.open(data, .None)?
     let fonts = DocumentFonts {}
     let w = Drawing { operands: [Operand {}; 16], names: [KnownName {}; 64], resources: f.object(2)? }
     w.page.view_box = RectF { left: 0.0, bottom: 0.0, right: 200.0, top: 200.0 }
@@ -46,7 +47,7 @@ priv fn drawn_by(commands: str) -> DrawnPage fails { Refusal } {
         let (slot, k) = w.name_slot(f, .Font)
         w.know_name(slot, k, (fonts.fonts.len() - 1).to_u32())
     }
-    w.run_commands(mut f, mut fonts, std.bytes.of_str(commands))?
+    provide { std.sys.MemFs } { w.run_commands(mut f, mut fonts, std.bytes.of_str(commands))? }
     w.page
 }
 
@@ -221,8 +222,8 @@ test "paths, clips and colours" {
             "0 s1.0 FF66B3FF (-1.0 -1.0 2.0 2.0) | 0 s1.0 CC6666FF (-1.0 -1.0 2.0 2.0) | 0 s1.0 CC6666FF (-1.0 -1.0 2.0 2.0)"
         )
         (
-            "/U cs 0 sc 0 0 1 1 re f .3 sc 0 0 1 1 re f 1 sc 0 0 1 1 re f /V cs 1 sc 0 0 1 1 re f",
-            "2 661166FF (0.0 0.0 1.0 1.0) | 2 3D4447FF (0.0 0.0 1.0 1.0) | 2 664466FF (0.0 0.0 1.0 1.0) | 2 ? (0.0 0.0 1.0 1.0)"
+            "/U cs 0 sc 0 0 1 1 re f .3 sc 0 0 1 1 re f 1 sc 0 0 1 1 re f /V cs .5 sc 0 0 1 1 re f",
+            "2 661166FF (0.0 0.0 1.0 1.0) | 2 3D4447FF (0.0 0.0 1.0 1.0) | 2 664466FF (0.0 0.0 1.0 1.0) | 2 404040FF (0.0 0.0 1.0 1.0)"
         )
         (
             "/P <</MCID 3>> BDC 0 0 1 1 re f /Q BMC 0 0 1 1 re f /P <</MCID 4>> BDC 0 0 1 1 re f EMC EMC EMC EMC 0 0 1 1 re f /P /P BDC 0 0 1 1 re f",
@@ -247,7 +248,7 @@ test "spaces of inks that don't fit together have no colour" {
         "9 0 R"
     ]
     for space in spaces {
-        let f = file_of([
+        let data = file_of([
             space.clone()
             "<</FunctionType 2>>"
             "<</FunctionType 3/Domain[0 1]/Functions[3 0 R 3 0 R]/Bounds[.5]/Encode[0 1 0 1]>>"
@@ -255,10 +256,11 @@ test "spaces of inks that don't fit together have no colour" {
             "<</FunctionType 4/Domain[0 1]/Range[0 1]/Length 5>>stream\n{{{}}\nendstream"
             "<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[4294967297]/BitsPerSample 8/Length 1>>stream\nx\nendstream"
             "<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 8/Length 1>>stream\nx\nendstream"
-        ])?
+        ])
+        let f = PdfFile.open(data, .None)?
         let v = f.object(1)?
-        let found = f.ink_space(v, .Gray)?
-        if found is .Some(s) { assert "$space ${s.color([0.5])}" == "$space $UNKNOWN_COLOR" }
+        let found = f.ink_space(v, .Gray, 1)?
+        if found is .Some(s) { assert "$space ${s.amounts([0.5], 0.0) is .None}" == "$space true" }
     }
 }
 
@@ -270,7 +272,7 @@ priv fn refusal_by(commands: str) -> Option<Refusal> {
 }
 
 test "what isn't understood is refused, but only where it counts" {
-    let cases: [(str, Option<Refusal>); 18] = [
+    let cases: [(str, Option<Refusal>); 21] = [
         ("BT /F 10 Tf /a Tj ET", .Some(.Command))
         ("BT /F 10 Tf true Tj ET", .Some(.Command))
         ("[(a) [1]] TJ", .Some(.Command))
@@ -285,6 +287,9 @@ test "what isn't understood is refused, but only where it counts" {
         ("/R sh", .Some(.Command))
         ("/X sh /X gs /X Do /X cs /X scn", .None)
         ("BI /F /DCT ID x EI", .Some(.Filter))
+        ("BI /W 8 /H 1 /F /CCF /DP <</K -1 /Columns 8>> ID \u{7f} EI", .None)
+        ("BI /W 8 /H 1 /F /CCF /DP <</K 0 /Columns 8>> ID x EI", .Some(.Filter))
+        ("BI /W 8 /H 1 /F /CCF ID x EI", .Some(.Filter))
         ("99999999 Tr", .Some(.Command))
         ("99999999999999999999999 -.00000000000000000000000001 Td", .None)
         ("<< /A", .Some(.Damaged))
@@ -314,13 +319,53 @@ priv fn drawn_with(commands: str, resources: str, more: [str]) -> DrawnPage fail
         stream_of(commands)
     ]
     for o in more { objects.push(o.clone()) }
-    let r = OwnReader.open(pdf_of(objects), .None)?
-    draw_page(mut r.file, mut r.fonts, r.pages[0])?
+    let doc = OwnDocument.open(pdf_of(objects), .None)?
+    let r = doc.worker()
+    provide { std.sys.MemFs } { draw_page(mut r.file, mut r.fonts, r.pages[0])? }
 }
 
 /// The paths of such a page, or why it is refused.
 priv fn paths_with(commands: str, resources: str, more: [str]) -> str {
     try { paths_seen(drawn_with(commands, resources, more)?) } catch { e => "$e" }
+}
+
+/// The spaces that the next test sets, by name.
+priv const NAMED_SPACES: str = "/ColorSpace<</P/Pattern/PL[/Pattern]/PB[/Pattern/DeviceRGB]/PR 5 0 R/G/G/K[/CMYK]/X/x/T[(DeviceRGB)]/C[/CalGray<</WhitePoint[.9 1 .8]/Gamma 2.2>>]/CR[/CalGray 6 0 R]/C0[/CalGray<<>>]/C1[/CalGray<</WhitePoint[1 .9 1]>>]/C2[/CalGray<</WhitePoint[1 1]>>]/C3[/CalGray null]/C4[/CalGray 7 0 R]/C5[/CalGray<</WhitePoint[1 null 1]>>]/I[/Separation/x/G<</FunctionType 2/N 1/Domain[0 1]/C1[.5]>>]/IC[/Separation/x[/CalGray 6 0 R]<</FunctionType 2/N 1/Domain[0 1]/C1[.5]>>]/IP[/Separation/x/Pattern<</FunctionType 2/N 1/Domain[0 1]/C1[.5]>>]>>/Pattern<</T<</PatternType 1/PaintType 1>>/U<</PatternType 1/PaintType 2>>/S<</PatternType 2>>/Z<</PatternType 3>>/W null>>"
+
+test "a space that a file names has the colours of PDFium's own" {
+    let cases = [
+        ("/P cs /T scn", "BFBFBFFF")
+        ("/PL cs /U scn", "FFFFFFFF")
+        ("/PR cs /S scn", "FFFFFFFF")
+        // the colour stays without a pattern
+        ("1 0 0 rg /P cs", "FF0000FF")
+        ("1 0 0 rg /P cs /Z scn", "FF0000FF")
+        ("1 0 0 rg /P cs /W scn", "FF0000FF")
+        ("/PB cs /U scn", "000000FF")
+        ("/P cs 1 sc", "?")
+        ("/G cs .5 sc", "808080FF")
+        ("/K cs 0 0 0 1 sc", "231F20FF")
+        ("/C cs .5 sc", "808080FF")
+        ("/CR cs 7 sc", "FFFFFFFF")
+        ("/CR cs -7 sc", "000000FF")
+        ("/C cs .2 .5 sc", "333333FF")
+        ("/I cs 1 sc", "808080FF")
+        ("/IC cs 1 sc", "808080FF")
+        // what PDFium takes for no space leaves the one before
+        ("/X cs .5 sc", "808080FF")
+        ("/T cs .5 sc", "808080FF")
+        ("/C0 cs .5 sc", "808080FF")
+        ("/C1 cs .5 sc", "808080FF")
+        ("/C2 cs .5 sc", "808080FF")
+        ("/C3 cs .5 sc", "808080FF")
+        ("/C4 cs .5 sc", "?")
+        ("/C5 cs .5 sc", "808080FF")
+        ("/IP cs .5 sc", "808080FF")
+    ]
+    for c in cases {
+        let p = drawn_with("${c.0} 0 0 1 1 re f", NAMED_SPACES, ["/Pattern", "<</WhitePoint[1 1 1]>>", "<</WhitePoint[1 1 1]/Length 0>>stream\n\nendstream"])?
+        assert "${c.0}: ${paths_seen(p)}" == "${c.0}: 2 ${c.1} (0.0 0.0 1.0 1.0)"
+    }
 }
 
 test "a graphics state sets 0 for what isn't a number, and nothing for what the file lacks" {
@@ -349,7 +394,8 @@ test "a graphics state sets 0 for what isn't a number, and nothing for what the 
 test "a font that a graphics state sets has its size" {
     for (size, x) in [("20", 20.0f32), ("null", 0.0), ("", 0.0), ("5 0 R", 30.0)] {
         try {
-            let f = file_of(["<</ExtGState<</G<</Font[9 0 R $size]>>>>>>", "0", "0", "0", "30"])?
+            let data = file_of(["<</ExtGState<</G<</Font[9 0 R $size]>>>>>>", "0", "0", "0", "30"])
+            let f = PdfFile.open(data, .None)?
             let w = Drawing { operands: [Operand {}; 16], names: [KnownName {}; 64], resources: f.object(1)? }
             w.page.forms.push(DrawnForm {})
             w.marks.push(ContentMark {})
@@ -459,8 +505,9 @@ test "a packed picture among the commands is refused where PDFium might not take
         // PDFium knows no short names in a text
         ("/W 3/H 2/F(Fl)", packed.clone(), "Refusal.Filter")
         ("/W 3/H 2/BPC 8/CS/N/F/Fl", packed.clone(), "Refusal.TooLarge")
+        ("/W 3/H 2/BPC 8/CS/I/F/Fl", packed.clone(), "Refusal.TooLarge")
     ]
-    let inks = "/ColorSpace<</N[/DeviceN[${std.text.repeat("/a ", 5000)}]/DeviceRGB null]>>"
+    let inks = "/ColorSpace<</N 5 0 R/Indexed 5 0 R>>"
     for c in cases {
         let commands: Vec<u8> = []
         commands.push_bytes(std.bytes.of_str("BI ${c.0} ID "))
@@ -468,12 +515,14 @@ test "a packed picture among the commands is refused where PDFium might not take
         commands.push_bytes(b" EI")
         let hex = ""
         for b in commands { hex.push("${"0123456789abcdef"[(b / 16).to_u64()..][..1]}${"0123456789abcdef"[(b % 16).to_u64()..][..1]}") }
-        let r = OwnReader.open(pdf_of([
+        let doc = OwnDocument.open(pdf_of([
             "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>"
             "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<<$inks>>>>"
             "<</Filter/ASCIIHexDecode/Length ${2 * commands.len()}>>\nstream\n$hex\nendstream"
+            "[/DeviceN[${std.text.repeat("/a ", 1100)}]/DeviceRGB null]"
         ]), .None)?
-        let seen = try { runs_seen(draw_page(mut r.file, mut r.fonts, r.pages[0])?, 0) } catch { e => "$e" }
+        let r = doc.worker()
+        let seen = provide { std.sys.MemFs } { try { runs_seen(draw_page(mut r.file, mut r.fonts, r.pages[0])?, 0) } catch { e => "$e" } }
         assert seen == c.2.trim()
     }
 }

@@ -21,7 +21,7 @@ test "a run reads as the text its mark says" {
     let mark = mark_with(mut p, 0, b"xy z")?
     show_marked(mut p, "ab", 10.0, 100.0, mark)
     show_marked(mut p, "ca", 20.0, 100.0, mark)
-    show_marked(mut p, "b", 29.0, 100.0, p.mark_around(mark))
+    show_marked(mut p, "b", 29.0, 100.0, p.marks[mark.to_u64() - 1].before)
     let got = small_letters(mut p)?
     assert text_seen(got) == "xy z_b"
     assert boxes_seen(got, 0) == "10.2 99.9 12.575 107.0, 10.2 99.9 12.575 107.0, 10.0 100.0"
@@ -89,20 +89,23 @@ priv const SPACELESS_FONT: str = "<</Type/Font/Subtype/Type3/FontBBox[0 0 500 70
 
 test "a font without a space has code 0 for it" {
     let glyphs = "/CharProcs<</a 3 0 R>>/Encoding<</Differences[0/a/a]>>/Widths[400 500]>>"
-    let f = file_of(["<</Type/Catalog>>", "$SPACELESS_FONT$glyphs", "<</Length 24>>stream\n500 0 0 0 500 700 d1 \nendstream"])?
+    let data = file_of(["<</Type/Catalog>>", "$SPACELESS_FONT$glyphs", "<</Length 24>>stream\n500 0 0 0 500 700 d1 \nendstream"])
+    let f = PdfFile.open(data, .None)?
     let fonts = DocumentFonts.new()
     let font = f.object(2)?
-    let at = fonts.open(mut f, font)?
+    let at = provide { std.sys.MemFs } { fonts.open(mut f, font)? }
     assert fonts.own_space_width(at)? == 400
 }
 
 test "texts of marks that need PDFium are refused" {
-    // an alef, and an e with an accent of its own
-    let hard: [[u8]; 2] = [[0xFE, 0xFF, 0x05, 0xD0], [0xFE, 0xFF, 0, 0x65, 0x03, 0x01]]
-    for text in hard {
+    // an alef with a vowel mark; an e with an accent of its own is fine
+    let texts: [([u8], Option<Refusal>); 2] = [
+        ([0xFE, 0xFF, 0x05, 0xD0, 0x05, 0xB8], .Some(Refusal.TextOrder)), ([0xFE, 0xFF, 0, 0x65, 0x03, 0x01], .None)
+    ]
+    for t in texts {
         let p = small_page()
-        show_marked(mut p, "ab", 10.0, 100.0, mark_with(mut p, 0, text)?)
-        assert refusal_of(mut p, [small_font()]) == .Some(Refusal.TextOrder)
+        show_marked(mut p, "ab", 10.0, 100.0, mark_with(mut p, 0, t.0)?)
+        assert refusal_of(mut p, [small_font()]) == t.1
     }
     let p = small_page()
     show_marked(mut p, "ab", 10.0, 100.0, 5)
@@ -110,6 +113,20 @@ test "texts of marks that need PDFium are refused" {
     let p = small_page()
     p.mark_bytes = 999_999
     assert (try mark_with(mut p, 0, b"ab")) is .Err(.TooLarge)
+}
+
+test "a right-to-left text of a mark goes with its glyphs" {
+    let cases: [([u8], str, str); 3] = [
+        ([0xFE, 0xFF, 0x05, 0xD0, 0x05, 0xD1, 0x05, 0xD2], "CBA", "A CBA ab"), ([0xFE, 0xFF, 0x05, 0xD0, 0, 0x20, 0x05, 0xD1], "abc", "A B A ab")
+        ([0xFE, 0xFF, 0x05, 0xD0, 0, 0x31, 0x05, 0xD1], "CBA", "A A1B ab")
+    ]
+    for c in cases {
+        let p = small_page()
+        show_at(mut p, "ab ", 10.0, 100.0)
+        show_marked(mut p, c.1, 22.5, 100.0, mark_with(mut p, 0, c.0)?)
+        show_at(mut p, " A", 37.5, 100.0)
+        assert bidi_text(mut p)? == c.2
+    }
 }
 
 test "a space that stands for a thin one or a hyphen ends no word" {
@@ -126,7 +143,7 @@ test "a space that stands for a thin one or a hyphen ends no word" {
 }
 
 /// A file with these objects, numbered from 1.
-priv fn file_of(objects: [str]) -> PdfFile fails { Refusal } {
+priv fn file_of(objects: [str]) -> Vec<u8> {
     let out = "%PDF-1.7\n"
     let table = "xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n"
     for i in 0..objects.len() {
@@ -136,24 +153,28 @@ priv fn file_of(objects: [str]) -> PdfFile fails { Refusal } {
     let at = out.len()
     out.push(table)
     out.push("trailer\n<</Size ${objects.len() + 1}/Root 1 0 R>>\nstartxref\n$at\n%%EOF\n")
-    PdfFile.open(std.bytes.of_str(out))?
+    std.bytes.of_str(out)
 }
 
 test "two names for one dictionary are one mark" {
-    let f = file_of(["<</Type/Catalog>>", "<</A 3 0 R/B 3 0 R/C 4 0 R/D<</ActualText(xy)>>>>", "<</ActualText(xy)>>", "<</ActualText(xy)>>"])?
+    let data = file_of(["<</Type/Catalog>>", "<</A 3 0 R/B 3 0 R/C 4 0 R/D<</ActualText(xy)>>>>", "<</ActualText(xy)>>", "<</ActualText(xy)>>"])
+    let f = PdfFile.open(data, .None)?
     let all = f.object(2)?
     let texts: [([u8], str); 4] = [(b"A", "xy_ca"), (b"B", "xy_ca"), (b"C", "xyxyca"), (b"D", "xyxyca")]
     for t in texts {
         let p = small_page()
-        show_marked(mut p, "a", 10.0, 100.0, f.open_mark(mut p, 0, .Null, f.get(all, b"A")?)?)
-        show_marked(mut p, "b", 15.0, 100.0, f.open_mark(mut p, 0, .Null, f.get(all, t.0)?)?)
+        let its_a = f.get(all, b"A")?
+        show_marked(mut p, "a", 10.0, 100.0, f.open_mark(mut p, 0, .Null, its_a)?)
+        let its_b = f.get(all, t.0)?
+        show_marked(mut p, "b", 15.0, 100.0, f.open_mark(mut p, 0, .Null, its_b)?)
         show_marked(mut p, "ca", 20.0, 100.0, f.open_mark(mut p, 0, .Null, .Null)?)
         assert text_seen(small_letters(mut p)?) == t.1
     }
 }
 
 test "empty dictionaries inside a text are told apart by their objects" {
-    let f = file_of(["<</Type/Catalog>>", "<</A 3 0 R/B 4 0 R/E<<>>/T<</ActualText(xy)>>>>", "<<>>", "<<>>"])?
+    let data = file_of(["<</Type/Catalog>>", "<</A 3 0 R/B 4 0 R/E<<>>/T<</ActualText(xy)>>>>", "<<>>", "<<>>"])
+    let f = PdfFile.open(data, .None)?
     let all = f.object(2)?
     let p = small_page()
     let text = f.open_mark(mut p, 0, .Null, f.get(all, b"T")?)?

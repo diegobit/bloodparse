@@ -1,6 +1,7 @@
 /// Puts the characters of a page together in the order and with the boxes that PDFium gives them. Ported from PDFium
 /// (branch chromium/8193, see NOTICE): core/fpdftext/cpdf_textpage.cpp, with what it uses of
-/// core/fpdfapi/page/cpdf_textobject.cpp and core/fxcrt/fx_coordinates.cpp.
+/// core/fpdfapi/page/cpdf_textobject.cpp and core/fxcrt/fx_coordinates.cpp. What letters
+/// from right to left become is in core/fxcrt/fx_bidi.cpp and fx_unicode.cpp, of which `letter_ways.blood` has the tables.
 ///
 /// Every number is worked out in the steps of the C++, mostly in 32 bits, so that each bit comes out the same. Don't
 /// rearrange the sums.
@@ -8,8 +9,6 @@
 /// PDFium collects the runs of a line, from left to right, then the characters of the line, and closes the line when a
 /// run lies on another. It keeps the open line apart, with its text beside it. Here `PageLetters.chars` holds both: the
 /// open line is what follows `line_start`, and `shown_as` gives its text.
-///
-/// Right-to-left text isn't read here.
 namespace bloodparse;
 
 const NO_RUN: u32 = 0xFFFFFFFF
@@ -27,7 +26,7 @@ const MOST_RUNS_MOVED: u64 = 50_000_000
 /// How wide or high a page may be to count its filled columns and rows.
 const LONGEST_SIDE: i32 = 200_000
 
-const CODE_SLOTS: u32 = 512
+priv const NOWHERE: f32 = -std.f32.INFINITY
 
 /// Which way the lines of a page or run go.
 @derive(Copy, Eq, Show)
@@ -51,6 +50,10 @@ priv struct LetterState {
     line_start: u64 = 0
     /// The open line has two spaces in a row or a ligature.
     is_untidy: bool = false
+    /// The open line has letters that run from right to left.
+    is_turned: bool = false
+    /// The document says that it reads from right to left.
+    right_to_left: bool = false
     /// The closed lines have text.
     has_text: bool = false
     queue: Vec<QueuedRun> = []
@@ -63,26 +66,17 @@ priv struct LetterState {
     /// From the page to how the reader sees it, y down.
     screen: Matrix = Matrix {}
     way: LineWay = .Unknown
-    /// For each code, by its lowest bits: 1 more than the place where it was shown last, or a later one.
-    latest: Vec<u64> = []
+    /// No glyph of the open line starts further right than this.
+    rightmost: f32 = NOWHERE
     /// Room to put a line right in.
     spare_chars: Vec<RawChar> = []
     spare_origins: Vec<(f32, f32)> = []
 }
 
-/// The characters of a page. It fills `x` of each code and `bounds` of each run.
-fn page_letters(mut p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails { Refusal } {
-    check_runs(p, fonts)?
-    for r in 0..p.runs.len() {
-        let _ = measure_run(mut p, r, fonts[p.runs[r].font.to_u64()])
-    }
-    measured_page_letters(p, fonts)?
-}
-
-/// `page_letters` for a page whose runs `measure_run` has seen already.
+/// The characters of a page. `measure_run` has seen its runs already.
 fn measured_page_letters(p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails { Refusal } {
     check_runs(p, fonts)?
-    let s = LetterState { latest: Vec.filled(CODE_SLOTS.to_u64(), 0) }
+    let s = LetterState { right_to_left: p.right_to_left }
     if p.forms.is_empty() || p.forms[0].parts.is_empty() { return s.out }
     s.out.chars.reserve(p.codes.len() + p.codes.len() / 8)
     s.out.origins.reserve(p.codes.len() + p.codes.len() / 8)
@@ -91,7 +85,7 @@ fn measured_page_letters(p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails
     s.way = page_way(p, width, height)?
     walk_forms(mut s, p, fonts)?
     add_queued(mut s, p, fonts)?
-    close_line(mut s)
+    close_line(mut s)?
     for i in 0..s.out.chars.len() {
         if s.out.chars[i].code == NO_CODE { s.out.chars[i].code = 0 }
     }
@@ -100,7 +94,6 @@ fn measured_page_letters(p: DrawnPage, fonts: [ReaderFont]) -> PageLetters fails
 
 /// Refuses text that isn't put in order here, and runs that don't fit the page.
 priv fn check_runs(p: DrawnPage, fonts: [ReaderFont]) fails { Refusal } {
-    if p.right_to_left { fail Refusal.TextOrder }
     if p.codes.len() > MOST_LETTERS { fail Refusal.TooLarge }
     let codes: u64 = 0
     for run in p.runs {
@@ -113,7 +106,9 @@ priv fn check_runs(p: DrawnPage, fonts: [ReaderFont]) fails { Refusal } {
         if run.mark > p.marks.len() { fail Refusal.Command }
         let text = p.marks[run.mark.to_u64() - 1].text
         if text > p.actual_texts.len() { fail Refusal.Command }
-        if text != 0 && p.actual_texts[text.to_u64() - 1].is_hard { fail Refusal.TextOrder }
+        if text == 0 { continue }
+        let t: view ActualText = p.actual_texts[text.to_u64() - 1]
+        if t.is_hard || (t.may_be_cluster && t.objects > 1) { fail Refusal.TextOrder }
     }
 }
 
@@ -163,30 +158,37 @@ priv fn ReaderFont.long_text(f: ReaderFont, g: CodeFacts) -> Option<view Vec<u32
 
 /// Works out where each code of a run starts and the run's box, and returns how far it moves the text's position. That
 /// is before the horizontal scale and without what follows the last code of a TJ command: PDFium takes both into account
-/// after it. The run's matrix has to be set, and its codes have to be on the page.
-fn measure_run(mut p: DrawnPage, r: u64, font: ReaderFont) -> f32 {
+/// after it. The run's matrix has to be set, and its codes have to be on the page. It also returns whether the font has
+/// looked up all of them: if not, what it worked out is of no use.
+fn measure_run(mut p: DrawnPage, r: u64, font: ReaderFont) -> (f32, bool) {
     let run = p.runs[r]
     let size = run.size
+    let is_known = true
+    let (sizes, thousand) = (std.simd.f32x4.splat(size), std.simd.f32x4.splat(1000.0))
+    // the highest and lowest edges in thousandths: floats keep the order of whole numbers
+    let (low, high): (i32, i32) = (10000, -10000)
     let at: f32 = 0.0
     let (left, right): (f32, f32) = (10000.0, -10000.0)
-    let (bottom, top): (f32, f32) = (10000.0, -10000.0)
     let first = run.first.to_u64()
     for i in first..first + run.count.to_u64() {
         let c = p.codes[i]
         p.codes[i].x = at
         let g = font.facts(c.code)
-        let (g_top, g_bottom) = (g.top.to_f32(), g.bottom.to_f32())
-        bottom = least_of(least_of(bottom, g_top), g_bottom)
-        top = most_of(most_of(top, g_top), g_bottom)
-        let g_left = at + g.left.to_f32() * size / 1000.0
-        let g_right = at + g.right.to_f32() * size / 1000.0
+        if !g.is_known { is_known = false }
+        low = std.num.min(low, std.num.min(g.top, g.bottom))
+        high = std.num.max(high, std.num.max(g.top, g.bottom))
+        // each by the size and through 1000
+        let own = std.simd.f32x4.from_array([g.left.to_f32(), g.right.to_f32(), g.width.to_f32(), c.kerning])
+        let by = std.simd.f32x4.to_array(own * sizes / thousand)
+        let (g_left, g_right) = (at + by[0], at + by[1])
         left = least_of(least_of(left, g_left), g_right)
         right = most_of(most_of(right, g_left), g_right)
-        at += g.width.to_f32() * size / 1000.0
+        at += by[2]
         if c.code == ' ' && !font.two_bytes { at += run.word_space }
         at += run.char_space
-        at -= c.kerning * size / 1000.0
+        at -= by[3]
     }
+    let (bottom, top) = (low.to_f32(), high.to_f32())
     let own = RectF { left, bottom: bottom * size / 1000.0, right, top: top * size / 1000.0 }
     let box = placed_box(run.matrix, own)
     if run.mode == 1 || run.mode == 2 || run.mode == 5 || run.mode == 6 {
@@ -195,7 +197,7 @@ fn measure_run(mut p: DrawnPage, r: u64, font: ReaderFont) -> f32 {
         box = RectF { left: box.left - half, bottom: box.bottom - half, right: box.right + half, top: box.top + half }
     }
     p.runs[r].bounds = box
-    at
+    (at, is_known)
 }
 
 /// The first character of a code, or the code itself if it has none.
@@ -317,10 +319,10 @@ priv fn add_queued(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) fails 
             match joint {
                 .Nothing => ()
                 .Space => if !s.out.chars.is_empty() {
-                    let c = made_up(s.out, p, fonts, ' ')
+                    let c = made_up(s, p, fonts, ' ')
                     push_letter(mut s, c.0, c.1)
                 }
-                .LineBreak => break_line(mut s, p, fonts)
+                .LineBreak => break_line(mut s, p, fonts)?
                 .Hyphen => {
                     // a hyphen after a hyphen is left out
                     let code = p.codes[run.first.to_u64()].code
@@ -331,9 +333,16 @@ priv fn add_queued(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) fails 
         } else {
             s.line_box = run.bounds
         }
+        let before = s.previous
         s.previous = r
         s.previous_form = form
-        if stand_in is .Text(text) { add_actual_text(mut s, p, fonts, r, text)? } else { add_run(mut s, p, fonts, r)? }
+        let start = s.out.chars.len()
+        let is_backwards = if stand_in is .Text(text) {
+            add_actual_text(mut s, p, fonts, r, before, text)?
+        } else {
+            add_run(mut s, p, fonts, r)?
+        }
+        if is_backwards { turn_back(mut s, start) }
     }
     s.queue.clear()
 }
@@ -362,19 +371,40 @@ priv fn stand_in_of(s: LetterState, p: DrawnPage, run: TextRun) -> StandIn {
     if p.actual_texts[at].is_shown { .Text(at) } else { .LeftOut }
 }
 
-/// Adds the /ActualText of a run in even steps over its box: PDFium's `ProcessMarkedContent`.
-priv fn add_actual_text(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32, at: u64) fails { Refusal } {
-    let run = p.runs[r.to_u64()]
-    // PDFium asks the glyphs which way the text goes
+/// Whether a run reads from right to left, by the first character of each code.
+priv fn is_turned_run(p: DrawnPage, fonts: [ReaderFont], run: TextRun) -> bool {
+    let count = WayCount {}
+    let font = run.font.to_u64()
     for i in run.first.to_u64()..run.first.to_u64() + run.count.to_u64() {
-        if is_right_to_left(fonts[run.font.to_u64()].first_char(p.codes[i].code)) { fail Refusal.TextOrder }
+        let code = p.codes[i].code
+        let c = fonts[font].first_char(code)
+        if c == 0 { c = code }
+        if c != 0 { count.add(letter_way(c)) }
     }
-    if !p.marks[run.mark.to_u64() - 1].is_own { return }
+    count.is_turned()
+}
+
+/// Adds the /ActualText of a run in even steps over its box: PDFium's `ProcessMarkedContent`. Returns whether it reads from
+/// right to left, and `before` is the run before.
+priv fn add_actual_text(
+    mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32, before: u32, at: u64
+) -> bool fails { Refusal } {
+    let run = p.runs[r.to_u64()]
+    if !p.marks[run.mark.to_u64() - 1].is_own { return false }
+    // PDFium asks the glyphs which way the text goes
+    let is_turned = is_turned_run(p, fonts, run) || (before != NO_RUN && is_turned_text(p.actual_texts[at].chars)
+        && is_turned_run(p, fonts, p.runs[before.to_u64()]))
     let count = p.actual_texts[at].chars.len()
     if s.out.chars.len() + count > MOST_LETTERS { fail Refusal.TooLarge }
     let box = run.bounds
-    box.right = box.left + box.width() / count.to_f32()
-    let step = box.width()
+    let step: f32 = 0.0
+    if is_turned {
+        box.left = box.right - box.width() / count.to_f32()
+        step = - box.width()
+    } else {
+        box.right = box.left + box.width() / count.to_f32()
+        step = box.width()
+    }
     for k in 0..count {
         let u = p.actual_texts[at].chars[k]
         if u >= 0xFFFD { continue }
@@ -382,6 +412,22 @@ priv fn add_actual_text(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r
         let move_by = k.to_f32() * step
         let here = RectF { left: box.left + move_by, bottom: box.bottom, right: box.right + move_by, top: box.top }
         push_letter(mut s, letter(r, run, u, NO_CODE, CHAR_ACTUAL_TEXT, here, here), (run.matrix.e, run.matrix.f))
+    }
+    is_turned
+}
+
+/// Turns what was added to the open line since `start` around.
+priv fn turn_back(mut s: LetterState, start: u64) {
+    let end = s.out.chars.len()
+    if start >= end { return }
+    // a space may come next to another by this
+    s.is_untidy = true
+    let (a, b) = (start, end - 1)
+    while a < b {
+        s.out.chars.swap(a, b)
+        s.out.origins.swap(a, b)
+        a += 1
+        b -= 1
     }
 }
 
@@ -493,15 +539,16 @@ priv fn run_way(page: LineWay, p: DrawnPage, run: TextRun) -> LineWay {
 
 // Characters ----------------------------------------------------------------------------------------------------------
 
-/// Adds the characters of a run to the open line.
-priv fn add_run(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32) fails { Refusal } {
+/// Adds the characters of a run to the open line. Returns whether they are back to front: right-to-left letters in the order
+/// they are read, drawn with a matrix that mirrors.
+priv fn add_run(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32) -> bool fails { Refusal } {
     let run = p.runs[r.to_u64()]
-    let font_at = run.font.to_u64()
+    let font: view ReaderFont = fonts[run.font.to_u64()]
     let m = compose(p.forms[run.form.to_u64()].matrix, run.matrix)
     let size_across = (hypot_f32(run.matrix.a, run.matrix.b) * run.size).abs()
     let spacing = even_spacing(p, run, m, size_across)
     let reach = m.distance_across(0.07 * run.size)
-    let boxes = RunBoxes.of(p, fonts[font_at], run, m)
+    let boxes = RunBoxes.of(p, font, run, m)
     let first = run.first.to_u64()
     if s.out.chars.len() + 2 * run.count.to_u64() > MOST_LETTERS { fail Refusal.TooLarge }
 
@@ -514,30 +561,30 @@ priv fn add_run(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32) f
             if kerning != 0.0 && follows_letter(s) { gap = - size_across * kerning / 1000.0 }
             gap -= spacing
             if gap != 0.0 {
-                let least = least_gap(fonts[font_at], size_across, shown.code)
+                let least = least_gap(font, size_across, shown.code)
                 if least != 0.0 && gap >= least {
                     push_letter(mut s, letter(r, run, ' ', NO_CODE, CHAR_GENERATED, at_point(origin), at_point(origin)), origin)
                 }
             }
         }
 
-        let g = fonts[font_at].facts(shown.code)
+        let g = font.facts(shown.code)
         let (box, loose) = boxes.of_glyph(g, shown.x, origin)
         let c = letter(r, run, 0, shown.code, 0, box, loose)
 
-        let text = fonts[font_at].long_text(g)
+        let text = font.long_text(g)
         if text.is_none() {
             let unicode = g.unicode
             if unicode == NO_UNICODE {
                 if shown.code == 0 {
                     // neither a character nor a code: PDFium keeps its place, also where it is drawn twice
+                    if s.rightmost < origin.0 { s.rightmost = origin.0 }
                     push_letter(mut s, c, origin)
                     continue
                 }
                 unicode = shown.code
                 c.kind = CHAR_UNMAPPED
             }
-            if is_right_to_left(unicode) || (unicode == 0 && is_right_to_left(shown.code)) { fail Refusal.TextOrder }
             if !is_drawn_over(mut s, p, shown.code, run.font, origin, reach) {
                 c.unicode = unicode
                 push_letter(mut s, c, origin)
@@ -547,17 +594,16 @@ priv fn add_run(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont], r: u32) f
             if !is_drawn_over(mut s, p, shown.code, run.font, origin, reach) {
                 if s.out.chars.len() + text.len() > MOST_LETTERS { fail Refusal.TooLarge }
                 for u in text {
-                    if is_right_to_left(u) { fail Refusal.TextOrder }
                     c.unicode = u
                     push_letter(mut s, c, origin)
                 }
-                s.latest[(shown.code % CODE_SLOTS).to_u64()] = s.out.chars.len()
                 continue
             }
         }
         // a run that starts over the text before it takes the space between them away
         if i == 0 && ends_with_space(s) { drop_letter(mut s) }
     }
+    m.a * m.d - m.b * m.c < 0.0 && is_turned_run(p, fonts, run)
 }
 
 /// A character of a run.
@@ -617,13 +663,16 @@ priv fn share_of_width(w: f32, a: f32, b: f32, c: f32) -> f32 {
 /// Whether one of the last seven characters of the line is the same one of the same font, less than `reach` away.
 @inline
 priv fn is_drawn_over(mut s: LetterState, p: DrawnPage, code: u32, font: u32, origin: (f32, f32), reach: f32) -> bool {
+    // most start to the right of all others, and one look tells
+    let is_clear = origin.0 - s.rightmost >= reach
+    if s.rightmost < origin.0 { s.rightmost = origin.0 }
+    if is_clear { return false }
+    has_same_near(s, p, code, font, origin, reach)
+}
+
+priv fn has_same_near(s: LetterState, p: DrawnPage, code: u32, font: u32, origin: (f32, f32), reach: f32) -> bool {
     let end = s.out.chars.len()
     let from = if end > s.line_start + 7 { end - 7 } else { s.line_start }
-    // most codes weren't shown so recently, and one look tells
-    let slot = (code % CODE_SLOTS).to_u64()
-    let latest = s.latest[slot]
-    s.latest[slot] = end + 1
-    if latest <= from { return false }
     for i in from..end {
         if s.out.chars[i].code == code && is_near_letter(s, p, i, font, origin, reach) { return true }
     }
@@ -686,7 +735,7 @@ priv fn has_ordinary_places(p: DrawnPage, run: TextRun) -> bool {
 }
 
 /// The boxes of the glyph that starts at `x` in the run and at `origin` on the page: its own, and as high as the line.
-@inline
+@inline(always)
 priv fn RunBoxes.of_glyph(b: RunBoxes, g: CodeFacts, x: f32, origin: (f32, f32)) -> (RectF, RectF) {
     let left = g.left.to_f32() * b.unit + x
     let bottom = g.bottom.to_f32() * b.unit + 0.0
@@ -722,9 +771,9 @@ priv fn RunBoxes.of_turned_glyph(b: RunBoxes, own: RectF, wide: f32, origin: (f3
 }
 
 /// A character PDFium makes up between two runs, where the last one ends; it has no run of its own.
-priv fn made_up(out: PageLetters, p: DrawnPage, fonts: [ReaderFont], unicode: u32) -> (RawChar, (f32, f32)) {
-    let last = out.chars.len() - 1
-    let prev = out.chars[last]
+priv fn made_up(s: LetterState, p: DrawnPage, fonts: [ReaderFont], unicode: u32) -> (RawChar, (f32, f32)) {
+    let last = s.out.chars.len() - 1
+    let prev = s.out.chars[last]
     let units: i32 = 0
     let size = prev.top.to_f32() - prev.bottom.to_f32()
     if prev.object != 0 {
@@ -733,7 +782,7 @@ priv fn made_up(out: PageLetters, p: DrawnPage, fonts: [ReaderFont], unicode: u3
         size = run.size
     }
     if size == 0.0 { size = 1.0 }
-    let from = out.origins[last]
+    let from = s.out.origins[last]
     let origin = (from.0 + units.to_f32() * size / 1000.0, from.1)
     let c = letter(0, TextRun { size: 1.0, mode: -1 }, unicode, NO_CODE, CHAR_GENERATED, at_point(origin), at_point(origin))
     c.object = 0
@@ -744,6 +793,7 @@ priv fn made_up(out: PageLetters, p: DrawnPage, fonts: [ReaderFont], unicode: u3
 @inline
 priv fn push_letter(mut s: LetterState, c: RawChar, origin: (f32, f32)) {
     if (c.unicode == ' ' && ends_with_space(s)) || is_ligature(c.unicode) { s.is_untidy = true }
+    if is_right_to_left(c.unicode) { s.is_turned = true }
     s.out.chars.push(c)
     s.out.origins.push(origin)
 }
@@ -803,22 +853,25 @@ priv fn mark_hyphen(mut s: LetterState) {
     s.out.chars[n - 1].unicode = 2
 }
 
-priv fn break_line(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) {
-    close_line(mut s)
+priv fn break_line(mut s: LetterState, p: DrawnPage, fonts: [ReaderFont]) fails { Refusal } {
+    close_line(mut s)?
     if !s.has_text { return }
     let ends: [u32; 2] = ['\r', '\n']
     for u in ends {
-        let c = made_up(s.out, p, fonts, u)
+        let c = made_up(s, p, fonts, u)
         s.out.chars.push(c.0)
         s.out.origins.push(c.1)
     }
     s.line_start = s.out.chars.len()
 }
 
-/// Closes the open line: one space for several, letters for ligatures.
-priv fn close_line(mut s: LetterState) {
-    if s.is_untidy { tidy_line(mut s) }
+/// Closes the open line: one space for several, letters for ligatures, and right-to-left text in the order it is read.
+priv fn close_line(mut s: LetterState) fails { Refusal } {
+    if s.is_turned || s.right_to_left {
+        if turn_line(mut s)? { s.has_text = true }
+    } else if s.is_untidy { tidy_line(mut s) }
     s.is_untidy = false
+    s.is_turned = false
     let end = s.out.chars.len()
     let i = s.line_start
     while !s.has_text && i < end {
@@ -826,23 +879,29 @@ priv fn close_line(mut s: LetterState) {
         i += 1
     }
     s.line_start = end
+    s.rightmost = NOWHERE
 }
 
-priv fn tidy_line(mut s: LetterState) {
+/// Moves the open line to the spare room, with one space for several.
+priv fn lift_line(mut s: LetterState) {
     s.spare_chars.clear()
     s.spare_origins.clear()
+    let after_space = false
     for i in s.line_start..s.out.chars.len() {
+        let is_space = s.out.chars[i].unicode == ' '
+        if is_space && after_space { continue }
+        after_space = is_space
         s.spare_chars.push(s.out.chars[i])
         s.spare_origins.push(s.out.origins[i])
     }
     s.out.chars.truncate(s.line_start)
     s.out.origins.truncate(s.line_start)
-    let after_space = false
+}
+
+priv fn tidy_line(mut s: LetterState) {
+    lift_line(mut s)
     for i in 0..s.spare_chars.len() {
         let c = s.spare_chars[i]
-        let is_space = c.unicode == ' '
-        if is_space && after_space { continue }
-        after_space = is_space
         if !is_ligature(c.unicode) {
             s.out.chars.push(c)
             s.out.origins.push(s.spare_origins[i])
@@ -865,6 +924,82 @@ const LIGATURE_PIECES: [[u32; 3]; 7] = [
     ['f', 'f', 0], ['f', 'i', 0], ['f', 'l', 0], ['f', 'f', 'i'], ['f', 'f', 'l'], [0x17F, 't', 0], ['s', 't', 0]
 ]
 
+/// Puts a line with right-to-left text in the order it is read, as PDFium's `CloseTempLine` does, and returns whether it has
+/// text.
+priv fn turn_line(mut s: LetterState) -> bool fails { Refusal } {
+    lift_line(mut s)
+    let count = WayCount {}
+    let pieces: Vec<TurnedPiece> = []
+    let way = LetterWay.Either
+    let start: u64 = 0
+    // PDFium's own build takes a line without a character from here on for one that runs to the right as a whole
+    let is_plain = !(s.spare_chars.any { c => shown_as(c) >= 0x590 })
+    for i in 0..s.spare_chars.len() {
+        let shown = shown_as(s.spare_chars[i])
+        // it takes these for negative numbers
+        if shown > 0x7FFFFFFF { fail Refusal.TextOrder }
+        let here = if is_plain { LetterWay.ToRight } else { letter_way(shown) }
+        count.add(here)
+        if here == way { continue }
+        if i > start { pieces.push(TurnedPiece { start, end: i, way }) }
+        start = i
+        way = here
+    }
+    if s.spare_chars.len() > start { pieces.push(TurnedPiece { start, end: s.spare_chars.len(), way }) }
+    let is_turned = s.right_to_left || count.is_turned()
+    if is_turned { pieces.reverse() }
+
+    let has_text = false
+    // what has no way goes with what comes before it
+    let turns = is_turned
+    for piece in pieces {
+        if piece.way is .ToLeft || (piece.way is .Either && turns) {
+            turns = true
+            // an /ActualText is in the order it is read already
+            let is_read = s.spare_chars[piece.start].kind == CHAR_ACTUAL_TEXT
+            for k in 0..piece.end - piece.start {
+                if add_turned(mut s, if is_read { piece.start + k } else { piece.end - 1 - k }, true)? { has_text = true }
+            }
+        } else {
+            if !(piece.way is .Weak) { turns = false }
+            for i in piece.start..piece.end { if add_turned(mut s, i, false)? { has_text = true } }
+        }
+    }
+    has_text
+}
+
+/// PDFium's `AddCharInfo`: adds a character from the spare room, and returns whether it counts as text.
+priv fn add_turned(mut s: LetterState, i: u64, turns: bool) -> bool fails { Refusal } {
+    let c = s.spare_chars[i]
+    let origin = s.spare_origins[i]
+    if s.out.chars.len() + MOST_TURNED_PIECES > MOST_LETTERS { fail Refusal.TooLarge }
+    if !counts_as_text(c) || (!turns && !is_ligature(c.unicode)) {
+        s.out.chars.push(c)
+        s.out.origins.push(origin)
+        return counts_as_text(c)
+    }
+    let shown = shown_as(c)
+    if c.object != 0 && c.is_generated() { s.out.turned_spaces.push(s.out.chars.len()) }
+    c.kind = CHAR_PIECE
+    if is_ligature(shown) {
+        for u in LIGATURE_PIECES[(shown - 0xFB00).to_u64()] {
+            if u != 0 {
+                c.unicode = u
+                s.out.chars.push(c)
+                s.out.origins.push(origin)
+            }
+        }
+    } else {
+        let (from, count) = turned_letters(shown)?
+        for k in 0..(if count == 0 { 1u32 } else { count }) {
+            c.unicode = if count == 0 { from } else { TURNED_PIECES[from + k].to_u32() }
+            s.out.chars.push(c)
+            s.out.origins.push(origin)
+        }
+    }
+    true
+}
+
 /// Whether PDFium counts a character of a closed line as text.
 priv fn counts_as_text(c: RawChar) -> bool {
     match c.unicode {
@@ -876,7 +1011,66 @@ priv fn counts_as_text(c: RawChar) -> bool {
 
 // Kinds of characters -------------------------------------------------------------------------------------------------
 
-/// Characters of right-to-left scripts. It holds a few more than the letters that turn text around in PDFium.
+/// Which way a character runs: `CFX_BidiChar::Direction`.
+@derive(Copy, Eq, Show)
+priv enum LetterWay { Either, ToRight, Weak, ToLeft }
+
+priv fn letter_way(c: u32) -> LetterWay {
+    if c > 0xFFFF { return .Either }
+    let (low, high) = (0u64, LETTER_WAYS.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if LETTER_WAYS[middle] / 4 <= c { low = middle } else { high = middle }
+    }
+    match LETTER_WAYS[low] % 4 {
+        0 => .Either
+        1 => .ToRight
+        2 => .Weak
+        _ => .ToLeft
+    }
+}
+
+/// Characters of a line that run one way.
+@derive(Copy)
+priv struct TurnedPiece { start: u64, end: u64, way: LetterWay }
+
+/// How many pieces of a text run to the left, and how many to the right.
+@derive(Copy)
+priv struct WayCount { last: LetterWay = .Either, to_left: u64 = 0, to_right: u64 = 0 }
+
+priv fn WayCount.add(mut n: WayCount, way: LetterWay) {
+    if way == n.last { return }
+    n.last = way
+    if way is .ToLeft { n.to_left += 1 } else if way is .ToRight { n.to_right += 1 }
+}
+
+priv fn WayCount.is_turned(n: WayCount) -> bool { n.to_left > n.to_right }
+
+/// Whether a text reads from right to left as a whole.
+priv fn is_turned_text(text: [u32]) -> bool {
+    let count = WayCount {}
+    for c in text { count.add(letter_way(c)) }
+    count.is_turned()
+}
+
+/// How many characters one can become.
+const MOST_TURNED_PIECES: u64 = 18
+
+/// What a character that isn't weak and doesn't run to the right becomes in right-to-left text: a character and 0, or where
+/// its characters start in `TURNED_PIECES` and how many they are.
+priv fn turned_letters(c: u32) -> (u32, u32) fails { Refusal } {
+    // PDFium takes the lower half of the character there
+    if c > 0xFFFF { fail Refusal.TextOrder }
+    let (low, high) = (0u64, TURNED_LETTERS.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if TURNED_LETTERS[middle].0.to_u32() < c { low = middle + 1 } else { high = middle }
+    }
+    if low >= TURNED_LETTERS.len() || TURNED_LETTERS[low].0.to_u32() != c { return (c, 0) }
+    (TURNED_LETTERS[low].1.to_u32(), TURNED_LETTERS[low].2.to_u32())
+}
+
+/// Whether a character may turn its line around. All that do are among these.
 @inline
 priv fn is_right_to_left(c: u32) -> bool {
     c >= 0x590 && (c <= 0x8FF || c == 0x200F || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFE))
