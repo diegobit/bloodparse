@@ -1,0 +1,32 @@
+/// Tests of the links in cells.
+namespace bloodparse;
+
+priv fn linked_item(text: str, url: Option<str>) -> TextItem { TextItem { text: text.clone(), link: url.clone() } }
+
+test "a cell keeps the links of its items" {
+    let items: Vec<TextItem> = [
+        linked_item("See", .None), linked_item("our terms", .Some("https://a.b/t"))
+        linked_item("of use", .Some("https://a.b/t")), linked_item("or ask", .None)
+    ]
+    let table: Block = .Table { header: .Some([Cell.of("Name"), Cell.of("Text")]), rows: [[
+        Cell.of("Terms"), Cell { text: "See our terms of use or ask", text_item_indices: [0, 1, 2, 3] }
+    ]] }
+    let blocks: Vec<PositionedBlock> = [PositionedBlock { block: table }]
+    assert render_blocks(blocks, items) == "| Name | Text |\n|---|---|\n| Terms | See [our terms of use](https://a.b/t) or ask |"
+    assert render_blocks(blocks, []) == "| Name | Text |\n|---|---|\n| Terms | See our terms of use or ask |"
+}
+
+test "a link is found by its place, across spaces, and in every cell that its item fills" {
+    let one = linked_item("1", .Some("https://a.b/1"))
+    assert linked_cell_text("1 of 1", [0, 1, 2], [linked_item("1", .None), linked_item("of", .None), one]) == "1 of [1](https://a.b/1)"
+    assert linked_cell_text("ann@ a.b", [0], [linked_item("ann@a.b", .Some("mailto:ann@a.b"))]) == "[ann@ a.b](mailto:ann@a.b)"
+    assert linked_cell_text("Bylaws", [0], [linked_item("Bylaws 3.2", .Some("https://a.b/x y"))]) == "[Bylaws](<https://a.b/x y>)"
+    assert linked_cell_text("<u>Bylaws</u>", [0], [linked_item("Bylaws", .Some("https://a.b/"))]) == "<u>[Bylaws](https://a.b/)</u>"
+    // an item that isn't in the text, or a place that isn't on the page
+    assert linked_cell_text("Bylaws", [0, 7], [linked_item("Articles", .Some("https://a.b/"))]) == "Bylaws"
+}
+
+test "a table in HTML has its links as HTML" {
+    let items: Vec<TextItem> = [linked_item("A & B", .Some("https://a.b/?x=1&y=\"<z>"))]
+    assert linked_cell_html("A & B < C", [0], items) == "<a href=\"https://a.b/?x=1&amp;y=&quot;&lt;z&gt;\">A &amp; B</a> &lt; C"
+}

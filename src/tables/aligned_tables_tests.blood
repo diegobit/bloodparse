@@ -1,0 +1,142 @@
+/// Tests of our own, for tables of text without lines. Characters are 5 points wide here.
+namespace bloodparse;
+
+/// The rows of each table of text in `lines`, as "a | b".
+priv fn found_aligned(lines: [ProjectedLine]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for t in aligned_tables_of(number_pages(lines.to_vec(), 612.0)) {
+        let .Table { header, rows } = t.block.block else { continue }
+        out.push(table_rows(header.clone(), rows.clone()).map { row => std.text.join(row_of_texts(row), " | ") })
+    }
+    out
+}
+
+test "a table of text is found by the space between its columns" {
+    let lines = [
+        pieces_line(100.0, [("Name", 72.0), ("Role", 200.0), ("Office", 340.0)])
+        pieces_line(114.0, [("Ann Lee", 72.0), ("Chair", 200.0), ("Paris", 340.0)])
+        pieces_line(128.0, [("Bob Ray", 72.0), ("Head of sales", 200.0), ("New York", 340.0)])
+        pieces_line(142.0, [("Cy Dunn", 72.0), ("Counsel", 200.0), ("Rome", 340.0)])
+    ]
+    assert found_aligned(lines) == [["Name | Role | Office", "Ann Lee | Chair | Paris", "Bob Ray | Head of sales | New York", "Cy Dunn | Counsel | Rome"]]
+}
+
+test "contents, references, clauses and lists are no tables of text" {
+    let contents = [
+        pieces_line(100.0, [("Scope of the work", 72.0), ("3", 400.0)])
+        pieces_line(114.0, [("Term and renewal", 72.0), ("5", 400.0)])
+        pieces_line(128.0, [("Payment of fees", 72.0), ("9", 400.0)])
+        pieces_line(142.0, [("Notices to parties", 72.0), ("12", 395.0)])
+    ]
+    assert found_aligned(contents).is_empty()
+    let clauses = [
+        pieces_line(100.0, [("2.1", 72.0), ("Fees are due.", 130.0)])
+        pieces_line(114.0, [("2.2", 72.0), ("Rent is due.", 130.0)])
+        pieces_line(128.0, [("2.3", 72.0), ("Tax is due.", 130.0)])
+        pieces_line(142.0, [("2.4", 72.0), ("Cost is due.", 130.0)])
+    ]
+    assert found_aligned(clauses).is_empty()
+    let bullets = [
+        pieces_line(100.0, [("o", 72.0), ("Supply of parts", 130.0)])
+        pieces_line(114.0, [("o", 72.0), ("Delivery", 130.0)])
+        pieces_line(128.0, [("o", 72.0), ("Design of tools", 130.0)])
+        pieces_line(142.0, [("o", 72.0), ("Training", 130.0)])
+    ]
+    assert found_aligned(bullets).is_empty()
+}
+
+test "what references, bullets and clause numbers look like" {
+    assert is_reference_list(["[31]", "", "[32] C. Lee", "[33]"])
+    assert !is_reference_list(["[87]", "[125]", "[126]"]) && !is_reference_list(["[1]", "[2]"]) && !is_reference_list(["[a]", "[]", "["])
+    assert is_bullet_mark("•") && is_bullet_mark("- -") && is_bullet_mark("o") && !is_bullet_mark("a") && !is_bullet_mark("*1")
+    assert is_clause_number("2.1") && is_clause_number("12.") && !is_clause_number("2024") && !is_clause_number("a")
+}
+
+test "words one space apart are no columns" {
+    // typed text, where the same words stand below each other
+    let names = [
+        pieces_line(100.0, [("Equifax", 72.0), ("Australia", 112.0), ("Plc", 162.0), ("England", 300.0)])
+        pieces_line(114.0, [("Equifax", 72.0), ("Services", 112.0), ("Inc.", 162.0), ("Florida", 300.0)])
+        pieces_line(128.0, [("Equifax", 72.0), ("Payments", 112.0), ("Ltd.", 162.0), ("Georgia", 300.0)])
+        pieces_line(142.0, [("Equifax", 72.0), ("Holdings", 112.0), ("Ltd.", 162.0), ("Brazil", 300.0)])
+    ]
+    assert found_aligned(names) == [["Equifax Australia Plc | England", "Equifax Services Inc. | Florida", "Equifax Payments Ltd. | Georgia", "Equifax Holdings Ltd. | Brazil"]]
+}
+
+test "the rest of a typed line is no minus sign" {
+    let rates = [
+        pieces_line(100.0, [("First sale", 72.0), ("Paris", 300.0)])
+        pieces_line(107.0, [("-", 72.0), ("--------------------", 82.0)])
+        pieces_line(114.0, [("Next sale", 72.0), ("Rome", 300.0)])
+        pieces_line(121.0, [("-", 72.0), ("--------------------", 82.0)])
+        pieces_line(128.0, [("Third sale", 72.0), ("Oslo", 300.0)])
+        pieces_line(135.0, [("-", 72.0), ("--------------------", 82.0)])
+        pieces_line(142.0, [("Last sale", 72.0), ("Bonn", 300.0)])
+    ]
+    assert found_aligned(rates) == [["First sale | Paris", "Next sale | Rome", "Third sale | Oslo", "Last sale | Bonn"]]
+}
+
+test "lettered clauses, lists in two columns and dots to page numbers are no tables" {
+    let clauses = [
+        pieces_line(100.0, [("5.1", 72.0), ("Claims.", 130.0)])
+        pieces_line(114.0, [("(a)", 72.0), ("Rent is due.", 130.0)])
+        pieces_line(128.0, [("(iv)", 72.0), ("Tax is due.", 130.0)])
+        pieces_line(142.0, [("A.4.2", 72.0), ("Recalls.", 130.0)])
+    ]
+    assert found_aligned(clauses).is_empty()
+    let answers = [
+        pieces_line(100.0, [("1. Rome", 72.0), ("5. Oslo", 300.0)])
+        pieces_line(114.0, [("2. Bonn", 72.0), ("6. Kiev", 300.0)])
+        pieces_line(128.0, [("3. Paris", 72.0), ("7. Riga", 300.0)])
+        pieces_line(142.0, [("4. Bern", 72.0), ("8. Lima", 300.0)])
+    ]
+    assert found_aligned(answers).is_empty()
+    assert is_dotted(". . .") && is_dotted(".....") && !is_dotted("Fees .....") && !is_dotted(".") && !is_dotted("")
+}
+
+test "text in columns is no table, and neither is a part of it" {
+    let lines: Vec<ProjectedLine> = []
+    let left = ["The town has seen many", "artists in its long life", "who came for the sea and", "stayed for its light", "until the war began", "Then the port was closed", "and most of them left", "for the south"]
+    let right = ["Doors open at eight and", "the show starts at nine", "with a band from Oslo", "that plays old songs", "in a new way", "Tickets are sold at the", "door and on the web", "until noon"]
+    for i in 0..8 { lines.push(pieces_line(100.0 + 14.0 * i.to_f32(), [(left[i].clone(), 72.0), (right[i].clone(), 330.0)])) }
+    assert aligned_tables_of([whole_page(number_pages(lines, 612.0)[0])]).is_empty()
+}
+
+test "a page with very many lines takes no longer than its first ones" {
+    let lines: Vec<ProjectedLine> = []
+    for i in 0..3000 { lines.push(pieces_line(100.0 + 14.0 * i.to_f32(), [("one", 50.0 + (i * 37 % 60).to_f32()), ("two", 250.0 + (i * 53 % 90).to_f32())])) }
+    assert aligned_tables_of(number_pages(lines, 612.0)).is_empty()
+}
+
+priv fn number_paragraph(text: str) -> Vec<PositionedBlock> {
+    [PositionedBlock { block: .Paragraph { text: text.clone(), bold: false, italic: false }, bbox: .Some(Rect { x: 400.0, y: 100.0, width: 10.0, height: 70.0 }) }]
+}
+
+test "a list of contents is a table only where its names would lose their page numbers" {
+    let lines = [
+        pieces_line(100.0, [("Linear models", 72.0), ("35", 400.0)])
+        pieces_line(114.0, [("Simple regression", 72.0), ("36", 400.0)])
+        pieces_line(128.0, [("Several predictors", 72.0), ("39", 400.0)])
+        pieces_line(142.0, [("Comparing groups", 72.0), ("43", 400.0)])
+        pieces_line(156.0, [("Factor analysis", 72.0), ("47", 400.0)])
+        pieces_line(170.0, [("Further reading", 72.0), ("51", 400.0)])
+    ]
+    let found: Vec<NumberTable> = []
+    for page in number_pages(lines.to_vec(), 612.0) { found.append_move(find_number_tables(page)) }
+    assert found.len() == 1 && is_contents_list(found[0])
+    assert joins_page_numbers(found[0], number_paragraph("35 36 39 43 47 51"))
+    assert !joins_page_numbers(found[0], number_paragraph("Linear models 35"))
+}
+
+/// Whether a table with these rows of three cells has cut lines.
+priv fn cut_lines_in(texts: Vec<[str; 3]>) -> bool {
+    let rows = texts.map { r => Vec.from_fn(3) { c => Cell { text: r[c].clone() } } }
+    has_cut_lines(NumberTable { block: PositionedBlock { block: .Table { header: .None, rows } }, top: 0.0, words: [], items: Set.new() })
+}
+
+test "names of columns with many lines are no cut lines of running text" {
+    let rows: Vec<[str; 3]> = [["Town", "Homes that", "Boats that"], ["", "were built", "are kept"], ["", "in the year", "in the harbour"], ["", "of the count", "of the town"]]
+    assert cut_lines_in(rows.clone())
+    for values in [["Oslo", "1,204", "310"], ["Bergen", "980", "455"], ["Hamar", "412", "120"]] { rows.push(values.clone()) }
+    assert !cut_lines_in(rows)
+}

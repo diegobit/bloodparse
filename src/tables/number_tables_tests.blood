@@ -172,8 +172,8 @@ test "a table that was read well stays as it was" {
     ]
     let found = find_number_tables(number_pages(lines.to_vec(), 612.0)[0])
     assert found.len() == 1
-    assert !reads_better(found[0], found, blocks)
-    assert reads_better(found[0], found, [])
+    assert better_tables(found.clone(), blocks).is_empty()
+    assert better_tables(found, []).len() == 1
 }
 
 test "text left of a table isn't lost" {
@@ -187,7 +187,7 @@ test "text left of a table isn't lost" {
     for page in number_pages(lines.to_vec(), 612.0) {
         for t in find_number_tables(page) { assert !(t.words.any { w => page.words[w].text == "LLaMA" }) }
     }
-    let said = render_blocks(default_blocks(page_of(lines.to_vec())))
+    let said = render_blocks(default_blocks(page_of(lines.to_vec())), [])
     assert said.contains("LLaMA")
 }
 
@@ -266,21 +266,6 @@ test "a table isn't torn in pieces, and marked numbers count" {
     assert taken == 0 || taken == 2
 }
 
-test "a list of links stays a list" {
-    let lines = [
-        pieces_line(100.0, [("Articles", 72.0), ("3.1", 300.0), ("8/7/20", 360.0)])
-        pieces_line(114.0, [("Bylaws", 72.0), ("3.2", 300.0), ("8/23/24", 360.0)])
-        pieces_line(128.0, [("Indenture", 72.0), ("4.1", 300.0), ("4/29/13", 360.0)])
-    ]
-    let found = find_number_tables(number_pages(lines.to_vec(), 612.0)[0])
-    assert found.len() == 1
-    let items = Vec.from_fn(1400) { _ => TextItem {} }
-    assert !loses_links(found[0], [], items)
-    for i in [1000u64, 1140, 1280] { items[i].link = .Some("https://example.com/") }
-    assert loses_links(found[0], [], items)
-    assert !loses_links(found[0], [found[0].block.clone()], items)
-}
-
 test "text beside a table stays text" {
     let lines = [
         pieces_line(80.0, [("The table below has what was paid in the two years before.", 72.0)])
@@ -293,4 +278,42 @@ test "text beside a table stays text" {
     let blocks = default_blocks(page_of(lines.to_vec()))
     assert blocks.len() == 3 && table_blocks(blocks) == 1
     assert cells_of_table(blocks)[1] == ["Rent", "1,200", "1,250"]
+}
+
+test "the lines of a heading over several columns stay together" {
+    let lines = [
+        pieces_line(74.0, [("Three months ended", 192.0), ("Nine months ended", 392.0)])
+        pieces_line(86.0, [("30 September", 207.0), ("30 September", 407.0)])
+        pieces_line(100.0, [("2024", 190.0), ("2023", 270.0), ("2024", 390.0), ("2023", 470.0)])
+        pieces_line(114.0, [("Revenue", 72.0), ("1,234", 185.0), ("1,100", 265.0), ("3,456", 385.0), ("3,210", 465.0)])
+        pieces_line(128.0, [("Costs", 72.0), ("800", 195.0), ("700", 275.0), ("2,100", 385.0), ("2,000", 465.0)])
+        pieces_line(142.0, [("Profit", 72.0), ("434", 195.0), ("400", 275.0), ("1,356", 385.0), ("1,210", 465.0)])
+    ]
+    assert found_tables(lines)[0][0] == " | Three months ended 30 September | Three months ended 30 September | Nine months ended 30 September | Nine months ended 30 September"
+    assert found_tables(lines)[0][1] == " | 2024 | 2023 | 2024 | 2023"
+}
+
+test "rows of numbers tell a yearly report from a table of contents" {
+    let report = [
+        pieces_line(100.0, [("Table of contents", 72.0)])
+        pieces_line(114.0, [("Revenue", 72.0), ("1,234", 185.0), ("1,100", 265.0)])
+        pieces_line(128.0, [("Costs", 72.0), ("800", 195.0), ("700", 275.0)])
+        pieces_line(142.0, [("Profit", 72.0), ("434", 195.0), ("400", 275.0)])
+        pieces_line(156.0, [("Tax", 72.0), ("134", 195.0), ("100", 275.0)])
+    ]
+    assert has_number_rows(report.to_vec())
+    let contents = [
+        pieces_line(100.0, [("Contents", 72.0)])
+        pieces_line(114.0, [("Scope", 72.0), ("3", 400.0)])
+        pieces_line(128.0, [("Fees", 72.0), ("7", 400.0)])
+        pieces_line(142.0, [("Term", 72.0), ("11", 395.0)])
+    ]
+    assert !has_number_rows(contents.to_vec())
+    // the numbers of sections count as little as those of pages
+    let sections = [
+        pieces_line(100.0, [("Section 1.1 Definitions", 72.0), ("3", 400.0)])
+        pieces_line(114.0, [("Section 1.2 Rules", 72.0), ("7", 400.0)])
+        pieces_line(128.0, [("Section 2.1 Appointment", 72.0), ("11", 395.0)])
+    ]
+    assert !has_number_rows(sections.to_vec())
 }

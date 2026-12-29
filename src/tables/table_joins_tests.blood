@@ -1,0 +1,70 @@
+/// Tests of our own, for tables that are mended after all were found.
+namespace bloodparse;
+
+priv fn cells_row(texts: [str]) -> Vec<Cell> { texts.to_vec().map { t => Cell.of(t) } }
+
+/// A table at height `y`, with rows 12 points apart and columns 100 points apart.
+priv fn placed_table(y: f32, rows: [[str]]) -> PositionedBlock {
+    let all: Vec<Vec<Cell>> = []
+    for r in 0..rows.len() {
+        let row = cells_row(rows[r])
+        for c in 0..row.len() {
+            if !row[c].text.is_empty() { row[c].bbox = .Some(Rect { x: c.to_f32() * 100.0, y: y + r.to_f32() * 12.0, width: 40.0, height: 10.0 }) }
+        }
+        all.push(row)
+    }
+    PositionedBlock { block: .Table { header: .Some(all[0].clone()), rows: all[1..].to_vec() }, bbox: .Some(Rect { x: 0.0, y, width: 300.0, height: rows.len().to_f32() * 12.0 }) }
+}
+
+/// Every block after mending: the rows of a table as "a | b", any other as its lines.
+priv fn mended(move blocks: Vec<PositionedBlock>) -> Vec<Vec<str>> {
+    mend_tables(blocks, []).map { b =>
+        match b.block {
+            .Table { header, rows } => table_rows(header.clone(), rows.clone()).map { row => std.text.join(row_of_texts(row), " | ") }
+            .GridFallback { lines } => lines.clone()
+            _ => []
+        }
+    }
+}
+
+test "a table cut in two becomes one, but not two tables" {
+    let top = placed_table(100.0, [["Item", "Paid", "Due"], ["Rent", "1,200", "1,250"], ["Heating", "820", "845"]])
+    let more = placed_table(136.0, [["Repairs", "310", "415"], ["Water", "95", "90"]])
+    assert mended([top.clone(), more.clone()]) == [["Item | Paid | Due", "Rent | 1,200 | 1,250", "Heating | 820 | 845", "Repairs | 310 | 415", "Water | 95 | 90"]]
+    // too far away, or with names of its own
+    assert mended([top.clone(), placed_table(180.0, [["Repairs", "310", "415"], ["Water", "95", "90"]])]).len() == 2
+    assert mended([top.clone(), placed_table(136.0, [["Item", "Spent", "Left"], ["Water", "95", "90"]])]).len() == 2
+}
+
+test "a long text in a cell goes on in the line below" {
+    let table = placed_table(100.0, [
+        ["No.", "Exhibit", "Form"], ["4.1", "Certificate of the company, including", "8-K"], ["", "forms of its notes", ""], ["4.2", "Indenture", "S-3"], ["", "Trust deed", ""]
+    ])
+    assert mended([table]) == [["No. | Exhibit | Form", "4.1 | Certificate of the company, including forms of its notes | 8-K", "4.2 | Indenture | S-3", " | Trust deed | "]]
+}
+
+test "the name in the middle of a group of rows goes to each of them" {
+    let table = placed_table(100.0, [
+        ["", "Size", "Score"], ["", "7B", "6.8"], ["MPT", "", ""], ["", "30B", "15.2"], ["", "7B", "2.3"], ["Falcon", "", ""], ["", "40B", "5.5"]
+        ["", "7B", "4.9"], ["Llama", "13B", "8.1"], ["", "70B", "9.9"]
+    ])
+    assert mended([table]) == [[
+        " | Size | Score", "MPT | 7B | 6.8", "MPT | 30B | 15.2", "Falcon | 7B | 2.3", "Falcon | 40B | 5.5", "Llama | 7B | 4.9", "Llama | 13B | 8.1", "Llama | 70B | 9.9"
+    ]]
+    // names above their rows stay where they are
+    let titles = placed_table(100.0, [["", "Size", "Score"], ["MPT", "", ""], ["", "7B", "6.8"], ["", "30B", "15.2"], ["Falcon", "", ""], ["", "7B", "2.3"]])
+    assert mended([titles])[0].len() == 6
+}
+
+test "a chart is text, and a table with even steps a table" {
+    let chart = placed_table(100.0, [["", "Growth", ""], ["80%", "", "18%"], ["60%", "Sales", ""], ["40%", "", "12%"], ["20%", "", "6%"], ["0%", "", "0%"]])
+    assert mended([chart]) == [["Growth", "80% 18%", "60% Sales", "40% 12%", "20% 6%", "0% 0%"]]
+    let bonus = placed_table(100.0, [["Target met", "Bonus"], ["100%", "$50,000"], ["90%", "$45,000"], ["80%", "$40,000"], ["70%", "$35,000"]])
+    let kept = mended([bonus])
+    assert kept[0].len() == 5 && kept[0][0] == "Target met | Bonus"
+}
+
+test "the same row twice in a row is no new table" {
+    let rows = [cells_row(["Kind", "Item", "Open"]), cells_row(["Rate", "Rates", "Yes"]), cells_row(["Rate", "Rates", "Yes"]), cells_row(["Rate", "Rates", "Yes"])]
+    assert repeated_header_cuts(rows.to_vec().map { row => row_texts(row) }, [], []).is_empty()
+}

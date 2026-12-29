@@ -88,7 +88,7 @@ scripts/check_docs.py                  # after a change to the docs, or to which
 - Port behaviour, odd cases included, with the matching Rust unit tests. The comment at the top of a ported file names its Rust
   source. The reference is https://github.com/run-llama/liteparse at commit 4ba3c654a1177ed95095e466ad752c1296e0540b.
 - `check_ported` in `parser.blood` refuses an option whose part isn't ported. Take it out there when the part lands.
-- `number_tables.blood` isn't ported: it finds tables of numbers on the whole page first, and `reads_better` decides whether they are
+- `number_tables.blood`, `aligned_tables.blood` and `table_joins.blood` aren't ported: `reads_better` decides whether their tables are
   used. Score a change there also on pages it wasn't made on, and look at real contracts.
 - Text rules work on `Vec<u32>` characters, where the Rust counts bytes.
 - `tables.blood`, `bidi_tables.blood`, `file_signatures.blood` and `tessdata_files.blood` are written by scripts: edit those.

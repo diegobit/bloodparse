@@ -1,0 +1,99 @@
+/// The links in the cells of tables. LiteParse writes such cells without them.
+namespace bloodparse;
+
+/// A part of a cell's text with one address, from byte `from` to `to`.
+priv struct CellLink { from: u64, to: u64, url: str }
+
+/// A cell isn't searched for links when its characters times its items are more than this.
+const MOST_LINK_WORK: u64 = 4_000_000
+
+/// The characters of a text but its spaces, and the bytes where each starts and ends.
+priv struct TightText { chars: Vec<u32> = [], from: Vec<u64> = [], to: Vec<u64> = [] }
+
+priv fn TightText.of(text: str) -> TightText {
+    let out = TightText {}
+    let i: u64 = 0
+    for c in to_chars(text) {
+        let d = std.text.decode_char(text, i)
+        if !is_blank(text[i..i + d.len]) {
+            out.chars.push(c)
+            out.from.push(i)
+            out.to.push(i + d.len)
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Where `part` starts in the text, looked for from character `start` on.
+priv fn TightText.find(t: TightText, part: Vec<u32>, start: u64) -> Option<u64> {
+    if part.is_empty() || part.len() > t.chars.len() { return .None }
+    let i = start
+    while i + part.len() <= t.chars.len() {
+        let k: u64 = 0
+        while k < part.len() && t.chars[i + k] == part[k] { k += 1 }
+        if k == part.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The parts of a cell's text that are links, by the items it was read from.
+priv fn links_in_cell(text: str, indices: Vec<u64>, items: Vec<TextItem>) -> Vec<CellLink> {
+    let out: Vec<CellLink> = []
+    if !(indices.any { i => i < items.len() && items[i].link.is_some() }) { return out }
+    let whole = TightText.of(text)
+    if whole.chars.is_empty() || whole.chars.len() > MOST_LINK_WORK / indices.len() { return out }
+    let at: u64 = 0
+    for i in indices {
+        if i >= items.len() { continue }
+        let part = TightText.of(items[i].text).chars.clone()
+        let found = whole.find(part, at)
+        if found is .Some(f) { at = f + part.len() }
+        let .Some(url) = items[i].link else { continue }
+        // an item may fill several cells
+        let holds_cell = found.is_none() && (TightText { chars: part.clone() }).find(whole.chars, 0).is_some()
+        let span = if found is .Some(f) { (f, f + part.len()) } else if holds_cell { (0u64, whole.chars.len()) } else { continue }
+        let (from, to) = (whole.from[span.0], whole.to[span.1 - 1])
+        if out.is_empty() {
+            out.push(CellLink { from, to, url: url.clone() })
+            continue
+        }
+        let last = out.len() - 1
+        if from < out[last].to { continue }
+        if out[last].url == url && is_blank(text[out[last].to..from]) { out[last].to = to } else { out.push(CellLink { from, to, url: url.clone() }) }
+    }
+    // a link around a mark that starts or ends elsewhere would break it
+    out.filter { l => !(text[l.from..l.to].contains("<u>") || text[l.from..l.to].contains("</u>") || text[l.from..l.to].contains("~~")) }
+}
+
+/// A cell's text with its links, for a table with pipes.
+priv fn linked_cell_text(text: str, indices: Vec<u64>, items: Vec<TextItem>) -> str {
+    let links = links_in_cell(text, indices, items)
+    if links.is_empty() { return text.clone() }
+    let out = ""
+    let done: u64 = 0
+    for l in links {
+        out.push(text[done..l.from])
+        out.push(apply_link(text[l.from..l.to].clone(), l.url))
+        done = l.to
+    }
+    out.push(text[done..])
+    out
+}
+
+/// A cell's text with its links as HTML.
+priv fn linked_cell_html(text: str, indices: Vec<u64>, items: Vec<TextItem>) -> str {
+    let links = links_in_cell(text, indices, items)
+    if links.is_empty() || text.contains("~~") { return escape_html_cell(text) }
+    let out = ""
+    let done: u64 = 0
+    for l in links {
+        out.push(escape_html_cell(text[done..l.from].clone()))
+        let url = escape_html_cell(l.url).replace("\"", "&quot;")
+        out.push("<a href=\"$url\">${escape_html_cell(text[l.from..l.to].clone())}</a>")
+        done = l.to
+    }
+    out.push(escape_html_cell(text[done..].clone()))
+    out
+}

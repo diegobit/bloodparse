@@ -1,7 +1,8 @@
 /// Blocks as Markdown. Ported from LiteParse crates/liteparse/src/markdown_layout/blocks.rs.
 namespace bloodparse;
 
-pub fn render_blocks(blocks: Vec<PositionedBlock>) -> str {
+/// The blocks with the links of `items`, the page's text, in the cells of tables. Other texts have theirs already.
+pub fn render_blocks(blocks: Vec<PositionedBlock>, items: Vec<TextItem>) -> str {
     let out = ""
     for i in 0..blocks.len() {
         if i > 0 {
@@ -9,12 +10,12 @@ pub fn render_blocks(blocks: Vec<PositionedBlock>) -> str {
             let in_list = blocks[i].block is .ListItem { .. } && blocks[i - 1].block is .ListItem { .. }
             out.push(if in_list { "\n" } else { "\n\n" })
         }
-        write_block(mut out, blocks[i].block)
+        write_block(mut out, blocks[i].block, items)
     }
     out
 }
 
-priv fn write_block(mut out: str, block: Block) {
+priv fn write_block(mut out: str, block: Block, items: Vec<TextItem>) {
     match block {
         .Heading { level, text } => {
             out.push(std.text.repeat("#", std.num.clamp(level, 1, 6).to_u64()))
@@ -31,21 +32,21 @@ priv fn write_block(mut out: str, block: Block) {
         }
         .Table { header, rows } => {
             if table_span_rows(header, rows) is .Some(t) {
-                write_html_table(mut out, t.rows, t.header_rows)
+                write_html_table(mut out, t.rows, t.header_rows, items)
                 return
             }
             // Markdown has no table without a header, so the first row becomes one
             let texts: Vec<Vec<str>> = []
-            if header is .Some(cells) { texts.push(row_texts(cells)) }
-            for row in rows { texts.push(row_texts(row)) }
+            if header is .Some(cells) { texts.push(linked_row(cells, items)) }
+            for row in rows { texts.push(linked_row(row, items)) }
             write_pipe_table(mut out, texts)
         }
         .MergedTable { rows, header_rows } => {
             if rows.is_empty() { return }
             // HTML can do without a header, or with several rows of it
             if header_rows == 1 && is_plain_grid(rows) {
-                write_pipe_table(mut out, rows.map { row => span_texts(row) })
-            } else { write_html_table(mut out, rows, header_rows) }
+                write_pipe_table(mut out, rows.map { row => row.map { c => linked_cell_text(c.text, c.text_item_indices, items) } })
+            } else { write_html_table(mut out, rows, header_rows, items) }
         }
         .GridFallback { lines } => out.push(render_plain_lines(lines))
         .CodeBlock { lines, lang } => {
@@ -104,6 +105,8 @@ priv fn write_pipe_table(mut out: str, rows: Vec<Vec<str>>) {
     }
 }
 
+priv fn linked_row(row: Vec<Cell>, items: Vec<TextItem>) -> Vec<str> { row.map { c => linked_cell_text(c.text, c.text_item_indices, items) } }
+
 priv fn row_texts(row: Vec<Cell>) -> Vec<str> { row.map { c => c.text.clone() } }
 
 priv fn span_texts(row: Vec<SpanCell>) -> Vec<str> { row.map { c => c.text.clone() } }
@@ -113,7 +116,7 @@ priv fn is_plain_grid(rows: Vec<Vec<SpanCell>>) -> bool {
     rows.all { row => row.len() == rows[0].len() && (row.all { c => c.colspan <= 1 && c.rowspan <= 1 }) }
 }
 
-priv fn write_html_table(mut out: str, rows: Vec<Vec<SpanCell>>, header_rows: u64) {
+priv fn write_html_table(mut out: str, rows: Vec<Vec<SpanCell>>, header_rows: u64, items: Vec<TextItem>) {
     out.push("<table>")
     for i in 0..rows.len() {
         out.push("\n<tr>")
@@ -123,7 +126,7 @@ priv fn write_html_table(mut out: str, rows: Vec<Vec<SpanCell>>, header_rows: u6
             if c.colspan > 1 { out.push(" colspan=\"${c.colspan}\"") }
             if c.rowspan > 1 { out.push(" rowspan=\"${c.rowspan}\"") }
             out.push(">")
-            out.push(escape_html_cell(c.text))
+            out.push(linked_cell_html(c.text, c.text_item_indices, items))
             out.push("</$tag>")
         }
         out.push("\n</tr>")

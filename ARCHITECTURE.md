@@ -123,8 +123,10 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Blocks of a page | `block_types.blood`, `block_passes.blood` |
 | Tables without drawn lines | `text_tables.blood`, `table_cells.blood`, `table_tracks.blood`, `table_merge.blood`, `table_runs.blood`, `description_lists.blood`, `cross_region.blood` |
 | Tables of numbers, on the whole page | `number_tables.blood`, which isn't from LiteParse. `page_blocks.blood` runs it before the rules for the other two |
+| Tables of text, by the space between columns | `aligned_tables.blood`, ours too, after the tables of numbers |
 | Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `table_grid.blood`, `merged_cells.blood` |
-| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood`, `table_decorations.blood` |
+| Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood`, `table_decorations.blood`, and of our own `table_joins.blood`, which joins cut tables and writes charts as text |
+| Links in cells | `cell_links.blood`, ours |
 | Layout blocks, `--extract-blocks` | `layout_blocks.blood`, and `model_text_blocks.blood` for those a table model finds |
 | The table model | `table_net*.blood`, `table_image_net.blood`, `table_pages.blood`, `table_features.blood`, `table_signals.blood`, `table_units.blood`, `table_groups.blood`, `drawn_rules.blood`, `grid_lattice.blood`, `matrices.blood`, `model_*.blood` |
 | ONNX Runtime | `onnx_runtime.blood` says what it does, `program/onnx_library.blood` loads and calls it |

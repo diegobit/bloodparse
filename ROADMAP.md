@@ -252,9 +252,11 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       scored the same as LiteParse then. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns
       close together read across
 - [x] Tables of numbers that lost their rows or weren't found (`number_tables.blood`), the first part that is our own and not
-      LiteParse's. It finds columns by the numbers below each other, on the whole page. Still weak: tables without numbers,
-      tables on a page that is taken for a table of contents, and some tables side by side. [DIFFERENCES.md](DIFFERENCES.md)
+      LiteParse's. It finds columns by the numbers below each other, on the whole page. [DIFFERENCES.md](DIFFERENCES.md)
       has the details
+- [x] A second round on tables: those of text (`aligned_tables.blood`), headings of several lines, tables cut in pieces, links in
+      cells, and charts kept out. Still weak: headings with names of groups on several levels, and pages set aside for the
+      test score lower than those it was made on
 - [x] Reading order: columns beside figures, under titles, on drawn backgrounds and on slides, signature blocks side by side, good
       hidden text of scans, and words of OCR joined to lines. On all pages of the accuracy test the order is now about level with
       pdfblood's: ahead on olmOCR-bench (86.4 to 85.3) and ParseBench (76.5 to 76.4), behind on opendataloader-bench (98.4 to

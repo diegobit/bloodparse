@@ -116,15 +116,20 @@ Region quantity net ref. ref. 12 -
 |---|---|
 | per Share; | cost South small growth of price ours AmountQuantity SDDate large the Quantity |
 
-Description ENFERMARIA Amount growth Amount due ward unit Amount growth Description North Name Terms Amount Accuracy South v
+Description ENFERMARIA Amount growth Amount due ward unit Amount growth Description North Name Terms Amount Accuracy
 
-Terms small ours Rate growth income Description Hospital Net Date in Section Total in Item Date Terms; capita Assets in. 240 Table of contents here
+| South | v |  |  |
+|---|---|---|---|
+|  | Terms small ours Rate growth income Description | Hospital |  |
+|  | Net Date in Section Total in Item Date |  |  |
+| Terms; | capita |  |  |
+| Assets in. | 240 |  |  |
+| Table of contents here |  |  |  |
+|  | growth | Item 2023 | QUARTO |
+|  | Q1 |  | EFETIVO |
+|  | QUARTOQUARTOF1 Hospital, in Quarterly | 2019 | Quarterly |
 
-| growth | Item 2023 | QUARTO |
-|---|---|---|
-| Q1 |  | EFETIVO |
-
-QUARTOQUARTOF1 Hospital, 2019 in Quarterly Quarterly
+---
 
 2019 growth Mean and of in of
 
@@ -145,10 +150,11 @@ Table of contents here
 | F1 |  | 3% | ééé Assets Year value Mean small model |
 | Note. Bold é |  | large Region Terms ENFERMARIA Amount 1 10 |  |
 
-Total due
+---
 
-| Net | Qty | VAT | VAT |
+| Total | due |  |  |
 |---|---|---|---|
+| Net | Qty | VAT | VAT |
 | North of | 1,200.00 | 1 | 1 |
 
 ---

@@ -72,10 +72,7 @@ step of our own before that, for Markdown and `--extract-blocks`:
 - What it finds is used only where LiteParse's rules find no table, or one that is clearly worse: fewer rows, fuller cells or
   columns without names. It isn't used if it would leave out much of the other table's text, or for only a part of it.
 - Names of groups of rows left of the table, such as "MPT" beside its rows "7B" and "30B", get a column of their own.
-- Tables without numbers, or with numbers only in the first column, are read as before. So are numbered clauses, lists,
-  phone numbers, the numbers along a chart (mostly) and lines typed with even widths.
-- Cells hold no links, as with LiteParse's tables. So a list whose rows often have a link, such as the exhibits of a yearly
-  report, stays a list, unless LiteParse's rules make a table of it too. A single link in a table of numbers is lost.
+- Numbered clauses, lists, phone numbers and lines typed with even widths are read as before.
 
 It was made on 60% of the pages of three public test sets. The other 40%, by document, weren't looked at. They were scored
 when it was done, and again after each of two rounds of fixes for faults that a review had found in other documents. Without OCR, the scores for tables there went from
@@ -84,6 +81,29 @@ when it was done, and again after each of two rounds of fixes for faults that a 
 CUAD, 459 give the same Markdown as before.
 
 Plain text is unchanged, and so is JSON but for the layout blocks. The tests are in `number_tables_tests.blood`.
+
+## Tables of text, cut tables, charts and links
+A second round, for Markdown and `--extract-blocks`:
+
+- **Tables without numbers** are found by the white space between their columns, on the whole page (`aligned_tables.blood`), also
+  where they go across both halves of a page. References, bullets, numbered clauses, equations and running text
+  in columns are left alone, and so are words one space apart in typed text. A list of contents becomes a table only where its page
+  numbers would otherwise end up apart from its names. Names, addresses and signatures of two parties side by side become a table on purpose: before, the
+  lines of both were run together.
+- **Headings of several lines** over several columns stay together: "Three months ended / 30 September" is one name.
+- **Tables that were cut in pieces** are joined, lines that go on with a text in the row above join it, and the name of a group of
+  rows that stands at half their height is given to each of them (`table_joins.blood`). The same row twice in a row no longer
+  starts a new table.
+- **Charts** whose axis was read as a table, such as "80% | 60% | 40%" below each other, are written as lines of text.
+- **Links in cells** are written in Markdown, and as `<a>` in tables written as HTML (`cell_links.blood`). LiteParse drops them. In
+  the layout blocks, cells are plain text still.
+- **Yearly reports** with a link to their contents on every page aren't taken for a table of contents.
+
+It was made on the same 60% of the test pages. Without OCR, those went from 83.1 to 85.2 (ParseBench), 81.6 to 85.6
+(opendataloader-bench) and 62.9 to 67.2 (olmOCR-bench). The pages set aside, scored twice, gained less on ParseBench: 78.0 to
+79.3, with 77.0 to 79.1 and 63.8 to 70.0 on the others. The program pdfblood has 83.5 on those of ParseBench. 131 of the 510 contracts
+of CUAD give other Markdown than without this round, mostly from signatures, addresses and lists of terms. Reading contracts as
+Markdown takes about 12% more processor time.
 
 ## Reading order, read better
 LiteParse cuts a page in two again and again, at blank space or where many lines start. Where a title, a figure or a table hides

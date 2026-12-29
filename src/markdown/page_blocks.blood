@@ -82,8 +82,10 @@ pub fn placed_images(page: ParsedPage) -> Vec<ImageRef> {
 }
 
 /// Whether the page is a table of contents: by its entries, or by its title when layout lost the
-/// page numbers after the dots. A few long lines of text below the title mean that it is not.
+/// page numbers after the dots. A few long lines of text below the title mean that it is not, and so do
+/// rows of numbers: yearly reports have a link to their contents at the top of each page.
 priv fn is_contents_page(page: ParsedPage) -> bool {
+    if has_number_rows(page.projected_lines) { return false }
     if page_is_toc(page) { return true }
     let has_title = false
     let long_lines: u64 = 0
@@ -287,15 +289,29 @@ pub fn classify_page(page: ParsedPage, options: BlockOptions) -> Vec<PositionedB
 /// The tables of numbers on the page that the other ways to find tables miss or read worse, and the page's blocks without
 /// them, if these were needed to tell.
 priv fn number_tables_of(page: ParsedPage, lines: Vec<ProjectedLine>, rules: PageRules, image_mode: ImageMode) -> (Vec<NumberTable>, Option<Vec<PositionedBlock>>) {
+    let parts = number_pages(lines, page.page_width)
     let found: Vec<NumberTable> = []
-    // the numbers and titles of a table of contents would make a fine table
-    if rules.is_toc || !may_have_columns(lines) { return ([], .None) }
-    for part in number_pages(lines, page.page_width) { for t in move find_number_tables(part) { add_table(mut found, t) } }
-    if found.is_empty() { return ([], .None) }
+    if may_have_columns(lines) { for part in parts { found.append_move(find_number_tables(part).filter { t => (!rules.is_toc || is_contents_list(t)) && !has_cut_lines(t) }) } }
+    let other = aligned_tables_of(parts)
+    if rules.is_toc { other = other.filter { t => has_three_columns(t) } }
+    if found.is_empty() && other.is_empty() { return ([], .None) }
     let blocks = classify_lines(lines.clone(), page, rules, image_mode, [])
-    // cells hold no links, so a list of links stays a list
-    found = found.filter { t => !loses_links(t, blocks, page.text_items) }
-    (better_tables(found, blocks), .Some(blocks))
+    // the numbers and names of a list of contents make a table only where they would stand apart
+    found = better_tables(apart(found).filter { t => !is_contents_list(t) || joins_page_numbers(t, blocks) }, blocks)
+    if !other.is_empty() {
+        let taken: Set<u64> = Set.new()
+        for t in found { for w in t.words { taken.insert(w) } }
+        // the lines beside a table of numbers are its header or its notes
+        other = other.filter { t => !(t.words.any { w => taken.contains(w) }) && !(found.any { n => is_next_to(t, n) }) }
+        found.append_move(better_aligned_tables(other, blocks))
+        found = apart(found)
+    }
+    (found, .Some(blocks))
+}
+
+/// Whether two tables stand closer than two lines of text, one above the other.
+priv fn is_next_to(a: NumberTable, b: NumberTable) -> bool {
+    a.block.bbox is .Some(p) && b.block.bbox is .Some(q) && p.x < q.x + q.width && q.x < p.x + p.width && p.y < q.y + q.height + 18.0 && q.y < p.y + p.height + 18.0
 }
 
 /// The blocks of the lines, with `tables` among them.

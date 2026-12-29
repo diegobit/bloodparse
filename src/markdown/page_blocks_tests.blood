@@ -102,7 +102,7 @@ priv fn two_cut_tables(counts: [u64], binary: bool) {
         if t == 0 { lines.push(in_region(plain_line("Separate section", 50.0, 320.0, 10.0, 10.0), if binary { [1u16, 0].to_vec() } else { [2u16].to_vec() })) }
     }
     let blocks = default_blocks(page_of(lines))
-    let text = render_blocks(blocks)
+    let text = render_blocks(blocks, [])
     assert table_blocks(blocks) == 2
     for t in 0..2 {
         for row in 0..counts[t] {
@@ -135,7 +135,7 @@ test "two cut tables of labels one after the other stay two" {
             }
         }
         let blocks = default_blocks(page_of(lines))
-        let text = render_blocks(blocks)
+        let text = render_blocks(blocks, [])
         assert table_blocks(blocks) == 2
         for t in 0..2 { for row in 1..4 { assert times_in(text, "$row. Sample label T$t") == 1 } }
     }
@@ -206,7 +206,7 @@ test "lines in a font of equal widths are code" {
     ]))
     assert blocks.len() == 3
     assert blocks[1].block is .CodeBlock { lines, .. } && lines.len() == 2 && lines[0].contains("let x = 1;") && lines[1].contains("let y = x + 2;")
-    let text = render_blocks(blocks)
+    let text = render_blocks(blocks, [])
     assert text.contains("```\n    let x = 1;") && text.ends_with("After the code.")
 }
 
@@ -226,7 +226,7 @@ test "a paragraph all in bold is bold, one with a bold word marks it" {
     }
     let blocks = sized_blocks(page_of(bold))
     assert blocks.len() == 1 && blocks[0].block is .Paragraph { bold: b, italic: i, .. } && b && !i
-    let text = render_blocks(blocks)
+    let text = render_blocks(blocks, [])
     assert text.starts_with("**") && text.ends_with("**")
     let mixed = sized_blocks(page_of([styled_line([("a sentence with a", 50.0, "Arial"), ("bold", 180.0, "Arial-Bold"), ("word in it.", 230.0, "Arial")], 50.0, 10.0)]))
     assert mixed.len() == 1 && mixed[0].block is .Paragraph { text: t, bold: b, italic: i } && !b && !i && t.contains("**bold**")
@@ -334,7 +334,7 @@ test "running headers and footers are left out" {
         header_footer_page(2, "Acme Confidential", "Page 2 of 2", "Second page body.")
     ].to_vec()
     let sizes = build_heading_map(pages, compute_body_size(pages))
-    let text = render_blocks(classify_page(pages[0], BlockOptions { sizes, running: compute_header_footer_set(pages) }))
+    let text = render_blocks(classify_page(pages[0], BlockOptions { sizes, running: compute_header_footer_set(pages) }), [])
     assert text.contains("First page body.") && !text.contains("Acme Confidential") && !text.contains("Page 1 of 2")
 }
 
@@ -346,7 +346,7 @@ test "a heading that turns out too long keeps the paragraph below it" {
         plain_line("Patient reports mild symptoms.", 50.0, 118.0, 10.0, 10.0)
         plain_line(second, 50.0, 130.0, 14.0, 14.0)
     ])
-    let text = render_blocks(classify_page(page, BlockOptions { sizes: [HeadingSize { size: 14.0, level: 2 }] }))
+    let text = render_blocks(classify_page(page, BlockOptions { sizes: [HeadingSize { size: 14.0, level: 2 }] }), [])
     assert text.find("Patient reports mild symptoms.")? < text.find("Follow-up visit")?
 }
 
@@ -414,14 +414,14 @@ test "a line beside a table is written once, and escaped like a paragraph" {
         line_with_spans([("Aspirin", 50.0), ("Oral", 200.0), ("81mg", 350.0)], 112.0, 10.0)
         line_with_spans([("take", 50.0), ("daily", 120.0), ("oral", 200.0), ("Fax 555-0199", 450.0)], 124.0, 10.0)
     ])
-    assert times_in(render_blocks(default_blocks(trimmed)), "Fax 555-0199") == 1
+    assert times_in(render_blocks(default_blocks(trimmed), []), "Fax 555-0199") == 1
     let noted = page_of([
         line_with_spans([("Name", 50.0), ("Phone", 200.0), ("Notes", 350.0)], 100.0, 10.0)
         line_with_spans([("Ann", 50.0), ("555-0100", 200.0), ("none", 350.0)], 112.0, 10.0)
         line_with_spans([("Dose *as written*", 450.0)], 118.0, 10.0)
         line_with_spans([("Bob", 50.0), ("555-0101", 200.0), ("none", 350.0)], 124.0, 10.0)
     ])
-    assert render_blocks(default_blocks(noted)).contains("Dose \\*as written\\*")
+    assert render_blocks(default_blocks(noted), []).contains("Dose \\*as written\\*")
 }
 
 /// Eight lines with a text in each of the columns, after one of `labels` if there are any.
@@ -439,13 +439,21 @@ const PROSE_CELLS: [str; 3] = ["the boats left the harbour", "and nobody on the 
 test "columns of running text are no table and are read one after the other" {
     let blocks = default_blocks(prose_columns_page(PROSE_CELLS, 165.0, []))
     assert table_blocks(blocks) == 0
-    let text = render_blocks(blocks)
+    let text = render_blocks(blocks, [])
     let before: str = ""
     for part in text.split("nobody on") {
         before = part.clone()
         break
     }
     assert times_in(before, "boats left") == 8
+}
+
+test "three columns of running text whose lines differ are no table either" {
+    let texts = ["the boats left the harbour", "and nobody on the pier", "could say when they return", "as the wind had turned", "again during that long night", "so the lamps stayed lit", "until the first of them", "came home with the tide"]
+    let page = page_of(Vec.from_fn(8) { i =>
+        line_with_spans([(texts[i].clone(), 90.0), (texts[(i + 3) % 8].clone(), 255.0), (texts[(i + 5) % 8].clone(), 420.0)], 100.0 + i.to_f32() * 14.0, 10.0)
+    })
+    assert table_blocks(default_blocks(page)) == 0
 }
 
 test "long cells whose rows start with section numbers stay a table" {

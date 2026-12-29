@@ -2,19 +2,19 @@
 
 `scripts/accuracy.py` scores bloodparse and other programs on 1,788 real pages, against the
 answers of three public test sets. One of the sets is by LlamaIndex, who also make LiteParse.
-Measured on 2026-12-29 with the bloodparse that first had the reading order of `prose_gutter.blood`. Each score is from 0 to 100, averaged over pages.
+Measured on 2026-12-29 with the bloodparse that first had the tables of `aligned_tables.blood`. Each score is from 0 to 100, averaged over pages.
 
 ## Pages with text in the file
 | What | Pages | bloodparse | LiteParse | pdfblood | bloody-markitdown | bpdf (sn41lz) | bpdf (aligunesv) | bloodparse, no OCR | LiteParse, no OCR |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| olmocr/order | 220 | 86.4 | 75.5 ▼ | 85.3 | 58.6 ▼ | 83.4 ▼ | 10.4 ▼ | 84.7 ▼ | 81.1 ▼ |
-| olmocr/table cells | 173 | 69.1 | 59.8 ▼ | 69.5 | 26.4 ▼ | 0.0 ▼ | 16.1 ▼ | 68.2 | 60.8 ▼ |
+| olmocr/order | 220 | 86.2 | 75.5 ▼ | 85.3 | 58.6 ▼ | 83.4 | 10.4 ▼ | 84.5 ▼ | 81.1 ▼ |
+| olmocr/table cells | 173 | 75.0 | 59.8 ▼ | 69.5 | 26.4 ▼ | 0.0 ▼ | 16.1 ▼ | 74.3 | 60.8 ▼ |
 | olmocr/tiny print | 39 | 89.6 | 48.0 ▼ | 70.6 ▼ | 65.3 ▼ | 96.4 ▲ | 30.1 ▼ | 89.6 | 72.8 ▼ |
-| opendataloader/order | 199 | 98.4 | 97.3 ▼ | 98.9 | 93.4 ▼ | 94.5 ▼ | 68.0 ▼ | 98.7 ▲ | 97.5 ▼ |
-| opendataloader/tables | 42 | 81.4 | 79.4 ▼ | 66.6 ▼ | 34.2 ▼ | 0.0 ▼ | 15.4 ▼ | 79.6 | 77.7 |
+| opendataloader/order | 199 | 98.5 | 97.3 ▼ | 98.9 | 93.4 ▼ | 94.5 ▼ | 68.0 ▼ | 98.7 ▲ | 97.5 ▼ |
+| opendataloader/tables | 42 | 84.6 | 79.4 ▼ | 66.6 ▼ | 34.2 ▼ | 0.0 ▼ | 15.4 ▼ | 82.8 | 77.7 ▼ |
 | opendataloader/words | 199 | 97.4 | 97.3 | 96.4 ▼ | 91.2 ▼ | 95.7 ▼ | 66.1 ▼ | 96.0 ▼ | 95.9 ▼ |
-| parsebench/order | 389 | 76.5 | 71.3 ▼ | 76.4 | 67.8 ▼ | 74.7 | 51.2 ▼ | 74.5 ▼ | 72.8 ▼ |
-| parsebench/tables | 496 | 82.4 | 73.4 ▼ | 85.1 ▲ | 28.7 ▼ | 0.0 ▼ | 28.5 ▼ | 82.0 | 73.2 ▼ |
+| parsebench/order | 389 | 76.3 | 71.3 ▼ | 76.4 | 67.8 ▼ | 74.7 | 51.2 ▼ | 74.4 ▼ | 72.8 ▼ |
+| parsebench/tables | 496 | 84.2 | 73.4 ▼ | 85.1 | 28.7 ▼ | 0.0 ▼ | 28.5 ▼ | 83.8 | 73.2 ▼ |
 | parsebench/words | 398 | 88.4 | 88.0 | 84.7 ▼ | 82.5 ▼ | 83.8 ▼ | 80.0 ▼ | 85.1 ▼ | 85.0 ▼ |
 
 ▲ better than bloodparse, ▼ worse; no mark: the difference may be chance (95% range over pages). bpdf by sn41lz has 0.0 for
@@ -30,29 +30,30 @@ Pages with fewer than 50 letters in the file. Only bloodparse and LiteParse have
 | olmocr/order | 11 | 27.4 | 12.6 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ |
 | olmocr/table cells | 15 | 34.2 | 28.6 | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ |
 | olmocr/tiny print | 23 | 57.8 | 48.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ |
-| parsebench/order | 101 | 25.2 | 14.1 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ |
+| parsebench/order | 101 | 25.0 | 14.1 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ | 0.0 ▼ |
 | parsebench/words | 108 | 70.8 | 70.6 ▼ | 5.1 ▼ | 4.6 ▼ | 5.1 ▼ | 4.9 ▼ | 4.9 ▼ | 4.9 ▼ |
 
 ## What this says
 - **bloodparse finds the most words** in both sets that score them. With OCR off it is about level with pdfblood.
-- **bloodparse reads tables better than LiteParse** since it has a step of its own for tables of numbers: 82 to 73 on
-  ParseBench, 69 to 60 on olmOCR-bench and 81 to 79 on opendataloader-bench. Their output differs on 914 of the pages.
+- **bloodparse reads tables better than LiteParse** since it has steps of its own for them: 84 to 73 on ParseBench, 75 to 60 on
+  olmOCR-bench and 85 to 79 on opendataloader-bench.
 - **bloodparse keeps passages in order better than LiteParse,** by 86 to 75 on olmOCR-bench, 77 to 71 on ParseBench and 98 to 97
   on opendataloader-bench, with steps of its own for columns ([DIFFERENCES.md](../DIFFERENCES.md#reading-order-read-better)).
-- **pdfblood is still ahead in tables on ParseBench** (insurance, finance and government), by 85 to 82. On olmOCR-bench the
-  difference may be chance, and on the 42 pages of opendataloader-bench bloodparse is well ahead.
-- **The gain is smaller on pages it wasn't made on.** The step for tables was made on 60% of the pages. The other 40%, by
-  document, weren't looked at. They were scored with OCR off when the step was done, and again after each of two rounds of
-  fixes for faults that a review had found in other documents. These scores are from the last time. They are the fairer numbers for new documents:
+- **In tables it is about level with pdfblood on ParseBench** (insurance, finance and government; 84 to 85) and ahead on the others,
+  by 75 to 70 on olmOCR-bench, which may be chance, and 85 to 67 on the 42 pages of opendataloader-bench.
+- **The gain is smaller on pages it wasn't made on.** The steps for tables were made in two rounds on 60% of the pages. The other
+  40%, by document, weren't looked at. They were scored with OCR off a few times: when a round was done, and after fixes for
+  faults that a review had found in other documents. They are the fairer numbers for new documents, and there **pdfblood is still
+  ahead on ParseBench**, by 83.5 to 79.3:
 
-  | Tables, no OCR | Pages used, before | after | Pages set aside, before | after |
-  |---|--:|--:|--:|--:|
-  | ParseBench | 73.6 | 83.1 | 70.4 | 78.0 |
-  | opendataloader-bench | 79.6 | 81.6 | 75.3 | 77.0 |
-  | olmOCR-bench | 54.8 | 62.1 | 57.5 | 63.8 |
+  | Tables, no OCR | Pages used, before | round one | round two | pdfblood | Pages set aside, before | round one | round two | pdfblood |
+  |---|--:|--:|--:|--:|--:|--:|--:|--:|
+  | ParseBench | 73.6 | 83.1 | 85.2 | 84.6 | 70.4 | 78.0 | 79.3 | 83.5 |
+  | opendataloader-bench | 79.6 | 81.6 | 85.6 | 74.1 | 75.3 | 77.0 | 79.1 | 56.8 |
+  | olmOCR-bench | 54.8 | 62.1 | 67.2 | 65.3 | 57.5 | 63.8 | 70.0 | 61.8 |
 
-- **In order it is about level with pdfblood.** Over all pages it is ahead on olmOCR-bench (86.4 to 85.3) and ParseBench (76.5
-  to 76.4) and behind on opendataloader-bench (98.4 to 98.9). Each of these differences may be chance.
+- **In order it is about level with pdfblood.** Over all pages it is ahead on olmOCR-bench (86.2 to 85.3) and level on ParseBench (76.3
+  to 76.4), and behind on opendataloader-bench (98.5 to 98.9). Each of these differences may be chance.
 - **On pages it wasn't made on, pdfblood is still ahead in order on all three sets.** The steps for order were made on 60% of the
   pages. The other 40%, by document, weren't looked at, only scored as a whole, a number of times while the work went on. They are
   the fairer numbers for new documents:
@@ -63,11 +64,12 @@ Pages with fewer than 50 letters in the file. Only bloodparse and LiteParse have
   | ParseBench | 70.6 | 76.6 | 75.1 | 72.4 | 76.5 | 78.3 |
   | opendataloader-bench | 97.7 | 98.8 | 99.2 | 96.7 | 97.9 | 98.5 |
 
-  "Before" is without the step for tables too, which raised opendataloader-bench by 0.2 over all pages.
+  "Before" is without the steps for tables too. "After" is without their second round, which took 0.2 from olmOCR-bench and
+  ParseBench over all pages, and added 0.1 to opendataloader-bench.
 - **Old scans are read badly:** a sixth of the passages asked for are found. Many of these pages are handwritten.
 
 ### Where bloodparse loses
-1. **Tables that lose rows or aren't found.** Before the new reading order, it gave less than 60% of the rows on
+1. **Tables that lose rows or aren't found.** Before the new reading order and the second round on tables, it gave less than 60% of the rows on
    46 of ParseBench's 503 table pages, and no table at all on 13. For LiteParse these are 78 and 22. Causes seen: tables without numbers, tables side by side,
    and tables on a page that is taken for a table of contents.
 2. **Letters.** Of the 23 points missing for order on ParseBench, about 14 are lost because letters of a passage are wrong or
@@ -133,7 +135,7 @@ furthest behind. The versions scored above, all run with their default options:
 
 | Program | Version | Command |
 |---|---|---|
-| bloodparse | 3813de3 with the reading order added, a port of LiteParse 2.26.0 | `bp parse -q --format markdown --image-mode off FILE` |
+| bloodparse | afc7433 with the second round on tables added, a port of LiteParse 2.26.0 | `bp parse -q --format markdown --image-mode off FILE` |
 | [LiteParse](https://github.com/run-llama/liteparse) | 2.26.0 (4ba3c65), with Tesseract | `lit parse -q --format markdown --image-mode off FILE` |
 | [pdfblood](https://github.com/ohernandezdev/pdfblood) | 0.2.0 (b5028ae) | `pdfblood markdown FILE` |
 | [bloody-markitdown](https://github.com/pcstyleorg/bloody-markitdown) | 0.3.3 (b9c0376) | `bloody-markitdown FILE` |
