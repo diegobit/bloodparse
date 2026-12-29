@@ -235,6 +235,11 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       processor time fell by 6 to 11%, and by 20% for Apple's 10-K as text, which is
       partly noise: a second measurement gave 7% for it and 5 to 10% in all. The program is 0.6% larger, and building it from nothing took 268 s of processor time in place of 165. `blood build -o ./bp` stays as
       it was
+- [x] The program in the packages for Linux has the functions that most files need side by side (`scripts/order_functions.py`), with
+      the output unchanged. Eight small Office files took 0.1 to 0.3 ms less, of 1.7 to 3.9. Peak memory is 3 to 6 MB lower: 5.4 MB in place
+      of 8.7 or more for a small Word file, 49 to 51 in place of 53 to 55 for Apple's 10-K without OCR. About 0.4 ms of the start is left against
+      blooddoc, a smaller program. Part of it is tables with addresses in them (268 KB, such as names of glyphs and parts of the
+      OCR and SVG libraries), which the system fills in at every start
 - [x] The program in the packages for macOS is built with link-time optimization too, by Apple's own linker, with the output
       unchanged. On one Mac (M2 Pro), without OCR, 11 PDFs took 5% less time as text and 8% less as Markdown, Apple's 10-K
       7 and 9%, 40 contracts 4 and 7%, and a large Excel file 8%. A one-page PDF gains 1%, and a scan nothing, as its time goes

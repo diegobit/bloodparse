@@ -73,6 +73,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - The WebAssembly package reads documents that need much memory with up to a third less time in Node, and somewhat less in Chromium
 - On Linux the program starts about a millisecond sooner: PDFium is loaded only for files that need it. Small Office files take
   a bit more than half the time
+- The program in the packages for Linux reads small Office files in 5 to 10% less time, 0.1 to 0.2 milliseconds: what files
+  need of it now stands together. For the same reason it needs 3 to 6 MB less memory for each file, Office or PDF
 - On a Mac the program starts about 2 milliseconds sooner in the same way: small Office files take about 40% less time, and small PDFs
   half a millisecond more. The peak memory that the system shows is about 5 MiB lower for Office files and 6 MiB higher for PDFs
 - PDF to plain text takes less time than with LiteParse on each of the 11 PDFs, and on the 57 contracts together, that it was
