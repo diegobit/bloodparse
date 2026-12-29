@@ -1,10 +1,10 @@
 # Changelog
 
-What a user would notice, newest first. Nothing has been released yet: until then, everything is under "Unreleased", and
-names and options can still change. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+What a user would notice, newest first. Before 1.0, names and options can still change. The
+format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
-A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md) has what is missing.
+## 0.1.0 - 2026-12-29
+The first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md) has what is missing.
 
 ### Added
 - `parse` and `batch-parse`: PDF to text, JSON and Markdown, with layout, tables, headings, lists, links, bookmarks and math set

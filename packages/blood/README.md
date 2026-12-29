@@ -1,8 +1,7 @@
 # bloodparse in a Blood project
 
 bloodparse can be a dependency of another Blood project, straight from its Git repository. Blood 0.0.26 has no central
-registry, so a version is a Git tag. **There is no tag yet**, so for now give a
-commit in place of the tag. [sample](sample) is a whole project that does it.
+registry, so a version is a Git tag, such as `v0.1.0`. [sample](sample) is a whole project that does it.
 
 ## What Blood doesn't do for you
 **It doesn't bring the native libraries.** bloodparse needs PDFium, Tesseract (with Leptonica) and resvg, all of them, also for
@@ -34,7 +33,7 @@ depends on it. There an `.onnx` model is left out with a warning, Tesseract is u
 asking for ocria-nano is an error. A `.bin` table model works.
 
 ## Adding it
-In `package.blood`, with the tag or, until there is one, `rev: "..."` and a full commit:
+In `package.blood`, with the tag, or with `rev: "..."` and a full commit in its place:
 
 ```blood
 Package {
