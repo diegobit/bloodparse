@@ -1,0 +1,1280 @@
+/// Finds tables of numbers on the whole page, by the numbers that stand below each other. LiteParse has no such step: it
+/// reads each region of the page on its own, and loses tables that the layout cut, or whose drawn lines part only groups
+/// of rows.
+namespace bloodparse;
+
+/// A word on the page, with the line, piece and item it is from. A word closer than `space` goes on with it.
+pub struct PageWord { x: f32, right: f32, top: f32, bottom: f32, space: f32, text: str, is_value: bool, line: u64, span: u64, item: Option<u64> }
+
+/// Words of one row that belong together: some text, or one number.
+pub struct PagePiece { x: f32, right: f32, top: f32, bottom: f32, text: str, is_value: bool, words: Vec<u64> }
+
+/// Numbers below each other: the row and piece of each, from the top.
+priv struct NumberColumn { x: f32, right: f32, at: Vec<(u64, u64)> }
+
+/// A table of numbers, with the page's lines as they are without it.
+pub struct NumberTable { block: PositionedBlock, top: f32, words: Vec<u64>, items: Set<u64> }
+
+/// The page's words in rows from the top.
+pub struct NumberPage { words: Vec<PageWord>, rows: Vec<Vec<PagePiece>>, width: f32, is_half: bool }
+
+/// How far apart two numbers may stand in height, in heights of a row.
+const MOST_ROW_GAP: f32 = 5.5
+/// How many lines above the numbers can be the header.
+const MOST_HEADER_LINES: u64 = 10
+
+priv fn is_only_dashes(cs: Vec<u32>) -> bool { !cs.is_empty() && cs.all { c => c == '-' || c == 0x2013 || c == 0x2014 || c == 0x2212 } }
+
+/// Whether a word is what stands in a column of numbers: a number with its signs, a date, a range or a dash.
+priv fn is_value_word(text: str) -> bool {
+    let cs = to_chars(text)
+    if cs.is_empty() || cs.len() > 24 { return false }
+    if (is_only_dashes(cs) && cs.len() <= 3) || (cs.len() <= 3 && cs.all { c => c == '_' }) || text == "N/A" || text == "n/a" || text == "NM" || text == "N/M" { return true }
+    // "1." or "2)" numbers an entry of a list
+    if cs.len() <= 3 && is_ascii_digit(cs[0]) && (cs[cs.len() - 1] == '.' || cs[cs.len() - 1] == ')') { return false }
+    if is_section_number(cs) || is_area_code(text) && cs.contains('-') { return false }
+    if is_short_date(cs) { return true }
+    let digits: u64 = 0
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if is_ascii_digit(c) { digits += 1 } else if (c == 'x' || c == 'X') && i + 1 == cs.len() && digits > 0 {
+            continue
+        } else if !(is_sign(c) || is_currency_sign(c) || c == '.' || c == ',' || c == '%' || c == ')' || c == '*' || c == '/' || c == '<' || c == '>' || c == '=' || c == 0x2014 || c == 0xB1 || c == 0x2191 || c == 0x2193 || c == ':') { return false }
+    }
+    digits > 0 && cs[cs.len() - 1] != '.' && cs[cs.len() - 1] != ',' && cs[cs.len() - 1] != ':'
+}
+
+/// Whether a word is a date as "23-Jan-07".
+priv fn is_short_date(cs: Vec<u32>) -> bool {
+    let parts: Vec<Vec<u32>> = [[]]
+    for c in cs { if c == '-' { parts.push([]) } else { parts[parts.len() - 1].push(c) } }
+    parts.len() == 3 && parts[1].len() == 3 && (parts[1].all { c => is_alphabetic(c) }) && !parts[0].is_empty() && parts[0].len() <= 2
+        && (parts[0].all { c => is_ascii_digit(c) }) && (parts[2].len() == 2 || parts[2].len() == 4) && parts[2].all { c => is_ascii_digit(c) }
+}
+
+/// Whether a word is a number as "2.9.1" that sections have, and no "6.301.974" or "24.12.2025".
+priv fn is_section_number(cs: Vec<u32>) -> bool {
+    if !(cs.all { c => is_ascii_digit(c) || c == '.' }) { return false }
+    let parts: Vec<u64> = [0]
+    for c in cs { if c == '.' { parts.push(0) } else { parts[parts.len() - 1] += 1 } }
+    parts.len() > 2 && parts[parts.len() - 1] < 3
+}
+
+/// Whether a value is a year or the years from one to another, as headers have them.
+priv fn is_year_word(text: str) -> bool {
+    let years: u64 = 0
+    let from: u64 = 0
+    let cs = to_chars(text)
+    for i in 0..=cs.len() {
+        if i < cs.len() && is_ascii_digit(cs[i]) { continue }
+        if i < cs.len() && (cs[i] == '.' || cs[i] == ',' || cs[i] == '$' || cs[i] == '%') { return false }
+        if i > from {
+            if i - from != 4 || !((cs[from] == '1' && cs[from + 1] == '9') || (cs[from] == '2' && cs[from + 1] == '0')) { return false }
+            years += 1
+        }
+        from = i + 1
+    }
+    years == 1 || years == 2
+}
+
+/// Whether numbers may stand below each other on the page. Most pages of text have none, and need no closer look.
+pub fn may_have_columns(lines: Vec<ProjectedLine>) -> bool {
+    // the sides, middle and height of each number
+    let seen: Vec<(f32, f32, f32, f32)> = []
+    let pairs: u64 = 0
+    for line in lines {
+        for it in line.spans {
+            if it.words.is_empty() && has_digit(it.text) { return true }
+            let high = it.height.max(1.0)
+            let mid = it.y + high / 2.0
+            for k in 0..it.words.len() {
+                let w = it.words[k]
+                if !has_digit(w.text) || !is_value_word(w.text) { continue }
+                let right = w.x + w.width
+                // a number in a sentence stands in no column
+                if k > 0 && w.x - it.words[k - 1].x - it.words[k - 1].width < 0.5 * high && is_plain_word(it.words[k - 1].text) { continue }
+                if k + 1 < it.words.len() && it.words[k + 1].x - right < 0.5 * high && is_plain_word(it.words[k + 1].text) { continue }
+                for o in seen {
+                    if o.0 >= right || o.1 <= w.x { continue }
+                    let (far, most) = ((o.2 - mid).abs(), high.max(o.3))
+                    if far < 0.3 * most || far > (MOST_ROW_GAP + 2.0) * most { continue }
+                    pairs += 1
+                    if pairs >= 2 { return true }
+                }
+                seen.push((w.x, right, mid, high))
+            }
+        }
+    }
+    false
+}
+
+/// Whether a word is no part of a value beside it.
+priv fn is_plain_word(text: str) -> bool {
+    let cs = to_chars(text)
+    cs.len() > 3 && cs.all { c => is_alphabetic(c) } && !is_time_unit(text)
+}
+
+/// The words of all lines, and the rows they stand in; two such for a page with two columns of text.
+pub fn number_pages(lines: Vec<ProjectedLine>, width: f32) -> Vec<NumberPage> {
+    let words: Vec<PageWord> = []
+    for i in 0..lines.len() {
+        if is_rotated_line(lines[i]) { continue }
+        for s in 0..lines[i].spans.len() {
+            let it: view TextItem = lines[i].spans[s]
+            if is_blank(it.text) { continue }
+            let item: Option<u64> = if s < lines[i].span_item_indices.len() { .Some(lines[i].span_item_indices[s]) } else { .None }
+            for w in row_words(it, i) {
+                let text = from_chars(w.text)
+                if text.is_empty() { continue }
+                words.push(PageWord { x: w.x, right: w.right, top: it.y, bottom: it.y + it.height.max(1.0), space: 0.55 * it.height.max(1.0), is_value: is_value_word(text), text, line: i, span: s, item })
+            }
+        }
+    }
+    if one_width(words) is .Some(w) { for i in 0..words.len() { words[i].space = 1.5 * w } }
+    for i in 1..words.len() {
+        // "(650) 378-6500" is no two numbers
+        if is_area_code(words[i - 1].text) && is_phone_end(words[i].text) {
+            words[i - 1].is_value = false
+            words[i].is_value = false
+        }
+    }
+    let order = Vec.from_fn(words.len()) { i => i }.filter { i => !is_drawn_line(words[i].text) }
+    let rows = page_rows(words, order)
+    let .Some(x) = gutter_of(words, rows, width) else { return [NumberPage { words, rows, width, is_half: false }] }
+    // each half of a page in two columns of text is read on its own, with the lines that run across both
+    let out: Vec<NumberPage> = []
+    for right in [false, true] {
+        let own: Vec<u64> = []
+        for row in rows {
+            let all: Vec<u64> = []
+            for p in row { all.append_cloned(p.words) }
+            let is_across = crosses_gutter(words, row, x)
+            own.append_move(all.filter { w => is_across || (words[w].x > x) == right })
+        }
+        out.push(NumberPage { words: words.clone(), rows: page_rows(words, own), width, is_half: true })
+    }
+    out
+}
+
+/// The width of a character on a page in a typewriter's font, where all are as wide.
+priv fn one_width(words: Vec<PageWord>) -> Option<f32> {
+    let widths = words.filter { w => w.text.len() >= 3 }.map { w => (w.right - w.x) / to_chars(w.text).len().to_f32() }
+    if widths.len() < 5 { return .None }
+    let usual = usual_value(widths)
+    let same = widths.filter { w => (w - usual).abs() <= 0.03 * usual }
+    if same.len() * 10 >= widths.len() * 8 { .Some(usual) } else { .None }
+}
+
+/// Whether a word is a line drawn with characters, such as "-----".
+priv fn is_drawn_line(text: str) -> bool {
+    let cs = to_chars(text)
+    cs.len() > 3 && cs.all { c => c == '-' || c == '=' || c == '_' || c == 0x2014 }
+}
+
+priv fn is_area_code(text: str) -> bool {
+    let cs = to_chars(text)
+    if cs.len() < 5 || cs[0] != '(' || cs[cs.len() - 1] != ')' { return false }
+    let own = cs[1..cs.len() - 1].to_vec()
+    // "(650)" and "(86-21)"
+    (cs.len() == 5 || (own.contains('-') && cs.len() <= 8)) && is_ascii_digit(own[0]) && own.all { c => is_ascii_digit(c) || c == '-' }
+}
+
+priv fn is_phone_end(text: str) -> bool {
+    let cs = to_chars(text)
+    cs.len() >= 7 && cs.len() <= 9 && cs.all { c => is_ascii_digit(c) || c == '-' || c == '.' }
+}
+
+/// The words `order`, which come from the top, as rows.
+priv fn page_rows(words: Vec<PageWord>, order: Vec<u64>) -> Vec<Vec<PagePiece>> {
+    let at = order.clone()
+    at.sort_by { a, b => total_cmp(words[a].top + words[a].bottom, words[b].top + words[b].bottom) }
+    let rows: Vec<Vec<PagePiece>> = []
+    let from: u64 = 0
+    for k in 1..=at.len() {
+        if k < at.len() {
+            let a: view PageWord = words[at[from]]
+            let b: view PageWord = words[at[k]]
+            let high = (a.bottom - a.top).max(b.bottom - b.top)
+            if (b.top + b.bottom - a.top - a.bottom) / 2.0 <= 0.36 * high { continue }
+        }
+        if from < at.len() {
+            let own = at[from..std.num.min(k, at.len())].to_vec()
+            own.sort_by { a, b => total_cmp(words[a].x, words[b].x) }
+            rows.push(pieces_of_row(words, own))
+        }
+        from = k
+    }
+    rows
+}
+
+/// Whether text of a row runs across `x`.
+priv fn crosses_gutter(words: Vec<PageWord>, row: Vec<PagePiece>, x: f32) -> bool { row.any { p => p.x < x && p.right > x } }
+
+/// The middle of the space between two columns of text, if the page has these: lines of six words or more end left of it,
+/// others start right of it, and few run across.
+priv fn gutter_of(words: Vec<PageWord>, rows: Vec<Vec<PagePiece>>, width: f32) -> Option<f32> {
+    // where text ends on the left and starts on the right, for each long line
+    let best: Option<f32> = .None
+    let most: u64 = 0
+    let x = 0.35 * width
+    while x < 0.65 * width {
+        let (across, left, right, all, mixed) = (0u64, 0u64, 0u64, 0u64, 0u64)
+        for row in rows {
+            all += 1
+            if crosses_gutter(words, row, x) {
+                across += 1
+                continue
+            }
+            let (l, r) = (0u64, 0u64)
+            let (l_end, r_start) = (0f32, width)
+            // numbers right of a label are the same table's
+            let next = row.find_index { p => p.x >= x }
+            if next is .Some(k) && k > 0 && row[k].is_value {
+                mixed += 1
+                continue
+            }
+            for p in row {
+                if p.x < x {
+                    l_end = l_end.max(p.right)
+                    if p.is_value { l = 0 } else { l += p.words.len() }
+                } else {
+                    r_start = r_start.min(p.x)
+                    if !p.is_value { r += p.words.len() }
+                }
+            }
+            if l >= 6 && x - l_end < 0.03 * width { left += 1 }
+            if r >= 6 && r_start - x < 0.03 * width { right += 1 }
+        }
+
+        if left >= 3 && right >= 3 && left + right >= 10 && across * 4 <= all && mixed * 10 <= all && left + right > most {
+            most = left + right
+            best = .Some(x)
+        }
+        x += 2.0
+    }
+    best
+}
+
+/// Whether a word is the letters behind a number that tell which numbers differ, as "ab".
+priv fn is_mark_word(cs: Vec<u32>) -> bool { cs.len() <= 3 && !cs.is_empty() && (cs.all { c => c >= 'a' && c <= 'f' || c == '*' }) }
+
+priv fn is_time_unit(text: str) -> bool { text == "years" || text == "year" || text == "months" || text == "days" }
+
+/// The pieces of a row: numbers on their own, with the signs beside them, and words that stand a space apart.
+priv fn pieces_of_row(words: Vec<PageWord>, row: Vec<u64>) -> Vec<PagePiece> {
+    let out: Vec<PagePiece> = []
+    // a "$" on its own waits for the number to its right
+    let sign: Option<u64> = .None
+    for k in 0..row.len() {
+        let w: view PageWord = words[row[k]]
+        let em = w.bottom - w.top
+        let cs = to_chars(w.text)
+        if cs.len() == 1 && is_currency_sign(cs[0]) && k + 1 < row.len() && words[row[k + 1]].is_value && words[row[k + 1]].x - w.right < 7.0 * em {
+            sign = .Some(row[k])
+            continue
+        }
+        if sign is .Some(s) {
+            sign = .None
+            let text = words[s].text.clone()
+            text.push(" ")
+            text.push(w.text)
+            out.push(PagePiece { x: words[s].x, right: w.right, top: w.top, bottom: w.bottom, text, is_value: true, words: [s, row[k]] })
+            continue
+        }
+        let is_value = w.is_value
+        if is_value && is_only_dashes(cs) && k + 1 < row.len() && words[row[k + 1]].x - w.right < 2.0 * em { is_value = false }
+        if !out.is_empty() {
+            let e = out.len() - 1
+            let gap = w.x - out[e].right
+            let closes = w.text == "%" || w.text == ")" || w.text == ")%" || w.text == "%)"
+            // "30.2 (3.2)", "2.05 ± 0.5" and "24 ab" are one value
+            let spread = out[e].is_value && gap < w.space && ((is_value && (w.text.starts_with("(") || out[e].text.ends_with("±") || out[e].text.ends_with("+/-"))) || w.text == "±" || w.text == "+/-" || is_mark_word(cs) || is_time_unit(w.text))
+            // "1111 0000" and "9 .0%" too, from one piece of text
+            let before: view PageWord = words[row[k - 1]]
+            let grouped = is_value && out[e].is_value && gap < 0.32 * em && before.line == w.line && before.span == w.span && !w.text.contains("$")
+            let joins = if closes && out[e].is_value { gap < 1.5 * em } else if spread || grouped { true } else if is_value && out[e].is_value { false } else { gap < w.space }
+            if joins {
+                if (gap > 0.12 * em || !grouped && before.line == w.line && before.span == w.span) && !(closes && out[e].is_value) { out[e].text.push(" ") }
+                out[e].text.push(w.text)
+                out[e].right = out[e].right.max(w.right)
+                out[e].top = out[e].top.min(w.top)
+                out[e].bottom = out[e].bottom.max(w.bottom)
+                out[e].words.push(row[k])
+                if !closes && !spread && !grouped { out[e].is_value = false }
+                continue
+            }
+        }
+        out.push(PagePiece { x: w.x, right: w.right, top: w.top, bottom: w.bottom, text: w.text.clone(), is_value, words: [row[k]] })
+    }
+    out
+}
+
+priv fn overlap_x(a: f32, a_right: f32, b: f32, b_right: f32) -> f32 { a_right.min(b_right) - a.max(b) }
+
+priv fn stands_below(a: PagePiece, b: PagePiece) -> bool {
+    let shared = overlap_x(a.x, a.right, b.x, b.right)
+    if shared <= 0.0 { return false }
+    (a.right - b.right).abs() <= 2.5 || (a.x - b.x).abs() <= 1.5 || (a.x + a.right - b.x - b.right).abs() <= 5.0
+        || shared >= 0.7 * (a.right - a.x).max(b.right - b.x)
+}
+
+/// The columns of numbers: each goes on with the next one below it, unless text stands between.
+priv fn number_columns(page: NumberPage) -> Vec<NumberColumn> {
+    let out: Vec<NumberColumn> = []
+    // the columns that may go on
+    let open: Vec<u64> = []
+    for r in 0..page.rows.len() {
+        let row: view Vec<PagePiece> = page.rows[r]
+        let still: Vec<u64> = []
+        let taken = Vec.filled(row.len(), false)
+        // a line of text over a column ends those to its right too
+        let text_from = std.f32.INFINITY
+        for p in row {
+            if p.is_value || p.words.len() < 9 { continue }
+            if (open.any { c => overlap_x(p.x, p.right, out[c].x, out[c].right) > 0.0 }) { text_from = text_from.min(p.x) }
+        }
+        // the nearest number goes on first
+        open.sort_by { a, b => out[b].at[out[b].at.len() - 1].0.cmp(out[a].at[out[a].at.len() - 1].0) }
+        for c in open {
+            let end = out[c].at[out[c].at.len() - 1]
+            let last: view PagePiece = page.rows[end.0][end.1]
+            let high = last.bottom - last.top
+            let goes_on = last.right < text_from
+            for k in 0..row.len() {
+                if row[k].top - last.bottom > MOST_ROW_GAP * high { goes_on = false }
+                if taken[k] || !goes_on || overlap_x(last.x, last.right, row[k].x, row[k].right) <= 0.0 { continue }
+                if row[k].is_value && stands_below(last, row[k]) {
+                    taken[k] = true
+                    out[c].at.push((r, k))
+                    out[c].x = out[c].x.min(row[k].x)
+                    out[c].right = out[c].right.max(row[k].right)
+                    break
+                }
+                if !row[k].is_value && row[k].words.len() > 6 { goes_on = false }
+            }
+            if goes_on { still.push(c) }
+        }
+        for k in 0..row.len() {
+            if taken[k] || !row[k].is_value { continue }
+            still.push(out.len())
+            out.push(NumberColumn { x: row[k].x, right: row[k].right, at: [(r, k)] })
+        }
+        open = still
+    }
+    out.filter { c => c.at.len() >= 2 }
+}
+
+/// The rows that both columns have a number in.
+priv fn shared_rows(a: NumberColumn, b: NumberColumn) -> u64 {
+    let (i, j, n) = (0u64, 0u64, 0u64)
+    while i < a.at.len() && j < b.at.len() {
+        if a.at[i].0 == b.at[j].0 {
+            n += 1
+            i += 1
+            j += 1
+        } else if a.at[i].0 < b.at[j].0 { i += 1 } else { j += 1 }
+    }
+    n
+}
+
+/// Whether two columns cover much the same rows. Those of tables beside each other may not.
+priv fn are_as_high(a: NumberColumn, b: NumberColumn) -> bool {
+    let (a_end, b_end) = (a.at[a.at.len() - 1].0, b.at[b.at.len() - 1].0)
+    let shared = std.num.min(a_end, b_end) + 1 - std.num.max(a.at[0].0, b.at[0].0)
+    shared * 5 >= 2 * (std.num.max(a_end - a.at[0].0, b_end - b.at[0].0) + 1)
+}
+
+/// The columns by table: those of one share rows.
+priv fn column_groups(cols: Vec<NumberColumn>) -> Vec<Vec<u64>> {
+    let parent = Vec.from_fn(cols.len()) { i => i }
+    for a in 0..cols.len() {
+        for b in a + 1..cols.len() {
+            let n = shared_rows(cols[a], cols[b])
+            if n >= 2 && n * 3 >= std.num.min(cols[a].at.len(), cols[b].at.len()) && are_as_high(cols[a], cols[b]) { uf_union(mut parent, a, b) }
+        }
+    }
+    let out: Vec<Vec<u64>> = Vec.filled(cols.len(), [])
+    for i in 0..cols.len() { out[uf_find(mut parent, i)].push(i) }
+    out.filter { g => !g.is_empty() }
+}
+
+/// The tables of numbers on a page.
+pub fn find_number_tables(page: NumberPage) -> Vec<NumberTable> {
+    let cols = number_columns(page)
+    let out: Vec<NumberTable> = []
+    for group in column_groups(cols) {
+        let own = joined_columns(group.map { i => cols[i].clone() })
+        for part in table_parts(page, own) {
+            if build_number_table(page, part.0, part.1, part.2) is .Some(t) {
+                add_table(mut out, t)
+            }
+        }
+    }
+    out
+}
+
+/// Adds a table, unless it shares words with a larger one. It takes the place of smaller ones.
+pub fn add_table(mut out: Vec<NumberTable>, move t: NumberTable) {
+    let own: Set<u64> = Set.new()
+    for w in t.words { own.insert(w) }
+    let shares = Vec.from_fn(out.len()) { i => i }.filter { i => out[i].words.any { w => own.contains(w) } }
+    if (shares.any { i => out[i].words.len() >= t.words.len() }) { return }
+    if !shares.is_empty() {
+        let i: u64 = 0
+        let left: Vec<NumberTable> = []
+        for o in move std.mem.take(mut out) {
+            if !shares.contains(i) { left.push(o) }
+            i += 1
+        }
+        out = left
+    }
+    out.push(t)
+}
+
+/// Columns that overlap are one, such as two parts with a line of text between. They come from the left.
+priv fn joined_columns(move cols: Vec<NumberColumn>) -> Vec<NumberColumn> {
+    cols.sort_by { a, b => total_cmp(a.x + a.right, b.x + b.right) }
+    let out: Vec<NumberColumn> = []
+    for c in move cols {
+        if !out.is_empty() {
+            let e = out.len() - 1
+            if overlap_x(out[e].x, out[e].right, c.x, c.right) > 0.4 * (out[e].right - out[e].x).min(c.right - c.x) && shared_rows(out[e], c) == 0 {
+                out[e].x = out[e].x.min(c.x)
+                out[e].right = out[e].right.max(c.right)
+                out[e].at.append_cloned(c.at)
+                out[e].at.sort_by { a, b => a.0.cmp(b.0) }
+                continue
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The rows of a table, cut where text runs across its columns.
+priv fn table_parts(page: NumberPage, cols: Vec<NumberColumn>) -> Vec<(Vec<NumberColumn>, u64, u64)> {
+    let first = page.rows.len()
+    let last: u64 = 0
+    for c in cols {
+        first = std.num.min(first, c.at[0].0)
+        last = std.num.max(last, c.at[c.at.len() - 1].0)
+    }
+    let out: Vec<(Vec<NumberColumn>, u64, u64)> = []
+    let from = first
+    let label_end = labels_end(page, cols)
+    let was_head = true
+    for r in first..=last + 1 {
+        let heads = r <= last && starts_header(page.rows[r], cols)
+        let is_cut = heads && !was_head && r > from
+        was_head = heads
+        if r <= last && !is_cut && !crosses_columns(page.rows[r], cols, label_end) { continue }
+        if r > from {
+            let own: Vec<NumberColumn> = []
+            for c in cols {
+                let at = c.at.filter { p => p.0 >= from && p.0 < r }
+                if !at.is_empty() { own.push(NumberColumn { x: c.x, right: c.right, at }) }
+            }
+            if !own.is_empty() {
+                let (top, end) = (r, from)
+                for c in own {
+                    top = std.num.min(top, c.at[0].0)
+                    end = std.num.max(end, c.at[c.at.len() - 1].0)
+                }
+                out.push((own, top, end))
+            }
+        }
+        from = if is_cut { r } else { r + 1 }
+    }
+    out
+}
+
+/// Whether a row names the columns: text or years over two of them or more, and no number or label.
+priv fn starts_header(row: Vec<PagePiece>, cols: Vec<NumberColumn>) -> bool {
+    let names: u64 = 0
+    for p in row {
+        if p.right < cols[0].x { return false }
+        if p.x > cols[cols.len() - 1].right { continue }
+        if p.is_value && !is_year_word(p.text) { return false }
+        if (cols.any { c => overlap_x(p.x, p.right, c.x, c.right) > 0.0 }) { names += 1 }
+    }
+    names >= 2 && names * 2 >= cols.len()
+}
+
+/// Whether a row has a long text over the columns, or one that starts left of them and is no label.
+priv fn crosses_columns(row: Vec<PagePiece>, cols: Vec<NumberColumn>, label_end: f32) -> bool {
+    if (row.any { p => !p.is_value && p.words.len() > 9 && (cols.filter { c => overlap_x(p.x, p.right, c.x, c.right) > 0.6 * (c.right - c.x) }).len() * 2 > cols.len() }) { return true }
+    let own = row.filter { p => p.x < cols[0].x }
+    if (row.any { p => p.is_value }) || own.is_empty() { return false }
+    let last: view PagePiece = own[own.len() - 1]
+    last.words.len() > 7 && last.right > label_end + 4.0
+}
+
+/// How far the text left of the columns reaches in the rows that have numbers.
+priv fn labels_end(page: NumberPage, cols: Vec<NumberColumn>) -> f32 {
+    let end: f32 = 0.0
+    for c in cols { for p in c.at { for q in page.rows[p.0] { if !q.is_value && q.x < cols[0].x { end = end.max(q.right.min(cols[0].x)) } } } }
+    end
+}
+
+/// A column of the table while it is built.
+@derive(Copy)
+priv struct GridColumn { x: f32, right: f32, is_number: bool }
+
+/// The columns of text among `pieces`: one starts where hardly any piece runs across.
+priv fn text_columns(pieces: Vec<(f32, f32)>, least: u64) -> Vec<GridColumn> {
+    let all = pieces.clone()
+    all.sort_by { a, b => total_cmp(a.0, b.0) }
+    let across = all.len() / 12
+    let out: Vec<GridColumn> = []
+    let count: Vec<u64> = []
+    for p in all {
+        let n = out.len()
+        let starts = (all.filter { q => q.0 < p.0 - 0.5 && q.1 > p.0 + 0.5 }).len() <= across
+        if n > 0 && (!starts || p.0 - out[n - 1].x < 1.0) {
+            out[n - 1].right = out[n - 1].right.max(p.1)
+            count[n - 1] += 1
+        } else {
+            if n > 0 { out[n - 1].right = out[n - 1].right.min(p.0) }
+            out.push(GridColumn { x: p.0, right: p.1, is_number: false })
+            count.push(1)
+        }
+    }
+    Vec.from_fn(out.len()) { i => i }.filter { i => count[i] >= least }.map { i => out[i] }
+}
+
+priv fn usual_value(values: Vec<f32>) -> f32 { upper_median(values) ?? 0.0 }
+
+/// The columns of a table with rows `first` to `last`: those of numbers, the labels to their left, and text between them.
+priv fn grid_columns(page: NumberPage, cols: Vec<NumberColumn>, data: Vec<u64>) -> Vec<GridColumn> {
+    let numbers = cols.map { c => GridColumn { x: c.x, right: c.right, is_number: true } }
+    let (left, right) = (numbers[0].x, numbers[numbers.len() - 1].right)
+    let between: Vec<(f32, f32)> = []
+    let labels: Vec<(f32, f32)> = []
+    let after: Vec<(f32, f32)> = []
+    let after_words: u64 = 0
+    // numbers with none below or above them, such as in a row of totals
+    let lone: Vec<(f32, f32)> = []
+    for r in data {
+        let label: Option<(f32, f32)> = .None
+        let next: Option<(f32, f32)> = .None
+        for p in page.rows[r] {
+            let mid = (p.x + p.right) / 2.0
+            if p.is_value && p.x > left && p.x - right < 0.25 * page.width && !(numbers.any { t => overlap_x(p.x, p.right, t.x, t.right) > 0.0 }) {
+                lone.push((p.x, p.right))
+                continue
+            }
+            if p.x < left && mid < left + 4.0 { label = .Some((p.x, p.right.min(left))) } else if mid > right {
+                if next.is_none() && overlap_x(p.x, p.right, left, right) <= 0.0 {
+                    next = .Some((p.x, p.right))
+                    after_words += p.words.len()
+                }
+            } else if !(numbers.any { t => overlap_x(p.x, p.right, t.x, t.right) > 0.0 }) { between.push((p.x, p.right)) }
+        }
+        if label is .Some(l) { labels.push(l) }
+        if next is .Some(n) { after.push(n) }
+    }
+    let out = numbers
+    for t in text_columns(lone, 1) { out.push(GridColumn { x: t.x, right: t.right, is_number: true }) }
+    out.append_move(text_columns(between, std.num.max(2, data.len() / 4)))
+    if labels.len() * 5 >= data.len() * 2 {
+        // a label that starts far to the left of the others is text beside the table
+        let usual = usual_value(labels.map { l => l.0 })
+        let own = labels.filter { l => l.1 > usual }
+        let track = GridColumn { x: std.f32.INFINITY, right: 0.0, is_number: false }
+        for l in own {
+            track.x = track.x.min(l.0)
+            track.right = track.right.max(l.1)
+        }
+        let long = own.filter { l => l.0 < usual - 0.12 * page.width }
+        if long.len() * 4 < own.len() { track.x = track.x.max(usual - 0.12 * page.width) }
+        out.push(track)
+        // more columns of text further to the left
+        let more: Vec<(f32, f32)> = []
+        for r in data {
+            for p in page.rows[r] {
+                if p.right <= usual + 1.0 && p.right - p.x < (if page.is_half { 0.2 } else { 0.6 }) * page.width { more.push((p.x, p.right)) }
+            }
+        }
+        for t in text_columns(more, std.num.max(2, data.len() / 2)) {
+            if t.right <= track.x + 1.0 { out.push(t) }
+        }
+    }
+    // numbers with none to their right are those of sections or list entries, and names beside them don't make a table of them
+    let left = std.f32.INFINITY
+    for t in out { left = left.min(t.x) }
+    if out.any({ t => t.is_number && t.x > left }) && group_labels(page, out, data) is .Some(t) { out.push(t) }
+    let start = usual_value(after.map { a => a.0 })
+    // fewer will do where they start below each other
+    let below = after.len() >= 3 && (after.all { a => (a.0 - start).abs() < 2.0 })
+    if after.len() * 2 >= data.len() || (below && after.len() * 4 >= data.len()) {
+        let wide = usual_value(after.map { a => a.1 - a.0 })
+        if wide < 0.2 * page.width && (after_words / after.len()) < 5 && start - right < 0.15 * page.width {
+            let own = after.filter { a => a.0 < start + wide }
+            let track = GridColumn { x: std.f32.INFINITY, right: 0.0, is_number: false }
+            for a in own {
+                track.x = track.x.min(a.0)
+                track.right = track.right.max(a.1)
+            }
+            out.push(track)
+        }
+    }
+    out.sort_by { a, b => total_cmp(a.x + a.right, b.x + b.right) }
+    out
+}
+
+/// The names of groups of rows left of the columns `grid`, such as "MPT" beside its rows "7B" and "30B": short, below each
+/// other and all that stands there.
+priv fn group_labels(page: NumberPage, grid: Vec<GridColumn>, data: Vec<u64>) -> Option<GridColumn> {
+    let x = std.f32.INFINITY
+    for t in grid { x = x.min(t.x) }
+    let own: Vec<(f32, f32)> = []
+    for r in data[0]..=data[data.len() - 1] {
+        for p in page.rows[r] {
+            if p.right > x + 1.0 { continue }
+            if p.is_value || p.words.len() > 3 || p.right - p.x > 0.15 * page.width || x - p.right > 0.12 * page.width { return .None }
+            own.push((p.x, p.right))
+        }
+    }
+    if own.len() < 2 { return .None }
+    let track = GridColumn { x: own[0].0, right: own[0].1, is_number: false }
+    let (last_x, first_right) = (own[0].0, own[0].1)
+    for o in own {
+        track.x = track.x.min(o.0)
+        track.right = track.right.max(o.1)
+        last_x = last_x.max(o.0)
+        first_right = first_right.min(o.1)
+    }
+    if last_x < first_right { .Some(track) } else { .None }
+}
+
+/// The column of a piece: the one it overlaps most, or else the nearest within `reach`.
+priv fn track_of(grid: Vec<GridColumn>, p: PagePiece, reach: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = -reach
+    // a label may run on over the columns to its right
+    for i in 0..grid.len() {
+        let shared = overlap_x(p.x, p.right, grid[i].x, grid[i].right)
+        if !grid[i].is_number && !p.is_value && p.x >= grid[i].x - 3.0 && p.x < grid[i].right - 1.0 && shared > 0.0 { return .Some(i) }
+        if shared > most {
+            most = shared
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn add_piece(mut cell: Cell, page: NumberPage, p: PagePiece) {
+    if !cell.text.is_empty() && !ends_joined(cell.text) { cell.text.push(" ") }
+    cell.text.push(p.text)
+    Rect.extend(mut cell.bbox, Rect { x: p.x, y: p.top, width: p.right - p.x, height: p.bottom - p.top })
+    for w in p.words {
+        if page.words[w].item is .Some(i) && !cell.text_item_indices.contains(i) { cell.text_item_indices.push(i) }
+    }
+}
+
+priv fn row_top(row: Vec<PagePiece>, x: f32, right: f32) -> Option<(f32, f32)> {
+    let out: Option<(f32, f32)> = .None
+    for p in row {
+        if overlap_x(p.x, p.right, x, right) <= 0.0 { continue }
+        out = if out is .Some(o) { .Some((o.0.min(p.top), o.1.max(p.bottom))) } else { .Some((p.top, p.bottom)) }
+    }
+    out
+}
+
+/// A line of the header: each piece with the first and last column it is over.
+priv struct HeaderLine { at: Vec<(u64, u64, u64)>, row: u64 }
+
+priv fn has_only_years(page: NumberPage, cols: Vec<NumberColumn>, r: u64) -> bool {
+    cols.all { c => c.at.all { p => p.0 != r || is_year_word(page.rows[p.0][p.1].text) } }
+}
+
+priv fn build_number_table(page: NumberPage, cols: Vec<NumberColumn>, first: u64, last: u64) -> Option<NumberTable> {
+    let data = Vec.from_fn(last - first + 1) { i => first + i }.filter { r => cols.any { c => c.at.any { p => p.0 == r } } }
+    // years above the numbers are header
+    let heads: u64 = 0
+    while heads < data.len() && has_only_years(page, cols, data[heads]) { heads += 1 }
+    if heads == data.len() { return .None }
+    let body = data[heads..].to_vec()
+    if body.len() < 2 || (cols.len() == 1 && body.len() < 3) { return .None }
+    let grid = grid_columns(page, cols, body)
+    if grid.len() < 2 || (grid.len() == 2 && body.len() < 3) { return .None }
+    // numbers on the left alone are those of sections or list entries
+    if !(grid[1..].to_vec().any { t => t.is_number }) { return .None }
+    let digits = cols.map { c => (c.at.filter { p => page.rows[p.0][p.1].text.len() > 0 && has_digit(page.rows[p.0][p.1].text) }).len() }
+    if digits.all({ n => n < 2 }) { return .None }
+    let (x, right) = (grid[0].x, grid[grid.len() - 1].right)
+    let high = usual_value(body.map { r => page.rows[r][0].bottom - page.rows[r][0].top }).max(1.0)
+    let used: Vec<u64> = []
+    let rows: Vec<Vec<Cell>> = []
+    let tops: Vec<(f32, f32)> = []
+    let filled: u64 = 0
+    let pieces: u64 = 0
+    let lines = header_lines_above(page, grid, first, body[0], high)
+    // a line with only a label right above the numbers is the title of the first rows
+    let start = body[0]
+    while lines.len() > 1 && !(lines[lines.len() - 1].at.any { a => over_numbers(grid, a.1, a.2) }) {
+        start = lines[lines.len() - 1].row
+        lines.truncate(lines.len() - 1)
+    }
+    for r in start..=last {
+        let row: Vec<Cell> = Vec.from_fn(grid.len()) { _ => Cell {} }
+        let any = false
+        // what stands beside the table only stays text
+        let .Some(at) = row_top(page.rows[r], x, right) else { continue }
+        for p in page.rows[r] {
+            if p.right < x - high || p.x > right + high || (p.x < x - 2.0 * high && p.right - p.x > 0.3 * page.width) { continue }
+            let .Some(t) = track_of(grid, p, 2.0 * high) else { continue }
+            add_piece(mut row[t], page, p)
+            used.append_cloned(p.words)
+            any = true
+            if grid[t].is_number && p.is_value { filled += 1 }
+            pieces += 1
+        }
+        if !any { continue }
+        rows.push(row)
+        tops.push(at)
+    }
+    // the numbers along a chart and over its bars stand mostly alone
+    let lone = (rows.filter { row => filled_count(row_texts(row)) == 1 && (row.any { c => is_lone_value(c.text) }) }).len()
+    if lone * 2 > rows.len() { return .None }
+    let end = last + 1
+    while end < page.rows.len() && !rows.is_empty() && is_rest_of_row(page.rows[end], grid, tops[tops.len() - 1].1, high) {
+        let row: Vec<Cell> = Vec.from_fn(grid.len()) { _ => Cell {} }
+        for p in page.rows[end] {
+            if p.right < x || p.x > right { continue }
+            let .Some(t) = track_of(grid, p, 2.0 * high) else { continue }
+            add_piece(mut row[t], page, p)
+            used.append_cloned(p.words)
+        }
+        rows.push(row)
+        tops.push(row_top(page.rows[end], x, right) ?? (0.0, 0.0))
+        end += 1
+    }
+    let numbers = (grid.filter { t => t.is_number }).len()
+    if filled * 5 < numbers * body.len() * 2 || filled * 4 < pieces { return .None }
+    let whole = join_split_labels(rows, tops, grid)
+    let header = header_cells(page, grid, lines, mut used)
+    header.append_move(whole)
+    let boxes = cells_bbox(header)
+    if boxes is .Some(b) {
+        for w in 0..page.words.len() {
+            let line: view PageWord = page.words[w]
+            if is_drawn_line(line.text) && line.top > b.y - 2.0 * high && line.bottom < b.y + b.height + 2.0 * high && line.x < right + high && line.right > x - high { used.push(w) }
+        }
+    }
+    let items: Set<u64> = Set.new()
+    for w in used { if page.words[w].item is .Some(i) { items.insert(i) } }
+    let head = header[0].clone()
+    let block = PositionedBlock { block: .Table { header: .Some(head), rows: header[1..].to_vec() }, bbox: boxes }
+    .Some(NumberTable { block, top: (boxes ?? Rect {}).y, words: used, items })
+}
+
+/// Whether a line below the last numbers goes on with the text of their row: it stands close, within the columns of text.
+priv fn is_rest_of_row(row: Vec<PagePiece>, grid: Vec<GridColumn>, bottom: f32, high: f32) -> bool {
+    let any = false
+    for p in row {
+        if p.right < grid[0].x || p.x > grid[grid.len() - 1].right { continue }
+        if p.top - bottom > 0.25 * high || p.is_value { return false }
+        if !(grid.any { t => !t.is_number && p.x >= t.x - 2.0 && p.right <= t.right + 2.0 }) { return false }
+        any = true
+    }
+    any
+}
+
+priv fn names_columns(row: Vec<Cell>, grid: Vec<GridColumn>) -> bool {
+    let n: u64 = 0
+    for i in 0..row.len() { if grid[i].is_number && !is_blank(row[i].text) && !is_value_word(row[i].text) { n += 1 } }
+    n >= 2
+}
+
+/// Joins a row that has only text with the one it goes on in, when a label or cell takes several lines.
+priv fn join_split_labels(move rows: Vec<Vec<Cell>>, tops: Vec<(f32, f32)>, grid: Vec<GridColumn>) -> Vec<Vec<Cell>> {
+    let n = rows.len()
+    let has_number = rows.map { row => (Vec.from_fn(row.len()) { i => i }).any { i => grid[i].is_number && !is_blank(row[i].text) } }
+    let gaps = Vec.from_fn(n) { i => if i == 0 { std.f32.INFINITY } else { tops[i].0 - tops[i - 1].0 } }
+    let steps = Vec.from_fn(n) { i => i }.filter { i => i > 0 && has_number[i] && has_number[i - 1] }.map { i => gaps[i] }
+    let usual = if steps.is_empty() { 0.0 } else { usual_value(steps) }
+    // whether each row goes on with the one above it
+    let joins = Vec.filled(n, false)
+    // where the numbers stand beside the first line of a label, more lines of it follow
+    let is_top = n > 0 && has_number[0]
+    for i in 1..n {
+        let label = first_filled(rows[i])
+        let above = first_filled(rows[i - 1])
+        // names over the numbers are the header of more rows
+        if !has_number[i] && has_number[i - 1] && names_columns(rows[i], grid) { continue }
+        if label is .Some(c) && above == label && (!has_number[i] || !has_number[i - 1]) {
+            let below = if i + 1 < n { gaps[i + 1] } else { std.f32.INFINITY }
+            let nearer = gaps[i] < 0.85 * (if has_number[i] { usual } else { below })
+            if !has_number[i] && is_top && gaps[i] < 0.85 * usual && below < 0.85 * usual { nearer = true }
+            if has_number[i] && joins[i - 1] { nearer = false }
+            joins[i] = nearer || starts_lowercase(rows[i][c].text) || ends_open(rows[i - 1][c].text)
+        } else if !has_number[i] && label.is_some() && gaps[i] < 0.85 * (if i + 1 < n { gaps[i + 1] } else { usual }) { joins[i] = true }
+    }
+    // a line without a number that goes on below, in one that has it, isn't the end of the row above
+    for i in 1..n {
+        if i + 1 >= n || has_number[i] || !has_number[i + 1] { continue }
+        let (Some(a), Some(b)) = (first_filled(rows[i]), first_filled(rows[i + 1])) else { continue }
+        if a == b && !starts_lowercase(rows[i][a].text) && starts_lowercase(rows[i + 1][b].text) {
+            joins[i] = false
+            joins[i + 1] = true
+        }
+    }
+    let out: Vec<Vec<Cell>> = []
+    let i: u64 = 0
+    for row in move rows {
+        let last = out.len()
+        // numbers of two rows never share a cell
+        let clashes = last > 0 && (Vec.from_fn(row.len()) { c => c }).any { c => grid[c].is_number && !is_blank(row[c].text) && !is_blank(out[last - 1][c].text) && (has_digit(row[c].text) || has_digit(out[last - 1][c].text) || is_lone_value(row[c].text)) }
+        if joins[i] && last > 0 && !clashes {
+            for c in 0..row.len() { if !is_blank(row[c].text) { append_cell(mut out[last - 1][c], row[c]) } }
+        } else { out.push(row) }
+        i += 1
+    }
+    out
+}
+
+/// Whether a text can't end where it does.
+priv fn ends_open(text: str) -> bool {
+    let t = trim_back(text)
+    t.ends_with(",") || t.ends_with("-") || t.ends_with(" and") || t.ends_with(" of") || t.ends_with(" the") || t.ends_with(" to") || t.ends_with(" for") || t.ends_with(" or") || t.ends_with(" in") || t.ends_with("(")
+}
+
+priv fn first_filled(row: Vec<Cell>) -> Option<u64> { row.find_index { c => !is_blank(c.text) } }
+
+priv fn append_cell(mut to: Cell, from: Cell) {
+    if !to.text.is_empty() && !ends_joined(to.text) { to.text.push(" ") }
+    to.text.push(from.text)
+    if from.bbox is .Some(b) { Rect.extend(mut to.bbox, b) }
+    append_items(mut to.text_item_indices, from.text_item_indices)
+}
+
+/// The lines of the header above row `body`, from the top.
+priv fn header_lines_above(page: NumberPage, grid: Vec<GridColumn>, first: u64, body: u64, high: f32) -> Vec<HeaderLine> {
+    let (x, right) = (grid[0].x, grid[grid.len() - 1].right)
+    let lines: Vec<HeaderLine> = []
+    let top = (row_top(page.rows[body], x, right) ?? (0.0, 0.0)).0
+    // lines from here on are over a column of numbers
+    let sure: u64 = 0
+    let r = body
+    while r > 0 && lines.len() < MOST_HEADER_LINES {
+        r -= 1
+        let line = HeaderLine { at: [], row: r }
+        let stop = false
+        let low = top
+        let count: u64 = 0
+        let wide: f32 = 0.0
+        for k in 0..page.rows[r].len() {
+            let p: view PagePiece = page.rows[r][k]
+            let mid = (p.x + p.right) / 2.0
+            if mid < x - high || mid > right + high { 
+                if overlap_x(p.x, p.right, x, right) > 0.5 * (right - x) { stop = true }
+                continue
+            }
+            if top - p.bottom > 1.6 * high { stop = true }
+            let own = piece_columns(grid, p)
+            if close_labels(page, grid, p, own) is .Some(cuts) {
+                for c in cuts { line.at.push((k, c, c)) }
+                low = low.min(p.top)
+                continue
+            }
+            if own.1 - own.0 + 1 > 2 && own.0 == 0 && own.1 - own.0 + 1 == grid.len() { stop = true }
+            if p.words.len() > 8 && p.right - p.x > 0.45 * (right - x) || p.words.len() > 6 && own.1 > own.0 { stop = true }
+            if p.x < x - 4.0 * high || p.right > right + 4.0 * high { stop = true }
+            if p.is_value && r < first && !is_year_word(p.text) && is_amount(p.text) { stop = true }
+            count += p.words.len()
+            wide += p.right - p.x
+            low = low.min(p.top)
+            line.at.push((k, own.0, own.1))
+        }
+        // a caption, or a title that starts over the labels and runs on over the numbers
+        let here = page.rows[r].filter { p => p.right > x && p.x < right }
+        if !here.is_empty() && is_title_over(here, grid, x, right) { stop = true }
+        // justified text falls into pieces too
+        if count > 4 + 2 * grid.len() && wide > 0.6 * (right - x) { stop = true }
+        if stop { break }
+        put_in_order(grid, mut line)
+        if line.at.is_empty() { continue }
+        if (line.at.any { a => over_numbers(grid, a.1, a.2) }) { sure = lines.len() + 1 }
+        top = low
+        lines.push(line)
+    }
+    lines.truncate(sure)
+    lines.reverse()
+    lines
+}
+
+/// Whether a line above the numbers, with pieces `row`, is a caption or a title and names no columns.
+priv fn is_title_over(row: Vec<PagePiece>, grid: Vec<GridColumn>, x: f32, right: f32) -> bool {
+    if is_caption_line(row[0].text) || starts_as_source(row[0].text) { return true }
+    if row.len() != 1 || row[0].x > grid[0].right || row[0].words.len() < 3 { return false }
+    let own = piece_columns(grid, row[0])
+    own.0 == 0 && own.1 > 0 && overlap_x(row[0].x, row[0].right, x, right) > 0.0
+}
+
+priv fn starts_as_source(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text)
+    t.starts_with("source:") || t.starts_with("sources:") || t.starts_with("note:") || t.starts_with("notes:")
+}
+
+/// A line with one label for each column of numbers names them in order, wherever the labels stand over them.
+priv fn put_in_order(grid: Vec<GridColumn>, mut line: HeaderLine) {
+    let numbers = Vec.from_fn(grid.len()) { i => i }.filter { i => grid[i].is_number }
+    let names = Vec.from_fn(line.at.len()) { i => i }.filter { i => over_numbers(grid, line.at[i].1, line.at[i].2) }
+    if names.len() != numbers.len() { return }
+    for i in 0..names.len() {
+        let a = line.at[names[i]]
+        // no further than the next column
+        if a.1 > numbers[i] + 1 || a.2 + 1 < numbers[i] { return }
+    }
+    for i in 0..names.len() { line.at[names[i]] = (line.at[names[i]].0, numbers[i], numbers[i]) }
+}
+
+/// The rows of the header: lines that label single columns become one row, lines with a label over several a row of their own.
+priv fn header_cells(page: NumberPage, grid: Vec<GridColumn>, move lines: Vec<HeaderLine>, mut used: Vec<u64>) -> Vec<Vec<Cell>> {
+    let out: Vec<Vec<Cell>> = []
+    let was_group = false
+    for i in 0..lines.len() {
+        let row: view Vec<PagePiece> = page.rows[lines[i].row]
+        let is_only = (lines[i].at.filter { a => grid[a.1].is_number }).len() == 1
+        let is_group = lines[i].at.any { a => a.2 > a.1 || (is_only && grid[a.1].is_number && overlap_x(row[a.0].x, row[a.0].right, grid[a.1].x, grid[a.1].right) <= 0.0) }
+        if is_group { widen_groups(page, grid, mut lines[i]) }
+        if i == 0 || is_group != was_group { out.push(Vec.from_fn(grid.len()) { _ => Cell {} }) }
+        was_group = is_group
+        let at = out.len() - 1
+        for a in lines[i].at {
+            let p: view PagePiece = page.rows[lines[i].row][a.0]
+            if close_labels(page, grid, p, piece_columns(grid, p)) is .Some(cuts) {
+                for n in 0..cuts.len() { if cuts[n] == a.1 { add_piece(mut out[at][a.1], page, part_of_piece(page, p, cuts.len(), n)) } }
+            } else { for t in a.1..=a.2 { add_piece(mut out[at][t], page, p) } }
+            used.append_cloned(p.words)
+        }
+    }
+    out
+}
+
+/// Whether a value is more than a date, a year or the number of a column.
+priv fn is_amount(text: str) -> bool {
+    let cs = to_chars(text)
+    let digits = (cs.filter { c => is_ascii_digit(c) }).len()
+    digits > 0 && !text.contains("/") && (digits > 2 || text.contains(".") || text.contains(",") || text.contains("$") || text.contains("%"))
+}
+
+priv fn over_numbers(grid: Vec<GridColumn>, from: u64, to: u64) -> bool {
+    for t in from..=to { if grid[t].is_number { return true } }
+    false
+}
+
+/// Part `n` of the `count` parts of a piece that its widest spaces make.
+priv fn part_of_piece(page: NumberPage, p: PagePiece, count: u64, n: u64) -> PagePiece {
+    let spaces = Vec.from_fn(p.words.len() - 1) { i => i + 1 }
+    spaces.sort_by { a, b => total_cmp(page.words[p.words[b]].x - page.words[p.words[b - 1]].right, page.words[p.words[a]].x - page.words[p.words[a - 1]].right) }
+    spaces.truncate(count - 1)
+    spaces.sort_by { a, b => a.cmp(b) }
+    let from = if n == 0 { 0 } else { spaces[n - 1] }
+    let to = if n + 1 == count { p.words.len() } else { spaces[n] }
+    let own = p.words[from..to].to_vec()
+    PagePiece { x: page.words[own[0]].x, right: page.words[own[own.len() - 1]].right, top: p.top, bottom: p.bottom, text: std.text.join(own.map { w => page.words[w].text.clone() }, " "), is_value: false, words: own }
+}
+
+/// Whether the widest spaces of a piece, one less than `count`, stand out from the others.
+priv fn has_wide_spaces(page: NumberPage, p: PagePiece, count: u64) -> bool {
+    let spaces = Vec.from_fn(p.words.len() - 1) { i => page.words[p.words[i + 1]].x - page.words[p.words[i]].right }
+    if spaces.len() < count { return false }
+    spaces.sort_by { a, b => total_cmp(b, a) }
+    spaces[count - 2] > 1.5 * spaces[count - 1].max(0.5)
+}
+
+/// The columns that the parts of a piece name, when labels stand so close that they read as one: each is over the middle
+/// of its own.
+priv fn close_labels(page: NumberPage, grid: Vec<GridColumn>, p: PagePiece, own: (u64, u64)) -> Option<Vec<u64>> {
+    let count = own.1 - own.0 + 1
+    if count < 2 || p.words.len() < count { return .None }
+    if has_wide_spaces(page, p, count) { return .Some(Vec.from_fn(count) { i => own.0 + i }) }
+    for n in 0..count {
+        let part = part_of_piece(page, p, count, n)
+        let t = grid[own.0 + n]
+        if ((part.x + part.right - t.x - t.right) / 2.0).abs() > (0.25 * (t.right - t.x)).max(4.0) { return .None }
+    }
+    .Some(Vec.from_fn(count) { i => own.0 + i })
+}
+
+/// The first and last column that a piece of a header is over, or else the nearest.
+priv fn piece_columns(grid: Vec<GridColumn>, p: PagePiece) -> (u64, u64) {
+    let out: Option<(u64, u64)> = .None
+    let near: u64 = 0
+    let least = std.f32.INFINITY
+    let mid = (p.x + p.right) / 2.0
+    for i in 0..grid.len() {
+        let t = grid[i]
+        let centre = (t.x + t.right) / 2.0
+        if (centre >= p.x && centre <= p.right) || overlap_x(p.x, p.right, t.x, t.right) > 0.6 * (t.right - t.x) {
+            out = if out is .Some(o) { .Some((o.0, i)) } else { .Some((i, i)) }
+        }
+        let d = (t.x - mid).max(mid - t.right).max(0.0) + 0.001 * (centre - mid).abs()
+        if d < least {
+            least = d
+            near = i
+        }
+    }
+    out ?? (near, near)
+}
+
+/// A label over several columns is in their middle, so it may reach further than its text does.
+priv fn widen_groups(page: NumberPage, grid: Vec<GridColumn>, mut line: HeaderLine) {
+    for i in 0..line.at.len() {
+        let a = line.at[i]
+        let p: view PagePiece = page.rows[line.row][a.0]
+        let low = if i > 0 { line.at[i - 1].2 + 1 } else { (grid.find_index { t => t.is_number }) ?? 0 }
+        let end = if i + 1 < line.at.len() { line.at[i + 1].1 } else { grid.len() }
+        let mid = (p.x + p.right) / 2.0
+        let best = (a.1, a.2)
+        let least = (grid[a.1].x + grid[a.2].right - 2.0 * mid).abs() / 2.0
+        if low > a.1 || !grid[a.1].is_number { continue }
+        for s in low..=a.1 {
+            for e in a.2..end {
+                let d = (grid[s].x + grid[e].right - 2.0 * mid).abs() / 2.0
+                if d + 1.0 < least {
+                    least = d
+                    best = (s, e)
+                }
+            }
+        }
+        line.at[i] = (a.0, best.0, best.1)
+    }
+}
+
+/// The tables of `found` that read better than those among `blocks`. A table among these isn't torn: all that is found in it
+/// is taken, or nothing.
+pub fn better_tables(move found: Vec<NumberTable>, blocks: Vec<PositionedBlock>) -> Vec<NumberTable> {
+    let takes = found.map { t => reads_better(t, found, blocks) }
+    if !(takes.any { x => x }) { return [] }
+    for b in blocks {
+        let cells = block_cells(b.block)
+        let own = Vec.from_fn(found.len()) { i => i }.filter { i => cells.any { c => is_lone_value(c.0) && (c.1.any { x => found[i].items.contains(x) }) } }
+        let taken = (own.filter { i => takes[i] }).len()
+        if taken == 0 || taken == own.len() { continue }
+        let old = (cells.filter { c => is_lone_value(c.0) }).len()
+        let new: u64 = 0
+        for i in own { new += (block_cells(found[i].block.block).filter { c => is_lone_value(c.0) }).len() }
+        for i in own { takes[i] = new > old }
+    }
+    let out: Vec<NumberTable> = []
+    let i: u64 = 0
+    for t in move found {
+        if takes[i] { out.push(t) }
+        i += 1
+    }
+    out
+}
+
+/// Whether a quarter of a table's rows or more have a link that would be lost, as no table among `blocks` has its text.
+pub fn loses_links(t: NumberTable, blocks: Vec<PositionedBlock>, items: Vec<TextItem>) -> bool {
+    let .Table { rows, .. } = t.block.block else { return false }
+    let cells: Set<u64> = Set.new()
+    for b in blocks { for c in block_cells(b.block) { for i in c.1 { cells.insert(i) } } }
+    let linked = rows.filter { row => row.any { c => c.text_item_indices.any { i => i < items.len() && items[i].link.is_some() && !cells.contains(i) } } }
+    linked.len() * 4 >= rows.len() && !linked.is_empty()
+}
+
+/// The text and items of each cell of a table.
+priv fn block_cells(block: Block) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    match block {
+        .Table { header, rows } => { for row in table_rows(header.clone(), rows.clone()) { for c in row { out.push((c.text.clone(), c.text_item_indices.clone())) } } }
+        .MergedTable { rows, .. } => { for row in rows { for c in row { out.push((c.text.clone(), c.text_item_indices.clone())) } } }
+        _ => {}
+    }
+    out
+}
+
+/// Whether table `t` has more numbers in cells of their own than the best table among `blocks`, or as many with fewer cells
+/// left empty, or with all columns named.
+priv fn reads_better(t: NumberTable, found: Vec<NumberTable>, blocks: Vec<PositionedBlock>) -> bool {
+    let own: u64 = 0
+    let .Table { header, rows } = t.block.block else { return false }
+    for row in table_rows(header.clone(), rows.clone()) { for c in row { if is_lone_value(c.text) { own += 1 } } }
+    let most: u64 = 0
+    let filled: f32 = 0.0
+    let cells: u64 = 0
+    let others: u64 = 0
+    // of the table before: how many columns it has, how many of them have a name, and whether those are names of
+    // groups
+    let names: (u64, u64, bool) = (0, 0, false)
+    for b in blocks {
+        let named: (u64, u64, bool) = (0, 0, false)
+        let kept: u64 = 0
+        let fill: f32 = 0.0
+        let size: u64 = 0
+        // the numbers of the block that none of the tables found has
+        let numbers: u64 = 0
+        match b.block {
+            .Table { header, rows } => {
+                if header is .Some(h) {
+                    // names of groups with a row of names below
+                    let is_group = !rows.is_empty() && filled_count(row_texts(h)) * 2 <= h.len() + 1 && filled_count(row_texts(rows[0])) + 1 >= h.len() && !(rows[0].any { c => is_lone_value(c.text) })
+                    named = (h.len(), filled_count(row_texts(h)), is_group)
+                }
+                fill = filled_share(table_rows(header.clone(), rows.clone()))
+                for row in table_rows(header.clone(), rows.clone()) {
+                    if (row.any { c => c.text_item_indices.any { i => t.items.contains(i) } }) { size += (row.filter { c => !is_blank(c.text) }).len() }
+                    for c in row {
+                        if holds_lone_value(t, c.text, c.text_item_indices) { kept += 1 }
+                        if is_lone_value(c.text) && !(found.any { f => holds_lone_value(f, c.text, c.text_item_indices) }) { numbers += 1 }
+                    }
+                }
+            }
+            .MergedTable { rows, .. } => {
+                let (n, all) = (0u64, 0u64)
+                for row in rows {
+                    for c in row {
+                        all += c.colspan.to_u64()
+                        if !is_blank(c.text) { n += c.colspan.to_u64() }
+                    }
+                }
+                fill = n.to_f32() / std.num.max(all, 1).to_f32()
+                for row in rows {
+                    if (row.any { c => c.text_item_indices.any { i => t.items.contains(i) } }) { size += (row.filter { c => !is_blank(c.text) }).len() }
+                    for c in row {
+                        if holds_lone_value(t, c.text, c.text_item_indices) { kept += 1 }
+                        if is_lone_value(c.text) && !(found.any { f => holds_lone_value(f, c.text, c.text_item_indices) }) { numbers += 1 }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if kept > most {
+            most = kept
+            filled = fill
+            cells = size
+            others = numbers
+            names = named
+        }
+    }
+    if leaves_out(t, found, blocks, own > most) { return false }
+    // it must not have fewer cells either
+    let own_cells: u64 = 0
+    for row in table_rows(header.clone(), rows.clone()) { own_cells += filled_count(row_texts(row)) }
+    if most * 2 >= own && own_cells * 4 < cells * 3 { return false }
+    if own != most || others > 0 { return own > most }
+    // names of columns that stand in the cell beside theirs leave one empty
+    let is_named = if header is .Some(h) { h.len() == names.0 && !names.2 && filled_count(row_texts(h)) == h.len() && names.1 < h.len() } else { false }
+    is_named || filled_share(table_rows(header.clone(), rows.clone())) > filled + 0.2
+}
+
+/// Whether a table among `blocks` has much text beside the numbers of `t` that none of the tables `found` has. With `rows_only`, only rows
+/// with one of the numbers in a cell of its own count.
+priv fn leaves_out(t: NumberTable, found: Vec<NumberTable>, blocks: Vec<PositionedBlock>, rows_only: bool) -> bool {
+    for b in blocks {
+        let rows: Vec<Vec<(str, Vec<u64>)>> = match b.block {
+            .Table { header, rows } => table_rows(header.clone(), rows.clone()).map { row => row.map { c => (c.text.clone(), c.text_item_indices.clone()) } }
+            .MergedTable { rows, .. } => rows.map { row => row.map { c => (c.text.clone(), c.text_item_indices.clone()) } }
+            _ => continue
+        }
+        let own = rows.filter { row => row.any { c => (c.1.any { i => t.items.contains(i) }) && (!rows_only || is_lone_value(c.0)) } }
+        if own.is_empty() { continue }
+        let (left, all) = (0u64, 0u64)
+        for row in (if rows_only { own } else { rows }) {
+            for c in row {
+                all += c.0.len()
+                if !c.1.is_empty() && !(c.1.any { i => found.any { f => f.items.contains(i) } }) { left += c.0.len() }
+            }
+        }
+        if left * (if rows_only { 5 } else { 8 }) > all { return true }
+    }
+    false
+}
+
+/// The share of a table's cells that have text.
+priv fn filled_share(rows: Vec<Vec<Cell>>) -> f32 {
+    let (n, all) = (0u64, 0u64)
+    for row in rows {
+        n += filled_count(row_texts(row))
+        all += row.len()
+    }
+    n.to_f32() / std.num.max(all, 1).to_f32()
+}
+
+priv fn holds_lone_value(t: NumberTable, text: str, items: Vec<u64>) -> bool { is_lone_value(text) && (items.any { i => t.items.contains(i) }) }
+
+priv fn is_lone_value(text: str) -> bool {
+    // the old tables have marks around some text
+    let plain = if text.contains("<u>") || text.contains("*") || text.contains("~~") { text.replace("<u>", "").replace("</u>", "").replace("*", "").replace("~~", "") } else { text }
+    let words = words_of(plain).filter { w => w != "$" && w != "%" }
+    // "20,000 barrels" is as good
+    !words.is_empty() && words.len() <= 2 && is_value_word(words[0]) && (words.len() == 1 || (!is_year_word(words[0]) && to_chars(words[1]).all { c => is_alphabetic(c) }))
+}
+
+/// The page's lines without the words of `tables`. What else a line has stays.
+pub fn lines_without_numbers(lines: Vec<ProjectedLine>, words: Vec<PageWord>, tables: Vec<NumberTable>) -> Vec<ProjectedLine> {
+    let gone = Vec.filled(words.len(), false)
+    let touched = Vec.filled(lines.len(), false)
+    for t in tables {
+        for w in t.words {
+            gone[w] = true
+            touched[words[w].line] = true
+        }
+    }
+    let left: Map<(u64, u64), Vec<u64>> = Map.new()
+    let hit: Set<(u64, u64)> = Set.new()
+    for w in 0..words.len() {
+        let at = (words[w].line, words[w].span)
+        if gone[w] { hit.insert(at) } else if touched[at.0] {
+            let own = left.get_cloned(at) ?? []
+            own.push(w)
+            left.insert(at, own)
+        }
+    }
+    let out: Vec<ProjectedLine> = []
+    for i in 0..lines.len() {
+        if !touched[i] {
+            out.push(lines[i].clone())
+            continue
+        }
+        let line = lines[i].clone()
+        let keep: Vec<u64> = []
+        for s in 0..line.spans.len() {
+            let .Some(own) = left.get_cloned((i, s)) else { continue }
+            keep.push(s)
+            if !hit.contains((i, s)) { continue }
+            line.spans[s].text = std.text.join(own.map { w => words[w].text.clone() }, " ")
+            line.spans[s].x = words[own[0]].x
+            line.spans[s].width = words[own[own.len() - 1]].right - line.spans[s].x
+        }
+        if keep.is_empty() { continue }
+        if residual_line(line, keep) is .Some(rest) { out.push(rest) }
+    }
+    out
+}
+
+/// Takes the rows that a table with drawn lines has lost to one of `tables` out of it, or all of it.
+pub fn without_emptied_rows(move blocks: Vec<PositionedBlock>, tables: Vec<NumberTable>) -> Vec<PositionedBlock> {
+    let out: Vec<PositionedBlock> = []
+    for b in move blocks {
+        let .Some(box) = b.bbox else { out.push(b); continue }
+        if !(tables.any { t => overlaps_box(box, t.block.bbox) }) {
+            out.push(b)
+            continue
+        }
+        match b.block {
+            .Table { header, rows } => {
+                let whole = table_rows(header.clone(), rows.clone())
+                let left = whole.filter { row => filled_count(row_texts(row)) > 0 }
+                if left.is_empty() { continue }
+                if left.len() == whole.len() { out.push(b); continue }
+                let head = left[0].clone()
+                out.push(PositionedBlock { block: .Table { header: .Some(head), rows: left[1..].to_vec() }, bbox: b.bbox, text_item_indices: b.text_item_indices.clone() })
+            }
+            .MergedTable { rows, .. } => {
+                if (rows.any { row => row.any { c => !is_blank(c.text) } }) { out.push(b) }
+            }
+            _ => out.push(b)
+        }
+    }
+    out
+}
+
+priv fn overlaps_box(a: Rect, other: Option<Rect>) -> bool {
+    let .Some(b) = other else { return false }
+    overlap_x(a.x, a.x + a.width, b.x, b.x + b.width) > 0.0 && overlap_x(a.y, a.y + a.height, b.y, b.y + b.height) > 0.0
+}

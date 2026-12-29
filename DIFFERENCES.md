@@ -1,7 +1,7 @@
 # Where the output differs from LiteParse's on purpose
 
 bloodparse aims to give the output LiteParse 2.26.0 gives, byte for byte, but for the bugs of LiteParse that are fixed
-here.
+here, and for tables of numbers, which it reads better.
 What isn't ported is in [ROADMAP.md](ROADMAP.md), not here.
 
 ## Fixed
@@ -55,6 +55,30 @@ LiteParse stops with a crash, which also ends a whole `batch-parse`, where blood
 
 LiteParse can be kept busy for minutes or hours by a small TIFF file whose strips all share the same data. Here the file is
 refused if more than 16 MB are read again that way, or if unpacking it all would take more than 2 GB.
+
+## Tables of numbers, read better
+LiteParse reads each region of a page on its own, so a table that the layout cut in pieces comes out as text, and one whose
+lines part only groups of rows has several rows in each cell (`| MD TX WV | A A A | 1 38 1 |`). `number_tables.blood` is a
+step of our own before that, for Markdown and `--extract-blocks`:
+
+- It looks at the whole page for numbers that stand below each other. From them come the columns, from the rows of numbers
+  the rows, and from the lines above the header, with a heading over several columns repeated in each. A sign such as `$`,
+  `%` or `)` stays with its number.
+- What it finds is used only where LiteParse's rules find no table, or one that is clearly worse: fewer rows, fuller cells or
+  columns without names. It isn't used if it would leave out much of the other table's text, or for only a part of it.
+- Names of groups of rows left of the table, such as "MPT" beside its rows "7B" and "30B", get a column of their own.
+- Tables without numbers, or with numbers only in the first column, are read as before. So are numbered clauses, lists,
+  phone numbers, the numbers along a chart (mostly) and lines typed with even widths.
+- Cells hold no links, as with LiteParse's tables. So a list whose rows often have a link, such as the exhibits of a yearly
+  report, stays a list, unless LiteParse's rules make a table of it too. A single link in a table of numbers is lost.
+
+It was made on 60% of the pages of three public test sets. The other 40%, by document, weren't looked at. They were scored
+when it was done, and again after each of two rounds of fixes for faults that a review had found in other documents. Without OCR, the scores for tables there went from
+70.4 to 78.0 (ParseBench), 75.3 to 77.0 (opendataloader-bench) and 57.5 to 63.8 (olmOCR-bench);
+[docs/accuracy.md](docs/accuracy.md) has all pages. Of these pages, 73 got better and 14 worse. Of the 510 contracts of
+CUAD, 459 give the same Markdown as before.
+
+Plain text is unchanged, and so is JSON but for the layout blocks. The tests are in `number_tables_tests.blood`.
 
 ## Odd, but kept
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.

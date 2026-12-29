@@ -60,6 +60,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | OCR engines | `ocr_tesseract.blood`, `ocr_server.blood`, `ocr_nano.blood` with `nano_*.blood` |
 | Markdown text | `inline.blood`, `paragraphs.blood`, `headings.blood`, `lists.blood`, `running_lines.blood`, `code_*.blood`, `typewritten.blood` |
 | Tables without drawn lines | `text_tables.blood`, `table_cells.blood`, `table_tracks.blood`, `table_merge.blood`, `cross_region.blood` |
+| Tables of numbers, on the whole page | `number_tables.blood`, which isn't from LiteParse. `page_blocks.blood` runs it before the rules for the other two |
 | Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `merged_cells.blood` |
 | Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood` |
 | Layout blocks, `--extract-blocks` | `layout_blocks.blood`, and `model_text_blocks.blood` for those a table model finds |

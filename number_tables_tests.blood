@@ -1,0 +1,296 @@
+/// Tests of our own, for tables that LiteParse misses or squashes. Characters are 5 points wide here.
+namespace bloodparse;
+
+/// A line at height `y` with pieces of text at their places.
+priv fn pieces_line(y: f32, pieces: [(str, f32)]) -> ProjectedLine {
+    let line = styled_line(pieces.to_vec().map { p => (p.0.clone(), p.1, "Arial") }, y, 10.0)
+    line.span_item_indices = Vec.from_fn(pieces.len()) { i => y.to_u64() * 10 + i }
+    line
+}
+
+/// The cells of each table of numbers in `lines`, its rows as "a | b".
+priv fn found_tables(lines: [ProjectedLine]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for page in number_pages(lines.to_vec(), 612.0) {
+        for t in find_number_tables(page) {
+            let .Table { header, rows } = t.block.block else { continue }
+            out.push(table_rows(header.clone(), rows.clone()).map { row => std.text.join(row_of_texts(row), " | ") })
+        }
+    }
+    out
+}
+
+test "rows of a table without lines stay apart" {
+    let lines = [
+        pieces_line(100.0, [("State", 72.0), ("Policies", 200.0), ("Premium", 300.0)])
+        pieces_line(114.0, [("Maryland", 72.0), ("38", 230.0), ("1,204", 310.0)])
+        pieces_line(128.0, [("Texas", 72.0), ("1,412", 215.0), ("98,120", 305.0)])
+        pieces_line(142.0, [("West Virginia", 72.0), ("7", 235.0), ("310", 320.0)])
+    ]
+    assert found_tables(lines) == [["State | Policies | Premium", "Maryland | 38 | 1,204", "Texas | 1,412 | 98,120", "West Virginia | 7 | 310"]]
+}
+
+test "signs stay with their number" {
+    let lines = [
+        pieces_line(100.0, [("2024", 200.0), ("Change", 260.0), ("2023", 340.0)])
+        pieces_line(114.0, [("Americas", 72.0), ("$", 180.0), ("169,658", 190.0), ("(4)", 275.0), ("%", 291.0), ("$", 320.0), ("162,560", 330.0)])
+        pieces_line(128.0, [("Europe", 72.0), ("94,294", 195.0), ("7", 280.0), ("%", 291.0), ("101,328", 330.0)])
+    ]
+    assert found_tables(lines) == [[" | 2024 | Change | 2023", "Americas | $ 169,658 | (4)% | $ 162,560", "Europe | 94,294 | 7% | 101,328"]]
+}
+
+test "a heading over several columns has a row of its own" {
+    let lines = [
+        pieces_line(86.0, [("Amount in 2024", 225.0)])
+        pieces_line(100.0, [("Paid", 200.0), ("Due", 300.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("310", 205.0), ("415", 305.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("820", 205.0), ("845", 305.0)])
+    ]
+    assert found_tables(lines) == [[" | Amount in 2024 | Amount in 2024", " | Paid | Due", "Rent | 1,200 | 1,250", "Repairs | 310 | 415", "Heating | 820 | 845"]]
+}
+
+test "names of columns on two lines become one row" {
+    let lines = [
+        pieces_line(88.0, [("Earned", 200.0), ("Loss", 300.0)])
+        pieces_line(100.0, [("Premium", 197.0), ("Ratio", 298.0)])
+        pieces_line(114.0, [("Group A", 72.0), ("61,218", 200.0), ("66.4", 303.0)])
+        pieces_line(128.0, [("Group B", 72.0), ("63,575", 200.0), ("77.8", 303.0)])
+    ]
+    assert found_tables(lines) == [[" | Earned Premium | Loss Ratio", "Group A | 61,218 | 66.4", "Group B | 63,575 | 77.8"]]
+}
+
+test "the caption above a table and the title of a report are no headings" {
+    for title in ["Table 3. Premiums earned", "Source: annual reports 2024 of all members", "Yearly report of the whole company"] {
+        let lines = [
+            pieces_line(86.0, [(title.clone(), 72.0)])
+            pieces_line(100.0, [("Paid", 200.0), ("Due", 300.0)])
+            pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+            pieces_line(128.0, [("Repairs", 72.0), ("310", 205.0), ("415", 305.0)])
+        ]
+        assert found_tables(lines) == [[" | Paid | Due", "Rent | 1,200 | 1,250", "Repairs | 310 | 415"]]
+    }
+}
+
+test "the numbers of sections, list entries and phones make no table" {
+    let sections = [
+        pieces_line(100.0, [("2.1", 72.0), ("Term of the agreement", 110.0)])
+        pieces_line(114.0, [("2.2", 72.0), ("Notices", 110.0)])
+        pieces_line(128.0, [("2.3", 72.0), ("Governing law", 110.0)])
+    ]
+    assert found_tables(sections).is_empty()
+    let entries = [
+        pieces_line(100.0, [("(1)", 72.0), ("any interest in this", 110.0)])
+        pieces_line(114.0, [("(2)", 72.0), ("a controlling share", 110.0)])
+        pieces_line(128.0, [("(3)", 72.0), ("any interest at all", 110.0)])
+    ]
+    assert found_tables(entries).is_empty()
+    let bullets = [
+        pieces_line(100.0, [("Costs", 72.0), ("-", 120.0), ("legal costs", 140.0)])
+        pieces_line(114.0, [("Costs", 72.0), ("-", 120.0), ("office rent", 140.0)])
+        pieces_line(128.0, [("Costs", 72.0), ("-", 120.0), ("travel", 140.0)])
+    ]
+    assert found_tables(bullets).is_empty()
+    let phones = [
+        pieces_line(100.0, [("Voice: (650) 378-6500", 72.0)])
+        pieces_line(114.0, [("Other: (650) 378-6599", 72.0)])
+        pieces_line(128.0, [("Third: (650) 378-6510", 72.0)])
+    ]
+    assert found_tables(phones).is_empty()
+}
+
+test "text typed with even widths isn't cut at its spaces" {
+    let lines = [
+        pieces_line(100.0, [("Impressions for year 1 of 160,000 a month", 72.0)])
+        pieces_line(114.0, [("Impressions for year 2 of 192,000 a month", 72.0)])
+        pieces_line(128.0, [("Impressions for year 3 of 192,000 a month", 72.0)])
+    ]
+    assert found_tables(lines).is_empty()
+}
+
+test "lines drawn with characters are left out" {
+    let lines = [
+        pieces_line(100.0, [("Month", 72.0), ("Barrels", 200.0), ("Price", 300.0)])
+        pieces_line(107.0, [("-----", 72.0), ("-------", 200.0), ("-----", 300.0)])
+        pieces_line(114.0, [("June", 72.0), ("8,000", 205.0), ("2.26", 300.0)])
+        pieces_line(121.0, [("-----", 72.0), ("-------", 200.0), ("-----", 300.0)])
+        pieces_line(128.0, [("July", 72.0), ("8,500", 205.0), ("2.31", 300.0)])
+    ]
+    assert found_tables(lines) == [["Month | Barrels | Price", "June | 8,000 | 2.26", "July | 8,500 | 2.31"]]
+}
+
+test "the numbers along a chart make no table" {
+    let lines = [
+        pieces_line(100.0, [("100", 72.0)])
+        pieces_line(120.0, [("80", 77.0), ("32", 200.0)])
+        pieces_line(130.0, [("30", 200.0)])
+        pieces_line(140.0, [("60", 77.0)])
+        pieces_line(150.0, [("38", 200.0)])
+        pieces_line(160.0, [("40", 77.0)])
+        pieces_line(180.0, [("20", 77.0)])
+    ]
+    assert found_tables(lines).is_empty()
+}
+
+test "a page with two columns of text is read by half" {
+    let lines: Vec<ProjectedLine> = []
+    for i in 0..16 {
+        let y = 100.0 + 14.0 * i.to_f32()
+        let row: (str, str, str) = match i {
+            4 => ("Rent", "1,200", "1,250")
+            5 => ("Repairs", "3,410", "4,215")
+            6 => ("Heating", "2,820", "2,845")
+            _ => ("", "", "")
+        }
+        let prose: (str, f32) = ("the words of the column on the right side", 330.0)
+        if row.0 == "" { lines.push(pieces_line(y, [("some words of the column on the left side", 72.0), (prose.0.clone(), prose.1)])) } else {
+            lines.push(pieces_line(y, [(row.0.clone(), 72.0), (row.1.clone(), 160.0), (row.2.clone(), 230.0), (prose.0.clone(), prose.1)]))
+        }
+    }
+    assert found_tables(lines) == [["Rent | 1,200 | 1,250", "Repairs | 3,410 | 4,215", "Heating | 2,820 | 2,845"]]
+}
+
+test "what counts as a number" {
+    for text in ["1,204", "(4)", "66.4%", "$2.26", "6.301.974", "24.12.2025", "23-Jan-07", "2/15/2008", "-", "N/A", "1-5"] { assert is_value_word(text) }
+    for text in ["1.", "2.9.1", "1.1.12", "(86-21)", "-----", "Q1", "abc", "2004.", "1,"] { assert !is_value_word(text) }
+    assert is_year_word("2024") && is_year_word("2024-2025") && !is_year_word("$2024") && !is_year_word("1204")
+}
+
+priv fn checked_row(a: str, b: str, n: u64) -> Vec<Cell> {
+    [Cell { text: a.clone() }, Cell { text: b.clone(), text_item_indices: [n] }, Cell { text: "seen by the second engineer", text_item_indices: [n + 1] }]
+}
+
+test "a table that was read well stays as it was" {
+    // the names of the columns and the last one, which has no numbers, would be lost
+    let header = ["Kind", "Count", "Checked by"].to_vec().map { t => Cell { text: t.clone() } }
+    let rows: Vec<Vec<Cell>> = [checked_row("A", "12", 1141), checked_row("B", "14", 1281), checked_row("C", "19", 1421)]
+    let blocks: Vec<PositionedBlock> = [PositionedBlock { block: .Table { header: .Some(header), rows }, bbox: .None }]
+    let lines = [
+        pieces_line(114.0, [("A", 72.0), ("12", 200.0)])
+        pieces_line(128.0, [("B", 72.0), ("14", 200.0)])
+        pieces_line(142.0, [("C", 72.0), ("19", 200.0)])
+    ]
+    let found = find_number_tables(number_pages(lines.to_vec(), 612.0)[0])
+    assert found.len() == 1
+    assert !reads_better(found[0], found, blocks)
+    assert reads_better(found[0], found, [])
+}
+
+test "text left of a table isn't lost" {
+    // "LLaMA" stands a little left of the table, in a row of its own
+    let lines = [
+        pieces_line(114.0, [("Rent", 102.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Food", 102.0), ("310", 205.0), ("415", 305.0)])
+        pieces_line(142.0, [("LLaMA", 70.0)])
+        pieces_line(156.0, [("Heat", 102.0), ("820", 205.0), ("845", 305.0)])
+    ]
+    for page in number_pages(lines.to_vec(), 612.0) {
+        for t in find_number_tables(page) { assert !(t.words.any { w => page.words[w].text == "LLaMA" }) }
+    }
+    let said = render_blocks(default_blocks(page_of(lines.to_vec())))
+    assert said.contains("LLaMA")
+}
+
+test "names of groups of rows have a column of their own" {
+    let lines = [
+        pieces_line(100.0, [("Size", 130.0), ("Books", 197.0), ("Maths", 297.0)])
+        pieces_line(114.0, [("7B", 130.0), ("11.6", 200.0), ("55.7", 300.0)])
+        pieces_line(121.0, [("MPT", 72.0)])
+        pieces_line(128.0, [("30B", 130.0), ("15.8", 200.0), ("68.0", 300.0)])
+        pieces_line(142.0, [("Falcon", 72.0), ("7B", 130.0), ("15.7", 200.0), ("52.6", 300.0)])
+        pieces_line(156.0, [("40B", 130.0), ("26.3", 200.0), ("74.6", 300.0)])
+    ]
+    assert found_tables(lines) == [[" | Size | Books | Maths", " | 7B | 11.6 | 55.7", "MPT |  |  | ", " | 30B | 15.8 | 68.0", "Falcon | 7B | 15.7 | 52.6", " | 40B | 26.3 | 74.6"]]
+}
+
+test "a numbered outline is no table" {
+    let lines = [
+        pieces_line(100.0, [("14.", 72.0), ("Taxes", 108.0)])
+        pieces_line(114.0, [("14.1", 108.0), ("Payment When Due", 144.0)])
+        pieces_line(128.0, [("14.2", 108.0), ("Withholding Taxes", 144.0)])
+        pieces_line(142.0, [("14.3", 108.0), ("Election", 144.0)])
+        pieces_line(156.0, [("15.", 72.0), ("Disposal", 108.0)])
+        pieces_line(170.0, [("15.1", 108.0), ("Transfer by the Company", 144.0)])
+        pieces_line(184.0, [("15.2", 108.0), ("Transfer by the Holder", 144.0)])
+        pieces_line(198.0, [("15.3", 108.0), ("Notice", 144.0)])
+        pieces_line(212.0, [("16.", 72.0), ("General", 108.0)])
+        pieces_line(226.0, [("16.1", 108.0), ("Notices", 144.0)])
+        pieces_line(240.0, [("16.2", 108.0), ("Governing Law", 144.0)])
+    ]
+    assert found_tables(lines).is_empty()
+}
+
+test "amounts of two rows never share a cell" {
+    let lines = [
+        pieces_line(100.0, [("work on roofs", 72.0), ("$333,000", 300.0)])
+        pieces_line(114.0, [("work on windows", 72.0), ("$444,000", 300.0)])
+        pieces_line(128.0, [("Last day of each month", 72.0)])
+        pieces_line(142.0, [("after the launch", 72.0), ("$145,833", 300.0)])
+        pieces_line(156.0, [("Media", 72.0), ("$138,750", 300.0)])
+    ]
+    assert found_tables(lines) == [["work on roofs | $333,000", "work on windows | $444,000", "Last day of each month after the launch | $145,833", "Media | $138,750"]]
+}
+
+test "a sign after text keeps its space" {
+    let lines = [
+        pieces_line(100.0, [("Discount", 180.0), ("%", 225.0)])
+        pieces_line(114.0, [("Under one million", 72.0), ("30", 200.0), ("%", 212.0)])
+        pieces_line(128.0, [("Under two million", 72.0), ("40", 200.0), ("%", 212.0)])
+        pieces_line(142.0, [("Two million or more", 72.0), ("50", 200.0), ("%", 212.0)])
+    ]
+    assert found_tables(lines)[0][..2].to_vec() == [" | Discount %", "Under one million | 30%"]
+}
+
+test "a table isn't torn in pieces, and marked numbers count" {
+    assert is_lone_value("<u>16,783</u>") && is_lone_value("**96%**") && !is_lone_value("<u>Total</u>")
+    // the old table has all rows, and two tables are found in it
+    let lines = [
+        pieces_line(100.0, [("A", 72.0), ("12", 200.0)])
+        pieces_line(114.0, [("B", 72.0), ("14", 200.0)])
+        pieces_line(128.0, [("C", 72.0), ("19", 200.0)])
+        pieces_line(300.0, [("D", 72.0), ("22", 200.0)])
+        pieces_line(314.0, [("E", 72.0), ("24", 200.0)])
+        pieces_line(328.0, [("F", 72.0), ("29", 200.0)])
+    ]
+    let found = find_number_tables(number_pages(lines.to_vec(), 612.0)[0])
+    assert found.len() == 2
+    let rows: Vec<Vec<Cell>> = []
+    for t in found {
+        let .Table { header, rows: own } = t.block.block else { continue }
+        rows.append_move(table_rows(header.clone(), own.clone()))
+    }
+    // two numbers of the first table stood in one cell
+    rows[1][1].text = "14 x 19"
+    let blocks: Vec<PositionedBlock> = [PositionedBlock { block: .Table { header: .None, rows }, bbox: .None }]
+    let taken = better_tables(found, blocks).len()
+    assert taken == 0 || taken == 2
+}
+
+test "a list of links stays a list" {
+    let lines = [
+        pieces_line(100.0, [("Articles", 72.0), ("3.1", 300.0), ("8/7/20", 360.0)])
+        pieces_line(114.0, [("Bylaws", 72.0), ("3.2", 300.0), ("8/23/24", 360.0)])
+        pieces_line(128.0, [("Indenture", 72.0), ("4.1", 300.0), ("4/29/13", 360.0)])
+    ]
+    let found = find_number_tables(number_pages(lines.to_vec(), 612.0)[0])
+    assert found.len() == 1
+    let items = Vec.from_fn(1400) { _ => TextItem {} }
+    assert !loses_links(found[0], [], items)
+    for i in [1000u64, 1140, 1280] { items[i].link = .Some("https://example.com/") }
+    assert loses_links(found[0], [], items)
+    assert !loses_links(found[0], [found[0].block.clone()], items)
+}
+
+test "text beside a table stays text" {
+    let lines = [
+        pieces_line(80.0, [("The table below has what was paid in the two years before.", 72.0)])
+        pieces_line(100.0, [("Paid", 200.0), ("Due", 300.0)])
+        pieces_line(114.0, [("Rent", 72.0), ("1,200", 197.0), ("1,250", 297.0)])
+        pieces_line(128.0, [("Repairs", 72.0), ("310", 205.0), ("415", 305.0)])
+        pieces_line(142.0, [("Heating", 72.0), ("820", 205.0), ("845", 305.0)])
+        pieces_line(170.0, [("All amounts are in thousands of dollars and are rounded.", 72.0)])
+    ]
+    let blocks = default_blocks(page_of(lines.to_vec()))
+    assert blocks.len() == 3 && table_blocks(blocks) == 1
+    assert cells_of_table(blocks)[1] == ["Rent", "1,200", "1,250"]
+}

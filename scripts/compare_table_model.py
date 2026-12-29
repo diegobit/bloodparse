@@ -6,13 +6,16 @@ the model reads of each page, the tables, blocks, kinds of text and lines, and d
 --table-model. It leaves out the scores behind them to stay small, which the other modes compare. To save them again
 from a LiteParse build: compare_table_model.py --save LITEPARSE DUMP_TABLE_MODEL (see scripts/dump_table_model.rs).
 To compare other PDFs: compare_table_model.py --with LITEPARSE DUMP_TABLE_MODEL PDF..., with --model FILE for a model
-of your own. -v shows the first differences of each page."""
+of your own. Where the Markdown differs on purpose (DIFFERENCES.md), fixtures/fixed/table_model.json has the digest that
+./bp must match instead. To save those, by the name of the PDF: compare_table_model.py --save-fixed NAME...
+-v shows the first differences of each page."""
 import concurrent.futures, difflib, gzip, hashlib, json, os, pathlib, subprocess, sys, tempfile
 
 import make_table_model
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIR = ROOT / "fixtures/table_model"
+FIXED = ROOT / "fixtures/fixed/table_model.json"
 lib = str(ROOT / "vendor/lib")
 env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 FORMATS = ("json", "markdown", "text")
@@ -141,10 +144,22 @@ def main():
             print(f"saved {len(pdfs)} files")
             return
 
+        fixed = json.loads(FIXED.read_text()) if FIXED.exists() else {}
+        if mode == "--save-fixed":
+            for pdf, m in jobs:
+                if pdf.stem not in args[1:]: continue
+                ours = digest(run(ROOT / "bp", "parse", pdf, "--no-ocr", "-q", "--format", "markdown", "--table-model", models[m]))
+                theirs_saved = json.loads(gzip.decompress((DIR / f"{pdf.stem}.json.gz").read_bytes()))["models"][m]["parses"]["markdown"]
+                if ours != theirs_saved: fixed.setdefault(pdf.stem, {})[m] = ours
+                else: fixed.get(pdf.stem, {}).pop(m, None)
+            FIXED.write_text(json.dumps(fixed, indent=1) + "\n")
+            return
+
         def saved(pdf, m):
             s = json.loads(gzip.decompress((DIR / f"{pdf.stem}.json.gz").read_bytes()))
             t = s["models"][m]
             for x in t["pages"]: x["read"] = s["reads"][x["read"]]
+            if m in fixed.get(pdf.stem, {}): t["parses"]["markdown"] = fixed[pdf.stem][m]
             return t
 
         def check(job):

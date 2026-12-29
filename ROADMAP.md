@@ -217,8 +217,12 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       of the 10-K takes 0.96 times as long as LiteParse, before 1.19
 - [x] A test of accuracy: words, reading order and tables on 1,788 real pages with known answers, for bloodparse, LiteParse
       and four other programs (`scripts/accuracy.py`, [docs/accuracy.md](docs/accuracy.md)). It finds the most words, and
-      scores the same as LiteParse. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns
+      scored the same as LiteParse then. Weak: rows of tables squashed into one cell, OCR in place of good text, and columns
       close together read across
+- [x] Tables of numbers that lost their rows or weren't found (`number_tables.blood`), the first part that is our own and not
+      LiteParse's. It finds columns by the numbers below each other, on the whole page. Still weak: tables without numbers,
+      tables on a page that is taken for a table of contents, and some tables side by side. [DIFFERENCES.md](DIFFERENCES.md)
+      has the details
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
 - [x] Our own reader for Office files, faster and with less lost than LibreOffice's PDF of them gives, for Markdown and text.

@@ -30,6 +30,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
 - Bugs of LiteParse that are fixed here; [DIFFERENCES.md](DIFFERENCES.md) lists each
 - SVG files don't show pictures from other files, unless `--svg-linked-pictures` is given
 - Markdown and text of a Word, Excel or PowerPoint file come from the file itself, not from a PDF of it
+- Tables of numbers keep their rows and columns in Markdown more often, where LiteParse puts several rows in one cell or finds no
+  table
 - Contracts typed in a font such as Courier are read as text, not as code, and clause numbers keep their space ("2.1 Term")
 
 ### Speed

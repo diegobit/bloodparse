@@ -137,6 +137,9 @@ the short version.
 - Port behaviour, including odd cases, and port the matching Rust unit tests with it. Bugs of LiteParse that are fixed
   here on purpose are in `DIFFERENCES.md`; list each new one there, with a test of its own.
 - Start each ported file with a comment naming its Rust source file.
+- `number_tables.blood` isn't ported: it finds tables of numbers on the whole page, before the ported rules, and
+  `reads_better` decides which of the two is used. Doug wants the best output, also where it differs from LiteParse's. A
+  change there needs `scripts/accuracy.py` before and after, on pages it wasn't made on too, and a look at real contracts.
 - `fixtures/expected` is LiteParse's own output (`--no-ocr`), and `fixtures/items` what it reads before
   layout (made with `scripts/dump_items.rs`); `fixtures/layout` is the pages after layout, gzipped (made with
   `scripts/dump_layout.rs`). `fixtures/signals` is what its Markdown text rules say (made with
@@ -168,9 +171,10 @@ the short version.
 - `tessdata_files.blood` is written by `scripts/gen_tessdata_files.py`. The settings in `scripts/build_tesseract.sh` are
   those of the crate tesseract-rs; others can change what is read. `scripts/tesseract_lines.patch` changes Tesseract itself,
   with the same results, and bloodparse doesn't link against a Tesseract built without it.
-- `fixtures/fixed` is what `./bp` gives where a bug that is fixed here changes a saved result, for those inputs only, and
-  six checks use it in place of LiteParse's. Add to it (`--save-fixed` of the check, by name) only for a fix listed in
-  `DIFFERENCES.md` that Doug has agreed to, after looking at each difference; never to make a check pass.
+- `fixtures/fixed` is what `./bp` gives where a bug that is fixed here, or a table read better, changes a saved result,
+  for those inputs only, and eight checks use it in place of LiteParse's, `scripts/compare.py` for Markdown only. Add to
+  it (`--save-fixed` of the check, by name) only for a fix listed in `DIFFERENCES.md` that Doug has agreed to, after
+  looking at each difference; never to make a check pass.
 - `tables.blood` is written by `scripts/gen_tables.py`, which needs `rustc`, `file_signatures.blood` by
   `scripts/gen_signatures.py`, and `bidi_tables.blood` by `scripts/gen_bidi_tables.py`. Text rules work on
   `Vec<u32>` characters, where the Rust counts bytes.
