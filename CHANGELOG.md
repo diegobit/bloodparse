@@ -57,6 +57,8 @@ A first version, with the behaviour of LiteParse 2.26.0. [ROADMAP.md](ROADMAP.md
   reads took 39 ms of processor time a page and takes 9 on a set of slides, with the same words
 - Slides and reports in which the built-in OCR looks at many pages with little text take about half the time
 - A few pages of a long manual with thousands of bookmarks come up to 16 times sooner
+- PDFs with many drawn lines take less time as text and JSON, which no longer read what they don't show: 15 to 20% less for
+  a report with charts and for a map, 5 to 10% for other files. Markdown gains 2 to 4%
 - Long tagged PDFs to text and JSON take up to half the time
 - A page with thousands of colored shapes with white borders is read faster: one of county maps went from 155 to 16 seconds
 - Charts drawn with very many lines are read faster: one such paper went from 61 to 8 seconds

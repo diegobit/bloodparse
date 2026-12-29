@@ -22,18 +22,19 @@ pub struct PagePaths {
     rules: Vec<TexRule>
 }
 
-pub fn page_paths(page: PageH, g: PageGeometry) -> PagePaths needs { Pdfium } {
+/// With `rules_only` it reads nothing else.
+pub fn page_paths(page: ListedPage, g: PageGeometry, rules_only: bool) -> PagePaths needs { Pdfium } {
     let out = PagePaths { graphics: [], rules: [] }
-    for o in page_objects(page) { collect_paths(mut out, o, Matrix {}, g, 0) }
+    for o in page.objects { collect_paths(mut out, o, Matrix {}, g, 0, rules_only) }
     out
 }
 
-priv fn collect_paths(mut out: PagePaths, obj: ObjH, parent: Matrix, g: PageGeometry, depth: u64) needs { Pdfium } {
+priv fn collect_paths(mut out: PagePaths, obj: ObjH, parent: Matrix, g: PageGeometry, depth: u64, rules_only: bool) needs { Pdfium } {
     let kind = Pdfium.object_type(obj)
     if kind == OBJ_FORM {
         if depth >= MAX_FORM_DEPTH { return }
         let m = compose(parent, object_matrix(obj) ?? Matrix {})
-        for child in form_objects(obj) { collect_paths(mut out, child, m, g, depth + 1) }
+        for child in form_objects(obj) { collect_paths(mut out, child, m, g, depth + 1, rules_only) }
         return
     }
     if kind != OBJ_PATH { return }
@@ -49,6 +50,7 @@ priv fn collect_paths(mut out: PagePaths, obj: ObjH, parent: Matrix, g: PageGeom
     let (left, top) = (bbox.left + pad, bbox.top + pad)
     let line = RectF { left, top, right: (bbox.right - pad).max(left), bottom: (bbox.bottom - pad).max(top) }
     if TexRule.of(line, g.height) is .Some(r) { out.rules.push(r) }
+    if rules_only { return }
     let (red, green, blue, alpha) = (0u32, 0u32, 0u32, 0u32)
     let stroke_color: Option<str> = .None
     // PDFium has a stroke colour for unstroked paths too (black by default), which would read
@@ -110,10 +112,10 @@ pub fn covers_size(w: f32, h: f32, page_width: f32, page_height: f32) -> bool { 
 
 /// The images that lie directly on the page, cut to what their clips leave. `obj_index` counts
 /// the page's image objects. Those smaller than `least` either way are left out. Their pixels are not read.
-priv fn page_images(page: PageH, geometry: PageGeometry, clips: ObjectClips, least: f32) -> Vec<(u64, RectF)> needs { Pdfium } {
+priv fn page_images(page: ListedPage, geometry: PageGeometry, clips: ObjectClips, least: f32) -> Vec<(u64, RectF)> needs { Pdfium } {
     let out: Vec<(u64, RectF)> = []
     let index: u64 = 0
-    for o in page_objects(page) {
+    for o in page.objects {
         if Pdfium.object_type(o) != OBJ_IMAGE { continue }
         index += 1
         let .Some(b) = object_bounds(o) else { continue }
@@ -121,16 +123,16 @@ priv fn page_images(page: PageH, geometry: PageGeometry, clips: ObjectClips, lea
             b = RectF { left: b.left.max(c.left), top: b.top.min(c.top), right: b.right.min(c.right), bottom: b.bottom.max(c.bottom) }
         }
         if b.right - b.left < least || b.top - b.bottom < least { continue }
-        out.push((index - 1, to_viewport(page, geometry, b)))
+        out.push((index - 1, to_viewport(page.handle, geometry, b)))
     }
     out
 }
 
 /// The page's images. One the size of the page is its background, and is left out where the
 /// page has text; on a page without, it is a scan.
-pub fn page_image_refs(page: PageH, geometry: PageGeometry, number: u64) -> Vec<ImageRef> needs { Pdfium } {
+pub fn page_image_refs(page: ListedPage, geometry: PageGeometry, number: u64) -> Vec<ImageRef> needs { Pdfium } {
     let images = page_images(page, geometry, image_clips(page), IMAGE_MIN_SIZE)
-    if (images.any { i => covers_page(i.1.width(), i.1.tall(), geometry) }) && page_has_text(page) {
+    if (images.any { i => covers_page(i.1.width(), i.1.tall(), geometry) }) && page_has_text(page.handle) {
         images.retain { i => !covers_page(i.1.width(), i.1.tall(), geometry) }
     }
     let out: Vec<ImageRef> = []
@@ -251,11 +253,11 @@ priv fn draws_text(obj: ObjH, depth: u64) -> bool needs { Pdfium } {
 }
 
 /// Whether the page's own text lies under any of `rects`.
-pub fn text_lies_under(page: PageH, geometry: PageGeometry, rects: [RectF]) -> bool needs { Pdfium } {
-    for o in page_objects(page) {
+pub fn text_lies_under(page: ListedPage, geometry: PageGeometry, rects: [RectF]) -> bool needs { Pdfium } {
+    for o in page.objects {
         if Pdfium.object_type(o) != OBJ_TEXT { continue }
         let .Some(b) = object_bounds(o) else { continue }
-        let v = to_viewport(page, geometry, b)
+        let v = to_viewport(page.handle, geometry, b)
         if (rects.any { r => v.left < r.right && v.right > r.left && v.top < r.bottom && v.bottom > r.top }) { return true }
     }
     false
@@ -337,7 +339,7 @@ priv fn is_stamped_scan(page: PageH, text: TextH, count: u64) -> bool needs { Pd
         let up = (y.to_f32() - v.bottom) / (v.top - v.bottom)
         if across >= 0.1 && across <= 0.9 && up >= 0.1 && up <= 0.9 { return false }
     }
-    for i in page_images(page, geometry, ObjectClips {}, IMAGE_MIN_SIZE) {
+    for i in page_images(ListedPage.of(page), geometry, ObjectClips {}, IMAGE_MIN_SIZE) {
         if covers_page(i.1.width(), i.1.tall(), geometry) { return true }
     }
     forms_cover_page(page, geometry)

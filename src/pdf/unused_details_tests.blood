@@ -1,0 +1,133 @@
+/// `details_unused`, which leaves out what no output shows. Not from LiteParse's tests.
+namespace bloodparse;
+
+/// What the program prints.
+priv fn printed(r: ParseResult, c: LiteParseConfig) -> str {
+    match c.output_format {
+        .Json => format_json(r, c.extract_text_metadata)
+        .Text => format_text(r.pages)
+        .Markdown => r.markdown.clone()
+    }
+}
+
+/// The first page and the output with `details_unused`, once that output is known to be the same without.
+priv fn brief_page(data: [u8], c: LiteParseConfig) -> (ParsedPage, str) needs { Pdfium, Tesseract, OnnxRuntime, GlyphShapes, http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ParseError } {
+    let all = printed(parse_bytes(data, c)?, c)
+    let r = parse_bytes(data, LiteParseConfig { details_unused: true, ..c.clone() })?
+    let out = printed(r, c)
+    assert out == all
+    (r.pages[0].clone(), out)
+}
+
+priv fn as_format(format: OutputFormat) -> LiteParseConfig { LiteParseConfig { output_format: format, ..plain() } }
+
+/// An underlined word, a box, a picture and text with a tag, and another tag that is no heading.
+priv fn mixed_pdf() -> Vec<u8> {
+    let text = "/H3 << /MCID 0 >> BDC BT /F1 12 Tf 50 713 Td (Some words) Tj ET EMC\n/P << /MCID 1 >> BDC BT /F1 12 Tf 50 600 Td (and underlined) Tj ET EMC"
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Pixel 11 0 R >> >> /Contents 5 0 R /StructParents 0 >>"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        stream_of("$text\n50 598 80 0.7 re f\n1 0 0 rg 300 300 90 40 re f\nq 100 0 0 100 100 100 cm /Pixel Do Q")
+        "<< /Type /StructTreeRoot /K 7 0 R /ParentTree 8 0 R /ParentTreeNextKey 1 >>"
+        "<< /Type /StructElem /S /Document /P 6 0 R /K [9 0 R 10 0 R] >>"
+        "<< /Nums [0 [9 0 R 10 0 R]] >>"
+        "<< /Type /StructElem /S /H3 /P 7 0 R /Pg 3 0 R /K 0 >>"
+        "<< /Type /StructElem /S /P /P 7 0 R /Pg 3 0 R /K 1 >>"
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nDD>\nendstream"
+    ])
+}
+
+test "text and JSON leave out lines, pictures and colours, but not for a caller of the library" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        for format in [OutputFormat.Text, OutputFormat.Json] {
+            let (p, _) = brief_page(mixed_pdf(), as_format(format))?
+            assert p.graphics.is_empty() && p.image_refs.is_empty()
+            for it in p.text_items { assert it.fill_color.is_none() && it.stroke_color.is_none() && it.font_ascent.is_none() && it.mcid.is_none() }
+
+            let q = parse_bytes(mixed_pdf(), as_format(format))?.pages[0].clone()
+            assert q.graphics.len() == 2 && q.image_refs.len() == 1
+            assert q.text_items.any { it => it.underline }
+            for it in q.text_items { assert it.fill_color.is_some() && it.stroke_color.is_some() && it.font_ascent.is_some() && it.mcid.is_some() }
+        }
+    }
+}
+
+test "Markdown keeps lines, pictures and the tags of headings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        let (p, out) = brief_page(mixed_pdf(), as_format(.Markdown))?
+        assert out.contains("### Some words") && out.contains("<u>and underlined</u>") && out.contains("![")
+        assert (p.struct_nodes.map { n => n.role.clone() }) == ["H3"] && p.graphics.len() == 2 && p.image_refs.len() == 1
+        let q = parse_bytes(mixed_pdf(), as_format(.Markdown))?.pages[0].clone()
+        assert (q.struct_nodes.map { n => n.role.clone() }) == ["Document", "H3", "P"] && q.struct_nodes[1].bbox.is_some()
+    }
+}
+
+test "options that show more get it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        for format in [OutputFormat.Text, OutputFormat.Json, OutputFormat.Markdown] {
+            let c = as_format(format)
+            c.extract_blocks = true
+            let (blocks, _) = brief_page(mixed_pdf(), c)?
+            assert blocks.blocks.clone().get()?[0].kind == "heading" && !blocks.graphics.is_empty() && blocks.image_refs.len() == 1
+
+            c = as_format(format)
+            c.extract_text_metadata = true
+            let (meta, _) = brief_page(mixed_pdf(), c)?
+            for it in meta.text_items { assert it.fill_color.is_some() && it.stroke_color.is_some() && it.font_ascent.is_some() && it.mcid.is_some() }
+
+            c = as_format(format)
+            c.extract_images = true
+            assert brief_page(mixed_pdf(), c)?.0.image_refs.len() == 1
+
+            c = as_format(format)
+            c.include_complexity = true
+            let (judged, _) = brief_page(mixed_pdf(), c)?
+            assert std.json.encode(judged.complexity) == std.json.encode(parse_bytes(mixed_pdf(), c)?.pages[0].complexity)
+
+            c = as_format(format)
+            c.extract_vector_graphics = true
+            assert brief_page(drawing_pdf(flow_chart()), c)?.0.vector_graphics.clone().get()?.figures.len() == 1
+        }
+    }
+}
+
+/// "a" over "b" in a TeX font with a drawn line between, and a form field if `with_field`.
+priv fn fraction_pdf(font: str, with_field: bool) -> Vec<u8> {
+    let field = if with_field { "/Annots [6 0 R]" } else { "" }
+    pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R $field >>"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /$font >>"
+        stream_of("BT /F1 10 Tf 100 707 Td (a) Tj ET\nBT /F1 10 Tf 100 693 Td (b) Tj ET\n99 702.3 7 0.4 re f")
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (f) /V (typed) /Rect [300 300 400 320] /P 3 0 R /F 4 /AP << /N 7 0 R >> >>"
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 8 0 R >> >> /Length 38 >>\nstream\nBT /F1 12 Tf 2 5 Td (typed) Tj ET      \nendstream"
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    ])
+}
+
+test "the lines of fractions are read where the page has a font of TeX" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        for with_field in [false, true] {
+            for format in [OutputFormat.Text, OutputFormat.Json] {
+                let (p, out) = brief_page(fraction_pdf("ABCDEF+CMMI10", with_field), as_format(format))?
+                assert out.contains("frac{a}{b}") && p.graphics.is_empty()
+                assert out.contains("typed") == with_field
+            }
+            assert !brief_page(fraction_pdf("Helvetica", with_field), as_format(.Text))?.1.contains("frac")
+        }
+    }
+}
+
+test "white text keeps its colour where a line may decorate it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(no_server()), Pdfium, Resvg, Tesseract, OnnxRuntime.Missing, GlyphShapes.Unknown } {
+        // white on a dark box: the white line counts for the white word alone
+        let page = "0 0 0 rg 40 580 300 60 re f\n1 1 1 rg BT /F1 12 Tf 50 600 Td (white words) Tj ET\n50 598 62 0.7 re f\n"
+        let (_, out) = brief_page(one_page_pdf("Helvetica", page), as_format(.Markdown))?
+        assert out.contains("<u>white words</u>")
+        let dark = "1 1 1 rg 50 598 62 0.7 re f\n0 0 0 rg BT /F1 12 Tf 50 600 Td (black words) Tj ET\n"
+        assert !brief_page(one_page_pdf("Helvetica", dark), as_format(.Markdown))?.1.contains("<u>")
+    }
+}

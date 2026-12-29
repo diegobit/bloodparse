@@ -268,9 +268,18 @@ priv fn read_glyph_outline(font: FontH, code: u32) -> Option<Vec<OutlinePoint>> 
     .Some(out)
 }
 
+/// What of a text object's metadata nobody will read. The rest decides how characters are joined.
+@derive(Copy, Default)
+pub struct SkippedMeta {
+    /// The ascent and descent, and the colour of outlines.
+    metrics: bool = false
+    fill: bool = false
+    tag_ids: bool = false
+}
+
 /// The metadata of the text object last asked for.
 @derive(Default)
-pub struct MetaCache { object: u64 = 0, meta: ObjTextMeta = ObjTextMeta {} }
+pub struct MetaCache { object: u64 = 0, meta: ObjTextMeta = ObjTextMeta {}, skip: SkippedMeta = SkippedMeta {} }
 
 /// Makes `cache.meta` that of character `i`.
 pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32, object: u64) needs { Pdfium } {
@@ -295,7 +304,7 @@ pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32
         m.font_name_is_buggy = fonts.fonts[at].buggy_name
         m.font_space_width = fonts.fonts[at].space_width
         m.font_em_metrics = fonts.fonts[at].em_metrics
-        if size > 0.0 {
+        if size > 0.0 && !cache.skip.metrics {
             m.font_ascent = font_ascent(handle, size)
             m.font_descent = font_descent(handle, size)
         }
@@ -309,9 +318,9 @@ pub fn load_meta(mut cache: MetaCache, mut fonts: FontTable, text: TextH, i: i32
     let matrix = Matrix {}
     if object != 0 && Pdfium.char_matrix(text, i, mut matrix) != 0 { m.scale_y = .Some(decompose_scale(matrix).1) }
     let (r, g, b, a) = (0u32, 0u32, 0u32, 0u32)
-    if Pdfium.char_stroke(text, i, mut r, mut g, mut b, mut a) != 0 { m.stroke_color = .Some(argb_hex(r, g, b, a)) }
-    if Pdfium.char_fill(text, i, mut r, mut g, mut b, mut a) != 0 { m.fill_color = .Some(argb_hex(r, g, b, a)) }
-    if Pdfium.char_object(text, i) is .Some(obj) {
+    if !cache.skip.metrics && Pdfium.char_stroke(text, i, mut r, mut g, mut b, mut a) != 0 { m.stroke_color = .Some(argb_hex(r, g, b, a)) }
+    if !cache.skip.fill && Pdfium.char_fill(text, i, mut r, mut g, mut b, mut a) != 0 { m.fill_color = .Some(argb_hex(r, g, b, a)) }
+    if !cache.skip.tag_ids && Pdfium.char_object(text, i) is .Some(obj) {
         let id = Pdfium.object_mcid(obj)
         if id >= 0 { m.mcid = .Some(id) }
     }

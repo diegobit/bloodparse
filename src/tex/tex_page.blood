@@ -3,11 +3,11 @@
 namespace bloodparse;
 
 /// The page's formulas that text can't show as well. `p.hidden` still holds only what clips hide,
-/// `table` the fonts that `p.fonts` points to, and `rules` those the page's paths draw.
-pub fn page_formulas(p: PageSource, table: FontTable, rules: [TexRule]) -> Vec<MathSpan> needs { Pdfium, GlyphShapes } {
+/// `table` the fonts that `p.fonts` points to, and `rules` those the page's paths draw, `.None` if they are still to be read.
+pub fn page_formulas(p: PageSource, table: FontTable, rules: Option<Vec<TexRule>>) -> Vec<MathSpan> needs { Pdfium, GlyphShapes } {
     // most pages have no math font: ask before reading any glyph
     if !has_tex_font(p, table) { return [] }
-    let all = rules.to_vec()
+    let all = if rules is .Some(r) { r.clone() } else { page_paths(p.page, p.geometry, true).rules }
     for r in image_rules(p.page, p.geometry.height) { all.push(r) }
     let spans = page_math(read_tex_chars(p), all, p.geometry.width, p.geometry.height) ?? []
     spans.retain { s => s.has_structure() }
@@ -46,14 +46,14 @@ priv fn has_tex_font(p: PageSource, table: FontTable) -> bool needs { Pdfium } {
 }
 
 /// Some PDFs draw rules as images of one pixel, stretched.
-priv fn image_rules(page: PageH, page_h: f32) -> Vec<TexRule> needs { Pdfium } {
+priv fn image_rules(page: ListedPage, page_h: f32) -> Vec<TexRule> needs { Pdfium } {
     let out: Vec<TexRule> = []
-    let geometry = read_geometry(page)
-    for o in page_objects(page) {
+    let geometry = read_geometry(page.handle)
+    for o in page.objects {
         if Pdfium.object_type(o) != OBJ_IMAGE { continue }
         let .Some(b) = object_bounds(o) else { continue }
         if b.right < b.left || b.top < b.bottom { continue }
-        let v = to_viewport(page, geometry, b)
+        let v = to_viewport(page.handle, geometry, b)
         // LiteParse keeps an image's width and height, so its far edges are rounded once more
         v.right = v.left + (v.right - v.left)
         v.bottom = v.top + (v.bottom - v.top)

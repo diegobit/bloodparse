@@ -240,22 +240,36 @@ test "thousands of layouts can't fill the memory" {
     assert read_slides(data, OfficeOptions { max_pages: 200 }).pages.len() == 200
 }
 
-test "limits and damage in presentations" {
+test "groups within thousands of groups on a slide" {
     let deep = "${std.text.repeat("<p:grpSp>", 5000)}${slide_shape("", slide_paragraph("", "deep"))}${std.text.repeat("</p:grpSp>", 5000)}"
     assert slide_markdown(deep) == "## Slide 1\n\ndeep\n"
+}
+
+test "one long link on many words of a slide can't fill the memory" {
     let far: (str, str, str) = ("far", "http://${std.text.repeat("x", 8000)}", "")
     let linked = "<a:p>${std.text.repeat("<a:r><a:rPr><a:hlinkClick r:id='far'/></a:rPr><a:t>a</a:t></a:r><a:r><a:t>b</a:t></a:r>", 40_000)}</a:p>"
     assert slide_text(slide_shape("", linked), [far], OfficeOptions {}).contains("would take more than 256 MB")
+}
+
+test "damaged notes of a slide are said" {
     let cut: (str, str, str) = ("notesSlide", "n", "<a")
     assert slide_text("", [cut], OfficeOptions {}) == damaged_part().message()
+}
+
+test "two long links that take turns on a slide can't fill the memory" {
     let turns = std.text.repeat("<a:r><a:rPr><a:hlinkClick r:id='far'/></a:rPr><a:t/></a:r><a:r><a:rPr><a:hlinkClick r:id='near'/></a:rPr><a:t/></a:r>", 40_000)
     let near: (str, str, str) = ("near", "http://${std.text.repeat("y", 8000)}", "")
     let one: (str, str, str) = ("far", "http://${std.text.repeat("x", 8000)}", "")
     assert slide_text(slide_shape("", "<a:p>$turns</a:p>"), [one, near], OfficeOptions {}).contains("would take more than 256 MB")
-    // one part that many charts name is read again only so often
+}
+
+test "one part that many charts name is read again only so often" {
     let chart: (str, str, str) = ("chart", "c", "<c:chart>${std.text.repeat("<x/>", 1_000_000)}</c:chart>")
     let charts = std.text.repeat("<p:graphicFrame><c:chart r:id='c'/></p:graphicFrame>", 200)
     assert slide_text(charts, [chart], OfficeOptions {}).contains("uses the same parts too often")
+}
+
+test "slides beyond the most pages are counted but not read" {
     let three = made_slides([slide_with(""), slide_with(""), slide_with("")], [])
     let doc = read_slides(three, OfficeOptions { max_pages: 2 })
     assert doc.pages.len() == 2 && doc.total_pages == 3

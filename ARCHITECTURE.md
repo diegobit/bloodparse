@@ -36,7 +36,8 @@ two files have the same name, and this page names them without their folder.
    `fax.blood` and `resvg.blood`).
 2. **Read the pages.** `extract.blood` joins characters into text items with a place, a font and a style. `page_text.blood`,
    `segment.blood`, `dedup.blood`, `text_clip.blood`, `encoding_repair.blood` and `tex_math.blood` do parts of it, and
-   `page_objects.blood` reads lines, images and links.
+   `page_objects.blood` reads lines, images and links. What the program's output doesn't show, such as the colours of text, is
+   left out (`details_unused` in `config.blood`); callers of the library get all of it.
    Beside that, `damage.blood` looks for damage (below).
 3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, `ocr_engine.blood` has them read, and `ocr_merge.blood`
    puts the results among the page's own text. `hidden_text.blood` keeps the hidden text of a scan if it is as good and

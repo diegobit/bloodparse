@@ -123,6 +123,11 @@ pub fn page_objects(page: PageH) -> Vec<ObjH> needs { Pdfium } {
     out
 }
 
+/// An open page with its `page_objects`, listed once: a page can have very many. Good until the page is closed.
+pub struct ListedPage { handle: PageH, objects: Vec<ObjH> }
+
+pub fn ListedPage.of(page: PageH) -> ListedPage needs { Pdfium } { ListedPage { handle: page, objects: page_objects(page) } }
+
 pub fn form_objects(form: ObjH) -> Vec<ObjH> needs { Pdfium } {
     let out: Vec<ObjH> = []
     for i in 0..Pdfium.form_count(form) {
@@ -248,7 +253,7 @@ pub struct DroppedSpace { x: f32, y: f32, index: u64 }
 
 /// Whether a dropped space lies on `baseline` (give or take `tolerance`) after `left` and up
 /// to `right`, drawn between the objects `prev` and `next`. The page is read on first use.
-pub fn DroppedSpaces.between(mut d: DroppedSpaces, page: PageH, view: Matrix, baseline: f32, tolerance: f32, left: f32, right: f32, prev: u64, next: u64) -> bool needs { Pdfium } {
+pub fn DroppedSpaces.between(mut d: DroppedSpaces, page: ListedPage, view: Matrix, baseline: f32, tolerance: f32, left: f32, right: f32, prev: u64, next: u64) -> bool needs { Pdfium } {
     if !d.read { read_dropped_spaces(mut d, page, view) }
     let .Some(first) = d.order.lookup(prev) else { return false }
     let .Some(last) = d.order.lookup(next) else { return false }
@@ -258,12 +263,12 @@ pub fn DroppedSpaces.between(mut d: DroppedSpaces, page: PageH, view: Matrix, ba
     }
 }
 
-priv fn read_dropped_spaces(mut d: DroppedSpaces, page: PageH, view: Matrix) needs { Pdfium } {
+priv fn read_dropped_spaces(mut d: DroppedSpaces, page: ListedPage, view: Matrix) needs { Pdfium } {
     d.read = true
-    for i in 0..Pdfium.count_objects(page) {
-        let .Some(obj) = Pdfium.object(page, i) else { continue }
+    for i in 0..page.objects.len() {
+        let obj = page.objects[i]
         if Pdfium.object_type(obj) != OBJ_TEXT { continue }
-        d.order.insert(obj.id(), i.to_u64())
+        d.order.insert(obj.id(), i)
         let .Some(b) = object_bounds(obj) else { continue }
         if b.width().abs() >= 0.01 || b.tall() >= 0.01 || Pdfium.text_count_glyphs(obj) <= 0 { continue }
         // one that stands for something else, such as a soft hyphen or a thin space, ends no word
@@ -272,6 +277,6 @@ priv fn read_dropped_spaces(mut d: DroppedSpaces, page: PageH, view: Matrix) nee
             if cs.is_empty() || (cs.any { c => !is_whitespace(c) || is_thin_space(c) }) { continue }
         }
         let (x, y) = view.apply(b.left, b.bottom)
-        d.spaces.push(DroppedSpace { x, y, index: i.to_u64() })
+        d.spaces.push(DroppedSpace { x, y, index: i })
     }
 }

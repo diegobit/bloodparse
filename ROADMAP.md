@@ -178,6 +178,12 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
 - [x] Finding what is underlined, struck through or linked compares only what is at the same height. Topographic maps, with
       thousands of drawn lines and texts on a page, took 3.4, 3.5 and 4.9 seconds of processor time and take 1.0, 1.0 and
       2.0; two with fewer lines gained about a third. Ordinary documents take as long as before
+- [x] What the chosen output doesn't show is no longer read, with the output unchanged: lines, pictures and the colours of text
+      for plain text and JSON, unless an option or a formula needs them, and tags other than headings for Markdown. Each page's
+      objects are listed once, not up to six times. Without OCR, in processor time as text (LiteParse / before / after): a
+      Federal Reserve report with charts 298 / 234 / 186 ms, a map 2.45 / 0.94 / 0.73 s, the tax guide IRS 17 1.77 / 1.12 /
+      1.02 s, Apple's 10-K 390 / 322 / 293 ms and the GPT-3 paper 289 / 230 / 217 ms. Markdown runs 2 to 4% fewer
+      instructions on the same files. Callers of the library still get everything
 - [x] A long PDF that the Python and Node packages read in batches (`parse_batches`, `parseBatches`) stays open between
       them, where each batch opened it again. The first 400 pages of Intel's manual (5,364 pages) as text took 31 s of
       processor time one page at a time and take 4.6, five at a time 8.5 and 3.0, and 25 at a time, the default, 3.3 and

@@ -49,7 +49,7 @@ pub struct ActualTextOrder {
     run: Vec<u32> = []
 }
 
-priv fn load_spans(mut o: ActualTextOrder, page: PageH, chars: [RawChar]) needs { Pdfium } {
+priv fn load_spans(mut o: ActualTextOrder, page: ListedPage, chars: [RawChar]) needs { Pdfium } {
     if o.read { return }
     o.read = true
     o.spans = rtl_spans(page)
@@ -57,7 +57,7 @@ priv fn load_spans(mut o: ActualTextOrder, page: PageH, chars: [RawChar]) needs 
 }
 
 /// What character `i` reads as when it comes from a right-to-left /ActualText span.
-pub fn ActualTextOrder.unicode(mut o: ActualTextOrder, page: PageH, chars: [RawChar], i: u64) -> Option<u32> needs { Pdfium } {
+pub fn ActualTextOrder.unicode(mut o: ActualTextOrder, page: ListedPage, chars: [RawChar], i: u64) -> Option<u32> needs { Pdfium } {
     // only characters of such spans have no code
     if chars[i].code != 0 || chars[i].is_generated() { return .None }
     if i >= o.run_start && i < o.run_start + o.run.len() { return .Some(o.run[i - o.run_start]) }
@@ -96,7 +96,7 @@ priv struct RawLine { chars: Vec<u64> = [], breaks: Vec<u64> = [] }
 
 /// The order to read the page in when some line holds a cluster. Such a line is joined with the
 /// pieces PDFium split off it and rebuilt from the corrected boxes; other lines stay as they are.
-pub fn ActualTextOrder.line_order(mut o: ActualTextOrder, page: PageH, chars: [RawChar]) -> Option<Vec<Step>> needs { Pdfium } {
+pub fn ActualTextOrder.line_order(mut o: ActualTextOrder, page: ListedPage, chars: [RawChar]) -> Option<Vec<Step>> needs { Pdfium } {
     load_spans(mut o, page, chars)
     if o.clusters.is_empty() { return .None }
     let lines: Vec<RawLine> = [RawLine {}]
@@ -296,13 +296,13 @@ priv struct PlacedObject { obj: ObjH, parent: u64, index: i32 }
 priv struct SpanGroup { text: str, top_level: bool, objects: Vec<ObjH> }
 
 /// The right-to-left span of every text object under one.
-priv fn rtl_spans(page: PageH) -> Map<u64, Span> needs { Pdfium } {
+priv fn rtl_spans(page: ListedPage) -> Map<u64, Span> needs { Pdfium } {
     let groups: Vec<SpanGroup> = []
     // forms are read where they stand, so what comes last in here is next on the page
     let pending: Vec<PlacedObject> = []
-    let n = Pdfium.count_objects(page)
+    let n = page.objects.len().to_i32()
     for k in 1..=n {
-        if Pdfium.object(page, n - k) is .Some(obj) { pending.push(PlacedObject { obj, parent: 0, index: n - k }) }
+        pending.push(PlacedObject { obj: page.objects[(n - k).to_u64()], parent: 0, index: n - k })
     }
     let prev: Option<(u64, i32)> = .None
     while !pending.is_empty() {

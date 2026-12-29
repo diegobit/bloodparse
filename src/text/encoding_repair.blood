@@ -146,8 +146,23 @@ priv fn is_cp1252_as_macroman(text: str) -> bool {
     hits >= MACROMAN_CP1252_MIN && !cs.contains(0xE9) && !cs.contains(0xE7)
 }
 
+/// Whether the text has enough of the letters that every repair above asks for: three from U+00C0 to U+00FF, or
+/// three U+03A2. Most has not, and sorting it by font takes longer than this.
+priv fn may_need_repair(items: [TextItem]) -> bool {
+    let (latin, greek) = (0u64, 0u64)
+    for it in items {
+        let b: [u8] = it.text
+        for i in 0..b.len() {
+            if b[i] == 0xC3 { latin += 1 } else if b[i] == 0xCE && b[i + 1] == 0xA2 { greek += 1 }
+        }
+        if latin >= MACROMAN_CP1252_MIN || greek >= GREEK_SHIFT_MIN { return true }
+    }
+    false
+}
+
 /// Restores the text of fonts with one of the mistakes above, and says how many items changed.
 priv fn repair_text_items(mut items: Vec<TextItem>) -> u64 {
+    if !may_need_repair(items) { return 0 }
     let by_font: Map<str, str> = Map.new()
     for it in items {
         let text = "${it.text}\n"

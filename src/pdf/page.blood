@@ -13,6 +13,11 @@ pub struct PageOptions {
     /// Shares of the page to cut off each side.
     crop_box: Option<CropBox> = .None
     skip_diagonal: bool = false
+    /// The page's lines and boxes, with what they strike through or underline.
+    graphics: bool = true
+    image_refs: bool = true
+    /// Of the tags only headings, and of each text's colours, ascent, descent and tag only what layout asks for.
+    brief: bool = false
 }
 
 pub struct ExtractedPage {
@@ -28,16 +33,17 @@ pub struct ExtractedPage {
 
 pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
     let markdown = c.output_format == .Markdown
+    let styled = c.style_runs()
     PageOptions {
         text: ExtractOptions {
             emit_word_boxes: c.effective_emit_word_boxes()
             text_metadata: c.extract_text_metadata
-            split_scripts: c.style_runs()
+            split_scripts: styled
             keep_clipped_text: c.keep_clipped_text
             preserve_punctuation: !c.normalize_punctuation
         }
         links: markdown && c.extract_links
-        struct_nodes: c.style_runs()
+        struct_nodes: styled
         extras: ExtraOptions {
             content_bounds: c.extract_content_bounds
             vector_graphics: c.extract_vector_graphics
@@ -48,6 +54,9 @@ pub fn PageOptions.from_config(c: LiteParseConfig) -> PageOptions {
         }
         crop_box: c.crop_box
         skip_diagonal: c.skip_diagonal_text
+        graphics: !c.details_unused || styled || c.include_complexity || c.extract_vector_graphics
+        image_refs: !c.details_unused || styled || c.effective_extract_images()
+        brief: c.details_unused
     }
 }
 
@@ -78,32 +87,40 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
 
     let g = read_geometry(page)
     let links = if options.links { page_links(doc, page, g) } else { [] }
-    let paths = page_paths(page, g)
+    let listed = ListedPage.of(page)
+    let paths = if options.graphics { page_paths(listed, g, false) } else { PagePaths { graphics: [], rules: [] } }
     let graphics = paths.graphics
-    let struct_nodes = if options.struct_nodes { page_struct_nodes(doc, page, g.view) } else { [] }
+    let struct_nodes = if options.struct_nodes { page_struct_nodes(doc, listed, g.view, options.brief) } else { [] }
     let number = index.to_u64() + 1
-    let image_refs = page_image_refs(page, g, number)
+    let image_refs = if options.image_refs { page_image_refs(listed, g, number) } else { [] }
     let extras = read_page_extras(doc, page, g, number, turns, options.extras, form, mut image_refs, mut cache)
     // lines and links are matched to words, so read those even if the caller doesn't want them
     let text = options.text
-    let extra_words = !text.emit_word_boxes && (has_text_lines(graphics) || !links.is_empty())
+    let has_lines = has_text_lines(graphics)
+    let extra_words = !text.emit_word_boxes && (has_lines || !links.is_empty())
     if extra_words { text.emit_word_boxes = true }
+    if options.brief && !text.text_metadata {
+        // lines decorate white text by other rules, and tag ids only lead to headings
+        text.skip = SkippedMeta { metrics: true, fill: !has_lines, tag_ids: struct_nodes.is_empty() }
+    }
 
     let rects = widget_text_rects(page, g)
+    // those of the page itself, so before its fields are made part of it
+    let rules: Option<Vec<TexRule>> = if options.graphics { .Some(paths.rules) } else if rects.is_empty() { .None } else { .Some(page_paths(listed, g, true).rules) }
     let items: Vec<TextItem> = []
     let flattened = false
     if rects.is_empty() {
-        items = read_items(doc, page, g, paths.rules, text)?
+        items = read_items(doc, listed, g, rules, text)?
     } else {
         // PDFium keeps only one of two texts that start at the same point, so a field's value can
         // knock out the page's own text under it: read that first
-        let before = if text_lies_under(page, g, rects) { read_items(doc, page, g, paths.rules, text)? } else { [] }
+        let before = if text_lies_under(listed, g, rects) { read_items(doc, listed, g, rules, text)? } else { [] }
         flattened = flatten_widgets(page)
         Pdfium.close_page(page)
         open = false
         let .Some(flat) = Pdfium.load_page(doc, index) else { fail .Pdf(.PageNotFound) }
         defer Pdfium.close_page(flat)
-        items = read_items(doc, flat, g, paths.rules, text)?
+        items = read_items(doc, ListedPage.of(flat), g, rules, text)?
         restore_covered_text(mut items, before, rects)
     }
     let _ = repair_text_items(mut items)
@@ -132,8 +149,8 @@ pub fn extract_page_with(doc: Doc, index: i32, options: PageOptions, form: Optio
     ExtractedPage { page: out, flattened, geometry: g, images: extras.images, image_errors: extras.image_errors }
 }
 
-priv fn read_items(doc: Doc, page: PageH, g: PageGeometry, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium, GlyphShapes } fails { ParseError } {
-    let .Some(text) = Pdfium.load_text(page) else { fail .Pdf(.OperationFailed) }
+priv fn read_items(doc: Doc, page: ListedPage, g: PageGeometry, rules: Option<Vec<TexRule>>, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium, GlyphShapes } fails { ParseError } {
+    let .Some(text) = Pdfium.load_text(page.handle) else { fail .Pdf(.OperationFailed) }
     defer Pdfium.close_text(text)
     page_text_items(page, text, g, reads_right_to_left(doc), rules, options)
 }

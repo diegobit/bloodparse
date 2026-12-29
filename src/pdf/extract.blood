@@ -17,6 +17,7 @@ pub struct ExtractOptions {
     keep_clipped_text: bool = false
     /// Keep curly quotes and dashes.
     preserve_punctuation: bool = false
+    skip: SkippedMeta = SkippedMeta {}
 }
 
 /// One step of reading a page that is not read in PDFium's order.
@@ -25,7 +26,7 @@ pub enum Step { Char(u64), Space, Break }
 
 /// What is known of a page before its characters are joined; the same for both passes.
 pub struct PageSource {
-    page: PageH
+    page: ListedPage
     text: TextH
     geometry: PageGeometry
     options: ExtractOptions
@@ -62,8 +63,8 @@ priv struct SpaceLog {
 priv struct ReadChar { c: u32, tail: Vec<u32>, recovered: bool }
 
 /// The text items of a page, in the order they are drawn, then its formulas. `rules` are the thin
-/// lines its paths draw, such as fraction bars.
-pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: [TexRule], options: ExtractOptions) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
+/// lines its paths draw, such as fraction bars; without them they are read if a formula may need them.
+pub fn page_text_items(page: ListedPage, text: TextH, geometry: PageGeometry, right_to_left: bool, rules: Option<Vec<TexRule>>, options: ExtractOptions) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
     let chars = read_chars(text)
     if chars.is_empty() { return [] }
     let table = FontTable {}
@@ -86,7 +87,7 @@ pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_t
     }
     let clips = if options.keep_clipped_text { ObjectClips {} } else { text_clips(page) }
     let source = PageSource {
-        page
+        page: page.clone()
         text
         geometry
         options
@@ -129,7 +130,7 @@ pub fn page_text_items(page: PageH, text: TextH, geometry: PageGeometry, right_t
 priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
     let items: Vec<TextItem> = []
     let seg = SegmentBuilder.new(p.options.emit_word_boxes, p.options.text_metadata)
-    let cache = MetaCache {}
+    let cache = MetaCache { skip: p.options.skip }
     let glyphs = GlyphOrder {}
     let steps = if p.order is .Some(o) { o.len() } else { p.chars.len() }
     for step in 0..steps {
