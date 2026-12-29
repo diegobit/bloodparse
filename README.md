@@ -43,6 +43,41 @@
 
 ## Quick start
 
+```sh
+curl -fsSL https://github.com/doug-andrade/bloodparse/releases/latest/download/install.sh | sh
+```
+
+or with a package manager:
+
+```sh
+npm install -g bloodparse    # or without installing: npx -y bloodparse parse report.pdf
+pip install bloodparse       # or without installing: uvx bloodparse parse report.pdf
+```
+
+It runs on Linux on x86-64 with glibc 2.28 or later (Debian 10, Ubuntu 20.04, RHEL 8 and newer, not Alpine) and a processor
+with AVX2, and on macOS 15 or later on Apple Silicon. The npm and pip packages are also libraries for
+[Node](packages/node/README.md) and [Python](packages/python/README.md).
+
+Then draw some:
+
+```sh
+bloodparse parse report.pdf                      # text, laid out as on the page
+bloodparse parse report.pdf --format markdown    # headings, lists, tables and figures
+bloodparse parse report.pdf --format json        # text with boxes, fonts and bookmarks
+bloodparse batch-parse reports out               # every document in a directory
+bloodparse batch-parse reports out --jobs 4      # the same, 4 documents at a time
+bloodparse screenshot report.pdf -o pages        # each page as a PNG file
+bloodparse is-complex report.pdf                 # which pages need OCR, and why
+```
+
+OCR is on by default, for the pages that need it. The first time, it downloads 15 MB for English. `--no-ocr` turns it off.
+
+For coding agents: `npx skills add doug-andrade/bloodparse` teaches Claude Code, Codex, Cursor and others to read documents
+with it.
+
+<details>
+<summary><b>Build it yourself</b></summary>
+
 You need Linux on x86-64, or a Mac with Apple Silicon, with Git, Python 3, Clang 16 or later, CMake and
 [Rust](https://rustup.rs). The setup script gets the rest: Blood, PDFium, Tesseract and resvg. It takes a few minutes the
 first time.
@@ -54,21 +89,10 @@ scripts/setup.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o ./bp
 export LD_LIBRARY_PATH=vendor/lib    # not needed on a Mac
+./bp parse report.pdf
 ```
 
-Then draw some:
-
-```sh
-./bp parse report.pdf                      # text, laid out as on the page
-./bp parse report.pdf --format markdown    # headings, lists, tables and figures
-./bp parse report.pdf --format json        # text with boxes, fonts and bookmarks
-./bp batch-parse reports out               # every document in a directory
-./bp batch-parse reports out --jobs 4      # the same, 4 documents at a time
-./bp screenshot report.pdf -o pages        # each page as a PNG file
-./bp is-complex report.pdf                 # which pages need OCR, and why
-```
-
-OCR is on by default, for the pages that need it. The first time, it downloads 15 MB for English. `--no-ocr` turns it off.
+</details>
 
 ## What goes in, what comes out
 
@@ -88,8 +112,8 @@ OCR is on by default, for the pages that need it. The first time, it downloads 1
 | **PNG** | Pictures of the pages |
 | **Extras** | [Annotations, form fields, images and more](docs/usage.md#more-options), if you ask |
 
-There are packages for [Python and Node](packages/README.md), and for [the browser](packages/wasm/README.md) with
-WebAssembly. They aren't published yet, so you build them yourself. Other Blood projects can
+There are packages for [Python and Node](packages/README.md). The one for [the browser](packages/wasm/README.md), with
+WebAssembly, isn't published yet, so you build it yourself. Other Blood projects can
 [depend on it from Git](packages/blood/README.md).
 
 ## Blood work

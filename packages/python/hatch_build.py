@@ -22,6 +22,9 @@ class CustomBuildHook(BuildHookInterface):
             platform = f"macosx_{system}_0_arm64"
         else:
             glibc = max(int(minor) for file in files for minor in re.findall(rb"GLIBC_2\.(\d+)", file.read_bytes()))
+            # packed relocations, which no name of a function shows: a program with them doesn't start before glibc 2.36
+            if any(b"GLIBC_ABI_DT_RELR" in file.read_bytes() for file in files):
+                glibc = max(glibc, 36)
             platform = f"manylinux_2_{glibc}_x86_64"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{platform}"

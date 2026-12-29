@@ -35,7 +35,8 @@ build() {
     cmake --build "$work/$name-out" --parallel "$jobs" --target install; } >"$work/$name.log" 2>&1 ||
     { tail -40 "$work/$name.log" >&2; echo "building $name failed" >&2; exit 1; }
 }
-pic="-ffunction-sections -fdata-sections -fPIC"
+# the last one keeps the folders of whoever builds it, and so their account, out of the program
+pic="-ffunction-sections -fdata-sections -fPIC \"-ffile-prefix-map=$PWD=\""
 build leptonica -DCMAKE_C_FLAGS="$pic -DNO_CONSOLE_IO" -DENABLE_ZLIB=OFF -DENABLE_PNG=OFF -DENABLE_JPEG=OFF -DENABLE_TIFF=OFF \
   -DENABLE_WEBP=OFF -DENABLE_OPENJPEG=OFF -DENABLE_GIF=OFF -DHAVE_LIBZ=0
 build tesseract \

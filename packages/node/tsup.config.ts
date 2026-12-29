@@ -1,7 +1,7 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: { lib: "src/lib.ts" },
+  entry: { lib: "src/lib.ts", program: "src/program.ts" },
   format: ["esm", "cjs"],
   platform: "node",
   target: "node18",
@@ -9,6 +9,6 @@ export default defineConfig({
   clean: true,
   dts: true,
   sourcemap: true,
-  // engine.ts finds the program by `import.meta.url`, which CommonJS doesn't have
+  // program.ts finds the program by `import.meta.url`, which CommonJS doesn't have
   shims: true,
 });

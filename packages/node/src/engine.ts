@@ -5,11 +5,8 @@
 import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import type { Socket } from "node:net";
 import type { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import type { EngineConfig } from "./config.js";
-
-/** The program, with the libraries it loads beside it. */
-const PROGRAM = fileURLToPath(new URL("../engine/bloodparse", import.meta.url));
+import { programPath } from "./program.js";
 
 const HEAD_SIZE = 16;
 
@@ -82,7 +79,7 @@ export class Engine {
   constructor(config: EngineConfig) {
     // its messages go where those of Node go
     try {
-      const child = spawn(PROGRAM, ["serve"], { stdio: ["pipe", "pipe", "inherit"] });
+      const child = spawn(programPath(), ["serve"], { stdio: ["pipe", "pipe", "inherit"] });
       child.on("error", (e) => this.end(e.message));
       child.on("close", (code, signal) => this.end(`worker exited (code=${code}, signal=${signal})`));
       // without file descriptors to spare, Node gives a child without pipes, and an error later
@@ -169,7 +166,7 @@ export class Engine {
 
 /** Carries out one request, in a program of its own, before it returns. */
 export function requestSync(config: EngineConfig, request: EngineRequest): Answer {
-  const run = spawnSync(PROGRAM, ["serve"], {
+  const run = spawnSync(programPath(), ["serve"], {
     input: Buffer.concat([...frame({ op: "configure", config }), ...frame(request)]),
     stdio: ["pipe", "pipe", "inherit"],
     maxBuffer: Infinity,

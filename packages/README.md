@@ -3,24 +3,27 @@
 The one for browsers is in [wasm](wasm/README.md), and [blood](blood/README.md) is about using the library in a Blood project.
 
 Both have the interface of LiteParse's own packages, and run the program `bloodparse`, which comes inside them, instead of
-Rust bindings. They are for Linux on x86-64 with glibc, or for macOS on Apple Silicon: each build is for
-the system it is made on. Neither is published anywhere.
+Rust bindings. They are for Linux on x86-64 with glibc 2.28 or later, or for macOS on Apple Silicon: each build is for
+the system it is made on. [docs/releasing.md](../docs/releasing.md) says how they are published.
 
 ```sh
-scripts/build_release.sh     # makes ./bp; for a faster one on Linux, first apt-get install lld
-scripts/build_packages.sh    # a wheel and an npm tarball in packages/dist
-scripts/test_packages.sh     # installs both in new folders and runs their tests there
+scripts/build_portable.sh    # makes ./bp in a container, for older systems too; on a Mac: scripts/build_release.sh
+scripts/build_packages.sh    # a wheel, two npm tarballs and an archive in packages/dist
+scripts/test_packages.sh     # installs them in new folders and runs their tests there
 ```
 
+For npm there is one package with the program for each system, `@bloodparse/linux-x64` and `@bloodparse/darwin-arm64`.
+`bloodparse` has the JavaScript and depends on both, and npm installs only the one that fits (`node/src/program.ts`).
+
 On a Mac, put `scripts/without_mac_fonts.sh` in front of the tests, which expect the measures of a system without its fonts.
-The programs in the packages are signed there by nobody (ad hoc). Before anybody else gets them, they would need a
-signature of Apple's Developer ID.
+The programs in the packages are signed there by nobody (ad hoc), which
+[stops only those that a browser downloaded](../docs/releasing.md#what-a-mac-says-about-it).
 
 To test while you change them, run `scripts/build_packages.sh engine` once for each new `./bp`, then:
 
 ```sh
 (cd packages/python && PYTHONPATH=$PWD ../../vendor/.packaging/bin/pytest)
-(cd packages/node && npm ci && npm run build && npm test)    # on a Mac: npm ci --force
+(cd packages/node && npm ci && npm run build && npm test)
 ```
 
 ## How they work
@@ -93,4 +96,4 @@ link-arg=dynamic_lookup`. If Node can't load the other one ("mis-aligned LINKEDI
 It is in `python/pyproject.toml`, `node/package.json`, `program/commands.blood`, `package.blood` and
 `blood/sample/package.blood`; `scripts/test_packages.sh` and `scripts/test_blood_package.sh` check that they agree.
 `"private": true` in `package.json` and the classifier `Private :: Do Not Upload` keep npm and PyPI from accepting an upload by
-mistake.
+mistake. `scripts/build_packages.sh publishable` leaves both out.

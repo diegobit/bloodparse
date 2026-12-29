@@ -2,9 +2,15 @@
 // The command `bloodparse`: runs the program itself.
 
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { programPath } from "../dist/program.js";
 
-const program = fileURLToPath(new URL("../engine/bloodparse", import.meta.url));
+let program;
+try {
+  program = programPath();
+} catch (e) {
+  console.error(`Error: ${e.message}`);
+  process.exit(1);
+}
 const child = spawn(program, process.argv.slice(2), { stdio: "inherit" });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
 child.on("error", (e) => {

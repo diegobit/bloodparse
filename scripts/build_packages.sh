@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Builds the Python wheel and the Node package into packages/dist, around ./bp as it is now: run
-# scripts/build_release.sh first, or `blood build -o ./bp` to try something out.
-# For the system it runs on: Linux on x86-64 or macOS on Apple Silicon. Publishes nothing. With "engine" it stops after
-# putting the program into both packages, which is enough to run their tests from the source tree.
+# Builds what people install into packages/dist, around ./bp as it is now: an archive to download, a Python wheel, and two
+# Node packages, of which `@bloodparse/linux-x64` (or darwin-arm64) has the program and `bloodparse` depends on it.
+# Run scripts/build_portable.sh first on Linux and scripts/build_release.sh on a Mac, or `blood build -o ./bp` to try
+# something out. For the system it runs on: Linux on x86-64 or macOS on Apple Silicon. Publishes nothing.
+# With "engine" it stops after putting the program into the source trees of both packages, which is enough to run their
+# tests there. With "publishable" it leaves out the marks that keep npm and PyPI from taking an upload by mistake.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "$(uname -sm)" in
-  "Linux x86_64") pdfium=libpdfium.so; patchelf=patchelf==0.19.3.0 ;;
-  "Darwin arm64") pdfium=libpdfium.dylib; patchelf= ;;
+  "Linux x86_64") system=linux-x64; pdfium=libpdfium.so; patchelf=patchelf==0.19.3.0 ;;
+  "Darwin arm64") system=darwin-arm64; pdfium=libpdfium.dylib; patchelf= ;;
   *) echo "the packages are only built on Linux x86-64 and macOS arm64" >&2; exit 1 ;;
 esac
-[ -x bp ] || { echo "there is no ./bp: run scripts/build_release.sh" >&2; exit 1; }
+[ -x bp ] || { echo "there is no ./bp: run scripts/build_portable.sh, or scripts/build_release.sh on a Mac" >&2; exit 1; }
 tools=vendor/.packaging # with a dot: Blood refuses the links of a venv elsewhere
 if [ "$(cat $tools/done 2>/dev/null)" != 1 ]; then
   rm -rf $tools
@@ -66,23 +68,77 @@ cp LICENSE NOTICE packages/python/
 cp LICENSE NOTICE packages/node/
 [ "${1:-}" = engine ] && exit 0
 
-rm -rf packages/dist
-mkdir -p packages/dist
-$tools/bin/python -m build --wheel --no-isolation --outdir packages/dist packages/python >/dev/null
-(
-  cd packages/node
-  # package.json says Linux on x86-64, so npm has to be told that this is fine too
-  if [ "$(uname -s)" = Darwin ]; then npm ci --force --no-audit --no-fund --silent; else npm ci --no-audit --no-fund --silent; fi
-  npm run --silent build
-  if [ "$(uname -s)" = Darwin ]; then
-    # pack a copy that says macOS
-    copy=$(mktemp -d)
-    trap 'rm -rf "$copy"' EXIT
-    cp -R bin dist engine README.md LICENSE NOTICE package.json "$copy/"
-    (cd "$copy" && npm pkg set 'os[0]=darwin' 'cpu[0]=arm64' && npm pkg delete libc)
-    npm pack --silent --pack-destination ../dist "$copy" >/dev/null
-  else
-    npm pack --silent --pack-destination ../dist >/dev/null
-  fi
-)
-ls -l packages/dist
+dist=$PWD/packages/dist
+rm -rf "$dist"
+mkdir -p "$dist"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export COPYFILE_DISABLE=1 # keeps files named ._* of a Mac out of the archives
+
+# the archive, without the version in its name, so that the address of the newest never changes
+cp -R packages/node/engine "$work/bloodparse"
+cp LICENSE NOTICE "$work/bloodparse/"
+if [ "$(uname -s)" = Darwin ]; then nobody=(--uid 0 --gid 0 --uname '' --gname ''); else nobody=(--owner=0 --group=0 --numeric-owner); fi
+tar -C "$work" "${nobody[@]}" -czf "$dist/bloodparse-$system.tar.gz" bloodparse
+
+# the wheel
+cp -R packages/python "$work/python"
+[ "${1:-}" != publishable ] || sed -i.old '/"Private :: Do Not Upload"/d' "$work/python/pyproject.toml"
+$tools/bin/python -m build --wheel --no-isolation --outdir "$dist" "$work/python" >/dev/null
+
+# the Node packages
+(cd packages/node && npm ci --no-audit --no-fund --silent && npm run --silent build)
+mkdir "$work/node" "$work/program"
+(cd packages/node && cp -R bin dist README.md LICENSE NOTICE package.json "$work/node/")
+cp -R packages/node/engine LICENSE NOTICE "$work/program/"
+node - "$work" "$system" "${1:-}" <<'JS'
+const { readFileSync, writeFileSync } = require("node:fs");
+const [work, system, mode] = process.argv.slice(2);
+const main = JSON.parse(readFileSync(`${work}/node/package.json`, "utf8"));
+if (mode === "publishable") delete main.private;
+// Not in the source tree, where `npm ci` would look for them. All versions are the same.
+main.optionalDependencies = {};
+for (const name of ["linux-x64", "darwin-arm64"]) main.optionalDependencies[`@bloodparse/${name}`] = main.version;
+delete main.scripts;
+delete main.devDependencies;
+const [os, cpu] = system.split("-");
+const { version, license, homepage, repository, bugs } = main;
+const program = {
+  name: `@bloodparse/${system}`, version, private: main.private,
+  description: `The program of the package bloodparse for ${system}`,
+  os: [os], cpu: [cpu], libc: os === "linux" ? ["glibc"] : undefined,
+  files: ["engine", "README.md", "LICENSE", "NOTICE"], preferUnplugged: true,
+  license, homepage, repository, bugs,
+};
+const write = (folder, value) => writeFileSync(`${work}/${folder}/package.json`, JSON.stringify(value, null, 2) + "\n");
+write("node", main);
+write("program", program);
+writeFileSync(`${work}/program/README.md`, `# @bloodparse/${system}\n
+The program that [bloodparse](https://www.npmjs.com/package/bloodparse) runs on this system. Install that one: it brings this.\n`);
+JS
+for folder in node program; do (cd "$work/$folder" && npm pack --silent --pack-destination "$dist" >/dev/null); done
+
+# Nothing in them may name the folders of whoever builds them, and so their account.
+python3 - "$dist" "$HOME" "$PWD" "$(id -un)" <<'PYTHON'
+import pathlib, re, sys, tarfile, zipfile
+dist, home, here, account = sys.argv[1:]
+places = re.compile(b"|".join(re.escape(place.encode()) for place in (home, here)) + rb"|/(?:home|Users)/[\w.-]+/|/bloodparse/vendor/")
+bad = []
+for path in sorted(pathlib.Path(dist).iterdir()):
+    if path.suffix == ".whl":
+        with zipfile.ZipFile(path) as file:
+            files = [(name, file.read(name)) for name in file.namelist()]
+    else:
+        with tarfile.open(path) as file:
+            entries = file.getmembers()
+            files = [(entry.name, file.extractfile(entry).read()) for entry in entries if entry.isfile()]
+            if account != "root" and any(account in (entry.uname, entry.gname) for entry in entries):
+                bad.append(f"{path.name}: its files belong to {account}")
+    for name, data in files:
+        found = places.findall(data)
+        if found:
+            bad.append(f"{path.name}: {name} names {len(found)} times a folder such as {found[0].decode()}")
+if bad:
+    sys.exit("\n".join(["these can't be given to others:", *bad]))
+PYTHON
+ls -l "$dist"

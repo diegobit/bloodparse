@@ -15,6 +15,10 @@ const require = createRequire(import.meta.url);
 const cjs = require("bloodparse");
 const packageDir = dirname(require.resolve("bloodparse/package.json"));
 const pkg = require("bloodparse/package.json");
+/** Where the program is: in the package for this system, or here in the source tree. */
+const programDir = existsSync(join(packageDir, "engine"))
+  ? packageDir
+  : dirname(require.resolve(`@bloodparse/${process.platform}-${process.arch}/package.json`));
 
 /** Every file path referenced by a nested exports condition tree. */
 function collectPaths(node) {
@@ -62,11 +66,11 @@ for (const [label, load] of [
   });
 }
 
-test("the package has the licenses of what is in it", () => {
+test("the packages have the licenses of what is in it", () => {
   const gcc = process.platform === "linux" ? ["engine/licenses/gcc-runtime.txt"] : [];
   for (const name of ["LICENSE", "NOTICE", "engine/licenses/tesseract.txt", "engine/licenses/leptonica.txt",
     "engine/licenses/blood.txt", "engine/licenses/pdfium/LICENSE", ...gcc]) {
-    assert.ok(readFileSync(join(packageDir, name)).length > 0, name);
+    assert.ok(readFileSync(join(name.startsWith("engine") ? programDir : packageDir, name)).length > 0, name);
   }
 });
 

@@ -4,8 +4,13 @@ Reads text from PDF, Office and picture files, with its layout, tables and Markd
 [LiteParse](https://github.com/run-llama/liteparse) and has the interface of its Python package, so
 `from bloodparse import LiteParse` can take the place of `from liteparse import LiteParse`.
 
-It needs Linux on x86-64 and a processor with AVX2, or macOS 15 on Apple Silicon, and Python 3.10 or later. The program it
+It needs Linux on x86-64 with glibc 2.28 or later (not Alpine) and a processor with AVX2, or macOS 15 on Apple Silicon, and Python 3.10 or later. The program it
 runs comes with it. Early software: don't use it in production.
+
+```sh
+pip install bloodparse
+bloodparse parse document.pdf
+```
 
 ```python
 from bloodparse import LiteParse

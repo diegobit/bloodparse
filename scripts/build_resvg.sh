@@ -32,6 +32,10 @@ pub extern "C" fn bloodparse_block_linked_files(opt: *mut resvg_options) {
     cast_opt(opt).image_href_resolver.resolve_string = Box::new(|_, _| None);
 }
 RUST
+# or the program would name the folders of whoever builds it, and so their account
+between=$'\x1f' # and not a space, which may be in a path
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo$between--remap-path-prefix=$PWD=bloodparse$between--remap-path-prefix=$(rustc --print sysroot)=rust"
+export CARGO_ENCODED_RUSTFLAGS
 cargo rustc -q --release --locked --manifest-path "$work/crates/c-api/Cargo.toml" --target-dir "$work/out" --crate-type staticlib
 cp "$work/out/release/libresvg.a" "$root/lib"
 python3 scripts/resvg_licenses.py "$work" >"$root/licenses.txt"

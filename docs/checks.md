@@ -74,7 +74,9 @@ reader and PDFium took for each part.
 | `benchmark.py` | Measures speed, memory, size and build times against LiteParse and writes the table in [BENCHMARKS.md](../BENCHMARKS.md). Takes about 45 minutes, on an otherwise idle machine |
 | `readme_images.py` | Draws the README's pictures. Run it after the table in `BENCHMARKS.md` changes, and with `--demo` after a change to the output for `docs/images/blood_count.pdf` |
 | `build_release.sh` | Builds `./bp` to give to others: with link-time optimization, for which it needs lld on Linux and nothing more on a Mac. Takes longer than `blood build -o ./bp` |
-| `build_packages.sh`, `test_packages.sh` | Build the Node and Python packages with `./bp` inside, and install and test them |
+| `build_portable.sh` | On Linux, runs `setup.sh` and `build_release.sh` in a container with an older system (`portable.Dockerfile`), so that `./bp` runs from glibc 2.28 on. Needs Docker. The first run takes about 7 minutes |
+| `build_packages.sh`, `test_packages.sh` | Build the Node and Python packages and the archive to download with `./bp` inside, and install and test them |
+| `collect_release.sh`, `test_install.sh` | Bring the packages of both systems together with `install.sh` and the Homebrew formula, and install them on clean Linux systems, old and new. [releasing.md](releasing.md) has all steps |
 | `test_blood_package.sh` | Builds and tests `packages/blood/sample`, a project that depends on this one through Git |
 | `build_wasm.sh`, `check_wasm_browser.mjs` | Build `packages/wasm` (needs clang, lld and llvm, and `scripts/setup.sh` or its short form `scripts/setup.sh --wasm` first), and try it in Chromium. `node --test packages/wasm/package.test.mjs` tests it |
 | `check_docs.py` | Finds links and names of files in the docs that lead nowhere, files the docs don't mention, options in the agent skill (`skills/bloodparse/SKILL.md`) that the program doesn't have, and `Map` or `Set` in the Office reader |
