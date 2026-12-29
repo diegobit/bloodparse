@@ -4,7 +4,7 @@ namespace bloodparse;
 
 /// The first words of what each leaf has, in reading order.
 priv fn read_order(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, obstacles: Vec<Rect>) -> Vec<str> {
-    leaf_items(xy_cut(items, page_width, page_height, obstacles)).map { leaf =>
+    leaf_items(xy_cut(items, page_width, page_height, obstacles, [])).map { leaf =>
         let sorted = sorted_by_y_x(items, leaf)
         let texts: Vec<str> = []
         for i in sorted { texts.push(items[i].item.text.clone()) }
@@ -187,4 +187,144 @@ test "the lines of a chart are no table" {
 test "a frame that reaches over the page's edge ends there" {
     let g = clipped_to_page(TableGrid { rect: Rect { x: -20.0, y: 0.0, width: 700.0, height: 50.0 }, xs: [-20.0, 300.0, 680.0], ys: [0.0, 50.0] }, 612.0)
     assert g.xs == [0.0, 300.0, 612.0]
+}
+
+/// A table over the left column, whose cells hide the gutter, and prose below and beside it.
+priv fn table_over_a_column() -> Vec<ProjectedTextItem> {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..3u64 { items.push(item_at("lowerleft$i of running text as in a book with", 50.0, 400.0 + i.to_f32() * 12.0, 245.0, 10.0)) }
+    for i in 0..30u64 { items.push(item_at("right$i of running text as in a book with", 306.0, 76.0 + i.to_f32() * 12.0, 245.0, 10.0)) }
+    for i in 0..25u64 {
+        let y = 80.0 + i.to_f32() * 12.0
+        items.push(item_at("Item $i", 50.0, y, 60.0, 10.0))
+        items.push(item_at("12.$i", 150.0 + (i % 4).to_f32() * 30.0, y, 60.0, 10.0))
+        items.push(item_at("33.$i", 255.0, y, 48.0, 10.0))
+    }
+    items
+}
+
+test "a column that a table hides is read as it was drawn" {
+    let items = table_over_a_column()
+    for i in 0..items.len() { items[i].stream_index = i }
+    let order = read_order(items, 612.0, 792.0, [])
+    let texts = std.text.join(order, "|")
+    for i in 1..30u64 { assert texts.contains("right${i - 1} of running text as in a book with|right$i ") }
+}
+
+test "text drawn line by line across the page leaves the regions as they are" {
+    let items = table_over_a_column()
+    let before = read_order(items, 612.0, 792.0, [])
+    // across the page
+    items.sort_by { a, b => total_cmp(a.item.y, b.item.y).then(total_cmp(a.item.x, b.item.x)) }
+    for i in 0..items.len() { items[i].stream_index = i }
+    assert std.text.join(before, "|").len() == std.text.join(read_order(items, 612.0, 792.0, []), "|").len()
+    let all: Vec<u64> = []
+    for i in 0..items.len() { all.push(i) }
+    assert torn_runs(items, all, 10.0, []).is_empty()
+}
+
+test "two columns drawn one after the other but cut across are torn, unless they are in a figure" {
+    let items: Vec<ProjectedTextItem> = []
+    for side in ["left", "right"] {
+        let x: f32 = if side == "left" { 50.0 } else { 306.0 }
+        for i in 0..12u64 { items.push(item_at("$side$i of running text as in a book with", x, 100.0 + i.to_f32() * 12.0, 245.0, 10.0)) }
+    }
+    for i in 0..items.len() { items[i].stream_index = i }
+    // a line of one, then one of the other
+    let across = Vec.from_fn(24) { k => k / 2 + (k % 2) * 12 }
+    assert torn_runs(items, across, 10.0, []).len() == 2
+    assert torn_runs(items, across, 10.0, [Rect { x: 40.0, y: 90.0, width: 530.0, height: 200.0 }]).is_empty()
+    assert torn_runs(items, Vec.from_fn(24) { k => k }, 10.0, []).is_empty()
+}
+
+test "a label or a list of exhibits tears nothing" {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..4u64 { items.push(item_at("Exhibit $i of prices and products", 50.0, 100.0 + i.to_f32() * 12.0, 160.0, 10.0)) }
+    // signers beside them, as in a contract
+    for i in 0..2u64 { items.push(item_at("InnerScope Hearing Inc. $i", 306.0, 100.0 + i.to_f32() * 12.0, 160.0, 10.0)) }
+    for i in 0..items.len() { items[i].stream_index = i }
+    let across: Vec<u64> = [0, 4, 1, 5, 2, 3]
+    assert torn_runs(items, across, 10.0, []).is_empty()
+    // twice as much text beside them does
+    for i in 0..2u64 { items[4 + i].item.text = "InnerScope Hearing Technologies Incorporated by its authorized officer $i" }
+    assert torn_runs(items, across, 10.0, []).len() == 1
+}
+
+test "labels set sideways tear nothing, however long they are" {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..12u64 { items.push(item_at("row $i of a cell with running text in it", 90.0, 100.0 + i.to_f32() * 12.0, 245.0, 10.0)) }
+    for i in 0..2u64 {
+        let l = item_at("Technical parameters of the first and the second kind", 50.0, 100.0 + i.to_f32() * 60.0, 10.0, 60.0)
+        l.orig_rotation = 90.0
+        items.push(l)
+    }
+    for i in 0..items.len() { items[i].stream_index = i }
+    let across: Vec<u64> = [0, 12, 1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 10, 11]
+    assert torn_runs(items, across, 10.0, []).is_empty()
+    for i in 12..14u64 { items[i].orig_rotation = 0.0 }
+    assert torn_runs(items, across, 10.0, []).len() == 1
+}
+
+/// Two rows of a drawn table with long text in both cells, and a column of prose below it, drawn cell by cell.
+priv fn table_with_long_cells() -> Vec<ProjectedTextItem> {
+    let items: Vec<ProjectedTextItem> = []
+    for row in 0..2u64 {
+        for x in [50.0f32, 306.0] {
+            for i in 0..5u64 { items.push(item_at("cell$row$i of running text as in a book with", x, 100.0 + (row * 6 + i).to_f32() * 12.0, 245.0, 10.0)) }
+        }
+    }
+    for i in 0..4u64 { items.push(item_at("below$i of running text as in a book with", 306.0, 300.0 + i.to_f32() * 12.0, 245.0, 10.0)) }
+    for i in 0..items.len() { items[i].stream_index = i }
+    items
+}
+
+test "a drawn table stays whole, whatever the order in which its cells were drawn" {
+    let items = table_with_long_cells()
+    let table = Rect { x: 45.0, y: 95.0, width: 510.0, height: 150.0 }
+    let all = all_of(items)
+    // across the page, as the rules for tables need it
+    let across = Vec.from_fn(20) { k => (k / 10) * 10 + (k % 10) / 2 + (k % 2) * 5 }
+    assert torn_runs(items, across, 10.0, []).len() == 4
+    assert torn_runs(items, across, 10.0, [], [table]).is_empty()
+    // where the text around it is put in order, it is one part
+    assert leaf_items(stream_region(items, all, table, 10.0, [table])).len() == 2
+    assert leaf_items(stream_region(items, all, table, 10.0, [])).len() > 2
+}
+
+priv fn grid_of(cols: u64, rows: u64) -> TableGrid {
+    TableGrid { rect: Rect { x: 45.0, y: 95.0, width: 510.0, height: 150.0 }, xs: Vec.from_fn(cols) { i => i.to_f32() * 50.0 }, ys: Vec.from_fn(rows) { i => i.to_f32() * 20.0 } }
+}
+
+test "a grid around the columns of a page is no table to be read by rows" {
+    let items = table_with_long_cells()
+    let table = Rect { x: 45.0, y: 95.0, width: 510.0, height: 150.0 }
+    assert tables_by_rows(items, all_of(items), [table], 10.0, 792.0).len() == 1
+    // its cells are more than a third of a low page
+    assert tables_by_rows(items, all_of(items), [table], 10.0, 150.0).is_empty()
+    assert is_read_by_rows(grid_of(3, 3), false) && !is_read_by_rows(grid_of(2, 9), false)
+    assert !is_read_by_rows(grid_of(3, 3), true) && is_read_by_rows(grid_of(4, 4), true)
+    // lines of a drawing
+    assert !is_read_by_rows(grid_of(4, 141), false)
+}
+
+test "a formula goes where its first character was drawn" {
+    let items: Vec<ProjectedTextItem> = []
+    for i in 0..4u64 {
+        let t = item_at("text $i", 50.0, 100.0 + i.to_f32() * 12.0, 100.0, 10.0)
+        t.item.first_char = i * 10
+        t.stream_index = i
+        items.push(t)
+    }
+    // formulas come last on a page
+    for i in 0..2u64 {
+        let f = item_at("$$x_$i$$", 160.0, 100.0 + i.to_f32() * 24.0, 20.0, 10.0)
+        f.item.math = true
+        f.item.first_char = 8 + i * 20
+        f.stream_index = 4 + i
+        items.push(f)
+    }
+    let order = all_of(items)
+    let places = stream_places(items, order)
+    order.sort_by { a, b => places[a].cmp(places[b]) }
+    assert order == [0, 4, 1, 2, 5, 3]
 }

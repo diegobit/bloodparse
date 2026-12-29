@@ -63,8 +63,9 @@ pub enum CutSource {
 pub struct Cut { axis: CutAxis, position: f32, score: f32 = 0.0, source: CutSource }
 
 /// The page's region tree. Page numbers at the foot stay out of it: one more line can change
-/// which cut wins. `obstacles` are figures and ruled tables, which no cut may cross.
-pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, obstacles: Vec<Rect>) -> Region {
+/// which cut wins. `obstacles` are figures and ruled tables, which no cut may cross, `figures` the figures alone, and
+/// `tables` those whose rows aren't read in the order in which they were drawn.
+pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, obstacles: Vec<Rect>, figures: Vec<Rect>, tables: Vec<Rect> = []) -> Region {
     let all: Vec<u64> = []
     let (rtl, ltr) = (0u64, 0u64)
     for i in 0..items.len() {
@@ -81,7 +82,7 @@ pub fn xy_cut(items: Vec<ProjectedTextItem>, page_width: f32, page_height: f32, 
     let bbox = root_bbox(items, all, page_width, page_height)
     let median_h = median_line_height(items, all)
     let root = cut_region(items, all, bbox, 0, false, false, median_h, obstacles, page_width > page_height)
-    if rtl > 2 * ltr { with_columns_rtl(root) } else { root }
+    if rtl > 2 * ltr { with_columns_rtl(root) } else { with_stream_order(items, move root, median_h, figures, tables, page_height) }
 }
 
 priv fn leaf_region(bbox: Rect, move item_indices: Vec<u64>) -> Region {

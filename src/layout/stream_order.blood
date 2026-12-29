@@ -1,0 +1,307 @@
+/// The order in which a PDF draws its text, as a second opinion on the cuts of the page. Most programs write a column
+/// from top to bottom before they go on with the next. Where the regions mix the lines of such a run with other text, or
+/// tear it, as beside a table or a figure that hides the gutter, that part of the page is read as it was drawn.
+///
+/// A file that draws its text in some other order, such as line by line across the page, has no run that the regions
+/// tear, so nothing changes. LiteParse has nothing like this.
+namespace bloodparse;
+
+/// The least lines of a run of prose, letters in a line on average, and median width in line heights.
+const STREAM_MIN_LINES: u64 = 3
+const STREAM_MIN_LETTERS: u64 = 20
+const STREAM_MIN_WIDTH: f32 = 8.0
+/// The steps of the search for torn runs, for each item of the page.
+const STREAM_STEPS_PER_ITEM: u64 = 64
+/// How many letters from beside a run may stand between its lines, as a share of its own.
+const STREAM_MAX_FOREIGN: f32 = 0.1
+/// A label or a clause number tears nothing, and a run of a few short lines, such as a list of exhibits, says less.
+const STREAM_MIN_FOREIGN: u64 = 20
+const STREAM_SHORT_RUN: u64 = 150
+const STREAM_MAX_FOREIGN_SHORT: f32 = 0.5
+/// The least space between a run and the text beside it, in line heights, and which part of that text may stand closer.
+const STREAM_GUTTER: f32 = 0.75
+const STREAM_TOUCHING_PART: u64 = 4
+/// Pages with more runs than this are left alone, as each is compared with those near it.
+const STREAM_MOST_RUNS: u64 = 3000
+/// How far text may reach over the edge of a figure that it is in, in points.
+const STREAM_EDGE_PT: f32 = 2.0
+/// The widest gap within a line, and the farthest down that the next line starts, in line heights.
+const STREAM_LINE_GAP: f32 = 3.0
+
+/// One line of a run.
+priv struct StreamLine { left: f32, right: f32, top: f32, bottom: f32, letters: u64, items: Vec<u64> }
+
+/// Lines drawn one after the other, each below the one before.
+priv struct StreamRun { left: f32, right: f32, top: f32, bottom: f32, letters: u64, lines: Vec<StreamLine> }
+
+/// A run that the regions tear: where its first and last items stand in reading order.
+@derive(Copy)
+priv struct TornRun { first: u64, last: u64 }
+
+/// The tree, with each part that tears a run of prose put in the order in which it was drawn.
+priv fn with_stream_order(items: Vec<ProjectedTextItem>, move root: Region, median_h: f32, figures: Vec<Rect>, grids: Vec<Rect>, page_height: f32) -> Region {
+    let order: Vec<u64> = []
+    collect_reading_order(items, root, mut order)
+    let tables = tables_by_rows(items, order, grids, median_h, page_height)
+    let torn = torn_runs(items, order, median_h, figures, tables)
+    if torn.is_empty() { return root }
+    mend_region(items, move root, torn, 0, median_h, tables).0
+}
+
+/// The items as they are read: leaf by leaf, and line by line in each.
+priv fn collect_reading_order(items: Vec<ProjectedTextItem>, node: Region, mut out: Vec<u64>) {
+    match node.kind {
+        .Leaf { item_indices } => {
+            for row in leaf_rows(items, sorted_by_y_x(items, item_indices)) {
+                let sorted = row.clone()
+                sorted.sort_by { a, b => total_cmp(items[a].item.x, items[b].item.x) }
+                for i in sorted { out.push(i) }
+            }
+        }
+        .Split { children, .. } => {
+            for i in 0..children.len() { collect_reading_order(items, children[i], mut out) }
+        }
+    }
+}
+
+/// The runs of prose with text from beside them in between. Text that lies within the run's own width, such as a formula
+/// that was drawn later, tears nothing. Neither does a run inside a figure count,
+/// such as a form or a rate sheet with many boxes, or one that OCR read, as it wasn't drawn.
+priv fn torn_runs(items: Vec<ProjectedTextItem>, order: Vec<u64>, median_h: f32, figures: Vec<Rect>, tables: Vec<Rect> = []) -> Vec<TornRun> {
+    let place: Vec<u64> = Vec.filled(items.len(), 0)
+    for k in 0..order.len() { place[order[k]] = k }
+    let steps = order.len() * STREAM_STEPS_PER_ITEM
+    let out: Vec<TornRun> = []
+    let (all_beside, touching) = (0u64, 0u64)
+    let runs = stream_runs(items, order, median_h)
+    if runs.len() > STREAM_MOST_RUNS { return [] }
+    for run in runs {
+        if !is_prose_run(run, median_h) || is_ocr_item(items[run.lines[0].items[0]].item) || (figures.any { o => is_run_inside(run, o) }) || (tables.any { o => is_run_inside(run, o) }) { continue }
+        let (first, last) = (std.u64.MAX, 0u64)
+        for line in run.lines {
+            for i in line.items {
+                first = std.num.min(first, place[i])
+                last = std.num.max(last, place[i])
+            }
+        }
+        // a file made to take long
+        if last - first > steps { return [] }
+        steps -= last - first
+        let beside: u64 = 0
+        for k in first..last {
+            // a label set sideways belongs to all lines beside it
+            if is_sideways(items[order[k]].orig_rotation) { continue }
+            let it: view TextItem = items[order[k]].item
+            let middle = it.x + it.width.max(0.0) * 0.5
+            let is_beside = middle < run.left || middle > run.right
+            if goes_on_beside(run, it, median_h) { touching += run_letters(it.text) } else if is_beside { beside += run_letters(it.text) }
+        }
+        all_beside += beside
+        let most = if run.letters < STREAM_SHORT_RUN { STREAM_MAX_FOREIGN_SHORT } else { STREAM_MAX_FOREIGN }
+        if beside >= STREAM_MIN_FOREIGN && beside.to_f32() > most * run.letters.to_f32() { out.push(TornRun { first, last }) }
+    }
+    // Formulas may break the drawing of lines, whose rest then stands right beside a run: such an order says nothing.
+    if touching * STREAM_TOUCHING_PART > all_beside { [] } else { out }
+}
+
+/// The highest text in a cell of a table, as a share of the page. Where some is higher, the lines may be drawn around the
+/// columns of a page.
+const STREAM_CELL_PART: f32 = 0.35
+/// Each run of text is compared with each table, so a page with more is read without them.
+const STREAM_MOST_TABLES: u64 = 100
+
+/// Tables with more cells have no long text in them: such lines are part of a drawing or of letters.
+const STREAM_MOST_CELLS: u64 = 400
+
+/// Whether the text of a drawn table is left to the rules for tables, which read it row by row. Frames around text have
+/// few rows and columns.
+priv fn is_read_by_rows(t: TableGrid, is_frame: bool) -> bool {
+    let least: u64 = if is_frame { 4 } else { 3 }
+    t.xs.len() >= least && t.ys.len() >= least && t.xs.len() * t.ys.len() <= STREAM_MOST_CELLS
+}
+
+/// The tables without a run of prose as high as a column of the page.
+priv fn tables_by_rows(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, tables: Vec<Rect>, median_h: f32, page_height: f32) -> Vec<Rect> {
+    if tables.is_empty() || tables.len() > STREAM_MOST_TABLES { return [] }
+    let high = stream_runs(items, idxs, median_h)
+    high.retain { r => r.bottom - r.top > STREAM_CELL_PART * page_height && is_prose_run(r, median_h) }
+    tables.filter { t => !(high.any { r => is_run_inside(r, t) }) }
+}
+
+priv fn is_run_inside(run: StreamRun, o: Rect) -> bool {
+    run.left >= o.x - STREAM_EDGE_PT && run.right <= o.x + o.width + STREAM_EDGE_PT
+        && run.top >= o.y - STREAM_EDGE_PT && run.bottom <= o.y + o.height + STREAM_EDGE_PT
+}
+
+/// Whether an item goes on with a line of the run, with less space between them than a gutter has.
+priv fn goes_on_beside(run: StreamRun, it: TextItem, median_h: f32) -> bool {
+    // the last line that starts no lower than half a line below the item
+    let (low, high) = (0u64, run.lines.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if run.lines[middle].top <= it.y + 0.5 * median_h { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return false }
+    let line: view StreamLine = run.lines[low - 1]
+    if it.y >= line.bottom { return false }
+    let gap = (it.x - line.right).max(line.left - it.x - it.width.max(0.0))
+    gap > -0.5 * median_h && gap < STREAM_GUTTER * median_h
+}
+
+/// Mends the smallest parts that hold a whole torn run. `start` is the place of the node's first item; also gives the
+/// place after its last.
+priv fn mend_region(items: Vec<ProjectedTextItem>, move node: Region, torn: Vec<TornRun>, start: u64, median_h: f32, tables: Vec<Rect>) -> (Region, u64) {
+    let idxs: Vec<u64> = []
+    collect_reading_order(items, node, mut idxs)
+    let end = start + idxs.len()
+    let here = torn.filter { t => t.first >= start && t.last < end }
+    if here.is_empty() { return (move node, end) }
+    let bbox = node.bbox
+    match move node.kind {
+        .Leaf { .. } => (stream_region(items, idxs, bbox, median_h, tables), end)
+        .Split { axis, children } => {
+            let in_children: u64 = 0
+            let at = start
+            for i in 0..children.len() {
+                let own: Vec<u64> = []
+                collect_reading_order(items, children[i], mut own)
+                in_children += here.count { t => t.first >= at && t.last < at + own.len() }
+                at += own.len()
+            }
+            if in_children < here.len() { return (stream_region(items, idxs, bbox, median_h, tables), end) }
+            let mended: Vec<Region> = []
+            let from = start
+            for c in move children {
+                let (part, next) = mend_region(items, move c, here, from, median_h, tables)
+                mended.push(move part)
+                from = next
+            }
+            (Region { bbox, kind: RegionKind.Split { axis, children: mended } }, end)
+        }
+    }
+}
+
+/// The items as leaves in the order in which they were drawn. Runs that come from top to bottom stay together, and so
+/// do the cells of a table, which are no prose. A drawn table stays whole, where its first text was drawn.
+priv fn stream_region(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, bbox: Rect, median_h: f32, tables: Vec<Rect>) -> Region {
+    let runs = stream_runs(items, idxs, median_h)
+    let parts: Vec<Vec<StreamRun>> = []
+    let group: Vec<StreamRun> = []
+    let placed: Vec<bool> = Vec.filled(tables.len(), false)
+    let inside = runs.map { r => tables.find_index { t => is_run_inside(r, t) } }
+    for n in 0..runs.len() {
+        let run = runs[n].clone()
+        if inside[n] is .Some(k) {
+            if placed[k] { continue }
+            placed[k] = true
+            if !group.is_empty() { parts.push(std.mem.take(mut group)) }
+            let whole: Vec<StreamRun> = []
+            for m in n..runs.len() { if inside[m] == inside[n] { whole.push(runs[m].clone()) } }
+            parts.push(whole)
+            continue
+        }
+        let prose = is_prose_run(run, median_h)
+        let apart = group.any { g => run.top < g.bottom - 0.5 * median_h && (prose || run.bottom < g.top + 0.5 * median_h || is_prose_run(g, median_h)) }
+        if apart { parts.push(std.mem.take(mut group)) }
+        group.push(run)
+    }
+    if !group.is_empty() { parts.push(group.clone()) }
+    Region { bbox, kind: RegionKind.Split { axis: .Horizontal, children: parts.map { p => runs_leaf(p) } } }
+}
+
+priv fn runs_leaf(runs: Vec<StreamRun>) -> Region {
+    let (left, top) = (std.f32.INFINITY, std.f32.INFINITY)
+    let (right, bottom) = (std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    let idxs: Vec<u64> = []
+    for r in runs {
+        left = left.min(r.left)
+        top = top.min(r.top)
+        right = right.max(r.right)
+        bottom = bottom.max(r.bottom)
+        for l in r.lines {
+            for i in l.items { idxs.push(i) }
+        }
+    }
+    leaf_region(Rect { x: left, y: top, width: (right - left).max(1.0), height: (bottom - top).max(1.0) }, idxs)
+}
+
+/// Where each item was drawn. Formulas are added after all other text (`page_text_items`), so one goes right after the last
+/// text that starts before it in the file.
+priv fn stream_places(items: Vec<ProjectedTextItem>, idxs: Vec<u64>) -> Vec<u64> {
+    let places = Vec.from_fn(items.len()) { i => items[i].stream_index * 2 + 1 }
+    if !(idxs.any { i => items[i].item.math }) { return places }
+    let starts: Vec<(u64, u64)> = []
+    for i in idxs {
+        let it: view TextItem = items[i].item
+        if !it.math && it.confidence.is_none() { starts.push((it.first_char, items[i].stream_index)) }
+    }
+    starts.sort_by { a, b => a.0.cmp(b.0) }
+    for i in idxs {
+        if !items[i].item.math { continue }
+        let k = starts.view_of().partition_point { s => s.0 < items[i].item.first_char }
+        // one before all text is drawn first
+        places[i] = if k > 0 { starts[k - 1].1 * 2 + 2 } else { 0 }
+    }
+    places
+}
+
+priv fn run_letters(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { if is_alphabetic(c) { n += if c >= 0x2E80 { 2 } else { 1 } } }
+    n
+}
+
+/// The median line decides about the width, so that headings and last lines may be short.
+priv fn is_prose_run(run: StreamRun, median_h: f32) -> bool {
+    if run.lines.len() < STREAM_MIN_LINES || run.letters < STREAM_MIN_LETTERS * run.lines.len() { return false }
+    let widths = run.lines.map { l => l.right - l.left }
+    widths.sort_by { a, b => total_cmp(a, b) }
+    widths[widths.len() / 2] >= STREAM_MIN_WIDTH * median_h
+}
+
+/// The items in the order in which they were drawn, as runs of lines.
+priv fn stream_runs(items: Vec<ProjectedTextItem>, idxs: Vec<u64>, median_h: f32) -> Vec<StreamRun> {
+    let drawn = idxs.clone()
+    let places = stream_places(items, idxs)
+    // pieces of one item have the same place
+    drawn.sort_by { a, b => places[a].cmp(places[b]).then(total_cmp(items[a].item.x, items[b].item.x)) }
+    let out: Vec<StreamRun> = []
+    for i in drawn {
+        let it: view TextItem = items[i].item
+        let (left, top) = (it.x, it.y)
+        let right = it.x + it.width.max(0.0)
+        let bottom = it.y + it.height.clamp(0.0, ROW_HEIGHT_CAP)
+        let letters = run_letters(it.text)
+        if !out.is_empty() {
+            let r = out.len() - 1
+            let l = out[r].lines.len() - 1
+            let p_left = out[r].lines[l].left
+            let p_right = out[r].lines[l].right
+            let p_top = out[r].lines[l].top
+            let p_height = out[r].lines[l].bottom - p_top
+            // marks above and below the line are smaller, and lie half beside it
+            let shared = bottom.min(out[r].lines[l].bottom) - top.max(p_top)
+            let same_line = (top - p_top).abs() < 0.5 * median_h || shared > 0.4 * (bottom - top).min(p_height)
+            let goes_on = same_line && left >= p_right - 0.5 * median_h && left - p_right < STREAM_LINE_GAP * median_h
+            let below = !same_line && top > p_top && top - p_top < STREAM_LINE_GAP * median_h + (p_height - median_h).max(0.0)
+                && right.min(p_right) > left.max(p_left)
+            if goes_on {
+                out[r].lines[l].right = p_right.max(right)
+                out[r].lines[l].letters += letters
+                out[r].lines[l].items.push(i)
+            } else if below {
+                out[r].lines.push(StreamLine { left, right, top, bottom, letters, items: [i] })
+            }
+            if goes_on || below {
+                out[r].left = out[r].left.min(left)
+                out[r].right = out[r].right.max(right)
+                out[r].top = out[r].top.min(top)
+                out[r].bottom = out[r].bottom.max(bottom)
+                out[r].letters += letters
+                continue
+            }
+        }
+        out.push(StreamRun { left, right, top, bottom, letters, lines: [StreamLine { left, right, top, bottom, letters, items: [i] }] })
+    }
+    out
+}

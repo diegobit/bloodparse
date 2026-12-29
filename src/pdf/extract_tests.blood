@@ -256,3 +256,101 @@ test "the number of a clause keeps apart from its title" {
         assert read_clause("Uni", "Term", 65.0)? == "UniTerm"
     }
 }
+
+/// The text of a page with these contents, in Helvetica as `F1`.
+priv fn text_drawn_by(content: str) -> str needs { Pdfium, GlyphShapes, std.sys.Clock } fails { ParseError } {
+    std.text.join(read_pages(one_page_pdf("Helvetica", content))?[0].text_items.map { t => t.text.clone() }, "|")
+}
+
+test "an accent drawn over a letter is read with it" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let line = "BT /F1 12 Tf 72 700 Td (Gomez) Tj ET"
+        // \302 is the acute accent, here over the o
+        assert text_drawn_by("$line BT /F1 12 Tf 82.67 700 Td (\\302) Tj ET")? == "Gómez"
+        // beside the word it is a sign of its own
+        assert text_drawn_by("$line BT /F1 12 Tf 130 700 Td (\\302) Tj ET")?.contains("Gomez")
+    }
+}
+
+test "the paragraph beside a large first letter stays whole" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let data = one_page_pdf("Helvetica", "BT /F1 30 Tf 72 680 Td (L) Tj ET BT /F1 12 Tf 88.8 688 Td (e first line of the text) Tj 0 -14 Td (the second line of the text) Tj ET")
+        let items = read_pages(data)?[0].text_items.clone()
+        let texts = std.text.join(items.map { t => t.text.clone() }, "|")
+        assert texts.contains("Le first line of the text")
+        assert texts.contains("the second line of the text")
+        // as tall as its line, not as the letter
+        for t in items { assert t.height < 20.0 }
+    }
+}
+
+test "clusters of Hindi are read as the text says that they stand for" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        // two glyphs drawn on their own for each cluster: की and का, as Chromium prints them
+        let first = "/Span << /ActualText <FEFF09150940> >> BDC BT /F1 12 Tf 72 700 Td (a) Tj ET BT /F1 12 Tf 78.7 700 Td (b) Tj ET EMC"
+        let second = "/Span << /ActualText <FEFF0915093E> >> BDC BT /F1 12 Tf 85.4 700 Td (a) Tj ET BT /F1 12 Tf 92.1 700 Td (c) Tj ET EMC"
+        assert text_drawn_by("$first $second")? == "कीका"
+    }
+}
+
+test "fonts that macOS numbered anew are known by the names of their glyphs" {
+    let names: Vec<Option<str>> = Vec.filled(94, .None)
+    names[0] = .Some("f_f")
+    names[1] = .Some("ccaron")
+    names[2] = .Some("rcaron")
+    assert is_numbered_anew(names)
+    // a gap, or the letters that these codes always have
+    names[1] = .None
+    assert !is_numbered_anew(names)
+    names[0] = .None
+    assert !is_numbered_anew(names)
+    names[0] = .Some("exclam")
+    names[1] = .Some("quotedbl")
+    names[2] = .Some("numbersign")
+    assert !is_numbered_anew(names)
+    assert !starts_new_numbers(names[0]) && !starts_new_numbers(names[5]) && starts_new_numbers(.Some("f_f"))
+    // others number the glyphs from 1 on; macOS leaves the codes below 33 as they were, and few fonts use them
+    let low: Vec<Option<str>> = Vec.from_fn(8) { _ => .Some("a") }
+    assert is_numbered_from_one(low)
+    low[0] = .None
+    assert !is_numbered_from_one(low)
+}
+
+/// The text of a page that shows two characters of a font, which are `first` and `second` in Unicode.
+priv fn text_in_font(font: str, first: str, second: str) -> str needs { Pdfium, GlyphShapes, std.sys.Clock } fails { ParseError } {
+    let map = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <01> <$first> <02> <$second> endbfchar endcmap end end"
+    let data = pdf_of([
+        "<< /Type /Catalog /Pages 2 0 R >>"
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        "<< /Type /Font $font /FirstChar 1 /LastChar 2 /Widths [700 700] /ToUnicode 6 0 R >>"
+        stream_of("BT /F1 12 Tf 72 700 Td (\\001\\002) Tj ET")
+        stream_of(map)
+        stream_of("700 0 0 0 600 700 d1 0 0 600 700 re f")
+    ])
+    std.text.join(read_pages(data)?[0].text_items.map { t => t.text.clone() }, "|")
+}
+
+test "icons with the codes of small capitals stay icons" {
+    provide { std.sys.Host, Pdfium, GlyphShapes.Unknown } {
+        let expert = "/Subtype /Type1 /BaseFont /MinionExp-Regular"
+        assert text_in_font(expert, "F761", "F762")? == "ab"
+        assert text_in_font("/Subtype /Type1 /BaseFont /FontAwesome7Free-Solid", "F761", "F762")? == "\u{F761}\u{F762}"
+        // a code that only fonts of icons have
+        assert text_in_font(expert, "F761", "F015")? == "\u{F761}\u{F015}"
+        // as Chromium writes them, without a name
+        let unnamed = "/Subtype /Type3 /FontBBox [0 0 800 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /g1 7 0 R /g2 7 0 R >> /Encoding << /Type /Encoding /Differences [1 /g1 /g2] >>"
+        assert text_in_font(unnamed, "F761", "F762")? == "\u{F761}\u{F762}"
+    }
+}
+
+test "white beside the letters of Telugu is no space where the page draws its spaces" {
+    let chars: Vec<RawChar> = []
+    // letters with ink from 3 to 9 of 12 points, so with 6 points between them; the third stands farther off
+    for x in [0.0f32, 12.0, 40.0] {
+        let box = RectF { left: x, top: 10.0, right: x + 12.0, bottom: 0.0 }
+        chars.push(RawChar { unicode: 0x0C2E, code: 1, object: 1, left: (x + 3.0).to_f64(), right: (x + 9.0).to_f64(), top: 10.0, bottom: 0.0, loose: box })
+    }
+    assert rebuilt_line(Map.new(), chars, [0, 1, 2], [(500.0, 0.0)]).count { s => s is .Space } == 1
+    assert rebuilt_line(Map.new(), chars, [0, 1, 2], []).count { s => s is .Space } == 2
+}

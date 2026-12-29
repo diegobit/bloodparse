@@ -22,7 +22,7 @@ env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 
 
 # A field for the layout step, which LiteParse's JSON leaves out.
-INTERNAL = {"script_geom"}
+INTERNAL = {"script_geom", "first_char"}
 
 
 def same(a, b):

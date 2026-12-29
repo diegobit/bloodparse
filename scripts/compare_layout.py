@@ -23,7 +23,7 @@ env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 
 
 # For the Markdown stage only; LiteParse's JSON leaves it out.
-INTERNAL = {"script_geom"}
+INTERNAL = {"script_geom", "first_char"}
 
 
 def read(dumps, name):

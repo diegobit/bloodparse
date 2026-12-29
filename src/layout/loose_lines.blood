@@ -1,0 +1,157 @@
+/// Lines of justified text in a narrow column, whose wide word spaces part them into pieces:
+///
+///     must make her feel the
+///     obliged.   Mr.   Collins
+///     was gratified; and with
+///
+/// The pieces look like the cells of a table, so a column was torn into tables, or was no column. Such a line fills
+/// exactly the width of a whole line near it. LiteParse has nothing like this.
+namespace bloodparse;
+
+/// The widest column with such lines, in line heights. Wider ones have enough words to a line.
+const LOOSE_MAX_WIDTH: f32 = 30.0
+/// The widest space between two words, in line heights.
+const LOOSE_MAX_GAP: f32 = 4.5
+/// How far off the edges may be, in points, and the most that a first line is indented, in line heights.
+const LOOSE_EDGE_PT: f32 = 1.5
+const LOOSE_MAX_INDENT: f32 = 2.0
+/// How far the whole line may be, in line heights.
+const LOOSE_REACH: f32 = 5.0
+/// The least letters of the whole line.
+const LOOSE_MIN_LETTERS: u64 = 10
+
+/// Pages with more whole lines times pieces than this are left alone. A full page of a newspaper has about 300,000.
+const LOOSE_MOST_STEPS: u64 = 5000000
+
+@derive(Copy)
+priv struct WholeLine { left: f32, right: f32, y: f32, height: f32 }
+
+/// Joins the pieces of such lines. The lines go from top to bottom, and the pieces of each from left to right.
+priv fn join_loose_lines(mut lines: Vec<Vec<ProjectedTextItem>>) {
+    // a joined line has no more spaces that the lines next to it could share
+    for _ in 0..3u64 { if !join_loose_lines_once(mut lines) { return } }
+}
+
+/// Whether any were joined.
+priv fn join_loose_lines_once(mut lines: Vec<Vec<ProjectedTextItem>>) -> bool {
+    let whole: Vec<WholeLine> = []
+    let pieces: u64 = 0
+    for line in lines {
+        pieces += line.len()
+        for p in line {
+            let it: view TextItem = p.item
+            if p.rotated || it.height <= 0.0 || it.width < 5.0 * it.height || it.width > LOOSE_MAX_WIDTH * it.height { continue }
+            if (to_chars(it.text).count { c => is_alphabetic(c) }) < LOOSE_MIN_LETTERS || !has_whitespace(trim_both(it.text)) { continue }
+            whole.push(WholeLine { left: it.x, right: it.x + it.width, y: it.y, height: it.height })
+        }
+    }
+    if whole.is_empty() || whole.len() * pieces > LOOSE_MOST_STEPS { return false }
+    whole.sort_by { a, b => total_cmp(a.y, b.y) }
+    let joins: Vec<(u64, u64, u64)> = []
+    for n in 0..lines.len() {
+        if lines[n].len() < 2 { continue }
+        let first = lines[n][0].item.y
+        let reach = LOOSE_REACH * lines[n][0].item.height.max(1.0)
+        let k = whole.view_of().partition_point { w => w.y < first - reach }
+        let from = 0u64
+        while k < whole.len() && whole[k].y <= first + reach {
+            let w = whole[k]
+            k += 1
+            let .Some((a, b)) = pieces_that_fill(lines[n], w) else { continue }
+            if a < from || !has_twin(whole, w, reach) || !are_loose_words(lines, n, a, b, w) { continue }
+            joins.push((n, a, b))
+            from = b
+        }
+    }
+    // from the right, so that places stay
+    joins.sort_by { a, b => b.0.cmp(a.0).then(b.1.cmp(a.1)) }
+    let last: (u64, u64) = (std.u64.MAX, 0)
+    for j in joins {
+        if j.0 == last.0 && j.2 > last.1 { continue }
+        last = (j.0, j.1)
+        let old = std.mem.take(mut lines[j.0])
+        let i: u64 = 0
+        let out: Vec<ProjectedTextItem> = Vec.with_capacity(old.len())
+        for p in move old {
+            if i > j.1 && i < j.2 {
+                let m = out.len() - 1
+                let width = p.item.x + p.item.width - out[m].item.x
+                append_item(mut out[m], p, " ", true)
+                out[m].item.width = width
+            } else { out.push(p) }
+            i += 1
+        }
+        lines[j.0] = out
+    }
+    !joins.is_empty()
+}
+
+/// Whether another whole line near `w` has the same edges, as in a justified column. One alone may do so by chance.
+priv fn has_twin(whole: Vec<WholeLine>, w: WholeLine, reach: f32) -> bool {
+    let k = whole.view_of().partition_point { o => o.y < w.y - 2.0 * reach }
+    while k < whole.len() && whole[k].y <= w.y + 2.0 * reach {
+        let o = whole[k]
+        if o.y != w.y && (o.left - w.left).abs() <= LOOSE_EDGE_PT && (o.right - w.right).abs() <= LOOSE_EDGE_PT { return true }
+        k += 1
+    }
+    false
+}
+
+/// The pieces that together go from the left edge of the whole line, or an indent, to its right edge.
+priv fn pieces_that_fill(line: Vec<ProjectedTextItem>, w: WholeLine) -> Option<(u64, u64)> {
+    let .Some(a) = line.find_index { p => p.item.x >= w.left - LOOSE_EDGE_PT } else { return .None }
+    if line[a].item.x > w.left + LOOSE_MAX_INDENT * w.height { return .None }
+    for b in a..line.len() {
+        let end = line[b].item.x + line[b].item.width
+        if end < w.right - LOOSE_EDGE_PT { continue }
+        return if end <= w.right + LOOSE_EDGE_PT && b > a { .Some((a, b + 1)) } else { .None }
+    }
+    .None
+}
+
+/// Whether the pieces are words of a line, and not cells of a table or lines of two columns: they are of one size,
+/// none is a number, no line next to them has dots that lead to one, as in a table, and the lines next to them have no space at the same place.
+priv fn are_loose_words(lines: Vec<Vec<ProjectedTextItem>>, n: u64, a: u64, b: u64, w: WholeLine) -> bool {
+    let (least, most) = (std.f32.INFINITY, 0.0f32)
+    for k in a..b {
+        let it: view TextItem = lines[n][k].item
+        if lines[n][k].rotated || lines[n][k].is_margin_line_number || (it.height - w.height).abs() > 0.15 * w.height || !(to_chars(it.text).any { c => is_alphabetic(c) }) { return false }
+        if k == a { continue }
+        let p: view TextItem = lines[n][k - 1].item
+        let gap = it.x - p.x - p.width
+        if gap <= 0.0 || gap > LOOSE_MAX_GAP * w.height || (it.y - p.y).abs() > 0.2 * w.height { return false }
+        least = least.min(gap)
+        most = most.max(gap)
+    }
+    // justifying makes all spaces of a line the same
+    let is_even = b - a > 2 && most - least <= 0.1 * w.height
+    for up in [true, false] {
+        let m = n
+        while (if up { m > 0 } else { m + 1 < lines.len() }) {
+            m = if up { m - 1 } else { m + 1 }
+            if lines[m].is_empty() { continue }
+            if (lines[m][0].item.y - lines[n][a].item.y).abs() > 2.5 * w.height { break }
+            // left, right, and whether it has no letter
+            let inside: Vec<(f32, f32, bool)> = []
+            for p in lines[m] {
+                let end = p.item.x + p.item.width
+                if p.item.x < w.right && end > w.left && p.item.text.contains("....") { return false }
+                if p.item.x < w.right && end > w.left { inside.push((p.item.x, end, !(to_chars(p.item.text).any { c => is_alphabetic(c) }))) }
+            }
+            if inside.is_empty() { continue }
+            for q in 1..inside.len() {
+                let (start, end) = (inside[q - 1].1, inside[q].0)
+                let has_number = inside[q].2
+                for k in a + 1..b {
+                    let before: view TextItem = lines[n][k - 1].item
+                    let from = before.x + before.width
+                    let to = lines[n][k].item.x
+                    if to.min(end) - from.max(start) < 0.5 * (to - from).min(end - start) { continue }
+                    if has_number || !is_even && (to - end).abs() <= LOOSE_EDGE_PT { return false }
+                }
+            }
+            break
+        }
+    }
+    true
+}

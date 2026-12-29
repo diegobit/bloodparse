@@ -22,7 +22,7 @@ cases, output = paths or (folder / "cases.jsonl.gz", folder / "output.jsonl.gz")
 lib = str(ROOT / "vendor/lib")
 env = {**os.environ, "LD_LIBRARY_PATH": lib, "DYLD_LIBRARY_PATH": lib}
 # LiteParse's JSON leaves these out; `faint` has the second
-INTERNAL = {"script_geom", "ocr_faint"}
+INTERNAL = {"script_geom", "ocr_faint", "first_char"}
 
 
 def read(path):

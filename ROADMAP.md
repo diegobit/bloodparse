@@ -320,11 +320,18 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       cells, and charts kept out. Still weak: headings with names of groups on several levels, and pages set aside for the
       test score lower than those it was made on
 - [x] Reading order: columns beside figures, under titles, on drawn backgrounds and on slides, signature blocks side by side, good
-      hidden text of scans, and words of OCR joined to lines. On all pages of the accuracy test the order is now about level with
+      hidden text of scans, and words of OCR joined to lines. After this first round, on all pages of the accuracy test the order is now about level with
       pdfblood's: ahead on olmOCR-bench (86.4 to 85.3) and ParseBench (76.5 to 76.4), behind on opendataloader-bench (98.4 to
       98.9). On the 40% of pages set aside pdfblood is still ahead on all three. Markdown of the 510 contracts takes about 3%
       longer than before. Still weak: wrong letters, which cost more than the layout now, and tables without lines whose cells
       are long sentences, which can come apart (contracts 052, 393 and 408). [DIFFERENCES.md](DIFFERENCES.md) has the details
+- [x] A second round on reading order, made on new documents: columns that were torn are read as the page draws them, justified lines
+      with wide spaces stay whole, running text over drawn lines is no table, and letters that were lost are read (loose accents,
+      Hindi and other scripts, small capitals, fonts renumbered by Preview, the line beside a large first letter). Now ahead of
+      pdfblood on olmOCR-bench, also on the pages set aside (89.8 to 87.3), and a little behind on those of ParseBench (77.3 to
+      78.3) and opendataloader-bench (98.0 to 98.5). Still weak: tagged forms and brochures, lists of contents with dotted
+      lines, vertical Chinese and Japanese, and numbers of lines in transcripts. An idea for later: a dark bar along the page's edge
+      isn't the side of a table. It was tried and left out, as it helped no page of the tests
 - [x] A README with pictures, drawn by `scripts/readme_images.py` from the table in `BENCHMARKS.md` and from bp's own output.
       What it said about files, OCR and options in detail is in [docs/usage.md](docs/usage.md)
 - [x] Damaged PDFs: text is rescued from files that were cut short, overwritten in places or have a wrong table of contents, and

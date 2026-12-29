@@ -48,7 +48,67 @@ priv fn resolve_component(part: str) -> Option<str> {
         let v = hex_value(part, 1, part.len())
         return if is_valid_char(v) { .Some(std.text.from_scalar(v)) } else { .None }
     }
-    agl_lookup(part)
+    if agl_lookup(part) is .Some(s) { return .Some(s) }
+    math_pi_char(part)
+}
+
+/// The Mathematical Pi fonts of older journals name their glyphs "H" and a number.
+priv fn math_pi_char(name: str) -> Option<str> {
+    if !name.starts_with("H") || name.len() < 5 || name.len() > 6 { return .None }
+    let n: u32 = 0
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    .Some(std.text.from_scalar(math_pi_number(n)?))
+}
+
+/// The character of a number of the Mathematical Pi fonts. Some makers take the number for Unicode instead, which gives
+/// signs such as U+242E for mu.
+priv fn math_pi_number(n: u32) -> Option<u32> {
+    let c: u32 = match n {
+        // Greek, in Unicode's order but for the gap at 930 and the two small sigmas
+        c if c >= 9001 && c <= 9017 => n - 8088
+        c if c >= 9018 && c <= 9025 => n - 8087
+        9268 => 0x3C3
+        9269 => 0x3C2
+        c if c >= 9251 && c <= 9275 => n - 8306
+        9278 => 0x3C6
+        11001 => '+'
+        11002 => 0x2212
+        11003 => 0xD7
+        11005 => '='
+        11006 => 0xB1
+        11009 => 0x221E
+        11011 => '~'
+        11015 => 0x2248
+        11021 => '<'
+        11022 => '>'
+        11032 => 0x2032
+        11033 => 0x2033
+        11349 => 0x2264
+        11350 => 0x2265
+        _ => return .None
+    }
+    .Some(c)
+}
+
+/// Whether Adobe's or Linotype's fonts with small capitals and old-style figures use this private-use character, for those
+/// or for the accents, fractions and signs beside them.
+priv fn is_expert_char(c: u32) -> bool {
+    styled_letter(c).is_some() || (c >= 0xF6BE && c <= 0xF6FF) || is_one_of(c, "\u{F721}\u{F73F}\u{F760}\u{F7A1}\u{F7A2}\u{F7A8}\u{F7AF}\u{F7B4}\u{F7B8}\u{F7BF}")
+}
+
+/// The letter or digit that a private-use character of Adobe's or Linotype's fonts is a small capital or an old-style
+/// figure of. Nothing else can read those characters, so years and names would be lost.
+priv fn styled_letter(c: u32) -> Option<u32> {
+    if c < 0xF643 || c > 0xF7FE { return .None }
+    if c <= 0xF64C { return .Some(c - 0xF643 + '0') }
+    if c < 0xF724 { return .None }
+    let same = c - 0xF700
+    let is_letter = (same >= 'a' && same <= 'z') || (same >= 0xE0 && same != 0xF7)
+    if (is_letter || is_ascii_digit(same) || same == '$' || same == '&') { .Some(same) } else { .None }
 }
 
 priv fn agl_lookup(name: str) -> Option<str> {

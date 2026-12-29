@@ -271,3 +271,69 @@ test "the rects are around the lines of each table" {
     assert rects.len() == 1
     assert rects[0].x == 90.0 && rects[0].y == 115.0 && rects[0].width == 105.0 && rects[0].height == 50.0
 }
+
+/// Three rows of prose over three ruled columns, each a single span as wide as the grid, and as many as `rows` with cells.
+priv fn prose_over_columns(prose: u64, rows: u64) -> Vec<ProjectedLine> {
+    let xs: Vec<f32> = [50.0, 200.0, 350.0, 500.0]
+    let ys = Vec.from_fn(prose + rows) { r => 100.0 + r.to_f32() * 20.0 }
+    let lines: Vec<ProjectedLine> = []
+    for y in ys { lines.push(lines_in_grid([["Alpha", "Beta", "Gamma"]], xs, [y])[0].clone()) }
+    for r in 0..prose {
+        let text = "running text goes on right across everyunusuallylongword and on tomorrowandthedayafter it here"
+        lines[r].text = text.clone()
+        lines[r].spans = [text_item(text, 55.0, ys[r] + 5.0, 430.0, 10.0)]
+        lines[r].bbox = Rect { x: 55.0, y: ys[r] + 5.0, width: 430.0, height: 10.0 }
+        lines[r].span_item_indices = [0]
+    }
+    lines
+}
+
+priv fn row_edges_of(rows: u64) -> Vec<f32> { Vec.from_fn(rows + 1) { r => 100.0 + r.to_f32() * 20.0 } }
+
+test "prose that lies across the drawn columns is no table" {
+    let xs: Vec<f32> = [50.0, 200.0, 350.0, 500.0]
+    let crossed = prose_over_columns(4, 2)
+    assert ignores_columns(crossed, Vec.from_fn(6) { i => i }, xs, row_edges_of(12))
+    // with more rows that keep to the columns than lines across them, it is one
+    let kept = prose_over_columns(3, 4)
+    assert !ignores_columns(kept, Vec.from_fn(7) { i => i }, xs, row_edges_of(12))
+    // a long note above proper rows takes nothing from them
+    assert !ignores_columns(prose_over_columns(6, 3), Vec.from_fn(9) { i => i }, xs, row_edges_of(12))
+    // two lines may be a title and a note
+    assert !ignores_columns(prose_over_columns(2, 1), [0, 1, 2], xs, row_edges_of(12))
+}
+
+test "notes over several columns leave a table that has an edge of its own" {
+    let xs: Vec<f32> = [50.0, 200.0, 350.0, 500.0]
+    let lines = prose_over_columns(5, 1)
+    // the notes start right of the first edge, with a label left of it
+    for r in 0..5u64 {
+        let y = lines[r].bbox.y
+        lines[r].spans = [text_item("Label", 55.0, y, 60.0, 10.0), text_item("a note that goes over the last two columns", 210.0, y, 275.0, 10.0)]
+        lines[r].text = "Label a note that goes over the last two columns"
+    }
+    assert !ignores_columns(lines, [0, 1, 2, 3, 4, 5], xs, row_edges_of(12))
+}
+
+test "a column of prose with wide spaces is no table" {
+    let words: Vec<(str, f32, f32)> = [("Methods:", 50.0, 40.0), ("twenty", 0.0, 30.0), ("patients", 0.0, 40.0), ("were", 0.0, 25.0), ("asked", 0.0, 30.0), ("again", 0.0, 30.0)]
+    let lines: Vec<ProjectedLine> = []
+    for r in 0..6u64 {
+        let y = 100.0 + r.to_f32() * 12.0
+        let line = plain_line("Methods: twenty patients were asked again", 50.0, y, 300.0, 10.0)
+        line.spans = []
+        // the wide space stands elsewhere in each line
+        let x: f32 = 50.0
+        for k in 0..words.len() {
+            line.spans.push(text_item(words[k].0, x, y, words[k].2, 10.0))
+            x += words[k].2 + if k == r % 5 { 25.0 } else { 3.0 }
+        }
+        line.bbox = Rect { x: 50.0, y, width: x - 53.0, height: 10.0 }
+        lines.push(line)
+    }
+    assert is_one_running_column(lines)
+    // the same space in all of them is a gutter
+    let same = Vec.from_fn(6) { _ => lines[1].clone() }
+    assert !is_one_running_column(same)
+    assert !is_one_running_column([lines[0].clone(), lines[1].clone(), lines[2].clone()])
+}

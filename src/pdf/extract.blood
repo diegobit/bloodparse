@@ -37,7 +37,11 @@ pub struct PageSource {
     /// Characters that clips hide, and those that formulas stand for.
     hidden: Set<u64>
     tracking: Tracking
+    /// Letters that an accent stands over, with that accent.
+    accented: Map<u64, u32>
     skip_invisible: bool
+    /// Fonts of icons, whose codes may be those of small capitals and old-style figures.
+    icons: Set<u64>
     garbage: Set<u64>
     /// Composite fonts whose codes are Unicode.
     coded: Set<u64>
@@ -96,9 +100,11 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
         right_to_left
         hidden: hidden_chars(chars, clips)
         tracking: find_tracking(chars)
+        accented: Map.new()
         skip_invisible: skips_invisible(chars)
         garbage: if odd { garbage_fonts(chars, fonts) } else { Set.new() }
         coded: if coded_needed { unicode_coded_fonts(chars, composite) } else { Set.new() }
+        icons: icon_fonts(chars, fonts, table)
         order: .None
         chars
         fonts
@@ -111,8 +117,9 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
             if b.left < f.x0 || b.right > f.x1 || b.top < f.top || b.bottom > f.bottom { overhang.push(b.to_rect()) }
         }
     }
+    attach_loose_accents(mut source, mut table)
     let actual = ActualTextOrder {}
-    if (source.chars.any { c => c.kind == CHAR_ACTUAL_TEXT && (is_rtl_char(c.unicode) || is_combining_mark(c.unicode)) }) {
+    if (source.chars.any { c => c.kind == CHAR_ACTUAL_TEXT && (is_rtl_char(c.unicode) || is_mark(c.unicode)) }) {
         source.order = actual.line_order(source.from, source.chars)
     }
     // PDFium turns Latin runs around in right-to-left lines
@@ -131,6 +138,35 @@ pub fn page_text_items(move from: LetterSource, geometry: PageGeometry, right_to
     }
     for f in formulas { items.push(f.to_item()) }
     items
+}
+
+/// The fonts of icons among those with letters or digits as `styled_letter` reads them: some have no name or one that says so, others
+/// use private codes that no small capital or old-style figure has.
+priv fn icon_fonts(chars: [RawChar], fonts: [Option<u64>], table: FontTable) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let styled: Set<u64> = Set.new()
+    for i in 0..chars.len() {
+        if chars[i].unicode >= 0xF643 && styled_letter(chars[i].unicode).is_some() && fonts[i] is .Some(f) { let _ = styled.insert(f) }
+    }
+    if styled.is_empty() { return out }
+    for i in 0..chars.len() {
+        let .Some(f) = fonts[i] else { continue }
+        if !styled.contains(f) || out.contains(f) { continue }
+        let c = chars[i].unicode
+        if c >= 0xE000 && c <= 0xF8FF && !is_expert_char(c) { let _ = out.insert(f) }
+    }
+    for f in 0..table.fonts.len() {
+        if !styled.contains(f) { continue }
+        // Chromium writes such fonts without a name
+        if table.fonts[f].base_name is .Some(name) && !name.is_empty() && !is_icon_font_name(name) { continue }
+        let _ = out.insert(f)
+    }
+    out
+}
+
+priv fn is_icon_font_name(name: str) -> bool {
+    let low = name.lower()
+    ["awesome", "icon", "glyph", "material", "symbol", "dingbat"].any { w => low.contains(w) }
 }
 
 priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualTextOrder, mut dropped: DroppedSpaces, mut spaces: SpaceLog) -> Vec<TextItem> needs { Pdfium, GlyphShapes } {
@@ -164,7 +200,11 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
         if raw.is_generated() { continue }
         // a character of an /ActualText cluster stands in the box of the whole cluster
         let cluster = actual.cluster_box(i)
-        let loose = p.geometry.view.bounds(cluster ?? raw.loose)
+        // only as wide as that where text runs left to right, so that its line stays as high as others
+        let beside = if cluster.is_some() { actual.beside(i) } else { Option<u64>.None }
+        let flat = cluster.is_some() && (beside.is_some() || !is_rtl_char(unicode))
+        let level = beside ?? i
+        let loose = p.geometry.view.bounds(if cluster is .Some(b) { cluster_bounds(b, p.chars[level].loose, flat) } else { raw.loose })
         // no height: a decoration under a dot leader
         if loose.bottom - loose.top < 0.5 { continue }
         load_meta(mut cache, mut table, p.from, i, raw.object)
@@ -173,11 +213,11 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
         let frame = RunFrame.of(rotation)
         if seg.has_content && seg.frame != frame { seg.flush(mut items) }
         let baseline: Option<f32> = .None
-        if cluster.is_none() && p.from.origin(i) is .Some(o) {
+        if (cluster.is_none() || flat) && p.from.origin(level) is .Some(o) {
             let (x, y) = p.geometry.view.apply(o.0, o.1)
             baseline = .Some(frame.y_of(x, y))
         }
-        let strict = frame.to_frame(p.geometry.view.bounds(cluster ?? raw.ink()))
+        let strict = frame.to_frame(p.geometry.view.bounds(if cluster is .Some(b) { cluster_bounds(b, p.chars[level].ink(), flat) } else { raw.ink() }))
         loose = frame.to_frame(loose)
         let ch = SegChar {
             c
@@ -193,7 +233,7 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
             rotation
         }
         if !seg.has_content {
-            start_run(mut seg, mut table, ch, cache.meta)
+            start_run(mut seg, mut table, ch, cache.meta, i)
         } else {
             place_char(mut seg, mut items, mut dropped, mut spaces, p, mut table, ch, cache.meta, i)
         }
@@ -208,10 +248,19 @@ priv fn extract_pass(p: PageSource, mut table: FontTable, mut actual: ActualText
     items
 }
 
+/// The box of a character that is part of a cluster, of which `own` is the box that PDFium gives, or that of the letter beside.
+priv fn cluster_bounds(c: RectF, own: RectF, flat: bool) -> RectF {
+    if flat { RectF { left: c.left, right: c.right, ..own } } else { c }
+}
+
 /// What character `i` reads as, `.None` when it is nothing. `unicode` is its value once the
 /// characters of its glyph are in order.
 priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: u64, unicode: u32) -> Option<ReadChar> needs { Pdfium, GlyphShapes } {
     let raw = p.chars[i]
+    if i > 0 && raw.left == p.chars[i - 1].left && shares_object_and_code(p.chars, i, i - 1) && p.fonts[i] is .Some(f) && table.fonts[f].decoder.renumbered && (table.fonts[f].decoder.known.lookup(raw.code) ?? .None).is_some() {
+        // more letters of a glyph whose name has given its text
+        return .None
+    }
     let decoded: Option<str> = if raw.is_generated() { .None } else { table.decode(p.fonts[i], p.garbage, true, raw, unicode) }
     let out = ReadChar { c: unicode, tail: [], recovered: decoded.is_some() }
     if decoded is .Some(s) {
@@ -253,22 +302,28 @@ priv fn read_char(p: PageSource, mut table: FontTable, mut cache: MetaCache, i: 
         }
     }
     out.c = greek_mu(p.chars, i, out.c)
+    if out.c >= 0xF643 && !(p.fonts[i] is .Some(f) && p.icons.contains(f)) { out.c = styled_letter(out.c) ?? out.c }
+    if !p.accented.is_empty() && p.accented.lookup(i) is .Some(both) { out.c = both }
     // most text is in an object whose font is known to be neither of the two below
     if raw.object != 0 && raw.object == cache.object && !cache.meta.may_be_symbols { return .Some(out) }
     let wing = wingdings_char(out.c)
     let zapf = zapf_dingbats_char(out.c)
-    if wing.is_some() || zapf.is_some() {
+    let sign = if out.c >= 0xF021 { symbol_char(out.c) } else { Option<u32>.None }
+    let pi = if out.c >= 9001 { math_pi_number(out.c) } else { Option<u32>.None }
+    if wing.is_some() || zapf.is_some() || sign.is_some() || pi.is_some() {
         load_meta(mut cache, mut table, p.from, i, raw.object)
         if cache.meta.font_name is .Some(name) {
             if wing is .Some(w) && is_wingdings_font(name) { out.c = w } else if zapf is .Some(z) && is_zapf_dingbats_font(name) { out.c = z }
+            else if sign is .Some(s) && is_symbol_mt_font(name) { out.c = s } else if pi is .Some(m) && is_math_pi_font(name) { out.c = m }
         }
     }
     .Some(out)
 }
 
-priv fn start_run(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar, meta: ObjTextMeta) needs { Pdfium } {
+priv fn start_run(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar, meta: ObjTextMeta, i: u64) needs { Pdfium } {
     let size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
     seg.start(SegChar { advance: table.advance(meta.font, ch.code, ch.place, size), ..ch }, meta)
+    seg.first_char = i
 }
 
 priv fn append_char(mut seg: SegmentBuilder, mut table: FontTable, ch: SegChar) needs { Pdfium } {
@@ -356,7 +411,8 @@ priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut droppe
     let gap = seg.gap_to(ch.strict, c)
     let line = line_step(seg, ch, gap, y_overlap, p.right_to_left)
     let break_here = !y_overlap || line.changed || gap >= MAX_INLINE_GAP || is_leader_break(seg, c, gap)
-    let script = p.options.split_scripts && is_script_step(seg, ch, meta)
+    let initial = seg.char_count == 1 && !break_here && seg.is_large_initial(ch)
+    let script = p.options.split_scripts && !initial && is_script_step(seg, ch, meta)
     seg.pending_weight_run = .None
     // a change of weight keeps the item whole; its pieces are told apart
     if p.options.split_scripts && seg.switches_weight(meta) {
@@ -374,17 +430,18 @@ priv fn place_char(mut seg: SegmentBuilder, mut items: Vec<TextItem>, mut droppe
         if !break_here && ch.loose.tall() < 0.85 * (seg.bottom - seg.top).abs() { host = .Some((seg.top, seg.bottom)) }
         if line.reversed { seg.reversed = true }
         seg.flush(mut items)
-        start_run(mut seg, mut table, ch, meta)
+        start_run(mut seg, mut table, ch, meta, i)
         seg.host_band = host
         seg.reversed = line.reversed
         return
     }
+    if initial { seg.leave_initial(ch, meta) }
     let em = ch.loose.tall()
     let between_letters = is_ascii_alnum(c) && is_ascii_alnum(seg.text[seg.text.len() - 1])
     if seg.pending_space {
         if gap > seg.avg_char_width() * 2.2 {
             seg.flush(mut items)
-            start_run(mut seg, mut table, ch, meta)
+            start_run(mut seg, mut table, ch, meta, i)
             return
         }
         let width = seg.loose_gap_to(ch.strict, c)

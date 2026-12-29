@@ -133,6 +133,17 @@ priv fn DocumentFonts.look_up_glyphs(mut d: DocumentFonts, drawn: DrawnPage, mut
         found.push(k.clone())
         trusted.push(!f.buggy_name && (k.has_unicode || is_plain_encoding(k.encoding)))
     }
+    let looked: Vec<bool> = Vec.filled(found.len(), false)
+    for r in 0..out.runs.len() {
+        let .Some(at) = out.runs[r].meta.font else { continue }
+        if looked[at] { continue }
+        looked[at] = true
+        let f: view PdfFont = out.fonts[at]
+        if f.embedded && !f.buggy_name && !f.kind.is_composite() && found[at].has_unicode && d.is_renumbered(drawn.runs[r].font) {
+            found[at].renumbered = true
+            trusted[at] = false
+        }
+    }
     // formulas are read by the names of glyphs where a font has no Unicode map
     if (out.fonts.any { f => f.base_name is .Some(name) && TexFont.of(name).marks_tex() }) {
         for i in 0..found.len() {
@@ -153,6 +164,13 @@ priv fn DocumentFonts.look_up_glyphs(mut d: DocumentFonts, drawn: DrawnPage, mut
         if d.glyph_char(font, c.code) is .Some(u) { found[at].chars.insert(c.code, u) }
     }
     for at in 0..out.fonts.len() { out.fonts[at].glyphs = .Known(std.mem.take(mut found[at])) }
+}
+
+/// The same as `is_renumbered` for PDFium's fonts.
+priv fn DocumentFonts.is_renumbered(d: DocumentFonts, font: u32) -> bool {
+    if !starts_new_numbers(d.glyph_name(font, 33)) { return false }
+    !is_numbered_from_one(Vec.from_fn(8) { k => d.glyph_name(font, 1 + k.to_u32()) })
+        && is_numbered_anew(Vec.from_fn(94) { k => d.glyph_name(font, 33 + k.to_u32()) })
 }
 
 /// The spaces that PDFium leaves out of the page's text: what `read_dropped_spaces` finds. Runs in forms don't count there.

@@ -1,0 +1,112 @@
+/// Accents that a PDF draws as signs of their own over a letter. TeX's old fonts and many journals do so, and the text
+/// then reads "Go´mez", "R´egion" or "Maori in MMT ¯". Where the page shows the sign over a letter, both are one here.
+namespace bloodparse;
+
+/// Each accent, the combining mark some fonts give for it, and the letters it makes: a letter, then the same with the accent.
+const ACCENTED: [(u32, u32, str); 13] = [
+    (0x60, 0x300, "aàeèiìnǹoòuùwẁyỳAÀEÈIÌNǸOÒUÙWẀYỲ"),
+    (0xB4, 0x301, "aácćeégǵiíkḱlĺmḿnńoópṕrŕsśuúwẃyýzźAÁCĆEÉGǴIÍKḰLĹMḾNŃOÓPṔRŔSŚUÚWẂYÝZŹæǽÆǼøǿØǾ"),
+    (0x2C6, 0x302, "aâcĉeêgĝhĥiîjĵoôsŝuûwŵyŷzẑAÂCĈEÊGĜHĤIÎJĴOÔSŜUÛWŴYŶZẐ"),
+    (0x2DC, 0x303, "aãeẽiĩnñoõuũvṽyỹAÃEẼIĨNÑOÕUŨVṼYỸ"),
+    (0xAF, 0x304, "aāeēgḡiīoōuūyȳAĀEĒGḠIĪOŌUŪYȲæǣÆǢ"),
+    (0x2D8, 0x306, "aăeĕgğiĭoŏuŭAĂEĔGĞIĬOŎUŬ"),
+    (0x2D9, 0x307, "aȧbḃcċdḋeėfḟgġhḣmṁnṅoȯpṗrṙsṡtṫwẇxẋyẏzżAȦBḂCĊDḊEĖFḞGĠHḢIİMṀNṄOȮPṖRṘSṠTṪWẆXẊYẎZŻ"),
+    (0xA8, 0x308, "aäeëhḧiïoötẗuüwẅxẍyÿAÄEËHḦIÏOÖUÜWẄXẌYŸ"),
+    (0x2DA, 0x30A, "aåuůwẘyẙAÅUŮ"),
+    (0x2DD, 0x30B, "oőuűOŐUŰ"),
+    (0x2C7, 0x30C, "aǎcčdďeěgǧhȟiǐjǰkǩlľnňoǒrřsštťuǔzžAǍCČDĎEĚGǦHȞIǏKǨLĽNŇOǑRŘSŠTŤUǓZŽ"),
+    (0xB8, 0x327, "cçdḑeȩgģhḩkķlļnņrŗsştţCÇDḐEȨGĢHḨKĶLĻNŅRŖSŞTŢ"),
+    (0x2DB, 0x328, "aąeęiįoǫuųAĄEĘIĮOǪUŲ"),
+]
+/// Pages with more loose accents than this only get them looked for among the characters next to them.
+const MOST_FAR_ACCENTS: u64 = 300
+const NEAR: u64 = 6
+
+priv fn accent_letters(c: u32) -> Option<str> {
+    if c != '`' && c < 0xA8 { return .None }
+    for a in ACCENTED { if a.0 == c || a.1 == c { return .Some(a.2.clone()) } }
+    .None
+}
+
+/// The letter `c` with the accent whose letters are `letters`.
+priv fn with_accent(letters: str, c: u32) -> Option<u32> {
+    let bare = if c == 0x131 { 'i' } else if c == 0x237 { 'j' } else { c }
+    let cs = to_chars(letters)
+    for k in 0..cs.len() / 2 { if cs[k * 2] == bare { return .Some(cs[k * 2 + 1]) } }
+    .None
+}
+
+/// Whether the sign `a` stands right over the letter `b`, or right under it for a cedilla.
+priv fn stands_over(a: RawChar, b: RawChar, is_below: bool) -> bool {
+    let em = b.loose.tall().abs().to_f64()
+    if em <= 0.0 || b.top <= b.bottom || a.is_generated() || b.is_generated() { return false }
+    let middle = (a.left + a.right) / 2.0
+    if middle < b.left - 0.06 * em || middle > b.right + 0.06 * em { return false }
+    if is_below { return a.top < b.bottom + 0.3 * em && a.top > b.bottom - 0.15 * em }
+    a.bottom > (b.bottom + b.top) / 2.0 && a.bottom < b.top + 0.35 * em
+}
+
+/// Finds the letters under loose accents, by their place in `p.chars`, and leaves out the accents, with the spaces that
+/// PDFium made up around them inside a word.
+pub fn attach_loose_accents(mut p: PageSource, mut table: FontTable) needs { Pdfium, GlyphShapes } {
+    let loose: Vec<(u64, str)> = []
+    for i in 0..p.chars.len() {
+        let c = p.chars[i]
+        if c.is_generated() || is_ascii_alnum(c.unicode) || p.hidden.contains(i) { continue }
+        let sign = c.unicode
+        if is_suspicious_unicode(sign) && table.decode(p.fonts[i], p.garbage, false, c, sign) is .Some(s) { sign = first_char(s) }
+        if accent_letters(sign) is .Some(letters) { loose.push((i, letters)) }
+    }
+    let joined: Vec<u64> = []
+    for (i, letters) in loose {
+        let is_below = letters.starts_with("cç") || letters.starts_with("aą")
+        let from = if i > NEAR { i - NEAR } else { 0 }
+        let found = letter_under(p, mut table, i, letters, is_below, from, std.num.min(i + NEAR + 1, p.chars.len()))
+        if found.is_none() && loose.len() <= MOST_FAR_ACCENTS { found = letter_under(p, mut table, i, letters, is_below, 0, p.chars.len()) }
+        let .Some((at, c)) = found else { continue }
+        p.accented.insert(at, c)
+        let _ = p.tracking.dropped.insert(i)
+        joined.push(i)
+    }
+    for i in joined { close_up(mut p, i) }
+}
+
+/// The nearest letter in `from..to` that sign `i` is over, and what both make.
+priv fn letter_under(p: PageSource, mut table: FontTable, i: u64, letters: str, is_below: bool, from: u64, to: u64) -> Option<(u64, u32)> needs { Pdfium, GlyphShapes } {
+    let best: Option<(u64, u32)> = .None
+    let nearest = std.f64.INFINITY
+    let sign = p.chars[i]
+    for k in from..to {
+        let b = p.chars[k]
+        if k == i || !stands_over(sign, b, is_below) || p.accented.contains(k) || p.hidden.contains(k) { continue }
+        let away = ((sign.left + sign.right) / 2.0 - (b.left + b.right) / 2.0).abs()
+        if away >= nearest { continue }
+        let c = b.unicode
+        if table.decode(p.fonts[k], p.garbage, false, b, c) is .Some(s) { c = first_char(s) }
+        if with_accent(letters, c) is .Some(both) {
+            best = .Some((k, both))
+            nearest = away
+        }
+    }
+    best
+}
+
+/// Leaves out the spaces PDFium made up around the accent `i`, if the letters before and after it stand close.
+priv fn close_up(mut p: PageSource, i: u64) {
+    let before: Option<u64> = .None
+    for k in 1u64..=NEAR { if k <= i && p.is_letter_at(i - k) { before = .Some(i - k); break } }
+    let after: Option<u64> = .None
+    for k in 1u64..=NEAR { if i + k < p.chars.len() && p.is_letter_at(i + k) { after = .Some(i + k); break } }
+    let .Some(a) = before else { return }
+    let .Some(b) = after else { return }
+    let (left, right) = (p.chars[a], p.chars[b])
+    let em = right.loose.tall().abs().to_f64()
+    let gap = right.left - left.right
+    if gap > 0.15 * em || gap < -0.3 * em || (right.bottom - left.bottom).abs() > 0.5 * em { return }
+    for k in a..b {
+        if p.chars[k].is_generated() && p.chars[k].unicode == 0x20 { let _ = p.tracking.dropped.insert(k) }
+    }
+}
+
+/// Whether the character is one that is drawn, and no accent already joined to its letter.
+priv fn PageSource.is_letter_at(p: PageSource, i: u64) -> bool { !p.chars[i].is_generated() && !p.tracking.dropped.contains(i) }

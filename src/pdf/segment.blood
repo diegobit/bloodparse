@@ -79,6 +79,8 @@ pub struct WeightRun {
 pub struct SegmentBuilder {
     /// Whether to collect word boxes, and character codes and made-up spaces.
     emit_words: bool = false
+    /// The place of the run's first character among those of the page.
+    first_char: u64 = 0
     metadata: bool = false
     text: Vec<u32> = []
     left: f32 = std.f32.MAX
@@ -294,6 +296,39 @@ pub fn SegmentBuilder.start(mut s: SegmentBuilder, ch: SegChar, meta: ObjTextMet
     s.fill_color = meta.fill_color.clone()
     s.mcid = meta.mcid
     if s.font_is_embedded && is_buggy_codepoint(ch.unicode) { s.font_is_buggy = true }
+}
+
+/// How many times as tall as the next letter a large initial is, and how far below that letter's foot it ends, as a share
+/// of the letter's height.
+const INITIAL_MIN_RATIO: f32 = 1.8
+const INITIAL_MIN_DROP: f32 = 0.5
+
+/// Whether the run is only a large initial that hangs down beside the next lines, and `ch` goes on beside its top.
+pub fn SegmentBuilder.is_large_initial(s: SegmentBuilder, ch: SegChar) -> bool {
+    if s.char_count != 1 || s.frame != .Viewport || !is_uppercase(s.text[0]) || !is_alphabetic(ch.c) { return false }
+    let tall = ch.loose.tall()
+    if tall <= 0.0 || s.bottom - s.top < INITIAL_MIN_RATIO * tall { return false }
+    let .Some(foot) = s.last_baseline else { return false }
+    let .Some(next_foot) = ch.baseline else { return false }
+    foot - next_foot >= INITIAL_MIN_DROP * tall
+}
+
+/// Gives a run that is only a large initial the height and the font of `ch`, which goes on with it. As tall as the
+/// initial, it would lie over the next line too: that line then passed for painted over it, and the run was dropped as
+/// its copy. LiteParse loses such lines.
+pub fn SegmentBuilder.leave_initial(mut s: SegmentBuilder, ch: SegChar, meta: ObjTextMeta) {
+    s.top = ch.loose.top
+    s.bottom = ch.loose.bottom
+    s.font_name = meta.font_name.clone()
+    s.font_flags = meta.font_flags
+    s.font_weight = meta.font_weight
+    s.font_size = if meta.font_size > 0.0 { meta.font_size } else { ch.loose.tall() }
+    s.font_height = if meta.scale_y is .Some(sy) { .Some(meta.font_size * sy) } else { .None }
+    s.font_ascent = meta.font_ascent
+    s.font_descent = meta.font_descent
+    s.pending_weight_run = .None
+    s.word_box.top = s.top
+    s.word_box.bottom = s.bottom
 }
 
 /// Adds a visible character to the run.
@@ -542,6 +577,7 @@ pub fn SegmentBuilder.flush(mut s: SegmentBuilder, mut items: Vec<TextItem>) {
         }
         let item = TextItem {
             text
+            first_char: s.first_char
             x: box.left
             y: box.top
             width: box.right - box.left

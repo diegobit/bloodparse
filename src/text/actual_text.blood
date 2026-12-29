@@ -14,8 +14,13 @@
 /// Spans with digits or Latin letters are left alone, as those run left to right inside.
 ///
 /// A span over several objects whose text has combining marks is one cluster: a letter and its
-/// vowel marks. PDFium lays the whole text over the first object, often a mark off the line. A
+/// vowel marks. So is one with a short right-to-left text, as fonts such as Amiri draw the dots of
+/// a letter apart. PDFium lays the whole text over the first object, often a mark off the line. A
 /// cluster's characters read as its text, each with the box of all its objects together.
+///
+/// Clusters of left-to-right scripts, such as Devanagari and Thai, are read too. PDFium gives the
+/// text of one again when it has read another object in between, and puts a space after its first
+/// object where the others go on. Their lines keep PDFium's order. LiteParse leaves them alone.
 ///
 /// PDFium also orders lines, breaks them and places spaces by the boxes it gave those
 /// characters, so `line_order` puts lines with clusters together again.
@@ -28,12 +33,20 @@ pub struct Span {
     logical: Option<Vec<u32>>
     /// For a cluster, the box of all its objects.
     cluster: Option<RectF>
+    /// The first object of the span.
+    first: u64
 }
 
 priv fn Span.reading(s: Span) -> Vec<u32> { if s.logical is .Some(l) { l.clone() } else { s.reported.clone() } }
 
 @derive(Copy)
-pub struct ClusterChar { unicode: u32, box: RectF, object: u64 }
+pub struct ClusterChar {
+    unicode: u32
+    box: RectF
+    object: u64
+    /// The nearest letter on its line that is no cluster, which tells how high the line stands.
+    beside: Option<u64>
+}
 
 /// Reads a page's right-to-left /ActualText spans in reading order. They are looked up on first
 /// use.
@@ -44,6 +57,10 @@ pub struct ActualTextOrder {
     spans: Map<u64, Span> = Map.new()
     /// By character.
     clusters: Map<u64, ClusterChar> = Map.new()
+    /// Characters of a cluster's text that PDFium gives once more.
+    repeated: Set<u64> = Set.new()
+    /// Where the page draws spaces as objects of their own: left edge and baseline.
+    blanks: Vec<(f32, f32)> = []
     /// The run being read: its first character and what each of its characters reads as.
     run_start: u64 = 0
     run: Vec<u32> = []
@@ -53,7 +70,8 @@ priv fn load_spans(mut o: ActualTextOrder, from: LetterSource, chars: [RawChar])
     if o.read { return }
     o.read = true
     if from is .Pdfium(p, _) { o.spans = rtl_spans(p) }
-    o.clusters = cluster_chars(chars, o.spans)
+    o.clusters = cluster_chars(chars, o.spans, mut o.repeated)
+    if from is .Pdfium(p, _) && !o.clusters.is_empty() { o.blanks = drawn_blanks(p) }
 }
 
 /// What character `i` reads as when it comes from a right-to-left /ActualText span. Our own reader leaves pages with those to
@@ -82,14 +100,21 @@ priv fn is_span_char(c: RawChar, object: u64) -> bool { !c.is_generated() && c.c
 
 /// The box of the cluster that character `i` belongs to, in the page's units.
 pub fn ActualTextOrder.cluster_box(o: ActualTextOrder, i: u64) -> Option<RectF> {
+    if o.clusters.is_empty() { return .None }
     if o.clusters.lookup(i) is .Some(c) { .Some(c.box) } else { .None }
 }
+
+/// The nearest letter outside clusters on the line of character `i` of a right-to-left cluster.
+pub fn ActualTextOrder.beside(o: ActualTextOrder, i: u64) -> Option<u64> { if o.clusters.lookup(i) is .Some(c) { c.beside } else { .None } }
 
 /// PDFium's own space stays where the letters around it stand this far apart, as a share of the
 /// line's height: some of its spaces fall inside words.
 const SPACE_KEEP_EM: f32 = 0.2
 /// A gap this wide is a space whether PDFium put one or not.
 const SPACE_ADD_EM: f32 = 0.5
+/// The same between two letters on a page that draws its spaces. Letters of Telugu or Khmer have much white beside them,
+/// which counts as part of a letter here.
+const SPACE_ADD_DRAWN_EM: f32 = 1.0
 
 /// A line as PDFium gives it, and the line-break characters after it.
 @derive(Default)
@@ -106,7 +131,7 @@ pub fn ActualTextOrder.line_order(mut o: ActualTextOrder, from: LetterSource, ch
             lines[lines.len() - 1].breaks.push(j)
         } else {
             if !lines[lines.len() - 1].breaks.is_empty() { lines.push(RawLine {}) }
-            lines[lines.len() - 1].chars.push(j)
+            if !o.repeated.contains(j) { lines[lines.len() - 1].chars.push(j) }
         }
     }
     let steps: Vec<Step> = []
@@ -129,7 +154,8 @@ pub fn ActualTextOrder.line_order(mut o: ActualTextOrder, from: LetterSource, ch
         if clustered {
             let joined: Vec<u64> = []
             for l in k..end { joined.append_copy(lines[l].chars) }
-            for s in rebuilt_line(o.clusters, chars, joined) { steps.push(s) }
+            find_neighbours(mut o.clusters, chars, joined)
+            for s in rebuilt_line(o.clusters, chars, joined, o.blanks) { steps.push(s) }
         } else {
             end = k + 1
             for j in lines[k].chars { steps.push(.Char(j)) }
@@ -140,8 +166,50 @@ pub fn ActualTextOrder.line_order(mut o: ActualTextOrder, from: LetterSource, ch
     .Some(steps)
 }
 
+/// The spaces drawn as objects of their own, which PDFium leaves out. One that stands for something
+/// else, such as a thin space, is none.
+priv fn drawn_blanks(page: ListedPage) -> Vec<(f32, f32)> needs { Pdfium } {
+    let out: Vec<(f32, f32)> = []
+    for obj in page.objects {
+        if Pdfium.object_type(obj) != OBJ_TEXT { continue }
+        let .Some(b) = object_bounds(obj) else { continue }
+        if b.width().abs() >= 0.01 || b.tall() >= 0.01 || Pdfium.text_count_glyphs(obj) <= 0 { continue }
+        if object_actual_text(obj) is .Some((t, _)) {
+            let cs = to_chars(t)
+            if cs.is_empty() || (cs.any { c => !is_whitespace(c) || is_thin_space(c) }) { continue }
+        }
+        out.push((b.left, b.bottom))
+    }
+    out.sort_by { a, b => total_cmp(a.1, b.1) }
+    out
+}
+
+/// Whether one of `sorted` lies between `from` and `to`.
+priv fn has_between(sorted: Vec<f32>, from: f32, to: f32) -> bool {
+    let k = sorted.view_of().partition_point { x => x <= from }
+    k < sorted.len() && sorted[k] < to
+}
+
 priv fn char_reading(clusters: Map<u64, ClusterChar>, chars: [RawChar], j: u64) -> (u32, RectF) {
     if clusters.lookup(j) is .Some(c) { (c.unicode, c.box) } else { (chars[j].unicode, chars[j].ink()) }
+}
+
+priv fn find_neighbours(mut clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u64]) {
+    // from left to right
+    let letters: Vec<(f32, u64)> = []
+    for j in line {
+        if !clusters.contains(j) && is_rtl_char(chars[j].unicode) && is_alphabetic(chars[j].unicode) { letters.push((mid_x(chars[j].loose), j)) }
+    }
+    if letters.is_empty() { return }
+    letters.sort_by { a, b => total_cmp(a.0, b.0) }
+    for j in line {
+        let .Some(c) = clusters.lookup(j) else { continue }
+        if !is_rtl_char(c.unicode) { continue }
+        let x = mid_x(c.box)
+        let k = letters.view_of().partition_point { l => l.0 < x }
+        if k == letters.len() || (k > 0 && x - letters[k - 1].0 <= letters[k].0 - x) { k -= 1 }
+        clusters.insert(j, ClusterChar { beside: .Some(letters[k].1), ..c })
+    }
 }
 
 priv fn has_cluster(clusters: Map<u64, ClusterChar>, line: [u64]) -> bool { line.any { j => clusters.contains(j) } }
@@ -158,20 +226,28 @@ priv fn line_band(clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u64]
 }
 
 /// A cluster's characters in the order they came, or one character.
-priv struct LineUnit { chars: Vec<u64>, box: RectF, readings: Vec<u32> }
+/// `advance` is from where to where it goes with the white at its sides, where that is known.
+priv struct LineUnit { chars: Vec<u64>, box: RectF, advance: (f32, f32), readings: Vec<u32>, spaced: bool, at: f32 }
+
+priv fn is_word_part(u: LineUnit) -> bool { is_alphabetic(u.readings[0]) || is_mark(u.readings[0]) }
+
+/// The full stop of Hindi and its neighbours.
+priv fn is_danda(c: u32) -> bool { c == 0x0964 || c == 0x0965 }
 
 priv fn mid_x(b: RectF) -> f32 { (b.left + b.right) / 2.0 }
 
 /// The steps for one line, its letters and clusters ordered by where they stand.
-priv fn rebuilt_line(clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u64]) -> Vec<Step> {
+priv fn rebuilt_line(clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u64], blanks: [(f32, f32)]) -> Vec<Step> {
     let units: Vec<LineUnit> = []
     let unit_of: Map<u64, u64> = Map.new()
     // where PDFium put its spaces along the line
     let spaces: Vec<f32> = []
+    let spaced = false
     for j in line {
         let (u, b) = char_reading(clusters, chars, j)
         if is_whitespace(u) {
             spaces.push(mid_x(b))
+            spaced = true
             continue
         }
         if clusters.lookup(j) is .Some(c) && c.object != 0 {
@@ -182,7 +258,17 @@ priv fn rebuilt_line(clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u
             }
             unit_of.insert(c.object, units.len())
         }
-        units.push(LineUnit { chars: [j], box: b, readings: [u] })
+        let wide = chars[j].loose
+        let whole = !clusters.contains(j)
+        units.push(LineUnit {
+            chars: [j]
+            box: b
+            advance: if whole { (b.left.min(wide.left), b.right.max(wide.right)) } else { (b.left, b.right) }
+            readings: [u]
+            spaced
+            at: mid_x(if whole { wide } else { b })
+        })
+        spaced = false
     }
     let (rtl_letters, ltr_letters) = (0u64, 0u64)
     for u in units {
@@ -193,13 +279,29 @@ priv fn rebuilt_line(clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u
         }
     }
     let rtl = rtl_letters >= ltr_letters
-    units.sort_by { a, b => if rtl { total_cmp(mid_x(b.box), mid_x(a.box)) } else { total_cmp(mid_x(a.box), mid_x(b.box)) } }
-    turn_other_runs(mut units, rtl)
+    if rtl || rtl_letters > 0 {
+        units.sort_by { a, b => if rtl { total_cmp(b.at, a.at) } else { total_cmp(a.at, b.at) } }
+        turn_other_runs(mut units, rtl)
+    }
 
     let heights: Vec<f32> = []
     for u in units { heights.push(u.box.top - u.box.bottom) }
     heights.sort_by { a, b => total_cmp(a, b) }
     let em = if heights.is_empty() { 0.0 } else { heights[heights.len() / 2] }
+    // the spaces that the page draws on this line
+    let drawn: Vec<f32> = []
+    if line_band(clusters, chars, line) is .Some(band) {
+        let k = blanks.partition_point { s => s.1 < band.0 - 0.5 * em }
+        while k < blanks.len() && blanks[k].1 <= band.1 {
+            drawn.push(blanks[k].0)
+            k += 1
+        }
+        for j in line {
+            // one without an object is made up too, and stands at the wrong end in right-to-left text
+            if !chars[j].is_generated() && chars[j].object != 0 && is_whitespace(chars[j].unicode) { drawn.push(mid_x(chars[j].ink())) }
+        }
+        drawn.sort_by { a, b => total_cmp(a, b) }
+    }
     let steps: Vec<Step> = []
     for k in 0..units.len() {
         let b = units[k].box
@@ -208,8 +310,16 @@ priv fn rebuilt_line(clusters: Map<u64, ClusterChar>, chars: [RawChar], line: [u
             // the room between the two, whichever side this one is on
             let gap = (p.left - b.right).max(b.left - p.right)
             let (from, to) = (p.right.min(b.right), p.left.max(b.left))
-            let printed = spaces.any { x => x >= from - 0.5 && x <= to + 0.5 }
-            if gap >= SPACE_ADD_EM * em || (printed && gap >= SPACE_KEEP_EM * em) { steps.push(.Space) }
+            // PDFium places a space it makes up by the object before, which may be a mark
+            let printed = (rtl_letters == 0 && units[k].spaced) || (spaces.any { x => x >= from - 0.5 && x <= to + 0.5 })
+            let kept = if blanks.is_empty() { printed && gap >= SPACE_KEEP_EM * em } else {
+                let (lo, hi) = (mid_x(p).min(mid_x(b)), mid_x(p).max(mid_x(b)))
+                // the space stands next to one of the two, which are not neighbours where a run turns
+                [from, to].any { edge => has_between(drawn, lo.max(edge - SPACE_ADD_EM * em), hi.min(edge + SPACE_ADD_EM * em)) }
+            }
+            let in_word = !blanks.is_empty() && rtl_letters == 0 && is_word_part(units[k - 1]) && (is_word_part(units[k]) || is_danda(units[k].readings[0]))
+            let wide = if in_word { units[k].advance.0 - units[k - 1].advance.1 >= SPACE_ADD_DRAWN_EM * em } else { gap >= SPACE_ADD_EM * em }
+            if wide || kept { steps.push(.Space) }
         }
         for j in units[k].chars { steps.push(.Char(j)) }
     }
@@ -248,7 +358,7 @@ priv fn turn_other_runs(mut units: Vec<LineUnit>, rtl: bool) {
 
 /// The characters of each cluster, with what they read as. A cluster whose characters are not
 /// all found is left out.
-priv fn cluster_chars(chars: [RawChar], spans: Map<u64, Span>) -> Map<u64, ClusterChar> {
+priv fn cluster_chars(chars: [RawChar], spans: Map<u64, Span>, mut repeated: Set<u64>) -> Map<u64, ClusterChar> {
     let out: Map<u64, ClusterChar> = Map.new()
     let by_object: Map<u64, Vec<u64>> = Map.new()
     for j in 0..chars.len() {
@@ -257,13 +367,18 @@ priv fn cluster_chars(chars: [RawChar], spans: Map<u64, Span>) -> Map<u64, Clust
         let .Some(span) = spans.get_view(c.object) else { continue }
         if span.cluster.is_some() { by_object.push_entry(c.object, j) }
     }
+    let done: Set<u64> = Set.new()
     for object in by_object.keys_view() {
         let .Some(found) = by_object.lookup(object) else { continue }
         let .Some(span) = spans.lookup(object) else { continue }
         let .Some(box) = span.cluster else { continue }
         let reading = span.reading()
         if found.len() != reading.len() { continue }
-        for k in 0..found.len() { out.insert(found[k], ClusterChar { unicode: reading[k], box, object }) }
+        if !done.insert(span.first) {
+            for j in found { let _ = repeated.insert(j) }
+            continue
+        }
+        for k in 0..found.len() { out.insert(found[k], ClusterChar { unicode: reading[k], box, object, beside: .None }) }
     }
     out
 }
@@ -294,7 +409,17 @@ priv fn run_text(run: [RawChar], span: Span) -> Option<Vec<u32>> {
 priv struct PlacedObject { obj: ObjH, parent: u64, index: i32 }
 
 /// Consecutive objects under one /ActualText.
-priv struct SpanGroup { text: str, top_level: bool, objects: Vec<ObjH> }
+priv struct SpanGroup { text: str, mark: u64, top_level: bool, objects: Vec<ObjH> }
+
+/// The most characters of a cluster without right-to-left marks.
+const MAX_CLUSTER_CHARS: u64 = 12
+
+priv fn is_cluster_text(cs: [u32]) -> bool {
+    let rtl = cs.any { c => is_rtl_char(c) }
+    let marks = cs.any { c => is_mark(c) }
+    if rtl && marks { return true }
+    (rtl || marks) && cs.len() <= MAX_CLUSTER_CHARS && !(cs.any { c => is_whitespace(c) })
+}
 
 /// The right-to-left span of every text object under one.
 priv fn rtl_spans(page: ListedPage) -> Map<u64, Span> needs { Pdfium } {
@@ -315,16 +440,16 @@ priv fn rtl_spans(page: ListedPage) -> Map<u64, Span> needs { Pdfium } {
                 pending.push(PlacedObject { obj, parent: at.obj.id(), index: children - k })
             }
         }
-        let .Some(text) = object_actual_text(at.obj) else {
+        let .Some((text, mark)) = object_actual_text(at.obj) else {
             prev = .None
             continue
         }
         let follows = if prev is .Some(p) { p.0 == at.parent && p.1 + 1 == at.index } else { false }
         let last = groups.len()
-        if follows && last > 0 && groups[last - 1].text == text {
+        if follows && last > 0 && groups[last - 1].mark == mark {
             groups[last - 1].objects.push(at.obj)
         } else {
-            groups.push(SpanGroup { text, top_level: at.parent == 0, objects: [at.obj] })
+            groups.push(SpanGroup { text, mark, top_level: at.parent == 0, objects: [at.obj] })
         }
         prev = .Some((at.parent, at.index))
     }
@@ -333,9 +458,9 @@ priv fn rtl_spans(page: ListedPage) -> Map<u64, Span> needs { Pdfium } {
     for g in groups {
         let cluster: Option<RectF> = .None
         // the bounds of what is in a form lack the form's matrix
-        if g.top_level && g.objects.len() >= 2 && (to_chars(g.text).any { c => is_mark(c) }) { cluster = union_bounds(g.objects) }
+        if g.top_level && g.objects.len() >= 2 && is_cluster_text(to_chars(g.text)) { cluster = union_bounds(g.objects) }
         for obj in g.objects {
-            if rtl_span(obj, g.text, cluster, mut fonts) is .Some(s) { spans.insert(obj.id(), s.clone()) }
+            if rtl_span(obj, g.text, cluster, g.objects[0].id(), mut fonts) is .Some(s) { spans.insert(obj.id(), s.clone()) }
         }
     }
     spans
@@ -352,15 +477,17 @@ priv fn union_bounds(objects: [ObjH]) -> Option<RectF> needs { Pdfium } {
     all
 }
 
-priv fn rtl_span(obj: ObjH, text: str, cluster: Option<RectF>, mut fonts: Map<u64, GlyphLetters>) -> Option<Span> needs { Pdfium } {
+priv fn rtl_span(obj: ObjH, text: str, cluster: Option<RectF>, first: u64, mut fonts: Map<u64, GlyphLetters>) -> Option<Span> needs { Pdfium } {
     let cs = to_chars(text)
-    if !(cs.any { c => is_rtl_char(c) }) || (cs.any { c => is_numeric(c) || (is_alphanumeric(c) && !is_rtl_char(c)) }) { return .None }
+    let rtl = cs.any { c => is_rtl_char(c) }
+    if !rtl && cluster.is_none() { return .None }
+    if rtl && (cs.any { c => is_numeric(c) || (is_alphanumeric(c) && !is_rtl_char(c)) }) { return .None }
     let reported: Vec<u32> = []
     for c in cs {
         if c < 0xFFFD { reported.push(if c <= 0x80 && (c < ' ' || c > '~') { ' ' } else { c }) }
     }
-    let logical = visual_order(obj, reported, mut fonts)
-    .Some(Span { reported, logical, cluster })
+    let logical = if rtl { visual_order(obj, reported, mut fonts) } else { Option<Vec<u32>>.None }
+    .Some(Span { reported, logical, cluster, first })
 }
 
 /// `text` in reading order when it is the texts of the object's glyphs from left to right.

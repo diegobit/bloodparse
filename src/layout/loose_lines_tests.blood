@@ -1,0 +1,52 @@
+namespace bloodparse;
+
+priv fn loose_piece(text: str, x: f32, right: f32, y: f32) -> ProjectedTextItem {
+    ProjectedTextItem {
+        item: TextItem { text: text.clone(), x, y, width: right - x, height: 10.0 }
+        snap: .Left
+        anchor: .Left
+        orig_x: x
+        orig_y: y
+        orig_width: right - x
+        orig_height: 10.0
+        orig_rotation: 0.0
+        stream_index: 0
+    }
+}
+
+test "the pieces of a justified line with wide spaces become one" {
+    let lines: Vec<Vec<ProjectedTextItem>> = [
+        [loose_piece("must make her feel the", 40.0, 158.0, 100.0)],
+        [loose_piece("obliged.", 40.0, 71.0, 112.0), loose_piece("Mr.", 85.0, 97.0, 112.0), loose_piece("Collins", 131.0, 158.0, 112.0)],
+        [loose_piece("smiling solemnity replied", 40.0, 158.0, 124.0)]
+    ]
+    // one full line alone may have these edges by chance
+    let two: Vec<Vec<ProjectedTextItem>> = [lines[0].clone(), lines[1].clone()]
+    join_loose_lines(mut two)
+    assert two[1].len() == 3
+    join_loose_lines(mut lines)
+    assert lines[1].len() == 1
+    assert lines[1][0].item.text == "obliged. Mr. Collins"
+}
+
+test "a table as wide as the line above it keeps its cells" {
+    let lines: Vec<Vec<ProjectedTextItem>> = [
+        [loose_piece("Prices of the last year", 40.0, 158.0, 100.0)],
+        [loose_piece("Item", 40.0, 60.0, 112.0), loose_piece("Amount", 128.0, 158.0, 112.0)],
+        [loose_piece("Rent", 40.0, 60.0, 124.0), loose_piece("1,200", 135.0, 158.0, 124.0)],
+        [loose_piece("Food", 40.0, 62.0, 136.0), loose_piece("800", 143.0, 158.0, 136.0)]
+    ]
+    join_loose_lines(mut lines)
+    for k in 1..4u64 { assert lines[k].len() == 2 }
+}
+
+test "a row above one with dots that lead to a number is no loose line" {
+    let lines: Vec<Vec<ProjectedTextItem>> = [
+        [loose_piece("must make her feel the", 40.0, 158.0, 100.0)],
+        [loose_piece("obliged.", 40.0, 71.0, 112.0), loose_piece("Mr.", 85.0, 97.0, 112.0), loose_piece("Collins", 131.0, 158.0, 112.0)],
+        [loose_piece("permanent ................", 40.0, 158.0, 124.0)],
+        [loose_piece("smiling solemnity replied", 40.0, 158.0, 136.0)]
+    ]
+    join_loose_lines(mut lines)
+    assert lines[1].len() == 3
+}

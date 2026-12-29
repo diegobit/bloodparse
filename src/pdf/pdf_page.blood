@@ -170,8 +170,9 @@ pub fn object_clip_paths(obj: ObjH) -> Option<Vec<Vec<Segment>>> needs { Pdfium 
     .Some(out)
 }
 
-/// The text that marks around the object say it stands for, from the innermost that has one.
-pub fn object_actual_text(obj: ObjH) -> Option<str> needs { Pdfium } {
+/// The text that marks around the object say it stands for, from the innermost that has one,
+/// and which mark that is.
+pub fn object_actual_text(obj: ObjH) -> Option<(str, u64)> needs { Pdfium } {
     let n = Pdfium.object_count_marks(obj)
     for k in 0..std.num.max(n, 0) {
         let .Some(mark) = Pdfium.object_mark(obj, (n - 1 - k).to_u64()) else { continue }
@@ -181,7 +182,7 @@ pub fn object_actual_text(obj: ObjH) -> Option<str> needs { Pdfium } {
         let buf = Vec.filled(len, 0u8)
         if Pdfium.mark_blob(mark, c"ActualText", mut buf, mut len) == 0 { continue }
         buf.truncate(len)
-        return .Some(pdf_text(buf))
+        return .Some((pdf_text(buf), mark.id()))
     }
     .None
 }
@@ -272,7 +273,7 @@ fn read_dropped_spaces(mut d: DroppedSpaces, page: ListedPage, view: Matrix) nee
         let .Some(b) = object_bounds(obj) else { continue }
         if b.width().abs() >= 0.01 || b.tall() >= 0.01 || Pdfium.text_count_glyphs(obj) <= 0 { continue }
         // one that stands for something else, such as a soft hyphen or a thin space, ends no word
-        if object_actual_text(obj) is .Some(t) {
+        if object_actual_text(obj) is .Some((t, _)) {
             let cs = to_chars(t)
             if cs.is_empty() || (cs.any { c => !is_whitespace(c) || is_thin_space(c) }) { continue }
         }

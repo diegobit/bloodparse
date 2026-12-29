@@ -1,7 +1,7 @@
 # Where the output differs from LiteParse's on purpose
 
 bloodparse aims to give the output LiteParse 2.26.0 gives, byte for byte, but for the bugs of LiteParse that are fixed
-here, and for tables of numbers and the reading order, which it reads better.
+here, and for tables, the reading order and some letters, which it reads better.
 What isn't ported is in [ROADMAP.md](ROADMAP.md), not here.
 
 ## Fixed
@@ -132,6 +132,15 @@ JSON, Markdown and `--extract-blocks` unless one is named:
   spot half a line high and as wide, or on a stretch of any one color that is three times as wide as the line is high while
   most lines have ink. The hidden text goes then even if OCR finds nothing. Not noticed: single short words under white or
   light grey, and a few wrong words. With `--no-ocr` nothing looks at the picture, so covered text is printed, as in LiteParse.
+- **Columns that these cuts still tear** are read as the page draws them, line after line, where at least three lines of prose
+  were drawn in a row and text from beside them came in between (`stream_order.blood`). A label or two aren't enough, and few short
+  lines need more of it. Text in a figure or a drawn table, from OCR, or set sideways has no say. A drawn table stays whole when
+  the text around it is put in this order, unless its cells hold columns of the page.
+- **A justified line with wide spaces** stays one line (Markdown, layout blocks) if it is exactly as wide as two whole lines near
+  it (`loose_lines.blood`), but not beside dots that lead to a number. LiteParse takes its pieces for cells.
+- **Running text over drawn lines is no table** (Markdown, layout blocks) if its words lie across the edges of the columns in at
+  least three lines, and in more than keep to them, or if no gap goes through half of its lines (`running_text.blood`). With
+  merged cells it is still a table: one edge that more lines keep to than cross, or three such rows, are enough.
 - **Clearly good hidden text is kept without reading the whole scan** (`clear_hidden_text.blood`), but only with the built-in
   Tesseract. OCR then reads just five lines where the text is densest. The page has to pass all of this: at least 200 letters in words of
   three or more, 90% of them in words that look right; nothing covered; no lines of letters in the picture far from the text;
@@ -150,16 +159,33 @@ JSON, Markdown and `--extract-blocks` unless one is named:
 - **Words that Tesseract reads one by one are joined to lines** before layout, and get boxes of one height (`ocr_lines.blood`).
   LiteParse takes the gaps between them for columns at times.
 
-They were made on 60% of the pages of three public test sets. On the other 40%, by document, which weren't looked at but were
-scored several times during the work, the scores for order went from 78.4 to 86.1 (olmOCR-bench), 72.4 to 76.5 (ParseBench) and 96.7 to 97.9
-(opendataloader-bench). The program pdfblood is still ahead on those pages, with 87.3, 78.3 and 98.5.
-[docs/accuracy.md](docs/accuracy.md) has all pages. Of the 510 contracts of CUAD, 333 give the same Markdown as before; of the
-others, most changed because their signature blocks are no longer mixed. Of their 4.06 million words, 11 went and 35 came.
+The first round was made on 60% of the pages of three public test sets, the second (what the page draws, wide spaces, running text
+over lines, and the letters below) mostly on other documents. On the other 40%, by document, which weren't looked at but
+were scored several times during the work, the scores for order went from 78.4 to 89.8 (olmOCR-bench), 72.4 to 77.3 (ParseBench) and
+96.7 to 98.0 (opendataloader-bench). The program pdfblood has 87.3, 78.3 and 98.5 there, so it is still a little ahead on two of
+them. No table score fell in the second round. [docs/accuracy.md](docs/accuracy.md) has all pages, and
+new documents. Of the 510 contracts of CUAD, 333 gave the same Markdown after the first round; the second changed 11 of them,
+mostly where clauses had been taken for a table. Of their 4.06 million words, 5 went and 8 came in the second round.
 
 What can go wrong: a table without lines whose cells are long sentences can be read column by column, as in three of the 510
 contracts, and a page number or margin
 number far from its line can still end up apart from it. The tests are in `reading_order_tests.blood`, `ocr_lines_tests.blood` and
 those of the files that changed.
+
+## Letters that LiteParse loses
+Text, JSON and Markdown have these letters now, found on pages of the accuracy test and on papers, journals and web pages:
+
+- **Accents drawn as signs of their own** over or under a letter are joined to it, as in old TeX fonts and many journals: "Go´mez"
+  is "Gómez" (`loose_accents.blood`). An accent beside a word stays a sign.
+- **Hindi, Bengali, Thai, Arabic with vowel marks** and other scripts, as Chromium prints them, are read from the text that the
+  file gives for each group of glyphs (`actual_text.blood`). LiteParse repeats some letters and puts spaces into words.
+- **Files saved again by Preview on a Mac** may number the glyphs of a font anew and keep the old table of letters, so that "shifts"
+  reads "shi!s". If the names of the glyphs show that, they are used.
+- **Small capitals and old-style figures** with codes of their own, the codes that Word writes for the Symbol font, and the names and
+  numbers of the Mathematical Pi fonts are read as the letters, digits and signs they show. Fonts of icons use some of the same
+  codes: those keep theirs.
+- **The line beside a large first letter** is kept. LiteParse gives its text the height of that letter, takes the next line for a
+  second copy painted over it, and drops one of the two.
 
 ## Odd, but kept
 These may look like bugs, but are choices or limits of LiteParse, and are the same here.

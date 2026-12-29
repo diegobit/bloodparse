@@ -15,6 +15,8 @@ pub struct KnownGlyphs {
     has_unicode: bool = false
     /// The name of its encoding, empty without one.
     encoding: str = ""
+    /// What `is_renumbered` tells.
+    renumbered: bool = false
     /// The names of glyphs by their codes.
     names: Map<u32, str> = Map.new()
     /// By code, the character that the embedded font's own table gives the glyph.
@@ -48,6 +50,8 @@ pub struct FontInfo { name: Option<str>, flags: Option<i32>, weight: Option<i32>
 pub struct FontDecoder {
     /// Every glyph needs a look, not only those with an odd value. `.None` until worked out.
     untrusted: Option<bool> = .None
+    /// macOS numbered its glyphs anew, but kept the old map to Unicode: only their names are right.
+    renumbered: bool = false
     /// Text for each character code looked at so far; `.None` where there is no better one.
     known: Map<u32, Option<str>> = Map.new()
     /// From the embedded font's own character table: glyph number to character.
@@ -271,6 +275,10 @@ pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, 
             let encoding = t.fonts[at].glyphs.encoding()
             untrusted = !is_plain_encoding(encoding)
         }
+        if t.fonts[at].embedded && !lies && is_renumbered(t.fonts[at].glyphs, t.fonts[at].kind) {
+            t.fonts[at].decoder.renumbered = true
+            untrusted = true
+        }
         t.fonts[at].decoder.untrusted = .Some(untrusted)
     }
     if t.fonts[at].decoder.untrusted is .Some(false) && !odd && ch.kind != 2 { return .None }
@@ -281,11 +289,47 @@ pub fn FontTable.decode(mut t: FontTable, font: Option<u64>, garbage: Set<u64>, 
     }
     // PDFium splits a ligature glyph into its letters by itself, each with the glyph's code: a
     // letter that is part of the glyph's text is already what it should be.
-    if text is .Some(s) && !odd {
+    if text is .Some(s) && !odd && !t.fonts[at].decoder.renumbered {
         let cs = to_chars(s)
         if cs.len() > 1 && cs.contains(unicode) { return .None }
     }
     text
+}
+
+/// Whether macOS made this font, as Preview does for each page it saves or prints: the glyphs that aren't in Mac Roman
+/// go to fonts of their own, numbered from 33 on, with their names. The map to Unicode it copies is that of the font
+/// before, so "ff" reads as "!" and Czech letters as signs.
+priv fn is_renumbered(g: GlyphLookup, kind: FontType) -> bool needs { Pdfium } {
+    let .Pdfium(font) = g else { return if g is .Known(k) { k.renumbered } else { false } }
+    if kind.is_composite() || !g.has_unicode() || !starts_new_numbers(read_glyph_name(font, 33)) { return false }
+    !is_numbered_from_one(Vec.from_fn(8) { k => read_glyph_name(font, 1 + k.to_u32()) })
+        && is_numbered_anew(Vec.from_fn(94) { k => read_glyph_name(font, 33 + k.to_u32()) })
+}
+
+/// Whether the name of glyph 33 allows that a font is numbered anew, which most fonts are done with.
+fn starts_new_numbers(first: Option<str>) -> bool { if first is .Some(name) { name != "exclam" } else { false } }
+
+/// Whether the glyphs 1 to 8 all have names. Then somebody else numbered the font, from 1 on, and its map is right.
+fn is_numbered_from_one(names: [Option<str>]) -> bool { names.all { n => n.is_some() } }
+
+/// The same from the names of the glyphs 33 to 126.
+fn is_numbered_anew(names: [Option<str>]) -> bool {
+    // the new letters stand first, without a gap; codes that the font doesn't use have the names they always have
+    let gap: Option<u32> = .None
+    let known: u32 = 0
+    let last: u32 = 0
+    for code in 33u32..127 {
+        let .Some(name) = names[(code - 33).to_u64()] else {
+            if gap.is_none() { gap = .Some(code) }
+            continue
+        }
+        let text = resolve_glyph_name(name)
+        if text is .Some(s) && (to_chars(s) == [code] || (code == '\'' && s == "’") || (code == '`' && s == "‘")) { continue }
+        if gap.is_some() || (code > 33 && last == 0) { return false }
+        if text.is_some() { known += 1 }
+        last = code
+    }
+    last > 0 && known * 2 > last - 33
 }
 
 priv fn recover_glyph(mut f: PdfFont, lies: bool, by_shape: bool, code: u32, unicode: u32) -> Option<str> needs { Pdfium, GlyphShapes } {
@@ -399,7 +443,7 @@ fn read_meta(mut fonts: FontTable, text: TextH, i: i32, object: u64, skip: Skipp
 }
 
 priv fn is_symbol_name(name: Option<str>) -> bool {
-    if name is .Some(n) { is_wingdings_font(n) || is_zapf_dingbats_font(n) } else { false }
+    if name is .Some(n) { is_wingdings_font(n) || is_zapf_dingbats_font(n) || is_symbol_mt_font(n) || is_math_pi_font(n) } else { false }
 }
 
 priv fn read_font_info(text: TextH, i: i32) -> FontInfo needs { Pdfium } {

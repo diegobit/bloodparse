@@ -37,8 +37,9 @@ two files have the same name, and this page names them without their folder.
    `fax.blood` and `resvg.blood`).
 2. **Read the pages.** `extract.blood` joins characters into text items with a place, a font and a style. `page_text.blood`,
    `segment.blood`, `dedup.blood`, `text_clip.blood`, `encoding_repair.blood` and `tex_math.blood` do parts of it, and
-   `page_objects.blood` reads lines, images and links. What the program's output doesn't show, such as the colours of text, is
-   left out (`details_unused` in `config.blood`); callers of the library get all of it.
+   `page_objects.blood` reads lines, images and links. `loose_accents.blood`, which isn't from LiteParse, joins accents to letters.
+   What the program's output doesn't show, such as the colours of text, is left out (`details_unused` in `config.blood`); callers
+   of the library get all of it.
    Beside that, `damage.blood` looks for damage (below).
 3. **OCR, where it's needed.** `page_complexity.blood` finds the pages, mostly while they are still open from step 2.
    `ocr_engine.blood` opens only those again and has them read, but for those that show only text already read, lines and boxes,
@@ -151,7 +152,8 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Fonts and characters | `letter_source.blood`, `pdf_fonts.blood`, `font_cmap.blood`, `glyph_*.blood`, `char_rules.blood`, `unicode.blood`, `geometry.blood` |
 | Links and underlines, bookmarks, tags of a PDF | `decorations.blood`, `outline.blood`, `struct_nodes.blood` |
 | Layout, besides the steps above | `rotation.blood`, `gutter.blood`, `figure_cluster.blood`, `projected_lines.blood`, `text_styles.blood` |
-| Cuts that LiteParse doesn't have | `prose_gutter.blood` (columns of prose in a part of a region), `signatures.blood` (signature blocks side by side), `panels.blood` (panels of a slide). `xy_cut.blood` tries them. Their tests are in `reading_order_tests.blood` |
+| Cuts that LiteParse doesn't have | `prose_gutter.blood` (columns of prose in a part of a region), `signatures.blood` (signature blocks side by side), `panels.blood` (panels of a slide). `xy_cut.blood` tries them. At its end, `stream_order.blood` puts columns that the cuts tore in the order in which the page draws them. Their tests are in `reading_order_tests.blood` |
+| Lines with wide spaces | `loose_lines.blood`, ours, joins the pieces of a justified line |
 | Math set by TeX | `tex_*.blood` |
 | Right-to-left text | `bidi.blood`, `run_order.blood`, `actual_text.blood`, `visual_order.blood` |
 | Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `vector_graphics.blood`, `structure_tree.blood`, `document_metadata.blood` |
@@ -168,6 +170,7 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Tables of text, by the space between columns | `aligned_tables.blood`, ours too, after the tables of numbers |
 | Tables with drawn lines | `ruled_*.blood`, `rule_segments.blood`, `table_grid.blood`, `merged_cells.blood` |
 | Repairs to tables found either way | `table_cleanup.blood`, `table_split.blood`, `table_decorations.blood`, and of our own `table_joins.blood`, which joins cut tables and writes charts as text |
+| Running text that was taken for a table | `running_text.blood`, ours |
 | Links in cells | `cell_links.blood`, ours |
 | Layout blocks, `--extract-blocks` | `layout_blocks.blood`, and `model_text_blocks.blood` for those a table model finds |
 | The table model | `table_net*.blood`, `table_image_net.blood`, `table_pages.blood`, `table_features.blood`, `table_signals.blood`, `table_units.blood`, `table_groups.blood`, `drawn_rules.blood`, `grid_lattice.blood`, `matrices.blood`, `model_*.blood` |
