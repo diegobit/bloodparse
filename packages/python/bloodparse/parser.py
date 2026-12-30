@@ -225,7 +225,7 @@ class BloodParse:
             svg_linked_pictures: Let SVG files show pictures out of other files
                 on this computer. Only for SVG files you trust. LiteParse
                 always shows them. Default False.
-            office_reader: What reads Word, Excel and PowerPoint files. ``"auto"`` reads them
+            office_reader: What reads Office and CSV files. ``"auto"`` reads them
                 directly, which takes milliseconds: one page for a document, a page for each sheet
                 or slide, each with its text and no ``text_items``. For whatever needs pages it has
                 LibreOffice make a PDF, which takes seconds. ``"libreoffice"`` always does, as LiteParse, and

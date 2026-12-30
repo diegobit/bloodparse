@@ -457,6 +457,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
         `--office-reader libreoffice`, or for word boxes or blocks. Three made-up files of each kind, `--no-ocr`, with all programs that `bp` starts:
         a Word file of 205 pages takes 0.007 s of processor time and 12 MB in place of 4.1 s and 258 MB, a sheet of 12,500 rows 0.032 s and
         16 MB in place of 3.1 s and 189 MB, and 500 slides 0.010 s and 10 MB in place of 4.2 s and 512 MB
+  - [x] CSV and TSV: values as they are in the file, whatever separates them. 3,000 made-up files give the same values as
+        Python's `csv` module
 - [x] A page that can't be drawn costs only its OCR, not the document (`program/draw_guard.blood`). Of pdf.js's 1,136 test files,
       PDFium crashes on `jpx_numcomps.pdf` while it draws it for OCR, and takes longer than two minutes for
       `tiling-pattern-tiny-steps.pdf` and `tiling-pattern-tiny-steps-large.pdf`, in LiteParse too. The program then starts itself again

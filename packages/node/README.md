@@ -37,7 +37,7 @@ const result = await parser.parse("document.pdf"); // ParseTimeoutError after 30
 parser.close();
 ```
 
-**Word, Excel and PowerPoint files** are read in milliseconds and without LibreOffice. Each page has its text, but no `textItems`, as
+**Office and CSV files** are read in milliseconds and without LibreOffice. Each page has its text, but no `textItems`, as
 such a file doesn't say where its words stand. If you need the places, `officeReader: "libreoffice"` has LibreOffice make a PDF first, which takes
 seconds. Otherwise `result.hasPlaces` is false, and a warning comes once when code looks into `textItems`. Other Office files always need LibreOffice.
 

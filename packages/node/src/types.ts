@@ -166,7 +166,7 @@ export interface LiteParseConfig {
    */
   svgLinkedPictures: boolean;
   /**
-   * What reads Word, Excel and PowerPoint files. `auto` reads them directly, which takes milliseconds: one page for a
+   * What reads Office and CSV files. `auto` reads them directly, which takes milliseconds: one page for a
    * document, a page for each sheet or slide, each with its text and no `textItems`. For whatever needs pages
    * it has LibreOffice make a PDF, which takes seconds. `libreoffice` always does, as LiteParse, and gives the place of each
    * word. With `direct` what needs pages is an error, but `screenshot` and `isComplex` still use LibreOffice. Default `auto`.

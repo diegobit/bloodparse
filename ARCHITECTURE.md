@@ -140,7 +140,7 @@ Otherwise PDFium isn't even loaded.
 After a change here, run `compare_readers.py` and `fuzz_reader.py` ([docs/checks.md](docs/checks.md#our-own-pdf-reader-against-pdfium)).
 
 ## Office files without a PDF
-A Word, Excel or PowerPoint file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
+A Word, Excel, PowerPoint or CSV file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
 PDF if the file can't be read. These files have no pages and no places in points, so everything that needs those goes the long way.
 Their JSON has the text of each page without text items. `parse_session.blood` keeps such a parse and hands out its pages in batches.
 
@@ -162,7 +162,9 @@ Their JSON has the text of each page without text items. `parse_session.blood` k
 4. A Word document is written while its text is walked through once, by `word_document.blood`. `word_styles.blood` knows what
    styles say about it and counts its lists. `word_line.blood` holds the paragraph that is read and writes it as Markdown,
    `office_blocks.blood` puts paragraphs, lists and tables one after the other, and `office_math.blood` turns equations into LaTeX.
-5. `slides.blood` reads a presentation slide by slide, with the same writer. `slide_looks.blood` knows what layouts and masters
+5. `delimited_text.blood` reads CSV and TSV files. It goes through the file twice, for the shape of the tables and to write them, so the
+   values take no memory.
+6. `slides.blood` reads a presentation slide by slide, with the same writer. `slide_looks.blood` knows what layouts and masters
    say about bullets and places, `slide_order.blood` decides which shape comes first, and `chart_data.blood` makes tables of charts.
 
 None of this needs PDFium, files or other services: it goes from bytes to text.
