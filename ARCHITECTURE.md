@@ -159,6 +159,7 @@ Their JSON has the text of each page without text items. `parse_session.blood` k
    none of this.
 3. `sheet_layout.blood` drops what doesn't show and finds the tables: cells between empty rows, and the tables that
    Excel itself knows. `sheet_text.blood` writes them. `drawing_text.blood` reads text boxes, pictures and charts.
+   `old_workbook.blood` reads the records of an `.xls` file into the same cells, from a stream that `compound_file.blood` finds.
 4. A Word document is written while its text is walked through once, by `word_document.blood`. `word_styles.blood` knows what
    styles say about it and counts its lists. `word_line.blood` holds the paragraph that is read and writes it as Markdown,
    `office_blocks.blood` puts paragraphs, lists and tables one after the other, and `office_math.blood` turns equations into LaTeX.

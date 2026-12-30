@@ -459,6 +459,8 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
         16 MB in place of 3.1 s and 189 MB, and 500 slides 0.010 s and 10 MB in place of 4.2 s and 512 MB
   - [x] CSV and TSV: values as they are in the file, whatever separates them. 3,000 made-up files give the same values as
         Python's `csv` module
+  - [x] Excel 97 to 2003 (`.xls`): the same as for `.xlsx`, but for descriptions of pictures. Tried on 403 files from Apache POI's
+        tests: 382 are read, and the 21 others are damaged, protected or older
 - [x] A page that can't be drawn costs only its OCR, not the document (`program/draw_guard.blood`). Of pdf.js's 1,136 test files,
       PDFium crashes on `jpx_numcomps.pdf` while it draws it for OCR, and takes longer than two minutes for
       `tiling-pattern-tiny-steps.pdf` and `tiling-pattern-tiny-steps-large.pdf`, in LiteParse too. The program then starts itself again

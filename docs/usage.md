@@ -13,7 +13,7 @@ many: on stderr, also with `--quiet`, in the list `warnings` of the JSON output,
 stays 0. A limit below 1,000 gives no warning, as whoever sets it wants just the first pages.
 
 ## Office files
-Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`) are read straight from the file, without LibreOffice and in milliseconds.
+Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`) are read straight from the file, without LibreOffice and in milliseconds.
 So are CSV and TSV files.
 
 An Office file doesn't say where its words stand. So in JSON each page has the text that `--format text` gives and an empty list
@@ -56,6 +56,10 @@ RIGHT, MID, LEN, UPPER, LOWER, TRIM, INDEX, and VLOOKUP and MATCH for exact matc
 with a name, or where Excel and LibreOffice give different results, LibreOffice reads the file, as it works the results out. That
 is also so for a total without a number format over cells with a currency, a date or a percentage: give the total a format of its own.
 If LibreOffice isn't installed, the formulas themselves are shown then, with a message that says so.
+
+Files of Excel 97 to 2003 (`.xls`) are read the same way. Those of Excel 95 and before, and those with a password, still go to LibreOffice.
+Formulas show the results that were saved in the file, where LibreOffice worked them out anew, so `TODAY()` is the day it was saved. One
+without a result shows `=?` if LibreOffice isn't there to work it out. The descriptions of pictures aren't read.
 
 ### PowerPoint
 Each slide is a page. Its title is a heading; a slide without one is called "Slide 7" in Markdown. Then come its texts, from the
