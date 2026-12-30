@@ -374,6 +374,8 @@ priv fn parse_pages(input: PdfInput, original: PdfInput, repaired: bool, config:
         warn_of_tls(config)
         let pages = std.mem.take(mut document.read.pages)
         let read = document.read
+        // what our reader let go of, before PDFium draws pages
+        give_back_memory(pages.len())
         let outcomes = if open.doc.is_some() { [] } else if outside is .Some(_) { outside_outcomes(input, pages, read.flattened, read.known, config, mut outside)? } else { ocr_document(input, pages, read.flattened, read.known, config, mut inputs)? }
         for p in pages {
             if PageDrawing.trouble(p.page_number) is .Some(why) { report.warnings.push(ParseWarning { page_number: .Some(p.page_number.to_u32()), message: "OCR left out the page, as $why" }) }
@@ -661,15 +663,19 @@ priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_
     if input.len() > most {
         if is_only { fail .Other("bloodparse's own PDF reader can't read this file: it is larger than 1 GB") }
         asked = .Some(std.num.min(if targets is .Some(t) { t.len() } else { std.u64.MAX }, max_pages))
-        if asked is .Some(n) && open.own.is_none() && !is_light_file(input, n) { return .None }
+        // the bytes of a file that aren't in memory yet, but for pictures
+        if !(input is .File(_)) { return .None }
+        most = if asked is .Some(n) && open.own.is_none() && is_light_file(input, n) { MOST_LIGHT_FILE_BYTES } else { MOST_SHARED_FILE_BYTES }
     }
     if repaired {
         if is_only { fail .Other("bloodparse's own PDF reader can't read this file: ${Refusal.Damaged.message()}") }
         return .None
     }
     if open.own.is_none() {
-        open.own = match move (try OwnFile.open(input, config)) {
+        open.own = match move (try OwnFile.open(input, config, most)) {
             .Ok(.Some(f)) => .Some(.Ok(move f))
+            // it may be light for another part, with more pages
+            .Err(.TooLarge) if asked.is_some() => return .None
             .Err(why) => .Some(.Err(why))
             // as PDFium says it of a file that isn't there
             .Ok(.None) => {
@@ -680,7 +686,7 @@ priv fn own_parts(input: PdfInput, repaired: bool, config: LiteParseConfig, for_
     }
     match open.own {
         .Some(.Ok(f)) => {
-            if asked is .Some(n) && !has_light_pages(input.len(), std.num.min(n, f.page_count())) {
+            if asked is .Some(n) && f.held_len() > MOST_SHARED_FILE_BYTES && !has_light_pages(input.len(), std.num.min(n, f.page_count())) {
                 open.own = .None
                 return .None
             }
