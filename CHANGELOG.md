@@ -6,6 +6,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## 0.2.0 - 2026-12-30
 
 ### Added
+- bloodparse can be built on Linux on arm64, such as NVIDIA's Jetson and DGX Spark, and gives the same text, Markdown and JSON as
+  on x86-64. Only the last digit of a slanted text's angle, which `--extract-text-metadata` shows, depends on the C library, as it
+  does on x86-64. There is no download for it: [CONTRIBUTING.md](CONTRIBUTING.md#set-up) says how to build it
 - Excel files whose formulas have no saved results, as scripts write them: common formulas, such as SUM, IF and VLOOKUP, are worked
   out without LibreOffice. A file with any other formula still goes to LibreOffice
 - `--ocr-data fast`, and `ocr_data` and `ocrData` in the Python and Node packages: the built-in OCR reads with Tesseract's smaller language

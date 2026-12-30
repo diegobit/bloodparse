@@ -9,6 +9,7 @@ import ctypes, json, os, pathlib, platform, signal, struct, subprocess, sys, tem
 BP = str(pathlib.Path(__file__).resolve().parent.parent / "bp")
 PAGES = ["text", "endless", "text", "endless", "text"]
 CRASHED = "PDFium crashed on it"
+TGKILL = {"x86_64": 234, "aarch64": 131}  # the number of this system call
 MANY = "PDFium failed on others, or took too long for them"
 
 
@@ -142,7 +143,7 @@ def check_reading_ahead(folder, signals):
     command = ["batch-parse", "--no-ocr", "--format", "text", str(source)]
     want = folder / "ahead-want"
     assert start([*command, "--num-workers", "1", str(want)]).communicate(timeout=100) and len(list(want.iterdir())) == 400
-    tgkill = ctypes.CDLL(None).syscall
+    syscall = ctypes.CDLL(None).syscall
     crashed = 0
     for n, sign in enumerate(signals):
         to = folder / f"ahead-{n}"
@@ -151,7 +152,7 @@ def check_reading_ahead(folder, signals):
             time.sleep(0.001)
         try:
             threads = sorted(int(t) for t in os.listdir(f"/proc/{process.pid}/task"))
-            tgkill(234, process.pid, threads[n % len(threads)], int(sign))  # tgkill on x86-64
+            syscall(TGKILL[platform.machine()], process.pid, threads[n % len(threads)], int(sign))
         except OSError:
             pass
         while process.poll() is None:
@@ -270,7 +271,7 @@ def main():
         service.process.stdin.close()
         assert service.process.wait(10) == 0
         print("ok   serve: documents and batches of pages")
-        if (os.cpu_count() or 1) > 1 and platform.machine() == "x86_64":
+        if (os.cpu_count() or 1) > 1 and platform.machine() in TGKILL:
             check_reading_ahead(folder, [signal.SIGSEGV, signal.SIGTRAP, signal.SIGABRT] * 5)
         code, out, errors = run(["parse", "-q", "--format", "json", str(many)], signal.SIGSEGV, 16)
         found = json.loads(out)
