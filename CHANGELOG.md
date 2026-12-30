@@ -36,6 +36,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     together, long numbers lost digits and `00123` became `123`. Semicolons, tabs, `|`, UTF-16 and Windows-1252 work too
 
 ### Fixed
+- A program that was built on an older Linux (binutils 2.38 or before, such as Ubuntu 20.04 and 22.04) crashed on the first page that needed
+  the built-in OCR. The packages were never affected
 - With an OCR server and no `--num-workers`, 0.1.1 could lose pages when the server refused requests because too many came at once,
   most of all with status 529 (overloaded). Now a page that the server refuses while there are more at once than at first is sent again,
   and the number stays at the first one for the rest of the run
