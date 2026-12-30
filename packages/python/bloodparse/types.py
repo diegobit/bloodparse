@@ -623,6 +623,8 @@ class LiteParseConfig:
     svg_linked_pictures: bool = False
     #: Language data for Tesseract: "best" or "fast".
     ocr_data: str = "best"
+    #: Folder that keeps what OCR read, for the next parse of the same pages.
+    ocr_cache: Optional[str] = None
     #: What reads Word, Excel and PowerPoint files: "auto", "direct" or "libreoffice".
     office_reader: str = "auto"
     #: Read hidden sheets, rows and columns of Excel files too.

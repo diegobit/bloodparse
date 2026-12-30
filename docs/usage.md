@@ -162,6 +162,18 @@ Unlike in LiteParse, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, and the headers
 `Transfer-Encoding` can't be set, so a server that goes by the host name needs that name in the URL. What else differs a
 little is listed in [ROADMAP.md](../ROADMAP.md#small-differences-from-liteparse-that-are-left).
 
+### Keeping what OCR read
+`--ocr-cache DIR` keeps what the engine or the server read of each picture in a folder, and looks there first the next time. So
+the same pages take a fraction of the time when they are parsed again, in another format or with other pages beside them, and a
+run that broke off goes on where it was. The output is the same. It works with every engine, and several programs can share a folder.
+
+The pages are still drawn, as the picture says whether anything changed. Other language data, another resolution or language, another
+address or header for the server, or another version of bloodparse, has pages read anew. What these don't tell, such as another model behind the
+same address, isn't noticed: take a new folder then. Pages that failed aren't kept.
+
+**The files have the text of your documents.** Only you can read them, also in a folder that others may look into. Nothing is ever
+deleted from the folder. It takes up to a few hundred KB for a page of dense text, and most pages far less. Delete it whenever you like.
+
 ## Several files at once
 On Linux, in a folder of 300 files or more, `batch-parse` reads small files at once where cores are free, if they need neither PDFium nor OCR nor
 LibreOffice, as most PDFs and Office files don't. The results and messages are those of one file after another, and come in the same

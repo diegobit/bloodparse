@@ -64,6 +64,7 @@ class BloodParse:
         ocr_language: Optional[str] = None,
         tessdata_path: Optional[str] = None,
         ocr_data: Optional[str] = None,
+        ocr_cache: Optional[Union[str, Path]] = None,
         ocr_backend: Optional[str] = None,
         max_pages: Optional[int] = None,
         target_pages: Optional[str] = None,
@@ -130,6 +131,10 @@ class BloodParse:
                 smaller files that read scans in about half the processor
                 time, but old scans and tiny print worse. Those are in the folder ``fast`` of
                 ``tessdata_path``. Default ``"best"``.
+            ocr_cache: Folder that keeps what OCR read, so that parsing the
+                same pages again takes a fraction of the time. It is made if
+                it isn't there. Its files have the text of your documents,
+                and nothing deletes them. Default: none
             ocr_backend: Built-in OCR engine when no ``ocr_server_url`` is set:
                 ``"tesseract"`` or ``"ocria-nano"``, which needs LlamaIndex's
                 models. Default: ocria-nano where those are installed

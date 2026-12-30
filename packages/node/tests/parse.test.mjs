@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inspect } from "node:util";
@@ -316,6 +316,16 @@ test("the language data for OCR", () => {
   assert.equal(new LiteParse().getConfig().ocrData, "best");
   assert.equal(new LiteParse({ ocrData: "fast" }).getConfig().ocrData, "fast");
   assert.throws(() => new LiteParse({ ocrData: "small" }), /^Error: invalid ocrData: small \(expected 'best' or 'fast'\)$/);
+});
+
+test("a folder that keeps what OCR read", async () => {
+  assert.equal(new LiteParse().getConfig().ocrCache, undefined);
+  const folder = join(mkdtempSync(join(tmpdir(), "bloodparse-")), "read");
+  const parser = new LiteParse({ quiet: true, ocrEnabled: false, ocrCache: folder });
+  assert.equal(parser.getConfig().ocrCache, folder);
+  await parser.parse(pdf("sample"));
+  // without OCR there is nothing to keep
+  assert.equal(existsSync(folder), false);
 });
 
 test("the reader of PDFs", async () => {

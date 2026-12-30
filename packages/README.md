@@ -89,6 +89,8 @@ link-arg=dynamic_lookup`. If Node can't load the other one ("mis-aligned LINKEDI
   without them, and looking into `textItems` / `text_items` then gives a warning.
 - `ocrData` / `ocr_data` is new: `fast` has Tesseract read with smaller language data, on scans in about half the processor time. The default, `best`, is
   what LiteParse reads with. [docs/usage.md](../docs/usage.md#with-smaller-language-data) says what it costs. The browser package has no Tesseract, so no such option.
+- `ocrCache` / `ocr_cache` is new: a folder that keeps what OCR read, for the next parse of the same pages.
+  [docs/usage.md](../docs/usage.md#keeping-what-ocr-read) says when it is read anew. The browser package has no OCR of its own, so no such option.
 - `pdfReader` / `pdf_reader` is new: `auto` reads PDFs with bloodparse's own reader where it can, and PDFium
   does the rest. `blood` raises an error for a page or an option that needs PDFium. Pictures for OCR come from PDFium with
   each. The default is `auto`. [docs/usage.md](../docs/usage.md#more-options) says what else needs PDFium.
