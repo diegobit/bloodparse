@@ -435,6 +435,10 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
   - [x] Excel (`.xlsx`, `.xlsm`): sheet names, tables, numbers as Excel shows them, merged cells, links, comments, text
         boxes and titles of charts. Hidden sheets, rows and columns are left out unless asked for. Tried on 373 files from
         Apache POI's tests: 350 are read, and the 23 others are damaged, protected or made to do harm
+  - [x] Excel formulas without a saved result, as scripts write them: the common ones are worked out here, all in a file or none
+        ([docs/usage.md](docs/usage.md#excel)). In 1,112 real workbooks that
+        Excel saved, 835,318 results were compared with Excel's own: 42 differ, in the last of 15 digits only, and 14 texts have
+        a decimal point where a European Excel wrote a comma. A sheet of 400,000 rows takes 1 second, not 60. Left out, so for LibreOffice: dates from functions, SUMIFS, COUNTIFS and other functions, names, and formulas for several cells at once
   - [x] Word (`.docx`, `.docm`): headings, lists with their numbers, tables, links, equations as LaTeX, text boxes, notes,
         comments, and headers and footers once. Tried on 131 files from Apache POI's tests: 116 are read, and the 15 others
         are damaged or protected
