@@ -625,7 +625,7 @@ class LiteParseConfig:
     ocr_data: str = "best"
     #: Folder that keeps what OCR read, for the next parse of the same pages.
     ocr_cache: Optional[str] = None
-    #: What reads Word, Excel and PowerPoint files: "auto", "direct" or "libreoffice".
+    #: What reads Office and CSV files: "auto", "direct" or "libreoffice".
     office_reader: str = "auto"
     #: Read hidden sheets, rows and columns of Excel files too.
     include_hidden_cells: bool = False

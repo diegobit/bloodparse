@@ -14,12 +14,12 @@ stays 0. A limit below 1,000 gives no warning, as whoever sets it wants just the
 
 ## Office files
 Word, Excel and PowerPoint files (`.docx`, `.docm`, `.doc`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`, `.ppt`) are read straight from the file, without LibreOffice and in milliseconds.
-So are RTF files (`.rtf`), OpenDocument texts and spreadsheets (`.odt`, `.ott`, `.ods`, `.ots`) and CSV and TSV files.
+So are RTF files (`.rtf`), OpenDocument texts, spreadsheets and presentations (`.odt`, `.ott`, `.ods`, `.ots`, `.odp`, `.otp`) and CSV and TSV files.
 
 An Office file doesn't say where its words stand. So in JSON each page has the text that `--format text` gives and an empty list
 `text_items`, and a sheet has its name in `page_label`. A Word document is one page, and each sheet or slide is
-one. `total_pages` counts them without the hidden ones. `width` and `height` are those of the slides, or of the first page of a Word
-document. They are 0 for a sheet, and where the file doesn't say them.
+one. `total_pages` counts them without the hidden ones. `width` and `height` are those of the slides of a `.pptx` file, or of the
+first page of a `.docx` file, and 0 for all others.
 
 The JSON has `"has_places": false` then, which it doesn't have otherwise (`result.has_places` in Python, `result.hasPlaces` in Node),
 and the command line says so on stderr, once for a batch, unless `--quiet` is given. In the packages, code that looks into `text_items` / `textItems` of such a page gets a warning:
@@ -85,6 +85,8 @@ and so are hidden shapes; `--include-hidden` reads both.
 Files of PowerPoint 97 to 2003 (`.ppt`) are read the same way. Those of PowerPoint 95 and before, and those with a password, still go to LibreOffice.
 Charts and equations in them are pictures.
 
+OpenDocument presentations (`.odp`, `.otp`) are read the same way too, with the numbers of their charts. Those with a password go to LibreOffice.
+
 ### CSV and TSV
 The whole file is one page with one table, whose first line is the header. Lines with one value above it become paragraphs, and after
 empty lines, lines of another shape start a new table. Every value stays as the file has it: `00123` keeps its zeros and `=1+1` isn't worked out.
@@ -94,7 +96,7 @@ Values may be separated by commas, semicolons, tabs or `|`: the one that fits th
 `sep=;` says. In a `.tsv` file they are tabs. Text is UTF-8, UTF-16 if the file starts with its mark, or else Windows-1252, and then a note says so.
 
 ### All others
-LibreOffice makes a PDF of OpenDocument presentations and drawings and of Office files of 1995 and before first, as in LiteParse. Install it with
+LibreOffice makes a PDF of OpenDocument drawings and of Office files of 1995 and before first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
 one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
 other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.

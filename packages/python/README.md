@@ -38,7 +38,7 @@ with BloodParse(pool_size=4, parse_timeout=30) as parser:
 
 **Office and CSV files** are read in milliseconds and without LibreOffice. Each page has its text, but no `text_items`, as
 such a file doesn't say where its words stand. If you need the places, `office_reader="libreoffice"` has LibreOffice make a PDF first, which takes
-seconds. Otherwise `result.has_places` is false, and a warning comes when code looks into `text_items`. Other Office files always need LibreOffice.
+seconds. Otherwise `result.has_places` is false, and a warning comes when code looks into `text_items`. Office files of 1995 and before always need LibreOffice.
 
 All options are in `help(BloodParse)`. The first parse with OCR downloads Tesseract's data for the language. The command `bloodparse` comes with the package too.
 
