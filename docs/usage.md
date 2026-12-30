@@ -14,7 +14,7 @@ stays 0. A limit below 1,000 gives no warning, as whoever sets it wants just the
 
 ## Office files
 Word, Excel and PowerPoint files (`.docx`, `.docm`, `.doc`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`) are read straight from the file, without LibreOffice and in milliseconds.
-So are RTF files (`.rtf`), OpenDocument spreadsheets (`.ods`, `.ots`) and CSV and TSV files.
+So are RTF files (`.rtf`), OpenDocument texts and spreadsheets (`.odt`, `.ott`, `.ods`, `.ots`) and CSV and TSV files.
 
 An Office file doesn't say where its words stand. So in JSON each page has the text that `--format text` gives and an empty list
 `text_items`, and a sheet has its name in `page_label`. A Word document is one page, and each sheet or slide is
@@ -44,6 +44,9 @@ Fields such as the name of the file or the date show what was saved in it. Equat
 
 RTF files (`.rtf`) are read the same way. Those with Chinese, Japanese or Korean text in an old encoding, as programs before Unicode
 wrote it, still go to LibreOffice.
+
+OpenDocument texts (`.odt`, `.ott`) are read the same way too. Those with a password go to
+LibreOffice.
 
 Changes that are tracked are read as accepted. Hidden text is left out; `--include-hidden` reads it.
 
@@ -88,7 +91,7 @@ Values may be separated by commas, semicolons, tabs or `|`: the one that fits th
 `sep=;` says. In a `.tsv` file they are tabs. Text is UTF-8, UTF-16 if the file starts with its mark, or else Windows-1252, and then a note says so.
 
 ### All others
-LibreOffice makes a PDF of OpenDocument texts, presentations and drawings, of older PowerPoint files and of Office files of 1995 and before first, as in LiteParse. Install it with
+LibreOffice makes a PDF of OpenDocument presentations and drawings, of older PowerPoint files and of Office files of 1995 and before first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
 one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
 other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.

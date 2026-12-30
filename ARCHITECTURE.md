@@ -165,7 +165,7 @@ Their JSON has the text of each page without text items. `parse_session.blood` k
    styles say about it and counts its lists. `word_line.blood` holds the paragraph that is read and writes it as Markdown,
    `office_blocks.blood` puts paragraphs, lists and tables one after the other, and `office_math.blood` turns equations into LaTeX.
    `rtf_document.blood` writes an RTF file as the parts of a Word document, in memory, and has the same reader read them.
-   `old_word.blood` does the same with a `.doc` file, with the writer of `rtf_document.blood`.
+   `old_word.blood` does the same with a `.doc` file, with the writer of `rtf_document.blood`, and `open_text.blood` with an OpenDocument text (`.odt`).
    `code_pages.blood` has the letters of old encodings for them.
 5. `delimited_text.blood` reads CSV and TSV files. It goes through the file twice, for the shape of the tables and to write them, so the
    values take no memory.
