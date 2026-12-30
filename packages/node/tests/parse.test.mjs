@@ -312,6 +312,12 @@ test("Office files read directly", async (t) => {
   await assert.rejects(new LiteParse({ ...options, extractBlocks: true }).parse(file), /needs LibreOffice, so office_reader can't be direct/);
 });
 
+test("the language data for OCR", () => {
+  assert.equal(new LiteParse().getConfig().ocrData, "best");
+  assert.equal(new LiteParse({ ocrData: "fast" }).getConfig().ocrData, "fast");
+  assert.throws(() => new LiteParse({ ocrData: "small" }), /^Error: invalid ocrData: small \(expected 'best' or 'fast'\)$/);
+});
+
 test("the reader of PDFs", async () => {
   assert.equal(new LiteParse().getConfig().pdfReader, "auto");
   assert.throws(() => new LiteParse({ pdfReader: "mupdf" }), /^Error: invalid pdfReader: mupdf \(expected 'pdfium', 'auto', or 'blood'\)$/);

@@ -102,6 +102,13 @@ for others. If several programs need it at the same time, one downloads it and t
 isn't the expected one is refused. Without a direct connection, for example behind a proxy, save the file there yourself.
 `--ocr-language fra` reads French, and `--ocr-language fra+eng` both.
 
+### With smaller language data
+`--ocr-data fast` takes the files of [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) in place of those, also by the
+same people. They are smaller, 4 MB for English, and need less memory. Scans take about half the processor time, and digital
+PDFs, of which OCR reads only some pages, about a third less. A single page gains less in seconds, as it is then read on one processor core. On ordinary pages they were as
+good in our tests, which were in English only. On old scans the order of the text was worse, and in tiny print fewer words were right. They are kept in the
+folder `fast` of the one that the other files are in, also where `--tessdata-path` names that. They are downloaded and checked in the same way.
+
 ### With ocria-nano
 
 LiteParse's other engine, ocria-nano, finds and reads lines with small neural networks. It needs LlamaIndex's models,
