@@ -45,6 +45,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   program that saved the file also marked an empty text for them
 - BMP pictures whose header lists the bits of the colours and of the transparency apart (compression type 6) are read. They were
   refused
+- Forms whose labels take several lines beside a value of one are tables in Markdown more often, with each value beside its whole
+  label. Before, a telephone number with spaces, or a white line between labels and values that only shows in shaded rows, could leave
+  all labels before all values, or a value in the middle of its label
 
 ### Speed
 - The package for the browser reads PDFs with bloodparse's own reader by default, with the same output: in Node the 11 PDFs of the
