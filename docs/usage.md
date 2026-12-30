@@ -13,15 +13,25 @@ many: on stderr, also with `--quiet`, in the list `warnings` of the JSON output,
 stays 0. A limit below 1,000 gives no warning, as whoever sets it wants just the first pages.
 
 ## Office files
-Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`) are read straight from the file for
-Markdown and text, without LibreOffice and in milliseconds.
+Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`) are read straight from the file, without
+LibreOffice and in milliseconds.
 
-JSON has a place for each word, so there LibreOffice makes a PDF first, as for [all others](#all-others). So it does with an option
-about pages, such as `--target-pages` or `--extract-images`, and for a file with a password or one that is damaged.
-`--office-reader libreoffice` always goes that way, as LiteParse does, and `--office-reader direct` never does.
+An Office file doesn't say where its words stand. So in JSON each page has the text that `--format text` gives and an empty list
+`text_items`, and a sheet has its name in `page_label`. A Word document is one page, and each sheet or slide is
+one. `total_pages` counts them without the hidden ones. `width` and `height` are those of the slides, or of the first page of a Word
+document. They are 0 for a sheet, and where the file doesn't say them.
+
+The JSON has `"has_places": false` then, which it doesn't have otherwise (`result.has_places` in Python, `result.hasPlaces` in Node),
+and the command line says so on stderr, once for a batch, unless `--quiet` is given. In the packages, code that looks into `text_items` / `textItems` of such a page gets a warning:
+`warnings.warn` in Python, and in Node once `process.emitWarning` with the code `BLOODPARSE_NO_PLACES`. Who only takes the text gets none, nor does
+who chooses `--office-reader direct`.
+
+**If you need the place of each word**, `--office-reader libreoffice` (`office_reader="libreoffice"` in Python, `officeReader:
+"libreoffice"` in Node) has LibreOffice make a PDF first, which takes seconds, as for [all others](#all-others) and as LiteParse does.
+That also happens by itself with an option about pages, such as `--target-pages`, `--extract-images`, and for a file
+with a password or one that is damaged; the JSON has places then. `is-complex` and `screenshot` need pages, so they always use LibreOffice.
+With `--office-reader direct` LibreOffice is never used to parse: options about pages and files that can't be read directly are errors.
 A file whose text would take more than 256 MB is not read.
-The Python and Node packages give JSON unless you ask for another format, so there an Office file needs LibreOffice by default:
-`output_format="markdown"` in Python, or `outputFormat: "markdown"` in Node, reads it directly.
 
 ### Word
 The whole document is one page, as the file doesn't say where its pages end. Headings come from the styles, lists have the
