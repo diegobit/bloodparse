@@ -5,6 +5,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Added
+- `BloodParse` is the main name of the class in the Python, Node and browser packages. `LiteParse` keeps working: it is the same
+  class
+
 ### Fixed
 - `brew install` no longer asks for a current Xcode on a Mac
 - `install.sh` puts the old installation back when an update is interrupted between moving it away and moving the new one in
