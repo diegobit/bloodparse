@@ -14,7 +14,7 @@ stays 0. A limit below 1,000 gives no warning, as whoever sets it wants just the
 
 ## Office files
 Word, Excel and PowerPoint files (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`) are read straight from the file, without LibreOffice and in milliseconds.
-So are CSV and TSV files.
+So are OpenDocument spreadsheets (`.ods`, `.ots`) and CSV and TSV files.
 
 An Office file doesn't say where its words stand. So in JSON each page has the text that `--format text` gives and an empty list
 `text_items`, and a sheet has its name in `page_label`. A Word document is one page, and each sheet or slide is
@@ -60,6 +60,9 @@ If LibreOffice isn't installed, the formulas themselves are shown then, with a m
 Files of Excel 97 to 2003 (`.xls`) are read the same way. Those of Excel 95 and before, and those with a password, still go to LibreOffice.
 Formulas show the results that were saved in the file, where LibreOffice worked them out anew, so `TODAY()` is the day it was saved. One
 without a result shows `=?` if LibreOffice isn't there to work it out. The descriptions of pictures aren't read.
+
+OpenDocument spreadsheets (`.ods`, `.ots`), as LibreOffice and Google Sheets save them, are read the same way too. Everything looks as
+the file says that it was shown, dates included.
 
 ### PowerPoint
 Each slide is a page. Its title is a heading; a slide without one is called "Slide 7" in Markdown. Then come its texts, from the

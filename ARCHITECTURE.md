@@ -140,7 +140,7 @@ Otherwise PDFium isn't even loaded.
 After a change here, run `compare_readers.py` and `fuzz_reader.py` ([docs/checks.md](docs/checks.md#our-own-pdf-reader-against-pdfium)).
 
 ## Office files without a PDF
-A Word, Excel, PowerPoint or CSV file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
+A Word, Excel, OpenDocument, PowerPoint or CSV file takes none of these steps. `office_direct.blood` decides that, and has LibreOffice make a
 PDF if the file can't be read. These files have no pages and no places in points, so everything that needs those goes the long way.
 Their JSON has the text of each page without text items. `parse_session.blood` keeps such a parse and hands out its pages in batches.
 
@@ -159,7 +159,8 @@ Their JSON has the text of each page without text items. `parse_session.blood` k
    none of this.
 3. `sheet_layout.blood` drops what doesn't show and finds the tables: cells between empty rows, and the tables that
    Excel itself knows. `sheet_text.blood` writes them. `drawing_text.blood` reads text boxes, pictures and charts.
-   `old_workbook.blood` reads the records of an `.xls` file into the same cells, from a stream that `compound_file.blood` finds.
+   `old_workbook.blood` reads the records of an `.xls` file into the same cells, from a stream that `compound_file.blood` finds,
+   and `open_sheets.blood` those of an OpenDocument spreadsheet, which has the text that each cell shows.
 4. A Word document is written while its text is walked through once, by `word_document.blood`. `word_styles.blood` knows what
    styles say about it and counts its lists. `word_line.blood` holds the paragraph that is read and writes it as Markdown,
    `office_blocks.blood` puts paragraphs, lists and tables one after the other, and `office_math.blood` turns equations into LaTeX.
