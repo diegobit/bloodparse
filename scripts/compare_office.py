@@ -155,7 +155,7 @@ def stopped(how, sent, ignored=False, mode="slow"):
         more = {"PATH": f"{d / 'bin'}:{env['PATH']}", "TMPDIR": str(d / "tmp"), "STAND_IN": "quick" if ignored else mode, "STAND_IN_PDF": str(PDF), "STAND_IN_LOG": str(d / "log")}
         stdin = open(d / "a.docx", "rb") if how != "stdin" else subprocess.PIPE
         # a shell has programs in the background ignore SIGINT
-        p = subprocess.Popen([str(ROOT / "bp"), "parse", "a.docx" if how != "stdin" else "-", "--no-ocr", "-q", "--password", "open sesame"], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        p = subprocess.Popen([str(ROOT / "bp"), "parse", "a.docx" if how != "stdin" else "-", "--no-ocr", "-q", "--password", "open sesame", "--office-reader", "libreoffice"], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=env | more, cwd=d, start_new_session=True, preexec_fn=None if sent == signal.SIGKILL else lambda: signal.signal(sent, signal.SIG_IGN if ignored else signal.SIG_DFL))
         if how == "stdin":
             p.stdin.write(b"{\\rtf1 made up}")
@@ -231,9 +231,9 @@ def other_words(want, got):
 
 
 def through_libreoffice(case):
-    """The case for bp. It reads CSV and TSV files itself unless it is asked to do as LiteParse does."""
+    """The case for bp. It reads RTF files, CSV and TSV files itself unless it is asked to do as LiteParse does."""
     mode, name, args = case
-    return (mode, name, args + " --office-reader libreoffice") if name.endswith((".csv", ".tsv")) else case
+    return (mode, name, args + " --office-reader libreoffice") if name.endswith((".rtf", ".csv", ".tsv")) else case
 
 
 def main():
