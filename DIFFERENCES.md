@@ -48,7 +48,7 @@ before. [docs/usage.md](docs/usage.md#damaged-files) has more.
 A document with more pages, sheets or slides than `--max-pages`, 1,000 by default, gives such a warning too, where LiteParse leaves out
 the rest and says nothing. The pages that are read are the same, and a limit below 1,000 gives no warning.
 
-The output for Word, Excel and PowerPoint files (`.docx`, `.docm`, `.doc`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`) and for RTF (`.rtf`), OpenDocument texts and spreadsheets (`.odt`, `.ott`, `.ods`, `.ots`) and CSV and TSV files comes from bloodparse's
+The output for Word, Excel and PowerPoint files (`.docx`, `.docm`, `.doc`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`, `.ppt`) and for RTF (`.rtf`), OpenDocument texts and spreadsheets (`.odt`, `.ott`, `.ods`, `.ots`) and CSV and TSV files comes from bloodparse's
 own reader, not from a PDF that LibreOffice made. A document is one page, with each header and footer once, and its notes and comments at the end.
 Each sheet is a page with its name as the label, and each slide is one with its notes and comments. Hidden slides are left out. No table is cut at the edge of the paper, and no OCR or PDF is involved.
 A CSV or TSV file is one page with one table: LiteParse gives the text of a printed page, where columns can run together, long numbers lose digits, and `00123` is `123`.

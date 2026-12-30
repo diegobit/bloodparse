@@ -13,7 +13,7 @@ many: on stderr, also with `--quiet`, in the list `warnings` of the JSON output,
 stays 0. A limit below 1,000 gives no warning, as whoever sets it wants just the first pages.
 
 ## Office files
-Word, Excel and PowerPoint files (`.docx`, `.docm`, `.doc`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`) are read straight from the file, without LibreOffice and in milliseconds.
+Word, Excel and PowerPoint files (`.docx`, `.docm`, `.doc`, `.xlsx`, `.xlsm`, `.xls`, `.pptx`, `.pptm`, `.ppt`) are read straight from the file, without LibreOffice and in milliseconds.
 So are RTF files (`.rtf`), OpenDocument texts and spreadsheets (`.odt`, `.ott`, `.ods`, `.ots`) and CSV and TSV files.
 
 An Office file doesn't say where its words stand. So in JSON each page has the text that `--format text` gives and an empty list
@@ -82,6 +82,9 @@ their own, then comments with who wrote them.
 The number and date of each slide are left out, and a footer comes only once. Hidden slides are left out with a note that says so,
 and so are hidden shapes; `--include-hidden` reads both.
 
+Files of PowerPoint 97 to 2003 (`.ppt`) are read the same way. Those of PowerPoint 95 and before, and those with a password, still go to LibreOffice.
+Charts and equations in them are pictures.
+
 ### CSV and TSV
 The whole file is one page with one table, whose first line is the header. Lines with one value above it become paragraphs, and after
 empty lines, lines of another shape start a new table. Every value stays as the file has it: `00123` keeps its zeros and `=1+1` isn't worked out.
@@ -91,7 +94,7 @@ Values may be separated by commas, semicolons, tabs or `|`: the one that fits th
 `sep=;` says. In a `.tsv` file they are tabs. Text is UTF-8, UTF-16 if the file starts with its mark, or else Windows-1252, and then a note says so.
 
 ### All others
-LibreOffice makes a PDF of OpenDocument presentations and drawings, of older PowerPoint files and of Office files of 1995 and before first, as in LiteParse. Install it with
+LibreOffice makes a PDF of OpenDocument presentations and drawings and of Office files of 1995 and before first, as in LiteParse. Install it with
 `apt-get install libreoffice` or `brew install --cask libreoffice`. Each file takes a few seconds, and
 one that takes over two minutes is given up, or over four if it needs a password. Files on stdin work too, but CSV and
 other plain text need a file name. `--password` opens most Word and Excel files that need one, but no old `.ppt` files.
