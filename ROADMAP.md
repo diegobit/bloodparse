@@ -464,6 +464,9 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
         16 MB in place of 3.1 s and 189 MB, and 500 slides 0.010 s and 10 MB in place of 4.2 s and 512 MB
   - [x] CSV and TSV: values as they are in the file, whatever separates them. 3,000 made-up files give the same values as
         Python's `csv` module
+  - [x] Word 97 to 2003 (`.doc`): the same as for Word. Tried on 193 files from Apache POI's and Tika's tests: 165 are read, and the others are
+    of Word 95 and before, have a password or are damaged. For 125 the Markdown is the same as from the `.docx` that LibreOffice made
+    of them
   - [x] Excel 97 to 2003 (`.xls`): the same as for `.xlsx`, but for descriptions of pictures. Tried on 403 files from Apache POI's
         tests: 382 are read, and the 21 others are damaged, protected or older
   - [x] OpenDocument spreadsheets (`.ods`). Tried on 399 of those files, which LibreOffice saved as `.ods`
