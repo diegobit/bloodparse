@@ -254,10 +254,10 @@ Done when `.txt` and `.json` match `fixtures/expected`, or each difference is ex
       processor time instead of 9.2 s. Real papers gain where they have such charts: one with large network diagrams took
       0.8 s instead of 1.3 s, the Llama 2 paper about 15% less, most others the same
 - [x] Table models and ocria-nano with less work around the models, with the output unchanged. Of a page's picture only what the
-      model gets is kept, where 2 MB a page waited for it; the pictures are made with fewer steps, the picture layers of a model
+      model gets is kept once 16 pages are drawn, where 2 MB a page waited for it; the pictures are made with fewer steps, the picture layers of a model
       in LiteParse's format go row by row, and a script's model is opened for its first line. With LlamaIndex's models one scanned page took 1.2 s
-      of processor time in place of 1.7 and 244 MB in place of 310, six took 7.6 in place of 10.0 and 635 MB in place of 695, and Apple's
-      10-K without OCR took as long as before with 350 MB in place of 470
+      of processor time in place of 1.7 and 244 MB in place of 310, six took 7.6 in place of 10.0 and 635 MB in place of 695. With
+      made-up models, Apple's 10-K took 212 MB in place of 345 with OCR on, and 197 in place of 332 without
 - [x] A smaller module for the browser: HarfBuzz, which PDFium uses only to leave letters out of fonts it saves, isn't linked in, as nothing asks
       for that. 13.5 MB went to 11.9, and with Brotli 4.31 to 3.91
 - [x] Four slow spots on pages with thousands of lines and boxes, found by timing 4,218 real PDFs, with the output unchanged: white borders are
@@ -369,7 +369,7 @@ What a user would notice first comes first. Fixes of LiteParse's bugs are in [DI
       through its hidden command `serve`. About 7,400 calls gave what LiteParse's packages give, field by field
       (`scripts/compare_packages.py`), but for five made-up PDFs whose results differ on purpose. Left out: `models`;
       [packages/README.md](packages/README.md) has the smaller differences. For Linux from glibc 2.28 on, with an archive,
-      an install script and a Homebrew formula ([docs/releasing.md](docs/releasing.md)). Released as 0.1.0 to 0.1.2
+      an install script and a Homebrew formula ([docs/releasing.md](docs/releasing.md)). Released as 0.1.0, 0.1.1 and 0.2.0
 - [x] A test on real documents: the 510 contracts of CUAD (9,348 pages, almost all digital). Text, JSON, Markdown, with and
       without OCR, and the extras equalled LiteParse's on every one. Two faults that both had are fixed here since, see
       [DIFFERENCES.md](DIFFERENCES.md): typed contracts shown as code, and clause numbers stuck to their titles. 98 old
