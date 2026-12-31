@@ -350,6 +350,40 @@ test "labels of two lines stay with their values, that of the last row too" {
     assert ends.len() == 1 && ends[0][3] == "Role of the contact person: | Secretary"
 }
 
+/// The last rows of the form above with `label` in place of the last label, and `below` a line under it.
+priv fn last_row_with(label: str, below: str) -> str {
+    let form = wrapped_label_form("0551234567", 36.0)
+    form[6] = pieces_line(208.0, [(label.clone(), 72.0), ("Secretary", 220.0)])
+    form[7] = pieces_line(220.0, [(below.clone(), 72.0)])
+    let found = found_aligned(form)
+    assert found.len() == 1 && found[0].len() == 4
+    found[0][3].clone()
+}
+
+test "a note right below a form is no part of the last label" {
+    // the other labels go on in lower case
+    assert last_row_with("Role", "Fill in every field") == "Role | Secretary"
+    assert last_row_with("Role of the person", "Total: 4 people") == "Role of the person | Secretary"
+    assert last_row_with("Role of the person", "(see below)") == "Role of the person | Secretary"
+    // and only where the next word had no room
+    assert last_row_with("Role", "see below") == "Role | Secretary"
+    assert last_row_with("Role of the", "contact person") == "Role of the contact person | Secretary"
+}
+
+test "labels may go on with a capital, or before the line is full, if others do" {
+    let form = wrapped_label_form("0551234567", 36.0)
+    form[1] = pieces_line(112.0, [("Contact Person", 72.0)])
+    form[7] = pieces_line(220.0, [("Contact Person", 72.0)])
+    let capital = found_aligned(form)
+    assert capital.len() == 1 && capital[0][3] == "Role of the Contact Person | Secretary"
+    form[0] = pieces_line(100.0, [("Name", 72.0), ("MARIO", 220.0)])
+    form[1] = pieces_line(112.0, [("of the person", 72.0)])
+    form[6] = pieces_line(208.0, [("Role", 72.0), ("Secretary", 220.0)])
+    form[7] = pieces_line(220.0, [("of the person", 72.0)])
+    let early = found_aligned(form)
+    assert early.len() == 1 && early[0][3] == "Role of the person | Secretary"
+}
+
 priv fn is_phone(text: str) -> bool {
     let page = number_pages([pieces_line(100.0, [(text.clone(), 72.0)])], 612.0)[0].clone()
     is_spaced_phone(page, Vec.from_fn(page.words.len()) { i => i })

@@ -142,8 +142,10 @@ A second round, for Markdown and `--extract-blocks`:
   at the top of a form, such as "State: Texas Filing Company:", are lines of text, but not where two parties sign beside each
   other. LiteParse's rules leave all of these as they found them.
 - **Labels of several lines** beside values of one stay with them, in the last row too if two rows above show how far apart the
-  lines of a label are. A telephone number written with spaces, such as "055 1234567", is one value and no longer keeps the
-  form around it from being a table. LiteParse gives all labels first and all values after them, or a value in the middle of its label.
+  lines of a label are. A note right below the last row stays out of its label if it starts with a capital where the other
+  labels go on in lower case, or if its first word had room in the line above. A telephone number written with spaces, such as
+  "055 1234567", is one value and no longer keeps the form around it from being a table. LiteParse gives all labels first and
+  all values after them, or a value in the middle of its label.
 - **Tables of text are read again as a whole** (`whole_tables.blood`), if fewer than four in ten of their cells are numbers. Every way
   to part the region into rows and columns has a cost, such as for a cell without text, a line of a cell that had room in the line
   before, or a drawn line within a row. The cheapest one replaces the tables found there if it is clearly better than they are by

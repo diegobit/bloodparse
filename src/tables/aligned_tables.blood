@@ -699,7 +699,8 @@ priv fn is_spaced_phone(page: NumberPage, own: [u64]) -> bool {
 priv fn LineCells.has_label_only(t: LineCells, r: u64) -> bool { t.has(r, 0) && t.filled(r) == 1 }
 
 /// How many of the lines from `end` on are the rest of the label in the row above them, whose value takes fewer lines. The labels
-/// further up have to show it: at least two of them go on for as many lines, as far apart. `lines` are those of `cells` and all below.
+/// further up have to show it: at least two of them go on for as many lines, as far apart. A note right below the table is no part of
+/// it, see `goes_on_as_above`. `lines` are those of `cells` and all below.
 priv fn last_label_lines(page: NumberPage, lines: [WordLine], cells: LineCells, first: u64, end: u64) -> u64 {
     if end >= cells.rows() || !cells.has(end - 1, 0) { return 0 }
     let step = lines[end].top - lines[end - 1].top
@@ -722,7 +723,29 @@ priv fn last_label_lines(page: NumberPage, lines: [WordLine], cells: LineCells, 
         if i < end && lines[i].top - lines[i - 1].top < 1.18 * step { return 0 }
         i += 1
     }
-    if alike < 2 { 0 } else { last - end }
+    if alike < 2 || !goes_on_as_above(page, cells, first, end) { 0 } else { last - end }
+}
+
+/// Whether the text in line `end` goes on with the label above it as the second lines of the labels further up do. It doesn't if it
+/// starts otherwise than in lower case and all of those do, or if its first word had room in the line above and none of theirs had.
+priv fn goes_on_as_above(page: NumberPage, cells: LineCells, first: u64, end: u64) -> bool {
+    let edge = 0f32
+    for r in first..end { if cells.has(r, 0) { edge = edge.max(page.words[cells.cell(r, 0)[cells.cell(r, 0).len() - 1]].right) } }
+    let (is_low, is_full) = (true, true)
+    for r in first + 1..end {
+        if !cells.has_label_only(r) || !cells.has(r - 1, 0) || cells.has_label_only(r - 1) { continue }
+        if !starts_lowercase(page.words[cells.cell(r, 0)[0]].text) { is_low = false }
+        if had_room_above(page, cells, r, edge) { is_full = false }
+    }
+    !(is_low && !starts_lowercase(page.words[cells.cell(end, 0)[0]].text)) && !(is_full && had_room_above(page, cells, end, edge))
+}
+
+/// Whether the first word of the label in line `r` would have ended before `edge` at the end of the line above.
+priv fn had_room_above(page: NumberPage, cells: LineCells, r: u64, edge: f32) -> bool {
+    let above = cells.cell(r - 1, 0)
+    let before: view PageWord = page.words[above[above.len() - 1]]
+    let next: view PageWord = page.words[cells.cell(r, 0)[0]]
+    before.right + before.space + (next.right - next.x) <= edge
 }
 
 /// Whether line `i` is about `step` below the one above it.
