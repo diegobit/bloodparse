@@ -28,6 +28,7 @@ Most checks compare `./bp` with what LiteParse 2.26.0 gave, saved in `fixtures`,
 | `compare_office.py` | How files other than PDFs are read. `office_stand_in.sh` plays LibreOffice | `office` |
 | `compare_pictures.py` | The PDFs made of picture files (`dump --picture-pdf`) | `pictures` |
 | `check_draw_guard.py` | That a page PDFium crashes on, or never ends, costs only its own OCR: from a file, stdin, in a batch and through `serve`; and that a crash while a batch reads files ahead loses none. Linux only | nothing |
+| `check_limits.py` | That a document over the limits on time and memory is stopped, with what it says: in `parse`, `screenshot`, a batch, also one that reads files at once, and `serve`, and that time in which the program is suspended doesn't count | nothing |
 | `compare_jobs.py` | `batch-parse --jobs 3` with `--jobs 1`, also when a job or the program is killed | nothing |
 | `compare_wasm.mjs` | The WebAssembly package, with `node`. `--with DIR PDF...` compares with a build of LiteParse's | `wasm` |
 | `compare_packages.py` | The Node and Python packages, field by field. Always needs `--with LITEPARSE`: see [packages/README.md](../packages/README.md). Run it after a change to `packages`, `library_json.blood`, `serve.blood` or `parse_session.blood` | nothing |
@@ -70,7 +71,7 @@ reader and PDFium took for each part.
 ## Of other things
 | Script | What it does |
 |:---|:---|
-| `accuracy.py --work DIR` | Scores words, reading order and tables on real pages with known answers, for `./bp` and any other program (`--tool`). `--worst ROW` lists the pages that lose most. [accuracy.md](accuracy.md) has the results, and `accuracy_test.py` tests the scoring |
+| `accuracy.py --work DIR` | Scores words, reading order and tables on real pages with known answers, for `./bp` and any other program (`--tool`). `--worst ROW` lists the pages that lose most, and `--warnings` counts the badly read pages that `./bp` warns of. [accuracy.md](accuracy.md) has the results, and `accuracy_test.py` tests the scoring |
 | `benchmark.py` | Measures speed, processor time, memory, size, build times and accuracy against LiteParse and the other readers written in Blood, and where the output differs from LiteParse's. Takes about 110 minutes, and some 20 more the first time, on an otherwise idle machine. `--only` runs one part |
 | `benchmark_results.py` | Makes `benchmarks/results.json`, which the README's chart and others read, and the tables in [BENCHMARKS.md](../BENCHMARKS.md) from what `benchmark.py` measured |
 | `readme_images.py` | Draws the README's pictures and badges, and writes the part of `README.md` with numbers, from `benchmarks/results.json`. Run it after that file changes, and with `--demo` after a change to the version or to the output for `docs/images/blood_count.pdf` |

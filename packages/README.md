@@ -33,6 +33,10 @@ To test while you change them, run `scripts/build_packages.sh engine` once for e
 what an answer holds. A call starts one, which takes about 10 ms, and ends it. A pool keeps some running, and kills one
 whose parse takes too long.
 
+The program stops a document at its [limits on time and memory](../docs/usage.md#limits-on-time-and-memory), as on the command line, and
+the parse then fails with its message. The program itself goes on, in a pool too. `BLOODPARSE_TIMEOUT` and `BLOODPARSE_MAX_MEMORY` set
+others. In a pool with `parse_timeout` / `parseTimeoutMs`, that takes the place of the limit on time.
+
 The text items of a page come beside the rest of the answer, and both packages make objects of them only when somebody
 asks for `text_items` or `textItems`: with the box of every word they are over four fifths of an answer in Markdown. A
 caller sees no difference (`_TextItems` in `types.py`, `addTextItems` in `convert.ts`).

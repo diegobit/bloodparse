@@ -47,7 +47,8 @@ two files have the same name, and this page names them without their folder.
    words the merge would drop for it (`staying_text`). `ocr_merge.blood` puts the results among the page's own text.
    `hidden_text.blood` keeps the hidden text of a scan if it is as good and none of it is covered, and `ocr_lines.blood`
    joins words to lines. `clear_hidden_text.blood` is the quick way for hidden text that is clearly good: OCR reads only five
-   lines. `unread_scripts.blood` keeps text in scripts that OCR can't read. None of the six is from LiteParse.
+   lines. `unread_scripts.blood` keeps text in scripts that OCR can't read. `doubtful_pages.blood` warns of pages that OCR read
+   badly or not at all. None of the six is from LiteParse.
 4. **Layout.** `projection.blood` cuts the page into regions in reading order (`xy_cut.blood`, `column_cut.blood`), gathers
    lines (`lines.blood`) and draws them on a grid of characters (`grid.blood`). Several pages at once, in tasks, as nothing
    from here on needs PDFium, but for the pictures of the table model. What the pages say together (sizes of headings,
@@ -61,6 +62,13 @@ two files have the same name, and this page names them without their folder.
 PDFium opens many damaged files and says nothing about what is missing. So `pdf_scan.blood` reads the whole file once more, in a task
 beside PDFium: whether each object ends, each stream unpacks and the table of contents names the right places. It holds a
 few parts of the file at a time, never all of it, and a sound file costs nothing more than that.
+
+Where fewer than 100 pages are asked for, `sound_pages.blood` first tries to do without that, as it takes most of the time for one page of a
+large file. By the file's own table of contents it goes through all that those pages use: their fonts, contents, pictures, links and, where they
+are read, tags. The file is sound for them if each object is where the table says and ends as it should, each stream unpacks to what it was, the
+pages are as many as the list of pages says, and nothing follows the end of the file. If anything is odd, the whole file is read as above. An
+object that the table lacks is odd too, as a rebuilt file may have it. Damage to anything else isn't noticed then, and it can't change the pages
+that are asked for.
 
 If something is wrong, or PDFium can't open the file, `damage.blood` takes over:
 
@@ -132,6 +140,11 @@ that from 32 parts of 32 KB, before anything large is held: in a part with text 
 and the number of its pages checked. One worker reads a light file, and it forgets fonts and all else that it keeps after every 128 pages. After a change to these numbers, measure
 the peak memory with both readers, on papers with pictures, maps and scans too.
 
+Where fewer than 100 pages are asked for, our reader first holds only the objects of such a file, with no streams but those that have objects in
+them (`hold_objects`), and then reads the streams that the pages use into it (`has_sound_pages`), up to 1 MB. The time and memory for a few pages
+then depend on those pages, not on the file. If their streams are larger, as with very detailed drawings, PDFium reads the pages of such a
+file. In a file of any size, streams larger than that are looked into beside the reading (`LargeStreams`), as unpacking them first would take time.
+
 With `auto`, PDFium then opens the file and reads the pages that are left. With `blood` that is an error, which names the first such
 page and the reason. `own_reader_lacks` says which options need PDFium for every page, such as those for annotations, form fields and
 screenshots: `auto` leaves such a parse to PDFium, and `blood` refuses it. Pages that need OCR are always drawn by PDFium, and only those.
@@ -200,8 +213,9 @@ None of this needs PDFium, files or other services: it goes from bytes to text.
 | Annotations, forms, images, metadata | `page_extras.blood`, `annotations.blood`, `form_fields.blood`, `images.blood`, `vector_graphics.blood`, `structure_tree.blood`, `document_metadata.blood` |
 | Office files read directly | `word_*.blood`, `slide*.blood`, `chart_data.blood`, `office_math.blood`, `workbook.blood`, `sheet_*.blood`, `number_format.blood`, `formula_*.blood`, `held_cells.blood`, with `office_*.blood` and `zip_package.blood` |
 | Pictures of pages | `page_render.blood`, `screenshots.blood`, `solid_rects.blood`, `despeckle.blood`, `png.blood` |
-| Damaged files | `damage.blood`, `pdf_scan.blood`, `pdf_rescue.blood`, `lost_fonts.blood` |
+| Damaged files | `damage.blood`, `pdf_scan.blood`, `pdf_rescue.blood`, `lost_fonts.blood`, and `sound_pages.blood` where a few pages are asked for |
 | Pages that PDFium can't draw for OCR | `page_drawing.blood`, `program/draw_guard.blood` |
+| Limits on time and memory | `program/limits.blood` and `program/limits.c`, which looks at both from a thread of its own. It starts the program again in the same place (`program/draw_guard.c`) to go on after a document that was stopped |
 | Memory that goes back to the system during OCR, and PDFium's at once | `program/large_blocks.c`, called in `program/draw_guard.blood` |
 | Why a page needs OCR | `page_complexity.blood`, `garbled_text.blood`, `layout_complexity.blood` |
 | OCR engines | `ocr_tesseract.blood` with `tesseract.blood`, `ocr_server.blood` with `ocr_response.blood` and `request_pace.blood`, ours: how many pages a server gets at once (`native/heap.c` has large blocks of memory given back meanwhile), `ocr_nano.blood` with `nano_*.blood` |
