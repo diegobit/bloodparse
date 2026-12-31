@@ -6,6 +6,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## Unreleased
 
 ### Added
+- A warning for each page of a scan that the built-in OCR was unsure of, so that many words may be wrong, and for one that shows
+  writing of which OCR could read hardly anything
 - A document that takes longer than 5 minutes or more than 4 GB of memory is stopped, with an error that says so, and a batch goes on with
   the next file. Each page that OCR reads adds 60 seconds. `--timeout` and `--max-memory`, or `BLOODPARSE_TIMEOUT` and
   `BLOODPARSE_MAX_MEMORY`, set other limits, and 0 takes one away. The Python and Node packages have them too
@@ -15,7 +17,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Speed
 - A few pages of a large PDF (`--target-pages`, or `--max-pages` under 100) come much sooner and take less memory: one page of a 32 MB yearbook
-  takes 0.07 s, before 0.80 s, and a fifth of the memory. The file is no longer read from start to end for them
+  takes 0.07 s, before 0.80 s, and a fifth of the memory. The file is no longer read from start to end for them. How much
+  it helps depends on the file: with some, memory falls by up to 63% and the time stays about the same
 
 ## 0.2.0 - 2026-12-30
 

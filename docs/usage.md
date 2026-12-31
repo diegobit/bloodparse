@@ -138,6 +138,20 @@ PDFs, of which OCR reads only some pages, about a third less. A single page gain
 good in our tests, which were in English only. On old scans the order of the text was worse, and in tiny print fewer words were right. They are kept in the
 folder `fast` of the one that the other files are in, also where `--tessdata-path` names that. They are downloaded and checked in the same way.
 
+### Pages that OCR read badly
+A warning names the pages of a scan whose text you shouldn't trust, on stderr, in the list `warnings` of the JSON output and in the
+packages' results, as for [damaged files](#damaged-files):
+
+- "OCR was unsure of much of the text, so many words may be wrong": Tesseract read most of the page, and its confidence is under 0.85 on
+  average. Only the built-in Tesseract gives this, as nobody has tested what the numbers of other engines mean.
+- "OCR could read hardly anything, though the page seems to have writing on it": often a page written by hand. An empty sheet,
+  ruled paper, a title that was read and a photo don't count, but a map, a drawing or a QR code can get it too.
+  An OCR server doesn't give this, as the page's picture is let go of while it reads.
+
+A page without a warning can still be wrong. A scan so blurred, grainy or pale that no writing stands out can come out empty and
+without one. Nothing is said of tables and of the order of the text, or of pages whose text comes from
+the file, and `--no-ocr` turns this off. [docs/accuracy.md](accuracy.md#warnings-of-pages-that-were-read-badly) has how many bad pages it finds.
+
 ### With ocria-nano
 
 LiteParse's other engine, ocria-nano, finds and reads lines with small neural networks. It needs LlamaIndex's models,
