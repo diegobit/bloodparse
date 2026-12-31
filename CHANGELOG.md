@@ -5,6 +5,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Added
+- A document that takes longer than 5 minutes or more than 4 GB of memory is stopped, with an error that says so, and a batch goes on with
+  the next file. Each page that OCR reads adds 60 seconds. `--timeout` and `--max-memory`, or `BLOODPARSE_TIMEOUT` and
+  `BLOODPARSE_MAX_MEMORY`, set other limits, and 0 takes one away. The Python and Node packages have them too
+
 ### Changed
 - With `--target-pages`, or `--max-pages` under 100, damage to parts of the PDF that these pages don't use is no longer reported
 
