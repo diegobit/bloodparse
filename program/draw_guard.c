@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -33,6 +34,9 @@
 
 extern char **environ;
 
+/* In limits.c. */
+void bloodparse_watch_now(void);
+
 static const int crashes[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT};
 #define CRASHES (sizeof crashes / sizeof *crashes)
 
@@ -48,14 +52,14 @@ static struct { const void *at; size_t length; } parts[MOST_PARTS];
 static int part_count, resumed = -1;
 static uint64_t resumed_length;
 static volatile sig_atomic_t is_drawing;
-static int is_restarting;
+static int is_restarting, is_starting_over, is_ahead;
 static uint64_t page, drawn_from, begun;
 static pthread_t drawer;
 static struct sigaction before[CRASHES], before_ahead[CRASHES];
 /* Where a batch is, in place of `parts`: the one of the two texts that counts, -1 without a batch and -2 if it can't be told. */
 static char places[2][4200];
 static size_t place_lengths[2];
-static int placed = -1, is_alone;
+static int placed = -1, is_alone, is_past; /* `is_past` if `parts` says where to go on after all */
 static size_t variable_count;
 static sigset_t first_mask;
 
@@ -115,7 +119,7 @@ static size_t put_page(char *to, uint64_t number, char why, uint64_t own, uint64
 /* Puts what was read from stdin where the new program finds it. It is only in memory, as it can hold a password. */
 static int keep_rest(void) {
     size_t length = 0;
-    int now = __atomic_load_n(&placed, __ATOMIC_ACQUIRE);
+    int now = is_past ? -1 : __atomic_load_n(&placed, __ATOMIC_ACQUIRE);
     if (now == -2) return 0;
     if (now >= 0) {
         parts[0].at = places[now];
@@ -151,17 +155,34 @@ static int keep_rest(void) {
     return 1;
 }
 
-/* Starts the program again with `list` as it is. Returns only if it can't be done. */
-static void run_again(void) {
+/* Where the program goes by its path (macOS), another one may be there by now. */
+static int is_same_program(void) {
     struct stat now;
-    /* where the program goes by its path (macOS), another one may be there by now */
-    if (stat(program, &now) != 0 || now.st_dev != own_file.st_dev || now.st_ino != own_file.st_ino || now.st_mtime != own_file.st_mtime) return;
-    if (!keep_rest()) return;
+    return stat(program, &now) == 0 && now.st_dev == own_file.st_dev && now.st_ino == own_file.st_ino && now.st_mtime == own_file.st_mtime;
+}
+
+/* Only one thread may start the program again. */
+static int may_restart(void) {
+    if (__atomic_exchange_n(&is_restarting, 1, __ATOMIC_ACQ_REL) == 0) return 1;
+    /* another one is about to, with another document */
+    while (__atomic_load_n(&is_starting_over, __ATOMIC_ACQUIRE)) pause();
+    return 0;
+}
+
+/* Returns only if it can't be done. */
+static void replace_program(void) {
     struct itimerval none = {{0, 0}, {0, 0}};
     setitimer(ITIMER_REAL, &none, NULL);
     /* what is blocked and what is ignored stays so in the new program, but handlers don't */
-    sigprocmask(SIG_SETMASK, &first_mask, NULL);
+    pthread_sigmask(SIG_SETMASK, &first_mask, NULL);
     execve(program, arguments, variables);
+}
+
+/* Starts the program again with `list` as it is. Returns only if it can't be done. */
+static void run_again(void) {
+    if (!is_same_program()) return;
+    if (!keep_rest()) return;
+    replace_program();
 }
 
 /* Returns only if it can't be done. `drawn` is how many seconds of work went into the page. */
@@ -200,7 +221,7 @@ static void on_crash_ahead(int number) {
 
 static void on_crash(int number) {
     int saved = errno;
-    if (is_drawing && pthread_equal(pthread_self(), drawer) && !__atomic_exchange_n(&is_restarting, 1, __ATOMIC_ACQ_REL)) {
+    if (is_drawing && pthread_equal(pthread_self(), drawer) && may_restart()) {
         start_again('c', seconds_of(CLOCK_THREAD_CPUTIME_ID) - drawn_from);
     }
     /* as if this weren't here: what was there before gets the signal when the instruction runs again, or now */
@@ -219,7 +240,7 @@ static void on_alarm(int number) {
         uint64_t drawn = seconds_of(CLOCK_THREAD_CPUTIME_ID) - drawn_from;
         if (drawn >= limit) {
             /* unless another thread crashed and does it */
-            if (!__atomic_exchange_n(&is_restarting, 1, __ATOMIC_ACQ_REL)) {
+            if (may_restart()) {
                 start_again('t', drawn);
                 __atomic_store_n(&is_restarting, 0, __ATOMIC_RELEASE);
             }
@@ -258,11 +279,55 @@ void bloodparse_ahead_begins(void) {
     action.sa_flags = SA_ONSTACK;
     action.sa_handler = on_crash_ahead;
     for (size_t i = 0; i < CRASHES; i++) sigaction(crashes[i], &action, &before_ahead[i]);
+    __atomic_store_n(&is_ahead, 1, __ATOMIC_RELEASE);
 }
 
 void bloodparse_ahead_ends(void) {
+    __atomic_store_n(&is_ahead, 0, __ATOMIC_RELEASE);
     for (size_t i = 0; i < CRASHES; i++) sigaction(crashes[i], &before_ahead[i], NULL);
 }
+
+/* For limits.c, before it says that a document is given up. From then on no page is given up any more. */
+int bloodparse_may_start_over(void) {
+    if (__atomic_exchange_n(&is_restarting, 1, __ATOMIC_ACQ_REL) != 0) return 0;
+    __atomic_store_n(&is_starting_over, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* Nothing that a document had open is of use to the next program. */
+static void keep_no_files(void) {
+    long most = sysconf(_SC_OPEN_MAX);
+    for (int fd = STDERR_FILENO + 1; fd < (most > 0 && most < 4096 ? most : 4096); fd++) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+/* For limits.c, while a batch reads files ahead: starts the program again at the first file that isn't written yet, and reads one after
+   another from there on. Returns if no files are read ahead, or if it can't be done. */
+void bloodparse_start_alone(void) {
+    if (!__atomic_load_n(&is_ahead, __ATOMIC_ACQUIRE)) return;
+    keep_no_files();
+    list[listed] = 0;
+    variables[variable_count] = ALONE;
+    run_again();
+}
+
+/* Starts the program again for what comes after a document, with `input` in place of what `bloodparse_guard_input` was
+   given, while the document is still at work in other threads. Returns only if it can't be done. */
+void bloodparse_start_over(const void *input, size_t length) {
+    if (!variables || !is_same_program()) return;
+    keep_no_files();
+    list[sizeof LIST - 1] = 0;
+    is_past = 1;
+    parts[0].at = input;
+    parts[0].length = length;
+    part_count = 1;
+    if (keep_rest()) replace_program();
+}
+
+/* What reading the document took before the program started again because of its pages. */
+uint64_t bloodparse_seconds_lost(void) { return all_seconds; }
 
 /* 0, or why the page isn't to be drawn: 1 as it crashed the program, 2 as it took too long, 3 as others before it did. */
 int bloodparse_undrawn(uint64_t number) {
@@ -300,7 +365,7 @@ int bloodparse_guard_drawing(void) {
     /* the same program also if another one has taken its place */
     strcpy(program, "/proc/self/exe");
     if (access(program, X_OK) != 0) return 1;
-    if (undrawn_count > 0 && arguments[0]) {
+    if ((undrawn_count > 0 || getenv("BLOODPARSE_RESUME")) && arguments[0]) {
         /* which is its name then */
         const char *slash = strrchr(arguments[0], '/');
         prctl(PR_SET_NAME, slash ? slash + 1 : arguments[0], 0, 0, 0);
@@ -325,6 +390,8 @@ int bloodparse_guard_drawing(void) {
     unsigned long long length;
     if (from && sscanf(from, "%d/%20llu", &resumed, &length) == 2) resumed_length = length; else resumed = -1;
     if (resumed >= 0) fcntl(resumed, F_SETFD, FD_CLOEXEC);
+    /* the children of the program before are this one's, such as a LibreOffice that was stopped. It has none of its own yet */
+    if (from) while (waitpid(-1, NULL, WNOHANG) > 0);
     unsetenv("BLOODPARSE_UNDRAWN");
     unsetenv("BLOODPARSE_RESUME");
     unsetenv("BLOODPARSE_ONE_BY_ONE");
@@ -366,10 +433,11 @@ int bloodparse_take_resumed(void *to, size_t length) {
 
 /* Watches this thread from here to `bloodparse_drawing_ends`. */
 void bloodparse_drawing_begins(uint64_t number) {
-    static _Thread_local char stack[65536];
+    static char stack[65536]; /* only one thread draws */
     struct sigaction action;
     stack_t own;
     if (!variables) return;
+    bloodparse_watch_now();
     page = number;
     drawer = pthread_self();
     drawn_from = seconds_of(CLOCK_THREAD_CPUTIME_ID);

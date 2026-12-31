@@ -37,6 +37,9 @@ const result = await parser.parse("document.pdf"); // ParseTimeoutError after 30
 parser.close();
 ```
 
+A document that takes over 5 minutes or 4 GB of memory is stopped, and `parse` throws an error that says so. `BLOODPARSE_TIMEOUT` and `BLOODPARSE_MAX_MEMORY` in
+the environment set other limits, in seconds and MB, and 0 takes one away.
+
 **Office and CSV files** are read in milliseconds and without LibreOffice. Each page has its text, but no `textItems`, as
 such a file doesn't say where its words stand. If you need the places, `officeReader: "libreoffice"` has LibreOffice make a PDF first, which takes
 seconds. Otherwise `result.hasPlaces` is false, and a warning comes once when code looks into `textItems`. Office files of 1995 and before always need LibreOffice.
