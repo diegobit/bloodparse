@@ -239,7 +239,7 @@ Some things still need PDFium: the pictures for OCR, screenshots and table model
 annotations, image files and most other extras. With `auto`, PDFium does all that. `blood` refuses it, but for the pictures for OCR, which
 PDFium draws there too. Our reader holds the file in memory, a large one without its pictures, and PDFium doesn't. So `auto` leaves files to PDFium that have more than 8 MB
 besides their pictures, but for those of up to 32 MB with many small pages and few pictures, such as manuals and standards, as PDFium takes more memory for them than the file does. That
-counts for the pages that are asked for: one page of a manual is PDFium's. Bytes that are in memory anyway, as when they come from stdin, go to our reader up to 256 MB. `blood` takes up to 1 GB. Most smaller files take less memory than with PDFium, but a few pages
+counts where 100 pages or more are asked for. For fewer, our reader holds only what those pages use, whatever the size of the file, and leaves pages with very large drawings to PDFium. Bytes that are in memory anyway, as when they come from stdin, go to our reader up to 256 MB. `blood` takes up to 1 GB. Most smaller files take less memory than with PDFium, but a few pages
 with very many characters or lines take more, up to 18 MB in our tests. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
 looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with vertical text.
 
@@ -268,8 +268,8 @@ A warning on stderr says which pages may lack text or have wrong letters. `--qui
 ```
 
 One without a page is about the whole file. In Python, Node and the browser the result has them as `warnings`, which is
-empty for a sound file. With `--target-pages`, or `--max-pages` under 100, only the text of those pages is checked, unless the
-file's structure is damaged. A warning means that something in the file is damaged, not that text is surely lost: the damage may be
+empty for a sound file. With `--target-pages`, or `--max-pages` under 100, only what those pages use is checked. If that is damaged, or
+the end or the table of contents of the file, the whole file is. A warning means that something in the file is damaged, not that text is surely lost: the damage may be
 in a part that doesn't show. Some damage isn't noticed: within the text of an encrypted file, and wrong letters or fewer than 64
 zeros within text that isn't compressed, and zeros within a table of contents that is an uncompressed stream, which is rare. An encrypted file that lost the key at its end can't be read. If nothing at all can be read, the
 command fails as before, with "invalid PDF format".
