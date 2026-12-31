@@ -11,6 +11,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A document that takes longer than 5 minutes or more than 4 GB of memory is stopped, with an error that says so, and a batch goes on with
   the next file. Each page that OCR reads adds 60 seconds. `--timeout` and `--max-memory`, or `BLOODPARSE_TIMEOUT` and
   `BLOODPARSE_MAX_MEMORY`, set other limits, and 0 takes one away. The Python and Node packages have them too
+- bloodparse can be built on Linux on arm64, such as NVIDIA's Jetson and DGX Spark, and gives the same text, Markdown and JSON as
+  on x86-64. Only the last digit of a slanted text's angle, which `--extract-text-metadata` shows, depends on the C library, as it
+  does on x86-64. There is no download for it: [CONTRIBUTING.md](CONTRIBUTING.md#set-up) says how to build it
 
 ### Changed
 - With `--target-pages`, or `--max-pages` under 100, damage to parts of the PDF that these pages don't use is no longer reported
@@ -23,9 +26,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## 0.2.0 - 2026-12-30
 
 ### Added
-- bloodparse can be built on Linux on arm64, such as NVIDIA's Jetson and DGX Spark, and gives the same text, Markdown and JSON as
-  on x86-64. Only the last digit of a slanted text's angle, which `--extract-text-metadata` shows, depends on the C library, as it
-  does on x86-64. There is no download for it: [CONTRIBUTING.md](CONTRIBUTING.md#set-up) says how to build it
 - Excel files whose formulas have no saved results, as scripts write them: common formulas, such as SUM, IF and VLOOKUP, are worked
   out without LibreOffice. A file with any other formula still goes to LibreOffice
 - `--ocr-data fast`, and `ocr_data` and `ocrData` in the Python and Node packages: the built-in OCR reads with Tesseract's smaller language
