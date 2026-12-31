@@ -110,8 +110,8 @@ An SVG file can name pictures in other files on this computer. LiteParse shows t
 nobody can send an SVG file to see pictures they mustn't. `--svg-linked-pictures` shows them, for SVG files you trust.
 Pictures inside the SVG file itself are always shown.
 
-Some made-up SVG files fill the memory, never finish or end the program, and a `batch-parse` with it, as in LiteParse.
-Read those of strangers only one at a time, with a limit on memory and time that you set around `bp`.
+Some made-up SVG files would fill the memory or never finish. They are stopped at the
+[limits on time and memory](#limits-on-time-and-memory). A few still crash the program, and end a `batch-parse` of one job with it.
 
 ## OCR
 OCR is on unless `--no-ocr` is given, as in LiteParse, and only pages that need it are read. The engine is Tesseract
@@ -137,6 +137,20 @@ same people. They are smaller, 4 MB for English, and need less memory. Scans tak
 PDFs, of which OCR reads only some pages, about a third less. A single page gains less in seconds, as it is then read on one processor core. On ordinary pages they were as
 good in our tests, which were in English only. On old scans the order of the text was worse, and in tiny print fewer words were right. They are kept in the
 folder `fast` of the one that the other files are in, also where `--tessdata-path` names that. They are downloaded and checked in the same way.
+
+### Pages that OCR read badly
+A warning names the pages of a scan whose text you shouldn't trust, on stderr, in the list `warnings` of the JSON output and in the
+packages' results, as for [damaged files](#damaged-files):
+
+- "OCR was unsure of much of the text, so many words may be wrong": Tesseract read most of the page, and its confidence is under 0.85 on
+  average. Only the built-in Tesseract gives this, as nobody has tested what the numbers of other engines mean.
+- "OCR could read hardly anything, though the page seems to have writing on it": often a page written by hand. An empty sheet,
+  ruled paper, a title that was read and a photo don't count, but a map, a drawing or a QR code can get it too.
+  An OCR server doesn't give this, as the page's picture is let go of while it reads.
+
+A page without a warning can still be wrong. A scan so blurred, grainy or pale that no writing stands out can come out empty and
+without one. Nothing is said of tables and of the order of the text, or of pages whose text comes from
+the file, and `--no-ocr` turns this off. [docs/accuracy.md](accuracy.md#warnings-of-pages-that-were-read-badly) has how many bad pages it finds.
 
 ### With ocria-nano
 
@@ -208,9 +222,32 @@ job, as in LiteParse, PDFium draws text whose font isn't in the PDF a little dif
 it differently.
 
 It helps when cores are free, and each job needs the memory of a whole program: 20 to 90 MB, and more for scans and big files.
-A file that crashes the program, which ends a batch of one job, then fails alone. Office files also need room for temporary
+A file that crashes the program, which ends a batch of one job, then fails alone, and each job has the whole
+[memory limit](#limits-on-time-and-memory). Office files also need room for temporary
 files, once for each job. `--num-workers` is shared out among the jobs, at least one each. Scans with many pages gain little,
 as OCR already uses all cores within a file.
+
+## Limits on time and memory
+A document that takes longer than 300 seconds, or needs more than 4,096 MB of memory, is stopped with an error that says which limit it
+was, and the exit code is 1. Of a computer or container with less than 5,461 MB, three quarters are the limit. LiteParse has no
+such limits.
+
+`--timeout SECONDS` and `--max-memory MB` set others for `parse`, `batch-parse`, `screenshot` and `is-complex`, and 0 takes one away.
+`BLOODPARSE_TIMEOUT` and `BLOODPARSE_MAX_MEMORY` in the environment do the same, also for the Python and Node packages. An option goes
+before the environment.
+
+- Each file of a batch has the whole time to itself. After one that is stopped, the batch goes on with the next, and counts it as
+  failed. With `--jobs`, each job may take the whole memory. A large folder has small files read at once in one process, which share it:
+  over the limit, the batch goes on with one file after another, so that only one that needs too much by itself is stopped.
+- Each page that OCR reads, or that a table model looks at, adds 60 seconds to the 300, once it is its turn. So long scans are read to
+  their end. Those of `screenshot` add none, and it writes its pictures at the end, so give it more time for thousands of pages. A time that you set yourself stays as it is.
+- Time in which the program is suspended or the computer sleeps doesn't count.
+- The memory is that of `bp` itself, with what was swapped out, but not that of LibreOffice, which has [a time limit](#all-others) of
+  its own too.
+- With `--image-output-dir`, some images of a document that is stopped can be there already, the last one cut off.
+- The limits are looked at 20 times a second, so a file can go over them a little.
+
+The library for other Blood projects and the package for the browser don't have them.
 
 ## More options
 
@@ -239,7 +276,7 @@ Some things still need PDFium: the pictures for OCR, screenshots and table model
 annotations, image files and most other extras. With `auto`, PDFium does all that. `blood` refuses it, but for the pictures for OCR, which
 PDFium draws there too. Our reader holds the file in memory, a large one without its pictures, and PDFium doesn't. So `auto` leaves files to PDFium that have more than 8 MB
 besides their pictures, but for those of up to 32 MB with many small pages and few pictures, such as manuals and standards, as PDFium takes more memory for them than the file does. That
-counts for the pages that are asked for: one page of a manual is PDFium's. Bytes that are in memory anyway, as when they come from stdin, go to our reader up to 256 MB. `blood` takes up to 1 GB. Most smaller files take less memory than with PDFium, but a few pages
+counts where 100 pages or more are asked for. For fewer, our reader holds only what those pages use, whatever the size of the file, and leaves pages with very large drawings to PDFium. Bytes that are in memory anyway, as when they come from stdin, go to our reader up to 256 MB. `blood` takes up to 1 GB. Most smaller files take less memory than with PDFium, but a few pages
 with very many characters or lines take more, up to 18 MB in our tests. The packages also ask PDFium for the number of pages and the bookmarks before they read in batches, and it
 looks for what a damaged file has lost, with each setting. An installed table model and `LITEPARSE_FONT_DB_DIR` need PDFium for every page. Among the pages that go to PDFium are those with filled-in form fields and with vertical text.
 
@@ -268,8 +305,8 @@ A warning on stderr says which pages may lack text or have wrong letters. `--qui
 ```
 
 One without a page is about the whole file. In Python, Node and the browser the result has them as `warnings`, which is
-empty for a sound file. With `--target-pages`, or `--max-pages` under 100, only the text of those pages is checked, unless the
-file's structure is damaged. A warning means that something in the file is damaged, not that text is surely lost: the damage may be
+empty for a sound file. With `--target-pages`, or `--max-pages` under 100, only what those pages use is checked. If that is damaged, or
+the end or the table of contents of the file, the whole file is. A warning means that something in the file is damaged, not that text is surely lost: the damage may be
 in a part that doesn't show. Some damage isn't noticed: within the text of an encrypted file, and wrong letters or fewer than 64
 zeros within text that isn't compressed, and zeros within a table of contents that is an uncompressed stream, which is rare. An encrypted file that lost the key at its end can't be read. If nothing at all can be read, the
 command fails as before, with "invalid PDF format".

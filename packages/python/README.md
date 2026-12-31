@@ -36,6 +36,9 @@ with BloodParse(pool_size=4, parse_timeout=30) as parser:
     result = parser.parse("document.pdf")   # ParseTimeoutError after 30 seconds
 ```
 
+A document that takes over 5 minutes or 4 GB of memory is stopped, with a `ParseError` that says so. `BLOODPARSE_TIMEOUT` and `BLOODPARSE_MAX_MEMORY` in
+the environment set other limits, in seconds and MB, and 0 takes one away.
+
 **Office and CSV files** are read in milliseconds and without LibreOffice. Each page has its text, but no `text_items`, as
 such a file doesn't say where its words stand. If you need the places, `office_reader="libreoffice"` has LibreOffice make a PDF first, which takes
 seconds. Otherwise `result.has_places` is false, and a warning comes when code looks into `text_items`. Office files of 1995 and before always need LibreOffice.

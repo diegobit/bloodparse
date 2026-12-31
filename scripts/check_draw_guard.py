@@ -279,4 +279,5 @@ def main():
         print("ok   a file with many such pages")
 
 
-main()
+if __name__ == "__main__":
+    main()
