@@ -2,14 +2,14 @@
 """Checks `bp mcp`, the server for AI agents (program/mcp_server.blood), as a client does: over stdin and stdout, in each version of
 the protocol. Also which files it gives out, and what it does when a document crashes or never ends, or when a call is cancelled.
 Works on Linux and macOS, and needs no package of Python."""
-import base64, json, os, pathlib, signal, struct, subprocess, sys, tempfile, time, zipfile, zlib
+import base64, json, os, pathlib, re, signal, struct, subprocess, sys, tempfile, time, zipfile, zlib
 
 from check_draw_guard import BP, made_pdf
 
 NEW, OLD = "2026-07-28", ("2025-11-25", "2025-06-18")
 META = {"io.modelcontextprotocol/protocolVersion": NEW, "io.modelcontextprotocol/clientInfo": {"name": "check", "version": "1"},
         "io.modelcontextprotocol/clientCapabilities": {}}
-TOOLS = ["list_documents", "read_document", "search_document", "page_image"]
+TOOLS = ["list_documents", "search_folder", "read_document", "search_document", "page_image"]
 OUTSIDE = "is not in a folder that this server may read"
 
 
@@ -85,6 +85,13 @@ class Server:
 def is_running(pid):
     state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return state != "" and state[0] not in "ZX"  # it has ended, and is being removed
+
+
+def photo_pdf(pages, text_pages=0):
+    """Every page is the photo of a receipt, after some pages of text with the same line at the top."""
+    data = (pathlib.Path(BP).parent / "fixtures" / "pdf" / "receipt_scan.pdf").read_bytes()
+    photo = data[data.index(b"stream\n") + 7:data.index(b"endstream")].hex()
+    return pictures_pdf(pages, "/Width 600/Height 600/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter[/ASCIIHexDecode/DCTDecode]", photo, 288, 288, text_pages)
 
 
 def photo_pdf(pages, text_pages=0):
@@ -359,6 +366,160 @@ def check_mac_disk(folder):
         subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(disk)], check=True)
 
 
+def check_quotes(folder):
+    """What a search shows has to stand in the document just so, as an agent passes it on: a lost sign makes another formula, path or
+    option of it. Words from all over real documents are looked for, and read again where the search says that they are."""
+    docs = folder / "quotes"
+    docs.mkdir()
+    fixtures = pathlib.Path(BP).parent / "fixtures"
+    for file in sorted(f for f in fixtures.rglob("*") if f.suffix in (".pdf", ".docx", ".xlsx", ".pptx", ".csv")):
+        (docs / f"{len(list(docs.iterdir()))}-{file.name}").symlink_to(file)
+    # signs that Markdown or a search could lose
+    (docs / "signs.csv").write_text("what,sign\npath,C:\\Users\\new_folder\\*.pdf\nproduct,5 * 3 is 15\npower,2**10\ncode,`a_b` != c\noption,--ocr-language\n")
+    server = Server("--no-ocr", fixtures, docs)
+    wrong, tried = [], 0
+    for file in sorted(docs.iterdir()):
+        found = server.ask("tools/call", {"name": "read_document", "arguments": {"path": str(file.resolve())}})["result"]
+        if found.get("isError"):
+            continue
+        text = found["content"][0]["text"]
+        if text.startswith("No text was found."):
+            continue
+        lines = [line for line in text.split("\n") if len(line.split()) > 2 and not line.startswith("<!-- page ")]
+        # those with odd signs, and some others
+        chosen = [line for line in lines if re.search(r"[\\\\*`_$]", line)][:6] + lines[::max(1, len(lines) // 6)]
+        for line in chosen:
+            words = line.split()
+            query = " ".join(words[len(words) // 3:][:6])
+            # rules and empty cells have no words
+            if not re.search(r"\w", query):
+                continue
+            tried += 1
+            said = server.text("search_document", path=str(file.resolve()), query=query)
+            places = re.findall(r"^- (?:page (\d+), )?start (\d+): …?(.*?)…?$", said, re.M)
+            plain = " ".join(re.sub(r"<!-- page \d+ -->", "", text).split())
+            if not places:
+                wrong.append((file.name, query, "not found"))
+            for page, start, shown in places:
+                if " ".join(shown.split()) not in plain and len(found["content"]) == 1:
+                    wrong.append((file.name, query, shown))
+    server.end()
+    assert tried > 100, tried
+    assert not wrong, f"{len(wrong)} of {tried}: {wrong[:12]}"
+
+
+def check_folder_search(folder):
+    """A search over a folder finds what the documents one by one have, and says what it didn't look at."""
+    docs = folder / "many"
+    (docs / "in" / "side").mkdir(parents=True)
+    (docs / ".hidden").mkdir()
+    (docs / "a.pdf").write_bytes(made_pdf(["text"] * 5))
+    (docs / "in" / "b.csv").write_text("fruit,count\nPear says 2*,3\n")
+    workbook(docs / "in" / "side" / "c.xlsx", 3, hidden=1)
+    (docs / "scan.pdf").write_bytes(photo_pdf(3))
+    (docs / "mixed.pdf").write_bytes(photo_pdf(2, text_pages=1))
+    (docs / "photo.png").write_bytes(noise_png(20, 20))
+    (docs / "broken.pdf").write_bytes(b"%PDF-1.7\nnothing")
+    for secret in (docs / ".hidden" / "a.pdf", docs / ".a.pdf", folder / "a.pdf"):
+        secret.write_bytes(made_pdf(["text"]))
+    (docs / "way_out.pdf").symlink_to(folder / "a.pdf")
+    server = Server(docs)
+    said = server.text("search_folder", query="SAYS")
+    assert said.startswith("Found in 2 of the 7 documents:\n\na.pdf: 5 places, 95 times in all\n- page 1: Page 1 says line 1") and said.count("\n- page ") == 3, said
+    assert "\n\nin/b.csv: 1 place\n- start " in said and "| Pear says 2* | 3 |" in said, said
+    assert "not searched. To search them, use search_document on each of: mixed.pdf (2 pages); photo.png; scan.pdf (3 pages)." in said, said
+    assert "couldn't be read: broken.pdf (" in said and "in/side/c.xlsx: 1 hidden sheet was left out, and this server can't show them." in said, said
+    # names and places lead on to the other tools
+    start = int(said.split("in/b.csv: 1 place\n- start ")[1].split(":")[0])
+    assert "Pear says" in server.text("read_document", path="in/b.csv", start=start).split("\n")[0]
+    said = server.text("search_folder", query="sheet 3", folder="in")
+    assert said.startswith("Found in 1 of the 2 documents:\n\nin/side/c.xlsx: 1 place\n- page 2, start "), said
+    assert "Sheet 3 total" in server.text("read_document", path="in/side/c.xlsx", pages="2")
+    start = int(said.split("start ")[1].split(":")[0])
+    assert "Sheet 3 total" in server.text("read_document", path="in/side/c.xlsx", start=start).split("\n")[0]
+    assert server.text("search_folder", query="unicorn", folder="in/side").startswith("Nothing found in the only document.")
+    assert server.text("search_folder", query="total", folder="in/side").startswith("Found in the only document:\n\nin/side/c.xlsx: ")
+    assert server.text("search_folder", query="says", start=6).startswith("Nothing found in document 7 of 7.")
+    assert "no words" in server.refusal("search_folder", query="**") and "2000 bytes" in server.refusal("search_folder", query="a " * 1000)
+    assert "too large: there are 7" in server.refusal("search_folder", query="says", start=7)
+    for outside in ("..", "/", ".hidden", str(folder)):
+        assert OUTSIDE in server.refusal("search_folder", query="says", folder=outside)
+    # what is damaged is said, with the right page: the first two are lost here, and then the second
+    three = made_pdf(["text"] * 3)
+    (folder / "odd").mkdir()
+    (folder / "odd" / "last.pdf").write_bytes(three.replace(b"/Type/Page/", b"/Type/Pagf/", 2))
+    cut = three.index(b"/Type/Page/", three.index(b"/Type/Page/") + 1)
+    (folder / "odd" / "middle.pdf").write_bytes(three[:cut] + b"/Type/Pagf/" + three[cut + 11:])
+    # a scan that is stored in strips
+    (folder / "odd" / "strips.pdf").write_bytes(photo_pdf(1).replace(b"q 288 0 0 288 0 0 cm /I Do Q", b" ".join(b"q 270 0 0 30 9 %d cm /I Do Q" % (9 + 34 * i) for i in range(8))))
+    for i in range(90):
+        (folder / "odd" / f"photo{i}.png").write_bytes(noise_png(20, 20))
+    odd = Server(folder / "odd")
+    said = odd.text("search_folder", query="Page 3 says line 1 ")
+    assert "last.pdf: 1 place, 11 times in all\n- page 3: " in said and "middle.pdf: 1 place, 11 times in all\n- page 3: " in said, said
+    assert "last.pdf: page 1: " in said and "middle.pdf: page 2: " in said, said
+    named, start = [], 0
+    while start is not None:
+        said = odd.text("search_folder", query="unicorn", start=start)
+        named += re.findall(r"photo\d+\.png|strips\.pdf \(1 page\)", said.split("search_document on each of: ")[1].split("\n")[0])
+        more = re.search(r'"start": (\d+)\.', said)
+        start = int(more[1]) if more else None
+    assert len(named) == len(set(named)) == 91 and "strips.pdf (1 page)" in named, named
+    odd.end()
+    blind = Server("--no-ocr", folder / "odd")
+    assert "started without OCR" in blind.text("search_folder", query="unicorn")
+    for name in ("strips.pdf", "photo1.png"):
+        for tool, more in (("search_document", {"query": "jeans"}), ("read_document", {})):
+            assert "Not read: 1 page that is a scan or picture" in blind.text(tool, path=name, **more), (name, tool)
+    assert "Not read" not in blind.text("read_document", path="middle.pdf")
+    blind.end()
+    # what was read before is kept meanwhile, as OCR takes long
+    server.text("read_document", path="scan.pdf")
+    server.text("search_folder", query="says")
+    begin = time.time()
+    assert "PDK" in server.text("read_document", path="scan.pdf", pages="2") and time.time() - begin < 0.2
+    server.end()
+
+    # more than fits in an answer: the parts have every document once
+    lots = folder / "lots"
+    lots.mkdir()
+    for i in range(400):
+        (lots / f"{i:03}.csv").write_text("name\n" + f"needle {i} {'x' * 300}\n" * 4)
+    server = Server(lots)
+    names, start, answers = [], 0, 0
+    while start is not None:
+        said = server.text("search_folder", query="needle", start=start)
+        assert len(said) < 22000, len(said)
+        names += re.findall(r"^(\d+)\.csv: 4 places$", said, re.M)
+        more = re.search(r'"start": (\d+)\.', said)
+        start, answers = int(more[1]) if more else None, answers + 1
+    assert names == [f"{i:03}" for i in range(400)] and answers > 3, (len(names), answers)
+    server.end()
+
+    # a crash costs one document, and a cancelled search ends
+    long = folder / "slow"
+    long.mkdir()
+    for i in range(30):
+        (long / f"{i:02}.pdf").write_bytes(made_pdf(["text"] * 1000))
+    server = Server(long)
+    server.start_call("search_folder", query="page 700 says line 1 ")
+    time.sleep(1)
+    os.kill(server.copies()[0], signal.SIGKILL)
+    said = server.answer()["result"]["content"][0]["text"]
+    assert said.startswith("Found in 29 of the 30 documents:") and "ended early" in said and "only the first 999 of 1000 pages were searched" in said, said
+    endless = server.start_call("search_folder", query="says")
+    after = server.start_call("read_document", path="00.pdf", pages="3")
+    time.sleep(1)
+    server.tell("notifications/cancelled", {"requestId": endless, "reason": "check"})
+    begin = time.time()
+    assert server.answer()["id"] == after and time.time() - begin < 2
+    server.end()
+    # two folders: the names are whole paths
+    server = Server(docs / "in", lots)
+    assert f"{docs.resolve()}/in/b.csv: 1 place" in server.text("search_folder", query="pear")
+    server.end()
+
+
 def check_scans(docs):
     server = Server(docs)
     said = server.text("read_document", path="scans.pdf")
@@ -469,6 +630,8 @@ def main():
         docs = make_files(folder)
         for name, check in (("each version of the protocol", lambda: check_versions(docs)), ("which files are given out", lambda: check_files(folder, docs)),
                             ("reading, searching and pictures", lambda: check_reading(docs)), ("scans", lambda: check_scans(docs)),
+                            ("searching a folder", lambda: check_folder_search(folder)),
+                            ("quotes from real documents", lambda: check_quotes(folder)),
                             ("limits, crashes and cancelled calls", lambda: check_trouble(docs)), ("nonsense", lambda: check_nonsense(docs))):
             begin = time.time()
             check()
