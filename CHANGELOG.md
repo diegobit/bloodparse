@@ -21,6 +21,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With `--target-pages`, or `--max-pages` under 100, damage to parts of the PDF that these pages don't use is no longer reported
 
 ### Fixed
+- When the program crashes while it reads a large folder and goes on, it no longer says twice that a file is done. No file was lost or wrong
 - Forms whose labels take several lines beside a value of one are tables in Markdown more often, with each value beside its whole
   label. Before, a telephone number with spaces, or a white line between labels and values that only shows in shaded rows, could leave
   all labels before all values, or a value in the middle of its label
