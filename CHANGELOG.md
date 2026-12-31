@@ -16,6 +16,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   does on x86-64. There is no download for it: [CONTRIBUTING.md](CONTRIBUTING.md#set-up) says how to build it
 
 ### Changed
+- Tables in Markdown and layout blocks are found in a new way. It finds more tables of text, and takes fewer lists, charts and columns of text for tables.
+  `--old-tables`, and `old_tables` or `oldTables` in the packages, brings back the tables of 0.2. A later version will drop it
 - With `--target-pages`, or `--max-pages` under 100, damage to parts of the PDF that these pages don't use is no longer reported
 
 ### Fixed
