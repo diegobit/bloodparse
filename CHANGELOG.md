@@ -15,6 +15,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - With `--target-pages`, or `--max-pages` under 100, damage to parts of the PDF that these pages don't use is no longer reported
 
+### Fixed
+- Forms whose labels take several lines beside a value of one are tables in Markdown more often, with each value beside its whole
+  label. Before, a telephone number with spaces, or a white line between labels and values that only shows in shaded rows, could leave
+  all labels before all values, or a value in the middle of its label
+
 ### Speed
 - A few pages of a large PDF (`--target-pages`, or `--max-pages` under 100) come much sooner and take less memory: one page of a 32 MB yearbook
   takes 0.07 s, before 0.80 s, and a fifth of the memory. The file is no longer read from start to end for them. How much
@@ -62,9 +67,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   program that saved the file also marked an empty text for them
 - BMP pictures whose header lists the bits of the colours and of the transparency apart (compression type 6) are read. They were
   refused
-- Forms whose labels take several lines beside a value of one are tables in Markdown more often, with each value beside its whole
-  label. Before, a telephone number with spaces, or a white line between labels and values that only shows in shaded rows, could leave
-  all labels before all values, or a value in the middle of its label
 
 ### Speed
 - The package for the browser reads PDFs with bloodparse's own reader by default, with the same output: in Node the 11 PDFs of the
